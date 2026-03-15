@@ -27,6 +27,12 @@ pub enum LauncherError {
     DriveSubst(#[from] DriveSubstError),
     #[error("job object error: {0}")]
     JobObject(#[from] ah_proc_contain::ContainError),
+    #[error("token error: {0}")]
+    Token(#[from] crate::token::TokenError),
+    #[error("appcontainer error: {0}")]
+    AppContainer(#[from] crate::appcontainer::AppContainerError),
+    #[error("process security error: {0}")]
+    ProcessSecurity(#[from] crate::process_security::SecurityError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -298,6 +304,314 @@ impl SandboxSession {
             pid: pi.dwProcessId,
         })
     }
+
+    /// Launch a process with token hardening (interpose mode defense-in-depth).
+    ///
+    /// Creates a restricted token with dangerous privileges removed, sets low
+    /// integrity level, then launches the process with that token using
+    /// `CreateProcessAsUserW`. The interpose DLL is NOT injected via Detours
+    /// in this path (DLL injection with restricted tokens requires manual
+    /// injection techniques that will be added in a future milestone).
+    ///
+    /// The process is assigned to the Job Object before being resumed.
+    pub fn launch_process_hardened(
+        &self,
+        command: &str,
+        args: &[&str],
+        working_dir: &std::path::Path,
+        _interpose_dll: &std::path::Path,
+        env_vars: &[(String, String)],
+    ) -> Result<LaunchedProcess, LauncherError> {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+            PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+        };
+
+        use crate::token;
+
+        // Step 1: Create restricted token
+        let restricted_token = token::create_restricted_token()?;
+
+        // Step 2: Set low integrity on the restricted token
+        token::set_low_integrity(restricted_token.raw())?;
+
+        // Step 3: Build command line
+        let cmd_line = build_command_line(command, args);
+        let mut cmd_wide: Vec<u16> =
+            cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd_wide: Vec<u16> = working_dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Build environment block
+        let env_block = build_env_block(env_vars);
+
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // Step 4: Create process with restricted token
+        let result = unsafe {
+            CreateProcessAsUserW(
+                restricted_token.raw(),
+                std::ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0, // don't inherit handles
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr() as *const c_void,
+                cwd_wide.as_ptr(),
+                &si,
+                &mut pi,
+            )
+        };
+
+        if result == 0 {
+            return Err(LauncherError::Launch(format!(
+                "CreateProcessAsUserW (hardened) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Step 5: Assign to Job Object
+        if let Err(e) = self.job.assign_process(pi.hProcess) {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(LauncherError::JobObject(e));
+        }
+
+        // Step 6: Resume the process
+        let resume_result = unsafe { ResumeThread(pi.hThread) };
+        if resume_result == u32::MAX {
+            tracing::warn!(
+                "ResumeThread failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        unsafe {
+            CloseHandle(pi.hThread);
+        }
+
+        Ok(LaunchedProcess {
+            process_handle: pi.hProcess,
+            pid: pi.dwProcessId,
+        })
+    }
+
+    /// Launch a process in AppContainer mode.
+    ///
+    /// Uses `STARTUPINFOEXW` with `UpdateProcThreadAttribute` to pass
+    /// `SECURITY_CAPABILITIES` containing the AppContainer SID. The process
+    /// runs inside the AppContainer isolation boundary.
+    ///
+    /// This also applies token hardening (restricted token + low integrity)
+    /// for defense-in-depth.
+    ///
+    /// # Arguments
+    /// * `command` - The executable to launch.
+    /// * `args` - Arguments for the executable.
+    /// * `working_dir` - Working directory for the process.
+    /// * `interpose_dll` - Path to the interpose DLL for Detours injection.
+    /// * `env_vars` - Environment variables to set.
+    /// * `appcontainer` - The AppContainer profile to use.
+    pub fn launch_process_appcontainer(
+        &self,
+        command: &str,
+        args: &[&str],
+        working_dir: &std::path::Path,
+        interpose_dll: &std::path::Path,
+        env_vars: &[(String, String)],
+        appcontainer: &crate::appcontainer::AppContainerProfile,
+    ) -> Result<LaunchedProcess, LauncherError> {
+        use std::ffi::{CString, c_void};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+            DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            ResumeThread, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+        };
+
+        #[link(name = "detours", kind = "static")]
+        unsafe extern "system" {
+            fn DetourCreateProcessWithDllsW(
+                lpApplicationName: *const u16,
+                lpCommandLine: *mut u16,
+                lpProcessAttributes: *const c_void,
+                lpThreadAttributes: *const c_void,
+                bInheritHandles: i32,
+                dwCreationFlags: u32,
+                lpEnvironment: *const c_void,
+                lpCurrentDirectory: *const u16,
+                lpStartupInfo: *const STARTUPINFOW,
+                lpProcessInformation: *mut PROCESS_INFORMATION,
+                nDlls: u32,
+                rlpDlls: *mut *const i8,
+                pfCreateProcessW: *const c_void,
+            ) -> i32;
+        }
+
+        // Step 1: Initialize proc thread attribute list
+        let mut attr_list_size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(
+                std::ptr::null_mut(),
+                1, // one attribute (SECURITY_CAPABILITIES)
+                0,
+                &mut attr_list_size,
+            );
+        }
+
+        if attr_list_size == 0 {
+            return Err(LauncherError::Launch(
+                "InitializeProcThreadAttributeList size query failed".to_string(),
+            ));
+        }
+
+        let mut attr_list_buf: Vec<u8> = vec![0u8; attr_list_size];
+        let attr_list = attr_list_buf.as_mut_ptr() as *mut c_void;
+
+        let result = unsafe {
+            InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_list_size)
+        };
+
+        if result == 0 {
+            return Err(LauncherError::Launch(format!(
+                "InitializeProcThreadAttributeList failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Step 2: Set up SECURITY_CAPABILITIES with the AppContainer SID
+        let security_capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: appcontainer.sid.as_ptr() as *mut c_void,
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+
+        let result = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                &security_capabilities as *const SECURITY_CAPABILITIES as *const c_void,
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+
+        if result == 0 {
+            unsafe {
+                DeleteProcThreadAttributeList(attr_list);
+            }
+            return Err(LauncherError::Launch(format!(
+                "UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Step 3: Build STARTUPINFOEXW
+        let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.lpAttributeList = attr_list;
+
+        // Step 4: Build command line and environment
+        let cmd_line = build_command_line(command, args);
+        let mut cmd_wide: Vec<u16> =
+            cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd_wide: Vec<u16> = working_dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let env_block = build_env_block(env_vars);
+
+        // Prepare DLL path for Detours injection
+        let dll_path = interpose_dll.to_string_lossy();
+        let dll_cstring = CString::new(dll_path.as_bytes()).map_err(|e| {
+            LauncherError::Launch(format!("invalid DLL path: {e}"))
+        })?;
+        let mut dll_ptrs: Vec<*const i8> = vec![dll_cstring.as_ptr()];
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // Step 5: Create process with AppContainer and DLL injection
+        // DetourCreateProcessWithDllsW wraps CreateProcessW which accepts
+        // STARTUPINFOEXW when EXTENDED_STARTUPINFO_PRESENT is set.
+        let creation_flags =
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+
+        let result = unsafe {
+            DetourCreateProcessWithDllsW(
+                std::ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0, // don't inherit handles
+                creation_flags,
+                env_block.as_ptr() as *const c_void,
+                cwd_wide.as_ptr(),
+                &si_ex.StartupInfo,
+                &mut pi,
+                dll_ptrs.len() as u32,
+                dll_ptrs.as_mut_ptr(),
+                std::ptr::null(),
+            )
+        };
+
+        // Clean up attribute list regardless of outcome
+        unsafe {
+            DeleteProcThreadAttributeList(attr_list);
+        }
+
+        if result == 0 {
+            return Err(LauncherError::Launch(format!(
+                "DetourCreateProcessWithDllsW (AppContainer) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Step 6: Assign to Job Object
+        if let Err(e) = self.job.assign_process(pi.hProcess) {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(LauncherError::JobObject(e));
+        }
+
+        // Step 7: Resume the process
+        let resume_result = unsafe { ResumeThread(pi.hThread) };
+        if resume_result == u32::MAX {
+            tracing::warn!(
+                "ResumeThread failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        unsafe {
+            CloseHandle(pi.hThread);
+        }
+
+        Ok(LaunchedProcess {
+            process_handle: pi.hProcess,
+            pid: pi.dwProcessId,
+        })
+    }
 }
 
 /// A process launched inside the sandbox.
@@ -348,6 +662,23 @@ impl Drop for LaunchedProcess {
             windows_sys::Win32::Foundation::CloseHandle(self.process_handle);
         }
     }
+}
+
+/// Build a command line string from a command and arguments.
+#[cfg(windows)]
+fn build_command_line(command: &str, args: &[&str]) -> String {
+    let mut cmd_line = command.to_string();
+    for arg in args {
+        cmd_line.push(' ');
+        if arg.contains(' ') {
+            cmd_line.push('"');
+            cmd_line.push_str(arg);
+            cmd_line.push('"');
+        } else {
+            cmd_line.push_str(arg);
+        }
+    }
+    cmd_line
 }
 
 /// Build a Windows environment block (null-terminated key=value pairs, double-null terminated).

@@ -200,9 +200,12 @@ pub fn place_overlay_file(
 }
 
 // Re-export for use in tests
+pub use ah_sandbox_windows::appcontainer;
 pub use ah_sandbox_windows::drive_subst;
 pub use ah_sandbox_windows::job_object;
 pub use ah_sandbox_windows::launcher;
+pub use ah_sandbox_windows::process_security;
+pub use ah_sandbox_windows::token;
 
 /// Windows-specific test helpers for launching processes with DLL injection.
 #[cfg(windows)]

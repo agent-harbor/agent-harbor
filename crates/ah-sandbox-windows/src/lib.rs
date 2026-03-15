@@ -28,9 +28,12 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod appcontainer;
 pub mod drive_subst;
 pub mod job_object;
 pub mod launcher;
+pub mod process_security;
+pub mod token;
 
 use ah_sandbox::{SandboxConfig, SandboxProvider, SandboxResult};
 use async_trait::async_trait;

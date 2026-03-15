@@ -16,6 +16,7 @@
 //!   connect <ip> <port>      - Try TCP connect, print success/failure
 //!   sleep <seconds>          - Sleep for N seconds (for kill tests)
 //!   echo <message>           - Print the message to stdout (basic smoke test)
+//!   token-info               - Print token privileges, integrity, elevation, AppContainer status
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -95,6 +96,7 @@ fn main() {
             println!("{msg}");
             Ok(())
         }
+        "token-info" => cmd_token_info(),
         other => {
             eprintln!("unknown subcommand: {other}");
             std::process::exit(1);
@@ -441,6 +443,171 @@ fn cmd_sleep(seconds: u64) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_secs(seconds));
     println!("AWAKE");
     Ok(())
+}
+
+// ── Token info ──────────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+fn cmd_token_info() -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LookupPrivilegeNameW, LUID_AND_ATTRIBUTES,
+        SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_ENABLED_BY_DEFAULT,
+        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        TokenIntegrityLevel, TokenPrivileges,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    // Token information classes not in all windows-sys versions
+    const TOKEN_ELEVATION: i32 = 20; // TokenElevation
+    const TOKEN_IS_APP_CONTAINER: i32 = 29; // TokenIsAppContainer
+
+    // Open current process token
+    let mut token: HANDLE = std::ptr::null_mut();
+    let result = unsafe {
+        OpenProcessToken(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            TOKEN_QUERY,
+            &mut token,
+        )
+    };
+    if result == 0 {
+        return Err(format!(
+            "OpenProcessToken failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // 1. Enumerate privileges
+    let mut needed: u32 = 0;
+    let _ = unsafe {
+        GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut needed)
+    };
+
+    if needed > 0 {
+        let mut buffer: Vec<u8> = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenPrivileges,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            let tp = unsafe { &*(buffer.as_ptr() as *const TOKEN_PRIVILEGES) };
+            let count = tp.PrivilegeCount as usize;
+            let privs_ptr = &tp.Privileges as *const LUID_AND_ATTRIBUTES;
+            for i in 0..count {
+                let priv_entry = unsafe { &*privs_ptr.add(i) };
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let ok = unsafe {
+                    LookupPrivilegeNameW(
+                        std::ptr::null(),
+                        &priv_entry.Luid,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                    )
+                };
+                if ok != 0 {
+                    let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                    let enabled = (priv_entry.Attributes
+                        & (SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_ENABLED_BY_DEFAULT))
+                        != 0;
+                    let status = if enabled { "ENABLED" } else { "DISABLED" };
+                    println!("PRIVILEGE:{name}:{status}");
+                }
+            }
+        }
+    }
+
+    // 2. Query integrity level
+    let mut needed: u32 = 0;
+    let _ = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if needed > 0 {
+        let mut buffer: Vec<u8> = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            let label = unsafe { &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+            let sid = label.Label.Sid;
+            let sub_auth_count = unsafe { *(sid as *const u8).add(1) } as usize;
+            if sub_auth_count > 0 {
+                let sub_auth_ptr = unsafe {
+                    (sid as *const u8).add(8 + (sub_auth_count - 1) * 4) as *const u32
+                };
+                let level = unsafe { *sub_auth_ptr };
+                println!("INTEGRITY:{level}");
+            }
+        }
+    }
+
+    // 3. Query elevation status
+    {
+        let mut elevation: u32 = 0;
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION,
+                &mut elevation as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            let elevated = elevation != 0;
+            println!("ELEVATED:{elevated}");
+        }
+    }
+
+    // 4. Query AppContainer status
+    {
+        let mut is_appcontainer: u32 = 0;
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_IS_APP_CONTAINER,
+                &mut is_appcontainer as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            let in_ac = is_appcontainer != 0;
+            println!("APPCONTAINER:{in_ac}");
+        }
+    }
+
+    unsafe {
+        CloseHandle(token);
+    }
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn cmd_token_info() -> Result<(), String> {
+    Err("not supported on this platform".to_string())
 }
 
 // ── Non-Windows stubs ───────────────────────────────────────────────────────
