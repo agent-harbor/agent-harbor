@@ -101,7 +101,8 @@ export const geminiAuthSelectors = {
    */
   loggedIn: [
     'img[alt*="Google Account"]',
-    '[data-ogsr-up]', // Google account indicator
+    // NOTE: [data-ogsr-up] was removed — it exists on Google pages regardless
+    // of authentication state and caused false-positive auth detection.
     '[data-testid="user-menu"]',
     'button[aria-label*="Google Account"]',
   ],
