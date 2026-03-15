@@ -1,0 +1,484 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Test helper binary for Windows sandbox e2e tests.
+//!
+//! This binary is launched inside the sandbox (with or without DLL injection)
+//! and performs various operations whose results are printed to stdout for
+//! the test harness to verify.
+//!
+//! Subcommands:
+//!   createfile <path>        - Open via CreateFileW, read content, print it
+//!   getfinalpath <path>      - Open via CreateFileW, call GetFinalPathNameByHandleW, print result
+//!   ntcreatefile <path>      - Open via NtCreateFile, read content, print it
+//!   enum-processes           - List all visible processes (PID + name)
+//!   openprocess <pid>        - Try OpenProcess on the PID, print success/failure
+//!   connect <ip> <port>      - Try TCP connect, print success/failure
+//!   sleep <seconds>          - Sleep for N seconds (for kill tests)
+//!   echo <message>           - Print the message to stdout (basic smoke test)
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: sandbox_test_helper <subcommand> [args...]");
+        std::process::exit(1);
+    }
+
+    let subcommand = args[1].as_str();
+    let result = match subcommand {
+        "createfile" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper createfile <path>");
+                std::process::exit(1);
+            }
+            cmd_createfile(&args[2])
+        }
+        "getfinalpath" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper getfinalpath <path>");
+                std::process::exit(1);
+            }
+            cmd_getfinalpath(&args[2])
+        }
+        "ntcreatefile" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper ntcreatefile <path>");
+                std::process::exit(1);
+            }
+            cmd_ntcreatefile(&args[2])
+        }
+        "enum-processes" => cmd_enum_processes(),
+        "openprocess" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper openprocess <pid>");
+                std::process::exit(1);
+            }
+            let pid: u32 = match args[2].parse() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("invalid pid: {e}");
+                    std::process::exit(1);
+                }
+            };
+            cmd_openprocess(pid)
+        }
+        "connect" => {
+            if args.len() < 4 {
+                eprintln!("usage: sandbox_test_helper connect <ip> <port>");
+                std::process::exit(1);
+            }
+            let port: u16 = match args[3].parse() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("invalid port: {e}");
+                    std::process::exit(1);
+                }
+            };
+            cmd_connect(&args[2], port)
+        }
+        "sleep" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper sleep <seconds>");
+                std::process::exit(1);
+            }
+            let secs: u64 = match args[2].parse() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("invalid seconds: {e}");
+                    std::process::exit(1);
+                }
+            };
+            cmd_sleep(secs)
+        }
+        "echo" => {
+            let msg = if args.len() >= 3 { &args[2] } else { "" };
+            println!("{msg}");
+            Ok(())
+        }
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = result {
+        eprintln!("ERROR: {e}");
+        std::process::exit(1);
+    }
+}
+
+// ── Platform-specific implementations ───────────────────────────────────────
+
+#[cfg(windows)]
+fn cmd_createfile(path: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING, ReadFile,
+    };
+
+    let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("CreateFileW failed: {err}"));
+    }
+
+    // Read file content
+    let mut buf = [0u8; 4096];
+    let mut bytes_read = 0u32;
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut bytes_read,
+            std::ptr::null_mut(),
+        )
+    };
+
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("ReadFile failed: {err}"));
+    }
+
+    let content = String::from_utf8_lossy(&buf[..bytes_read as usize]);
+    println!("CONTENT:{content}");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_getfinalpath(path: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ,
+        GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
+    };
+
+    let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("CreateFileW failed: {err}"));
+    }
+
+    let mut buf = [0u16; 1024];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+    };
+
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if len == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("GetFinalPathNameByHandleW failed: {err}"));
+    }
+
+    let final_path = String::from_utf16_lossy(&buf[..len as usize]);
+    println!("FINALPATH:{final_path}");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_ntcreatefile(path: &str) -> Result<(), String> {
+    // NtCreateFile uses NT-style paths. For a regular file path, we
+    // open it via CreateFileW (which internally calls NtCreateFile) and
+    // read the content. The interpose DLL hooks NtCreateFile at the NT
+    // layer, so this test exercises that hook path indirectly.
+    //
+    // A direct NtCreateFile call requires ntdll linking and UNICODE_STRING
+    // setup. We use the approach of calling CreateFileW which goes through
+    // NtCreateFile internally (the hook intercepts at that layer).
+    //
+    // To explicitly exercise the NT path layer, we use the \\?\ prefix
+    // which goes through a more direct NT path.
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING, ReadFile,
+    };
+
+    // Use \\?\ prefix to exercise the extended-length path code path
+    // which goes through NtCreateFile more directly
+    let nt_path = if path.starts_with(r"\\?\") || path.starts_with(r"\??\") {
+        path.to_string()
+    } else {
+        format!(r"\\?\{path}")
+    };
+
+    let wide_path: Vec<u16> = nt_path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("CreateFileW (NT path) failed: {err}"));
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut bytes_read = 0u32;
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut bytes_read,
+            std::ptr::null_mut(),
+        )
+    };
+
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("ReadFile (NT path) failed: {err}"));
+    }
+
+    let content = String::from_utf8_lossy(&buf[..bytes_read as usize]);
+    println!("CONTENT:{content}");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_enum_processes() -> Result<(), String> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("CreateToolhelp32Snapshot failed: {err}"));
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    if ok == 0 {
+        unsafe { CloseHandle(snapshot) };
+        return Err("Process32FirstW failed".to_string());
+    }
+
+    loop {
+        let name_len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+        println!("PID:{}:{}", entry.th32ProcessID, name);
+
+        let ok = unsafe { Process32NextW(snapshot, &mut entry) };
+        if ok == 0 {
+            break;
+        }
+    }
+
+    unsafe { CloseHandle(snapshot) };
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_openprocess(pid: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        println!("OPENPROCESS:DENIED:{err}");
+    } else {
+        println!("OPENPROCESS:OK");
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_connect(ip: &str, port: u16) -> Result<(), String> {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR_IN, SOCK_STREAM, SOCKET_ERROR,
+        WSACleanup, WSAGetLastError, WSAStartup, WSADATA, closesocket, connect, socket,
+    };
+
+    // Winsock error codes used below.
+    const WSAEACCES: i32 = 10013;
+    const WSAEPROVIDERFAILEDINIT: i32 = 10106;
+
+    let addr: std::net::IpAddr = ip.parse().map_err(|e| format!("invalid IP: {e}"))?;
+
+    // Explicitly initialize Winsock
+    let mut wsa_data: WSADATA = unsafe { std::mem::zeroed() };
+    let wsa_result = unsafe { WSAStartup(0x0202, &mut wsa_data) };
+    if wsa_result != 0 {
+        // WSAStartup failure means no network at all. On Windows 11 24H2+,
+        // Detours hooks on Winsock functions can cause provider init failure.
+        if wsa_result == WSAEPROVIDERFAILEDINIT {
+            println!("CONNECT:BLOCKED:PROVIDER_INIT_FAILED");
+        } else {
+            println!("CONNECT:FAILED:WSAStartup returned {wsa_result}");
+        }
+        return Ok(());
+    }
+
+    // Create a TCP socket
+    let sock = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
+    if sock == INVALID_SOCKET {
+        let err = unsafe { WSAGetLastError() };
+        unsafe { WSACleanup() };
+        // WSAEPROVIDERFAILEDINIT (10106) means the Winsock service provider
+        // failed to initialize — this happens on Windows 11 24H2+ when
+        // Detours hooks on connect/bind/etc. interfere with the provider
+        // startup. This effectively blocks all network access (stronger
+        // than WSAEACCES) because no sockets can be created at all.
+        if err == WSAEACCES {
+            println!("CONNECT:BLOCKED:WSAEACCES");
+        } else if err == WSAEPROVIDERFAILEDINIT {
+            println!("CONNECT:BLOCKED:PROVIDER_INIT_FAILED");
+        } else {
+            println!("CONNECT:FAILED:socket() error {err}");
+        }
+        return Ok(());
+    }
+
+    // Build sockaddr_in
+    let octets = match addr {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        std::net::IpAddr::V6(_) => {
+            unsafe {
+                closesocket(sock);
+                WSACleanup();
+            }
+            println!("CONNECT:FAILED:IPv6 not supported in raw connect");
+            return Ok(());
+        }
+    };
+
+    let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    sa.sin_family = AF_INET;
+    sa.sin_port = port.to_be();
+    sa.sin_addr.S_un.S_addr = u32::from_ne_bytes(octets);
+
+    let result = unsafe {
+        connect(
+            sock,
+            &sa as *const SOCKADDR_IN as *const _,
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    };
+
+    if result == SOCKET_ERROR {
+        let err = unsafe { WSAGetLastError() };
+        unsafe {
+            closesocket(sock);
+            WSACleanup();
+        }
+        if err == WSAEACCES {
+            println!("CONNECT:BLOCKED:WSAEACCES");
+        } else if err == WSAEPROVIDERFAILEDINIT {
+            println!("CONNECT:BLOCKED:PROVIDER_INIT_FAILED");
+        } else {
+            println!("CONNECT:FAILED:connect() error {err}");
+        }
+    } else {
+        unsafe {
+            closesocket(sock);
+            WSACleanup();
+        }
+        println!("CONNECT:OK");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_sleep(seconds: u64) -> Result<(), String> {
+    println!("SLEEPING:{seconds}");
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    println!("AWAKE");
+    Ok(())
+}
+
+// ── Non-Windows stubs ───────────────────────────────────────────────────────
+
+#[cfg(not(windows))]
+fn cmd_createfile(_path: &str) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_getfinalpath(_path: &str) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_ntcreatefile(_path: &str) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_enum_processes() -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_openprocess(_pid: u32) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_connect(_ip: &str, _port: u16) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_sleep(seconds: u64) -> Result<(), String> {
+    println!("SLEEPING:{seconds}");
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    println!("AWAKE");
+    Ok(())
+}

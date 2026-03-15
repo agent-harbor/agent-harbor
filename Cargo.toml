@@ -103,6 +103,8 @@ members = [
   "crates/ah-sandbox-linux",
   "crates/ah-sandbox-macos",
   "crates/ah-sandbox-windows",
+  # Windows sandbox e2e smoke tests
+  "crates/ah-sandbox-windows-e2e-tests",
   "crates/ah-scenario-format",
   "crates/ah-snapshot-service",
   "crates/ah-ssh-bridge",
@@ -274,6 +276,7 @@ ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
 ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
 ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
 ah-sandbox-windows = { path = "./crates/ah-sandbox-windows" }
+ah-sandbox-windows-e2e-tests = { path = "./crates/ah-sandbox-windows-e2e-tests" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }

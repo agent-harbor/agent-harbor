@@ -1907,6 +1907,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-sandbox-windows-e2e-tests"
+version = "0.2.0"
+dependencies = [
+ "ah-sandbox-windows",
+ "detours-rs",
+ "serial_test",
+ "tempfile",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-scenario-format"
 version = "0.2.0"
 dependencies = [
