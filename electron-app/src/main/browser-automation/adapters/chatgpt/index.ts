@@ -323,7 +323,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
 
     while (Date.now() - startTime < timeout) {
-      const content = await this.extractLastResponseContent(frame);
+      const content = await this.extractLastResponseContent(frame, {
+        deepResearch: options?.deepResearch,
+      });
 
       if (content && content !== prompt && !prompt.startsWith(content)) {
         if (content !== lastContent) {
@@ -346,6 +348,17 @@ export class ChatGptAdapter extends ChatServiceAdapter {
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
+        // For deep research, check if research is still in progress before
+        // giving up. The stop button disappears early but the research
+        // continues in the background (shown as a progress bar/plan).
+        if (options?.deepResearch) {
+          const researchActive = await this.isDeepResearchActive(frame);
+          if (researchActive) {
+            // Research is still running; sleep and keep waiting
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            continue;
+          }
+        }
         break;
       }
 
@@ -356,7 +369,10 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         }
       }
 
-      await new Promise(resolve => setTimeout(resolve, ChatGptAdapter.STREAMING_POLL_INTERVAL_MS));
+      // Poll less frequently for deep research (every 5s instead of 50ms)
+      // since research runs for 10-30 minutes.
+      const pollMs = options?.deepResearch ? 5000 : ChatGptAdapter.STREAMING_POLL_INTERVAL_MS;
+      await new Promise(resolve => setTimeout(resolve, pollMs));
     }
 
     const durationMs = Date.now() - startTime;
@@ -366,7 +382,43 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   /**
    * Extract the text content of the last assistant response from the DOM.
    */
-  private async extractLastResponseContent(frame: Frame): Promise<string> {
+  private async extractLastResponseContent(
+    frame: Frame,
+    options?: { deepResearch?: boolean },
+  ): Promise<string> {
+    // For deep research, the report is rendered inside a nested iframe
+    // (about:blank frame named "root" inside the deep research sandbox).
+    if (options?.deepResearch) {
+      const page = frame.page();
+      const allFrames = page.frames();
+      for (const f of allFrames) {
+        if (f === page.mainFrame()) continue;
+        try {
+          const text = await f.evaluate(() => {
+            const body = document.body;
+            if (!body) return '';
+            // Use innerText (respects visibility) to avoid animation noise
+            const content = body.innerText?.trim() || '';
+            if (content.length < 50) return '';
+            // Strip the "Research completed in N · X citations · Y searches"
+            // header and the number ticker noise (digit sequences like "0\n1\n2...9")
+            const cleaned = content
+              .replace(/^Research completed in.*?searches\s*/s, '')
+              // Remove remaining ticker digit sequences
+              .replace(/(\d\n){5,}/g, '')
+              .trim();
+            return cleaned;
+          });
+          // Only return content if it's substantial (not just research plan steps).
+          // During active research, the frame shows the plan (~300 chars);
+          // the final report is typically 1000+ chars.
+          if (text.length > 500) return text;
+        } catch {
+          /* cross-origin or detached frame */
+        }
+      }
+    }
+
     return frame.evaluate(() => {
       // Strategy 1: ChatGPT's data-message-author-role attribute
       const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
@@ -597,6 +649,47 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // Check if the stop button is visible (not hidden via display:none or similar)
     const isVisible = await stopButton.isVisible();
     return isVisible;
+  }
+
+  /**
+   * Check if a deep research session is still actively running.
+   * Deep research has its own progress UI (plan steps, progress bar,
+   * "Seeking more authoritative sources..." text) that persists even
+   * after the stop button disappears.
+   */
+  private async isDeepResearchActive(frame: Frame): Promise<boolean> {
+    return frame.evaluate(() => {
+      // Check for progress indicators in the main page (not iframe).
+      // During active research, ChatGPT shows a research plan card with
+      // progress text like "Seeking more authoritative sources..." or
+      // "Clarifying..." and a search counter like "63 searches".
+      const candidates = document.querySelectorAll('span, p, div');
+      for (const el of candidates) {
+        const text = el.textContent?.trim() || '';
+        if (text.length > 5 && text.length < 150) {
+          if (
+            text.includes('Seeking') ||
+            text.includes('Searching') ||
+            text.includes('Clarifying') ||
+            text.includes('Researching') ||
+            text.includes('Analyzing') ||
+            text.includes('Addressing') ||
+            text.includes('Investigating') ||
+            text.includes('Compiling') ||
+            text.includes('Synthesizing') ||
+            text.includes('Stop research')
+          ) {
+            return true;
+          }
+        }
+      }
+      // Also check: if "Research completed" text exists, research is done
+      for (const el of candidates) {
+        const text = el.textContent?.trim() || '';
+        if (text.includes('Research completed')) return false;
+      }
+      return false;
+    });
   }
 
   /**
@@ -1288,73 +1381,78 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
     const page = frame.page();
 
-    // Open model selector dropdown and select deep research mode.
-    // In the current ChatGPT UI, "Deep research" is a mode option in
-    // the model selector dropdown (Radix UI popover).
+    // Strategy 1 (current UI, 2026-03): Click the composer-btn button
+    // (aria-label="Add files and more") in the prompt area, then select
+    // "Deep research" from the popup menu.
+    const composerBtn = await frame.$(
+      'button.composer-btn[aria-label="Add files and more"], button[aria-label="Add files and more"]',
+    );
+    if (composerBtn && (await composerBtn.isVisible())) {
+      await composerBtn.click();
+      await page.waitForTimeout(1000);
+
+      // The popup is a .popover container with __menu-item children.
+      // Find "Deep research" inside the popover, not in the sidebar.
+      const found = await frame.evaluate(() => {
+        const popover = document.querySelector(
+          '.popover[data-state="open"], [data-radix-popper-content-wrapper] .popover',
+        );
+        if (!popover) return false;
+        const items = popover.querySelectorAll('.__menu-item, [class*="menu-item"]');
+        for (const item of items) {
+          if (item.textContent?.trim().toLowerCase().startsWith('deep research')) {
+            (item as HTMLElement).click();
+            return true;
+          }
+        }
+        return false;
+      });
+
+      if (found) {
+        await page.waitForTimeout(500);
+        return;
+      }
+
+      // Close popup if we didn't find it
+      await page.keyboard.press('Escape');
+    }
+
+    // Strategy 2 (older UI): Open model selector dropdown and look for
+    // a "Pro" option with "research" in its context.
     const modelButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
     if (modelButton) {
       await modelButton.click();
       await page.waitForTimeout(1000);
 
-      // Find and click the deep research option in the dropdown.
-      // ChatGPT UI (2026-03): deep research is the "Pro" model option
-      // with description "Research-grade intelligence". Older UIs may use
-      // "Deep research" label directly.
-      const dropdownSelectors = [
-        // Current UI: "Pro" model with research capability
-        'text="Pro"',
-        // Older UI: explicit "Deep research" label
-        'text="Deep research"',
-        'text="Deep Research"',
-        '[data-testid*="deep-research"]',
-        '[data-testid*="deep_research"]',
-      ];
-
-      let found = false;
-      for (const sel of dropdownSelectors) {
-        try {
-          const items = await frame.$$(sel);
-          for (const item of items) {
-            // Skip sidebar items and non-visible elements
-            const isSidebar = await item.evaluate(
-              el => !!el.closest('nav[aria-label="Chat history"]'),
-            );
-            if (isSidebar) continue;
-            if (!(await item.isVisible())) continue;
-
-            // For "Pro" selector, verify it's in the model dropdown (has
-            // "Research-grade intelligence" nearby) not just any "Pro" text
-            if (sel === 'text="Pro"') {
-              const isModelOption = await item.evaluate(el => {
-                const parent = el.closest('[role="option"], [role="menuitem"]') || el.parentElement;
-                return parent?.textContent?.toLowerCase().includes('research') ?? false;
-              });
-              if (!isModelOption) continue;
-            }
-
-            await item.click();
-            await page.waitForTimeout(500);
-            found = true;
-            break;
+      const found = await frame.evaluate(() => {
+        const options = document.querySelectorAll(
+          '[role="option"], [role="menuitem"], [role="menuitemradio"]',
+        );
+        for (const opt of options) {
+          const text = opt.textContent?.toLowerCase() || '';
+          if (
+            text.includes('deep research') ||
+            (text.includes('pro') && text.includes('research'))
+          ) {
+            (opt as HTMLElement).click();
+            return true;
           }
-        } catch {
-          /* selector may not be valid */
         }
-        if (found) break;
+        return false;
+      });
+
+      if (found) {
+        await page.waitForTimeout(500);
+        return;
       }
 
-      if (found) return;
-
-      // Close dropdown
       await page.keyboard.press('Escape');
-
-      throw ChatError.elementNotFound(
-        'Deep Research in model selector',
-        'Could not find Pro/Deep Research option in model dropdown',
-      );
     }
 
-    throw ChatError.elementNotFound('Deep Research mode', 'Model selector button not found');
+    throw ChatError.elementNotFound(
+      'Deep Research mode',
+      'Could not find Deep Research in composer menu or model selector',
+    );
   }
 
   /**
