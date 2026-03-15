@@ -302,6 +302,20 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
       }
     }
 
+    // URL-based fallback: if the page loaded to an authenticated route
+    // (e.g., /new, /chat/*, /settings) rather than being redirected to /login,
+    // the user's session cookies are valid.
+    const currentUrl = frame.url();
+    if (
+      currentUrl.includes('claude.ai/new') ||
+      currentUrl.includes('claude.ai/chat/') ||
+      currentUrl.includes('claude.ai/settings') ||
+      currentUrl.includes('claude.ai/project/')
+    ) {
+      const username = await this.extractUsername(frame);
+      return { status: 'authenticated', username };
+    }
+
     // Neither logged-in nor logged-out indicators found
     return { status: 'unknown' };
   }
@@ -376,162 +390,134 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
-    // Generate a unique observer ID for this streaming session
-    const observerId = `claude_observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-
     // Step 1: Type the prompt into the input field (contenteditable)
     await this.typeIntoInput(frame, prompt);
 
-    // Step 2: Click the send button
-    await this.clickSubmit(frame);
+    // Step 2: Click the send button, fall back to pressing Enter
+    try {
+      await this.clickSubmit(frame);
+    } catch {
+      // Send button selector may be stale — press Enter as fallback
+      await frame.page().keyboard.press('Enter');
+    }
 
     // Step 3: Yield 'started' event
-    const startedEvent: ChatStreamEvent = {
-      event: 'started',
-      timestamp: new Date(),
-    };
-    yield startedEvent;
+    yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
 
-    // Step 4: Set up MutationObserver on the response container
-    const containerSelector =
-      '[data-testid="response-container"], #messages, .conversation-main, [role="presentation"]';
-
-    // Inject the MutationObserver script into the page
-    await this.setupStreamingObserver(frame, containerSelector, observerId);
-
-    // Step 5: Poll for streaming events and yield events
+    // Step 4: Poll the DOM directly for response content.
+    // This approach is more resilient to UI changes than MutationObserver
+    // since it looks for the last assistant message content.
     let lastContent = '';
-    let lastThinkingContent = '';
+    let lastChangeTime = Date.now();
+    let responseAppeared = false;
+    const stabilityThresholdMs = 2000;
+    const maxWaitForResponseMs = Math.min(timeout, 30000);
 
-    // Track active artifacts for streaming
-    const activeArtifacts = new Map<string, string>();
-
-    // Loop while streaming is active, checking for new mutations
     while (Date.now() - startTime < timeout) {
-      // Check if streaming has completed (stop button is gone)
-      const isCurrentlyStreaming = await this.isStreaming(frame);
+      const content = await this.extractLastResponseContent(frame);
 
-      // Poll for new events from the MutationObserver
-      const pollResult = await this.pollStreamingObserver(frame, observerId);
+      if (content && content !== prompt && !prompt.startsWith(content)) {
+        if (content !== lastContent) {
+          const delta =
+            lastContent && content.startsWith(lastContent)
+              ? content.substring(lastContent.length)
+              : content;
 
-      // Process text content
-      for (const text of pollResult.text) {
-        if (text && text !== lastContent) {
-          let delta = text;
-          if (text.startsWith(lastContent)) {
-            delta = text.substring(lastContent.length);
-          }
-
-          if (delta.trim() || delta.includes(' ')) {
-            const textDeltaEvent: ChatStreamEvent = {
-              event: 'text_delta',
-              content: delta,
-            };
-            yield textDeltaEvent;
-          }
-
-          lastContent = text;
-        }
-      }
-
-      // Process thinking content (if extended thinking is enabled)
-      for (const thinking of pollResult.thinking) {
-        if (thinking && thinking !== lastThinkingContent) {
-          let delta = thinking;
-          if (thinking.startsWith(lastThinkingContent)) {
-            delta = thinking.substring(lastThinkingContent.length);
+          if (!responseAppeared) {
+            responseAppeared = true;
           }
 
           if (delta.trim()) {
-            const thinkingEvent: ChatStreamEvent = {
-              event: 'thinking_delta',
-              content: delta,
-              summarized: false,
-            };
-            yield thinkingEvent;
+            yield { event: 'text_delta', content: delta } as ChatStreamEvent;
           }
 
-          lastThinkingContent = thinking;
+          lastContent = content;
+          lastChangeTime = Date.now();
+        } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          // Content hasn't changed — response is complete
+          break;
         }
-      }
-
-      // Process artifact events
-      for (const artifact of pollResult.artifacts) {
-        const existing = activeArtifacts.get(artifact.id);
-        if (!existing) {
-          // New artifact - yield artifact_start
-          activeArtifacts.set(artifact.id, artifact.content);
-          const startEvent: ChatStreamEvent = {
-            event: 'artifact_start',
-            artifactId: artifact.id,
-            artifactType: artifact.type,
-            title: artifact.title,
-          };
-          yield startEvent;
-        } else if (artifact.content !== existing) {
-          // Artifact content updated - yield artifact_delta
-          const delta = artifact.content.substring(existing.length);
-          activeArtifacts.set(artifact.id, artifact.content);
-          if (delta) {
-            const deltaEvent: ChatStreamEvent = {
-              event: 'artifact_delta',
-              artifactId: artifact.id,
-              content: delta,
-            };
-            yield deltaEvent;
-          }
-        }
-      }
-
-      // If streaming has stopped, do one final poll and exit
-      if (!isCurrentlyStreaming) {
-        // Final poll to capture any remaining content
-        const finalPoll = await this.pollStreamingObserver(frame, observerId);
-        for (const text of finalPoll.text) {
-          if (text && text !== lastContent) {
-            let delta = text;
-            if (text.startsWith(lastContent)) {
-              delta = text.substring(lastContent.length);
-            }
-            if (delta.trim() || delta.includes(' ')) {
-              const textDeltaEvent: ChatStreamEvent = {
-                event: 'text_delta',
-                content: delta,
-              };
-              yield textDeltaEvent;
-            }
-            lastContent = text;
-          }
-        }
-
-        // Yield artifact_end events for completed artifacts
-        for (const [artifactId] of activeArtifacts) {
-          const endEvent: ChatStreamEvent = {
-            event: 'artifact_end',
-            artifactId,
-          };
-          yield endEvent;
-        }
-
+      } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
+        // No response appeared within the wait period
         break;
       }
 
-      // Wait before next poll
+      // Also check the streaming indicator (stop button)
+      if (responseAppeared) {
+        const streaming = await this.isStreaming(frame);
+        if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
+        }
+      }
+
       await new Promise(resolve => setTimeout(resolve, ClaudeAdapter.STREAMING_POLL_INTERVAL_MS));
     }
 
-    // Clean up the observer
-    await this.cleanupStreamingObserver(frame, observerId);
-
-    // Calculate duration
+    // Step 5: Yield 'completed' event
     const durationMs = Date.now() - startTime;
+    yield { event: 'completed', durationMs } as ChatStreamEvent;
+  }
 
-    // Step 6: Yield 'completed' event
-    const completedEvent: ChatStreamEvent = {
-      event: 'completed',
-      durationMs,
-    };
-    yield completedEvent;
+  /**
+   * Extract the text content of the last assistant response from the DOM.
+   * Uses multiple selector strategies to handle UI changes.
+   */
+  private async extractLastResponseContent(frame: Frame): Promise<string> {
+    return frame.evaluate(() => {
+      // Strategy 1: Look for assistant message content via data-testid or role attributes
+      const messageSelectors = [
+        '[data-testid="chat-message-content"]',
+        '[data-testid="assistant-message"] .markdown',
+        '[data-testid="assistant-message"]',
+        '.font-claude-message',
+      ];
+
+      for (const sel of messageSelectors) {
+        const elements = document.querySelectorAll(sel);
+        if (elements.length > 0) {
+          const last = elements[elements.length - 1];
+          const text = last.textContent?.trim();
+          if (text) return text;
+        }
+      }
+
+      // Strategy 2: Look for the last message turn that's not from the user
+      // Claude typically has user/assistant message pairs
+      const allMessages = document.querySelectorAll(
+        '[class*="message"], [class*="Message"], [data-role]',
+      );
+      if (allMessages.length > 0) {
+        // Walk backwards to find the last non-user message
+        for (let i = allMessages.length - 1; i >= 0; i--) {
+          const msg = allMessages[i];
+          const role =
+            msg.getAttribute('data-role') || msg.getAttribute('data-testid') || msg.className;
+          // Skip if it looks like a user message
+          if (
+            role.includes('user') ||
+            role.includes('human') ||
+            role.includes('User') ||
+            role.includes('Human')
+          ) {
+            continue;
+          }
+          const text = msg.textContent?.trim();
+          if (text) return text;
+        }
+      }
+
+      // Strategy 3: Look for markdown-rendered content in the conversation
+      const markdownElements = document.querySelectorAll(
+        '.prose, [class*="markdown"], [class*="Markdown"]',
+      );
+      if (markdownElements.length > 0) {
+        const last = markdownElements[markdownElements.length - 1];
+        const text = last.textContent?.trim();
+        if (text) return text;
+      }
+
+      return '';
+    });
   }
 
   /**
