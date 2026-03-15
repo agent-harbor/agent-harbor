@@ -98,8 +98,11 @@ members = [
   "crates/ah-rest-mock-client",
   "crates/ah-rest-server",
   "crates/ah-sandbox",
+  # Windows sandbox interpose DLL (cdylib)
+  "crates/ah-sandbox-interpose-shim",
   "crates/ah-sandbox-linux",
   "crates/ah-sandbox-macos",
+  "crates/ah-sandbox-windows",
   "crates/ah-scenario-format",
   "crates/ah-snapshot-service",
   "crates/ah-ssh-bridge",
@@ -267,8 +270,10 @@ ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }
 ah-rest-mock-client = { path = "./crates/ah-rest-mock-client" }
 ah-rest-server = { path = "./crates/ah-rest-server" }
 ah-sandbox = { path = "./crates/ah-sandbox" }
+ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
 ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
 ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
+ah-sandbox-windows = { path = "./crates/ah-sandbox-windows" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }

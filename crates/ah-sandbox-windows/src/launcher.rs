@@ -1,0 +1,379 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Sandbox launch orchestration for Windows.
+//!
+//! Coordinates the complete sandbox lifecycle:
+//! 1. Start AgentFS WinFSP host
+//! 2. Create drive substitution
+//! 3. Create Job Object container
+//! 4. Launch sandboxed process with DLL injection
+//! 5. Teardown on exit
+
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+use ah_proc_contain::ContainedProcess;
+use crate::drive_subst::{self, DriveSubstError};
+use crate::job_object::{JobObjectConfig, JobObjectContainer};
+
+/// Errors from sandbox launcher operations.
+#[derive(Debug, thiserror::Error)]
+pub enum LauncherError {
+    #[error("sandbox setup failed: {0}")]
+    Setup(String),
+    #[error("process launch failed: {0}")]
+    Launch(String),
+    #[error("drive substitution error: {0}")]
+    DriveSubst(#[from] DriveSubstError),
+    #[error("job object error: {0}")]
+    JobObject(#[from] ah_proc_contain::ContainError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Configuration for the sandbox launcher.
+#[derive(Debug, Clone)]
+pub struct LauncherConfig {
+    /// Path to the `agentfs-winfsp-host` binary.
+    pub winfsp_host_path: std::path::PathBuf,
+    /// Path to the `ah-sandbox-interpose-shim.dll`.
+    pub interpose_dll_path: std::path::PathBuf,
+    /// Drive letter for the WinFSP mount (e.g., `Z:`).
+    pub winfsp_drive: String,
+    /// AgentFS configuration path.
+    pub agentfs_config_path: std::path::PathBuf,
+    /// Branch ID for the overlay (e.g., `0000000000000000`).
+    pub branch_id: String,
+    /// Job Object resource limits.
+    pub job_config: JobObjectConfig,
+    /// Unique session ID.
+    pub session_id: String,
+}
+
+/// State of an active sandbox session.
+pub struct SandboxSession {
+    /// The Job Object container.
+    pub job: JobObjectContainer,
+    /// The drive letter used for sandbox substitution (e.g., `S:`).
+    pub sandbox_drive: String,
+    /// The WinFSP drive letter (e.g., `Z:`).
+    pub winfsp_drive: String,
+    /// Session ID.
+    pub session_id: String,
+}
+
+impl SandboxSession {
+    /// Set up a new sandbox session.
+    ///
+    /// This performs steps 1-4 of the launch flow:
+    /// 1. Find available drive letter for sandbox
+    /// 2. Create drive substitution (S: → Z:\branches\<branch>)
+    /// 3. Create Job Object with resource limits
+    pub fn setup(config: &LauncherConfig) -> Result<Self, LauncherError> {
+        // Find available drive letter, excluding the WinFSP drive
+        let winfsp_letter = config
+            .winfsp_drive
+            .chars()
+            .next()
+            .unwrap_or('Z')
+            .to_ascii_uppercase();
+        let sandbox_drive = drive_subst::find_available_subst_drive(&[winfsp_letter])?;
+
+        // Create drive substitution
+        let target = format!(
+            "{winfsp}\\branches\\{branch}",
+            winfsp = config.winfsp_drive,
+            branch = config.branch_id
+        );
+        drive_subst::create_drive_substitution(&sandbox_drive, &target)?;
+
+        // Create Job Object
+        let job_name = format!("ah-sandbox-{}", config.session_id);
+        let job = match JobObjectContainer::create(&job_name, &config.job_config) {
+            Ok(job) => job,
+            Err(e) => {
+                // Cleanup drive substitution on failure
+                let _ = drive_subst::remove_drive_substitution(&sandbox_drive);
+                return Err(LauncherError::JobObject(e));
+            }
+        };
+
+        Ok(Self {
+            job,
+            sandbox_drive,
+            winfsp_drive: config.winfsp_drive.clone(),
+            session_id: config.session_id.clone(),
+        })
+    }
+
+    /// Build the environment variables for the sandboxed process.
+    pub fn env_vars(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "AH_SANDBOX_OVERLAY_DRIVE".to_string(),
+                self.sandbox_drive.clone(),
+            ),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                self.session_id.clone(),
+            ),
+            (
+                "AH_SANDBOX_IPC_PIPE".to_string(),
+                format!(r"\\.\pipe\ah-sandbox-{}", self.session_id),
+            ),
+        ]
+    }
+
+    /// Assign a process to the sandbox Job Object.
+    pub fn assign_process(
+        &self,
+        #[cfg(windows)] process_handle: windows_sys::Win32::Foundation::HANDLE,
+        #[cfg(not(windows))] _process_handle: u64,
+    ) -> Result<(), LauncherError> {
+        #[cfg(windows)]
+        {
+            self.job
+                .assign_process(process_handle)
+                .map_err(LauncherError::JobObject)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(LauncherError::Setup(
+                "not available on this platform".to_string(),
+            ))
+        }
+    }
+
+    /// Tear down the sandbox session.
+    ///
+    /// 1. Terminate all processes in the Job Object
+    /// 2. Remove drive substitution
+    pub fn teardown(self) -> Result<(), LauncherError> {
+        // Kill all contained processes
+        if let Err(e) = self.job.kill() {
+            tracing::warn!("Failed to terminate job object processes: {e}");
+        }
+
+        // Wait briefly for processes to exit
+        let _ = self
+            .job
+            .wait_empty(std::time::Duration::from_secs(5));
+
+        // Remove drive substitution
+        if let Err(e) = drive_subst::remove_drive_substitution(&self.sandbox_drive) {
+            tracing::warn!("Failed to remove drive substitution: {e}");
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl SandboxSession {
+    /// Launch a process inside the sandbox with DLL injection.
+    ///
+    /// Uses `DetourCreateProcessWithDllsW` to inject the interpose DLL and
+    /// assigns the process to the Job Object before resuming.
+    pub fn launch_process(
+        &self,
+        command: &str,
+        args: &[&str],
+        working_dir: &std::path::Path,
+        interpose_dll: &std::path::Path,
+        env_vars: &[(String, String)],
+    ) -> Result<LaunchedProcess, LauncherError> {
+        use std::ffi::{CString, c_void};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            CREATE_SUSPENDED, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+        };
+
+        #[link(name = "detours", kind = "static")]
+        unsafe extern "system" {
+            fn DetourCreateProcessWithDllsW(
+                lpApplicationName: *const u16,
+                lpCommandLine: *mut u16,
+                lpProcessAttributes: *const c_void,
+                lpThreadAttributes: *const c_void,
+                bInheritHandles: i32,
+                dwCreationFlags: u32,
+                lpEnvironment: *const c_void,
+                lpCurrentDirectory: *const u16,
+                lpStartupInfo: *const STARTUPINFOW,
+                lpProcessInformation: *mut PROCESS_INFORMATION,
+                nDlls: u32,
+                rlpDlls: *mut *const i8,
+                pfCreateProcessW: *const c_void,
+            ) -> i32;
+        }
+
+        // Build command line
+        let mut cmd_line = command.to_string();
+        for arg in args {
+            cmd_line.push(' ');
+            // Simple quoting for args with spaces
+            if arg.contains(' ') {
+                cmd_line.push('"');
+                cmd_line.push_str(arg);
+                cmd_line.push('"');
+            } else {
+                cmd_line.push_str(arg);
+            }
+        }
+
+        let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd_wide: Vec<u16> = working_dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Build environment block
+        let env_block = build_env_block(env_vars);
+
+        // Prepare DLL path
+        let dll_path = interpose_dll.to_string_lossy();
+        let dll_cstring = CString::new(dll_path.as_bytes()).map_err(|e| {
+            LauncherError::Launch(format!("invalid DLL path: {e}"))
+        })?;
+        let mut dll_ptrs: Vec<*const i8> = vec![dll_cstring.as_ptr()];
+
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        // Step 1: Create suspended process with DLL injection
+        let result = unsafe {
+            DetourCreateProcessWithDllsW(
+                std::ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,              // don't inherit handles
+                CREATE_SUSPENDED,
+                env_block.as_ptr() as *const c_void,
+                cwd_wide.as_ptr(),
+                &si,
+                &mut pi,
+                dll_ptrs.len() as u32,
+                dll_ptrs.as_mut_ptr(),
+                std::ptr::null(),
+            )
+        };
+
+        if result == 0 {
+            return Err(LauncherError::Launch(format!(
+                "DetourCreateProcessWithDllsW failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Step 2: Assign to Job Object
+        if let Err(e) = self.job.assign_process(pi.hProcess) {
+            // Kill the suspended process on failure
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+            return Err(LauncherError::JobObject(e));
+        }
+
+        // Step 3: Resume the process
+        let resume_result = unsafe { ResumeThread(pi.hThread) };
+        if resume_result == u32::MAX {
+            tracing::warn!(
+                "ResumeThread failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        // Close the thread handle — we only need the process handle
+        unsafe {
+            CloseHandle(pi.hThread);
+        }
+
+        Ok(LaunchedProcess {
+            process_handle: pi.hProcess,
+            pid: pi.dwProcessId,
+        })
+    }
+}
+
+/// A process launched inside the sandbox.
+pub struct LaunchedProcess {
+    /// The process HANDLE (caller must close when done).
+    #[cfg(windows)]
+    pub process_handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    pub process_handle: u64,
+    /// The process ID.
+    pub pid: u32,
+}
+
+#[cfg(windows)]
+impl LaunchedProcess {
+    /// Wait for the process to exit and return its exit code.
+    pub fn wait(&self) -> Result<u32, LauncherError> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, WaitForSingleObject,
+        };
+
+        let wait_result = unsafe { WaitForSingleObject(self.process_handle, u32::MAX) };
+        if wait_result != WAIT_OBJECT_0 {
+            return Err(LauncherError::Launch(format!(
+                "WaitForSingleObject failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut exit_code: u32 = 0;
+        let result = unsafe { GetExitCodeProcess(self.process_handle, &mut exit_code) };
+        if result == 0 {
+            return Err(LauncherError::Launch(format!(
+                "GetExitCodeProcess failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        Ok(exit_code)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LaunchedProcess {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.process_handle);
+        }
+    }
+}
+
+/// Build a Windows environment block (null-terminated key=value pairs, double-null terminated).
+#[cfg(windows)]
+fn build_env_block(extra_vars: &[(String, String)]) -> Vec<u16> {
+    // Start with the current environment
+    let mut vars: Vec<(String, String)> = std::env::vars().collect();
+
+    // Add/override with extra vars
+    for (key, value) in extra_vars {
+        // Remove existing entry if present
+        vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+        vars.push((key.clone(), value.clone()));
+    }
+
+    // Sort by key (Windows convention)
+    vars.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
+
+    // Build the block
+    let mut block = Vec::new();
+    for (key, value) in &vars {
+        let entry = format!("{key}={value}");
+        block.extend(entry.encode_utf16());
+        block.push(0); // null terminator for this entry
+    }
+    block.push(0); // double-null terminator
+
+    block
+}
