@@ -315,8 +315,12 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     let lastContent = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
-    const stabilityThresholdMs = 2000;
-    const maxWaitForResponseMs = Math.min(timeout, 30000);
+    // For deep research, use a much longer stability threshold since the
+    // response text may not change for minutes during the research phase.
+    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
+    // For regular queries, give up after 30s if no response appears.
+    // For deep research, wait the full timeout since research takes minutes.
+    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame);
@@ -1280,35 +1284,77 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
    */
   async setDeepResearch(frame: Frame, enabled: boolean): Promise<void> {
-    // Step 1: Find the research toggle button
-    const researchToggle = await frame.$(chatGptFeatureSelectors.researchToggle);
+    if (!enabled) return;
 
-    if (!researchToggle) {
+    const page = frame.page();
+
+    // Open model selector dropdown and select deep research mode.
+    // In the current ChatGPT UI, "Deep research" is a mode option in
+    // the model selector dropdown (Radix UI popover).
+    const modelButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
+    if (modelButton) {
+      await modelButton.click();
+      await page.waitForTimeout(1000);
+
+      // Find and click the deep research option in the dropdown.
+      // ChatGPT UI (2026-03): deep research is the "Pro" model option
+      // with description "Research-grade intelligence". Older UIs may use
+      // "Deep research" label directly.
+      const dropdownSelectors = [
+        // Current UI: "Pro" model with research capability
+        'text="Pro"',
+        // Older UI: explicit "Deep research" label
+        'text="Deep research"',
+        'text="Deep Research"',
+        '[data-testid*="deep-research"]',
+        '[data-testid*="deep_research"]',
+      ];
+
+      let found = false;
+      for (const sel of dropdownSelectors) {
+        try {
+          const items = await frame.$$(sel);
+          for (const item of items) {
+            // Skip sidebar items and non-visible elements
+            const isSidebar = await item.evaluate(
+              el => !!el.closest('nav[aria-label="Chat history"]'),
+            );
+            if (isSidebar) continue;
+            if (!(await item.isVisible())) continue;
+
+            // For "Pro" selector, verify it's in the model dropdown (has
+            // "Research-grade intelligence" nearby) not just any "Pro" text
+            if (sel === 'text="Pro"') {
+              const isModelOption = await item.evaluate(el => {
+                const parent = el.closest('[role="option"], [role="menuitem"]') || el.parentElement;
+                return parent?.textContent?.toLowerCase().includes('research') ?? false;
+              });
+              if (!isModelOption) continue;
+            }
+
+            await item.click();
+            await page.waitForTimeout(500);
+            found = true;
+            break;
+          }
+        } catch {
+          /* selector may not be valid */
+        }
+        if (found) break;
+      }
+
+      if (found) return;
+
+      // Close dropdown
+      await page.keyboard.press('Escape');
+
       throw ChatError.elementNotFound(
-        'Research toggle button',
-        chatGptFeatureSelectors.researchToggle,
+        'Deep Research in model selector',
+        'Could not find Pro/Deep Research option in model dropdown',
       );
     }
 
-    // Step 2: Check current state
-    const currentlyEnabled = await this.isDeepResearchEnabled(frame);
-
-    // Step 3: Click if state differs from desired
-    if (currentlyEnabled !== enabled) {
-      await researchToggle.click();
-
-      // Wait a brief moment for the toggle state to update
-      await frame.page()?.waitForTimeout(100);
-
-      // Verify the toggle state changed
-      const newState = await this.isDeepResearchEnabled(frame);
-      if (newState !== enabled) {
-        // State didn't change - this might indicate a UI issue
-        console.warn(
-          `Deep Research toggle may not have changed. Expected: ${enabled}, Got: ${newState}`,
-        );
-      }
-    }
+    throw ChatError.elementNotFound('Deep Research mode', 'Model selector button not found');
   }
 
   /**
@@ -1364,7 +1410,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
     // Delegate to the standard submitPrompt for the actual streaming
     // This ensures we get all the standard events (started, text_delta, completed)
-    for await (const event of this.submitPrompt(frame, query, { timeout })) {
+    for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
       yield event;
     }
   }

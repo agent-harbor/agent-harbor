@@ -434,7 +434,6 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
           lastContent = content;
           lastChangeTime = Date.now();
         } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
-          // Content hasn't changed — response is complete
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
@@ -442,7 +441,6 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
         break;
       }
 
-      // Also check the streaming indicator (stop button)
       if (responseAppeared) {
         const streaming = await this.isStreaming(frame);
         if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
