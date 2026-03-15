@@ -32,7 +32,9 @@ pub mod appcontainer;
 pub mod drive_subst;
 pub mod job_object;
 pub mod launcher;
+pub mod policy;
 pub mod process_security;
+pub mod supervisor;
 pub mod token;
 
 use ah_sandbox::{SandboxConfig, SandboxProvider, SandboxResult};

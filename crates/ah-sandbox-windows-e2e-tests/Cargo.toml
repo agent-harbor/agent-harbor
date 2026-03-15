@@ -18,7 +18,9 @@ name = "sandbox_test_helper"
 path = "src/bin/sandbox_test_helper.rs"
 
 [dependencies]
+ah-sandbox-supervisor-proto = { workspace = true }
 ah-sandbox-windows = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

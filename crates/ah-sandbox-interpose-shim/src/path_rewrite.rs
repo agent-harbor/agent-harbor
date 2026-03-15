@@ -13,30 +13,39 @@
 
 use std::cell::Cell;
 
-// Per-thread bypass flag to prevent re-entrance during the DLL's own I/O.
+// Per-thread bypass counter to prevent re-entrance during the DLL's own I/O.
+// Uses a counter instead of a bool to support nested bypass guards.
 thread_local! {
-    static BYPASS_REWRITE: Cell<bool> = const { Cell::new(false) };
+    static BYPASS_REWRITE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// RAII guard that disables path rewriting for the current thread.
+///
+/// Supports nesting: multiple guards can be active simultaneously. Bypass mode
+/// remains active until all guards are dropped.
 pub struct RewriteBypass;
 
 impl RewriteBypass {
     /// Enter bypass mode. While this guard is alive, `rewrite_path` returns `None`.
+    /// Multiple guards can be nested; bypass stays active until all are dropped.
     pub fn enter() -> Self {
-        BYPASS_REWRITE.with(|c| c.set(true));
+        BYPASS_REWRITE.with(|c| c.set(c.get() + 1));
         RewriteBypass
     }
 
     /// Check if we are currently bypassing.
     pub fn is_active() -> bool {
-        BYPASS_REWRITE.with(|c| c.get())
+        BYPASS_REWRITE.with(|c| c.get() > 0)
     }
 }
 
 impl Drop for RewriteBypass {
     fn drop(&mut self) {
-        BYPASS_REWRITE.with(|c| c.set(false));
+        BYPASS_REWRITE.with(|c| {
+            let val = c.get();
+            debug_assert!(val > 0, "RewriteBypass counter underflow");
+            c.set(val.saturating_sub(1));
+        });
     }
 }
 
@@ -387,6 +396,32 @@ mod tests {
             assert!(RewriteBypass::is_active());
         }
 
+        assert!(!RewriteBypass::is_active());
+        assert!(r.rewrite_path(r"C:\test").is_some());
+    }
+
+    #[test]
+    fn test_bypass_guard_nesting() {
+        let r = rewriter();
+        assert!(!RewriteBypass::is_active());
+
+        {
+            let _outer = RewriteBypass::enter();
+            assert!(RewriteBypass::is_active());
+            assert!(r.rewrite_path(r"C:\test").is_none());
+
+            {
+                let _inner = RewriteBypass::enter();
+                assert!(RewriteBypass::is_active());
+                assert!(r.rewrite_path(r"C:\test").is_none());
+            }
+
+            // Inner guard dropped, but outer still active
+            assert!(RewriteBypass::is_active());
+            assert!(r.rewrite_path(r"C:\test").is_none());
+        }
+
+        // All guards dropped
         assert!(!RewriteBypass::is_active());
         assert!(r.rewrite_path(r"C:\test").is_some());
     }

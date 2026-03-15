@@ -3,6 +3,8 @@
 
 //! Configuration read from environment variables set by the sandbox launcher.
 
+use ah_sandbox_supervisor_proto::DEFAULT_APPROVAL_TIMEOUT_MS;
+
 /// Network policy for sandboxed processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetPolicy {
@@ -29,6 +31,14 @@ pub struct SandboxConfig {
     pub net_policy: NetPolicy,
     /// Initial cohort PIDs (comma-separated in env var).
     pub initial_cohort_pids: Vec<u32>,
+    /// Whether dynamic approval is enabled (supervisor IPC pipe is set).
+    pub dynamic_approval: bool,
+    /// Timeout for supervisor responses in milliseconds.
+    pub approval_timeout_ms: u64,
+    /// Paths that are pre-approved (from policy files or env var).
+    pub pre_approved_paths: Vec<String>,
+    /// Paths that are always denied (blacklist).
+    pub blacklisted_paths: Vec<String>,
 }
 
 impl SandboxConfig {
@@ -63,6 +73,35 @@ impl SandboxConfig {
             })
             .unwrap_or_default();
 
+        // Dynamic approval: enabled when IPC pipe is set
+        let dynamic_approval = !ipc_pipe.is_empty();
+
+        // Approval timeout (default: 30 seconds)
+        let approval_timeout_ms = std::env::var("AH_SANDBOX_APPROVAL_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_APPROVAL_TIMEOUT_MS);
+
+        // Pre-approved paths (semicolon-separated)
+        let pre_approved_paths = std::env::var("AH_SANDBOX_PRE_APPROVED")
+            .map(|v| {
+                v.split(';')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Blacklisted paths (semicolon-separated)
+        let blacklisted_paths = std::env::var("AH_SANDBOX_BLACKLIST")
+            .map(|v| {
+                v.split(';')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Some(Self {
             overlay_drive,
             session_id,
@@ -70,6 +109,10 @@ impl SandboxConfig {
             log_enabled,
             net_policy,
             initial_cohort_pids,
+            dynamic_approval,
+            approval_timeout_ms,
+            pre_approved_paths,
+            blacklisted_paths,
         })
     }
 }
@@ -81,5 +124,10 @@ mod tests {
     #[test]
     fn test_net_policy_default() {
         assert_eq!(NetPolicy::LoopbackOnly, NetPolicy::LoopbackOnly);
+    }
+
+    #[test]
+    fn test_default_timeout() {
+        assert_eq!(DEFAULT_APPROVAL_TIMEOUT_MS, 30_000);
     }
 }

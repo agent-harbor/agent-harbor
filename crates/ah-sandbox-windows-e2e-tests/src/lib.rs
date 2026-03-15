@@ -204,7 +204,9 @@ pub use ah_sandbox_windows::appcontainer;
 pub use ah_sandbox_windows::drive_subst;
 pub use ah_sandbox_windows::job_object;
 pub use ah_sandbox_windows::launcher;
+pub use ah_sandbox_windows::policy;
 pub use ah_sandbox_windows::process_security;
+pub use ah_sandbox_windows::supervisor;
 pub use ah_sandbox_windows::token;
 
 /// Windows-specific test helpers for launching processes with DLL injection.

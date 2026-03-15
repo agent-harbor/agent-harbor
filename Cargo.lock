@@ -1861,9 +1861,12 @@ dependencies = [
 name = "ah-sandbox-interpose-shim"
 version = "0.2.0"
 dependencies = [
+ "ah-sandbox-supervisor-proto",
  "ctor",
  "detours-rs",
  "once_cell",
+ "serde",
+ "serde_json",
  "stackable-hooks",
  "windows-sys 0.60.2",
 ]
@@ -1893,13 +1896,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-sandbox-supervisor-proto"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-sandbox-windows"
 version = "0.2.0"
 dependencies = [
  "ah-proc-contain",
  "ah-sandbox",
+ "ah-sandbox-supervisor-proto",
  "async-trait",
  "detours-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -1910,8 +1925,10 @@ dependencies = [
 name = "ah-sandbox-windows-e2e-tests"
 version = "0.2.0"
 dependencies = [
+ "ah-sandbox-supervisor-proto",
  "ah-sandbox-windows",
  "detours-rs",
+ "serde_json",
  "serial_test",
  "tempfile",
  "windows-sys 0.60.2",

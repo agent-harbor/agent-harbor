@@ -102,6 +102,8 @@ members = [
   "crates/ah-sandbox-interpose-shim",
   "crates/ah-sandbox-linux",
   "crates/ah-sandbox-macos",
+  # Windows sandbox supervisor IPC protocol types
+  "crates/ah-sandbox-supervisor-proto",
   "crates/ah-sandbox-windows",
   # Windows sandbox e2e smoke tests
   "crates/ah-sandbox-windows-e2e-tests",
@@ -275,6 +277,7 @@ ah-sandbox = { path = "./crates/ah-sandbox" }
 ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
 ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
 ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
+ah-sandbox-supervisor-proto = { path = "./crates/ah-sandbox-supervisor-proto" }
 ah-sandbox-windows = { path = "./crates/ah-sandbox-windows" }
 ah-sandbox-windows-e2e-tests = { path = "./crates/ah-sandbox-windows-e2e-tests" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
