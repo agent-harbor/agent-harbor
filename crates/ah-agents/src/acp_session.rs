@@ -418,6 +418,83 @@ impl AcpAgentSession {
             "Received initialize response"
         );
 
+        // Authenticate if the agent advertises API-key auth methods.
+        // Some agents (e.g. codex-acp) require an explicit `authenticate` call
+        // before `session/new` will succeed. We prefer codex-api-key over
+        // openai-api-key, falling back to generic API key methods.
+        if let Some(auth_methods) = init_result
+            .init_response
+            .pointer("/result/authMethods")
+            .and_then(|v| v.as_array())
+        {
+            let method_ids: Vec<&str> = auth_methods
+                .iter()
+                .filter_map(|m| m.get("id").and_then(|id| id.as_str()))
+                .collect();
+
+            // Pick the best API-key auth method available.
+            // Prefer openai-api-key since the REST executor sets OPENAI_API_KEY
+            // for all agent types via the generic env var setup.
+            let auth_method_id = if method_ids.contains(&"openai-api-key") {
+                Some("openai-api-key")
+            } else if method_ids.contains(&"codex-api-key") {
+                Some("codex-api-key")
+            } else {
+                None
+            };
+
+            if let Some(method_id) = auth_method_id {
+                debug!(
+                    session_id = %self.entry.session_id(),
+                    method_id = method_id,
+                    "Sending authenticate request to agent"
+                );
+
+                let auth_request = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "auth",
+                    "method": "authenticate",
+                    "params": {
+                        "methodId": method_id
+                    }
+                });
+
+                use futures::SinkExt;
+                init_result
+                    .stdin_writer
+                    .send(auth_request.to_string())
+                    .await
+                    .context("Failed to send authenticate request")?;
+
+                // Read the authenticate response
+                let auth_response_line = init_result
+                    .stdout_reader
+                    .next()
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Agent closed before sending authenticate response")
+                    })?
+                    .context("Failed to read authenticate response from agent")?;
+
+                debug!(
+                    session_id = %self.entry.session_id(),
+                    response = %auth_response_line,
+                    "Received authenticate response"
+                );
+
+                // Check for errors in the auth response
+                if let Ok(val) = serde_json::from_str::<Value>(&auth_response_line) {
+                    if let Some(error) = val.get("error") {
+                        warn!(
+                            session_id = %self.entry.session_id(),
+                            error = %error,
+                            "Agent authentication returned error (continuing anyway)"
+                        );
+                    }
+                }
+            }
+        }
+
         // Send session/new request
         let session_new_request = serde_json::json!({
             "jsonrpc": "2.0",
