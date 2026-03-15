@@ -77,6 +77,68 @@ mod windows_hooks {
         false
     }
 
+    /// Extract the port number (in host byte order) from a sockaddr.
+    ///
+    /// # Safety
+    ///
+    /// `addr` must point to a valid sockaddr structure of at least `addrlen` bytes.
+    unsafe fn extract_port(addr: *const c_void, addrlen: i32) -> Option<u16> {
+        if addr.is_null() || addrlen < 4 {
+            return None;
+        }
+
+        let family = *(addr as *const u16);
+
+        if family as i32 == AF_INET && addrlen >= 8 {
+            // sockaddr_in: family(2) + port(2, network byte order) + addr(4)
+            let port_be = *((addr as *const u8).add(2) as *const u16);
+            return Some(u16::from_be(port_be));
+        }
+
+        if family as i32 == AF_INET6 && addrlen >= 28 {
+            // sockaddr_in6: family(2) + port(2, network byte order) + flowinfo(4) + addr(16) + scope(4)
+            let port_be = *((addr as *const u8).add(2) as *const u16);
+            return Some(u16::from_be(port_be));
+        }
+
+        None
+    }
+
+    /// Create a copy of a sockaddr with the port replaced.
+    ///
+    /// Returns a Vec<u8> containing the modified sockaddr, or None if the
+    /// address family is not recognized.
+    ///
+    /// # Safety
+    ///
+    /// `addr` must point to a valid sockaddr structure of at least `addrlen` bytes.
+    unsafe fn copy_sockaddr_with_port(
+        addr: *const c_void,
+        addrlen: i32,
+        new_port: u16,
+    ) -> Option<Vec<u8>> {
+        if addr.is_null() || addrlen < 4 {
+            return None;
+        }
+
+        let family = *(addr as *const u16);
+
+        if (family as i32 == AF_INET && addrlen >= 8)
+            || (family as i32 == AF_INET6 && addrlen >= 28)
+        {
+            let mut buf = vec![0u8; addrlen as usize];
+            std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), addrlen as usize);
+            // Port is at offset 2 in both sockaddr_in and sockaddr_in6, in network byte order
+            let port_be = new_port.to_be();
+            let port_bytes = port_be.to_ne_bytes();
+            buf[2] = port_bytes[0];
+            buf[3] = port_bytes[1];
+            return Some(buf);
+        }
+
+        None
+    }
+
     /// Check if a connection should be allowed based on the current policy.
     ///
     /// # Safety
@@ -107,6 +169,37 @@ mod windows_hooks {
                 return SOCKET_ERROR;
             }
 
+            // Port window rewriting for loopback connections
+            if let Some(pw) = crate::get_port_window() {
+                if is_loopback(name, namelen) {
+                    if let Some(port) = extract_port(name, namelen) {
+                        // Only rewrite non-zero ports that are outside the window
+                        if port != 0
+                            && !(port >= pw.base
+                                && port < pw.base.saturating_add(pw.count))
+                        {
+                            let new_port = crate::rewrite_port(port);
+                            if let Some(modified) =
+                                copy_sockaddr_with_port(name, namelen, new_port)
+                            {
+                                crate::debug(&format!(
+                                    "connect: port rewrite {} -> {} (window {}..{})",
+                                    port,
+                                    new_port,
+                                    pw.base,
+                                    pw.base.saturating_add(pw.count)
+                                ));
+                                return stackable_hooks::call_next!(
+                                    s,
+                                    modified.as_ptr() as *const c_void,
+                                    namelen
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             stackable_hooks::call_next!(s, name, namelen)
         }
     }
@@ -126,6 +219,40 @@ mod windows_hooks {
             if !should_allow_connection(name, namelen) {
                 set_wsa_error(WSAEACCES);
                 return SOCKET_ERROR;
+            }
+
+            // Port window rewriting for loopback connections
+            if let Some(pw) = crate::get_port_window() {
+                if is_loopback(name, namelen) {
+                    if let Some(port) = extract_port(name, namelen) {
+                        if port != 0
+                            && !(port >= pw.base
+                                && port < pw.base.saturating_add(pw.count))
+                        {
+                            let new_port = crate::rewrite_port(port);
+                            if let Some(modified) =
+                                copy_sockaddr_with_port(name, namelen, new_port)
+                            {
+                                crate::debug(&format!(
+                                    "WSAConnect: port rewrite {} -> {} (window {}..{})",
+                                    port,
+                                    new_port,
+                                    pw.base,
+                                    pw.base.saturating_add(pw.count)
+                                ));
+                                return stackable_hooks::call_next!(
+                                    s,
+                                    modified.as_ptr() as *const c_void,
+                                    namelen,
+                                    lpCallerData,
+                                    lpCalleeData,
+                                    lpSQOS,
+                                    lpGQOS
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
             stackable_hooks::call_next!(
@@ -174,6 +301,37 @@ mod windows_hooks {
                 if !allow_any {
                     set_wsa_error(WSAEACCES);
                     return SOCKET_ERROR;
+                }
+            }
+
+            // Port window enforcement and rewriting for bind
+            if let Some(pw) = crate::get_port_window() {
+                if let Some(port) = extract_port(name, namelen) {
+                    // Port 0 means "let the OS pick" — no restriction
+                    if port != 0 {
+                        // If port is already within the window, allow as-is
+                        if port >= pw.base && port < pw.base.saturating_add(pw.count) {
+                            return stackable_hooks::call_next!(s, name, namelen);
+                        }
+                        // Port is outside the window — rewrite it
+                        let new_port = crate::rewrite_port(port);
+                        if let Some(modified) =
+                            copy_sockaddr_with_port(name, namelen, new_port)
+                        {
+                            crate::debug(&format!(
+                                "bind: port rewrite {} -> {} (window {}..{})",
+                                port,
+                                new_port,
+                                pw.base,
+                                pw.base.saturating_add(pw.count)
+                            ));
+                            return stackable_hooks::call_next!(
+                                s,
+                                modified.as_ptr() as *const c_void,
+                                namelen
+                            );
+                        }
+                    }
                 }
             }
 

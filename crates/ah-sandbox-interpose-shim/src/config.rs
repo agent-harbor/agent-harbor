@@ -39,6 +39,10 @@ pub struct SandboxConfig {
     pub pre_approved_paths: Vec<String>,
     /// Paths that are always denied (blacklist).
     pub blacklisted_paths: Vec<String>,
+    /// Base port for this session's port window (0 = disabled).
+    pub port_base: u16,
+    /// Number of ports in the session's port window.
+    pub port_count: u16,
 }
 
 impl SandboxConfig {
@@ -102,6 +106,17 @@ impl SandboxConfig {
             })
             .unwrap_or_default();
 
+        // Port window configuration (0 = disabled)
+        let port_base = std::env::var("AH_SANDBOX_PORT_BASE")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+
+        let port_count = std::env::var("AH_SANDBOX_PORT_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(100);
+
         Some(Self {
             overlay_drive,
             session_id,
@@ -113,6 +128,8 @@ impl SandboxConfig {
             approval_timeout_ms,
             pre_approved_paths,
             blacklisted_paths,
+            port_base,
+            port_count,
         })
     }
 }

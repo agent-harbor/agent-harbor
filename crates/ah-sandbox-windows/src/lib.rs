@@ -36,6 +36,7 @@ pub mod policy;
 pub mod process_security;
 pub mod supervisor;
 pub mod token;
+pub mod wfp;
 
 use ah_sandbox::{SandboxConfig, SandboxProvider, SandboxResult};
 use async_trait::async_trait;

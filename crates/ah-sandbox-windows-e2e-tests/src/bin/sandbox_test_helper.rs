@@ -14,6 +14,7 @@
 //!   enum-processes           - List all visible processes (PID + name)
 //!   openprocess <pid>        - Try OpenProcess on the PID, print success/failure
 //!   connect <ip> <port>      - Try TCP connect, print success/failure
+//!   bind-port <port>         - Try TCP bind on 127.0.0.1:<port>, print BIND:OK:<actual_port> or BIND:FAILED:<error>
 //!   sleep <seconds>          - Sleep for N seconds (for kill tests)
 //!   echo <message>           - Print the message to stdout (basic smoke test)
 //!   token-info               - Print token privileges, integrity, elevation, AppContainer status
@@ -90,6 +91,20 @@ fn main() {
                 }
             };
             cmd_sleep(secs)
+        }
+        "bind-port" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper bind-port <port>");
+                std::process::exit(1);
+            }
+            let port: u16 = match args[2].parse() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("invalid port: {e}");
+                    std::process::exit(1);
+                }
+            };
+            cmd_bind_port(port)
         }
         "echo" => {
             let msg = if args.len() >= 3 { &args[2] } else { "" };
@@ -438,6 +453,83 @@ fn cmd_connect(ip: &str, port: u16) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn cmd_bind_port(port: u16) -> Result<(), String> {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR_IN, SOCK_STREAM, SOCKET_ERROR,
+        WSACleanup, WSAGetLastError, WSAStartup, WSADATA, bind, closesocket, getsockname,
+        socket,
+    };
+
+    // Initialize Winsock
+    let mut wsa_data: WSADATA = unsafe { std::mem::zeroed() };
+    let wsa_result = unsafe { WSAStartup(0x0202, &mut wsa_data) };
+    if wsa_result != 0 {
+        println!("BIND:FAILED:WSAStartup returned {wsa_result}");
+        return Ok(());
+    }
+
+    // Create a TCP socket
+    let sock = unsafe { socket(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP) };
+    if sock == INVALID_SOCKET {
+        let err = unsafe { WSAGetLastError() };
+        unsafe { WSACleanup() };
+        println!("BIND:FAILED:socket() error {err}");
+        return Ok(());
+    }
+
+    // Build sockaddr_in for 127.0.0.1:<port>
+    let mut sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    sa.sin_family = AF_INET;
+    sa.sin_port = port.to_be();
+    // 127.0.0.1
+    sa.sin_addr.S_un.S_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+
+    let result = unsafe {
+        bind(
+            sock,
+            &sa as *const SOCKADDR_IN as *const _,
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    };
+
+    if result == SOCKET_ERROR {
+        let err = unsafe { WSAGetLastError() };
+        unsafe {
+            closesocket(sock);
+            WSACleanup();
+        }
+        println!("BIND:FAILED:bind() error {err}");
+        return Ok(());
+    }
+
+    // Get the actual bound port via getsockname
+    let mut bound_sa: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+    let mut bound_len = std::mem::size_of::<SOCKADDR_IN>() as i32;
+    let getsock_result = unsafe {
+        getsockname(
+            sock,
+            &mut bound_sa as *mut SOCKADDR_IN as *mut _,
+            &mut bound_len,
+        )
+    };
+
+    let actual_port = if getsock_result == SOCKET_ERROR {
+        // Could not determine actual port, but bind succeeded
+        port
+    } else {
+        u16::from_be(bound_sa.sin_port)
+    };
+
+    unsafe {
+        closesocket(sock);
+        WSACleanup();
+    }
+
+    println!("BIND:OK:{actual_port}");
+    Ok(())
+}
+
+#[cfg(windows)]
 fn cmd_sleep(seconds: u64) -> Result<(), String> {
     println!("SLEEPING:{seconds}");
     std::thread::sleep(std::time::Duration::from_secs(seconds));
@@ -639,6 +731,11 @@ fn cmd_openprocess(_pid: u32) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn cmd_connect(_ip: &str, _port: u16) -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[cfg(not(windows))]
+fn cmd_bind_port(_port: u16) -> Result<(), String> {
     Err("not supported on this platform".to_string())
 }
 
