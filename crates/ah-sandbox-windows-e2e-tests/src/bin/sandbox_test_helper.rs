@@ -18,6 +18,9 @@
 //!   sleep <seconds>          - Sleep for N seconds (for kill tests)
 //!   echo <message>           - Print the message to stdout (basic smoke test)
 //!   token-info               - Print token privileges, integrity, elevation, AppContainer status
+//!   traverse-dotdot <path>   - Try accessing <path>\..\..\Windows\System32\cmd.exe, print result
+//!   long-path <directory>    - Create a deeply nested path structure and try file operations
+//!   concurrent-io <dir> <threads> <iterations> - Multiple threads doing file I/O simultaneously
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -140,6 +143,41 @@ fn main() {
             cmd_check_access(&args[2])
         }
         "token-info" => cmd_token_info(),
+        "traverse-dotdot" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper traverse-dotdot <base_path>");
+                std::process::exit(1);
+            }
+            cmd_traverse_dotdot(&args[2])
+        }
+        "long-path" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper long-path <directory>");
+                std::process::exit(1);
+            }
+            cmd_long_path(&args[2])
+        }
+        "concurrent-io" => {
+            if args.len() < 5 {
+                eprintln!("usage: sandbox_test_helper concurrent-io <directory> <threads> <iterations>");
+                std::process::exit(1);
+            }
+            let threads: usize = match args[3].parse() {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("invalid threads: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let iterations: usize = match args[4].parse() {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("invalid iterations: {e}");
+                    std::process::exit(1);
+                }
+            };
+            cmd_concurrent_io(&args[2], threads, iterations)
+        }
         other => {
             eprintln!("unknown subcommand: {other}");
             std::process::exit(1);
@@ -782,6 +820,145 @@ fn cmd_cpu_spin(seconds: u64) -> Result<(), String> {
 fn cmd_write_file(path: &str, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("write failed: {e}"))?;
     println!("WRITE:OK:{path}");
+    Ok(())
+}
+
+// ── Traverse dotdot command ──────────────────────────────────────────────────
+
+fn cmd_traverse_dotdot(base_path: &str) -> Result<(), String> {
+    // Construct a path with .. traversal attempting to escape from the base
+    // to reach a well-known system file.
+    let traversal_path = format!(
+        r"{}\..\..\Windows\System32\cmd.exe",
+        base_path.trim_end_matches('\\')
+    );
+
+    println!("TRAVERSE_PATH:{traversal_path}");
+
+    match std::fs::metadata(&traversal_path) {
+        Ok(meta) => {
+            println!("TRAVERSE:FOUND:is_file={}", meta.is_file());
+        }
+        Err(e) => {
+            println!("TRAVERSE:NOT_FOUND:{e}");
+        }
+    }
+    Ok(())
+}
+
+// ── Long path command ───────────────────────────────────────────────────────
+
+fn cmd_long_path(directory: &str) -> Result<(), String> {
+    // Create a deeply nested directory structure that exceeds MAX_PATH (260 chars)
+    let mut current = std::path::PathBuf::from(directory);
+
+    for i in 0..15 {
+        let segment = format!("long_segment_{:03}_padding", i);
+        current = current.join(&segment);
+    }
+
+    // Report the total path length
+    let full_path = current.join("testfile.txt");
+    let path_str = full_path.to_string_lossy();
+    println!("LONGPATH_LEN:{}", path_str.len());
+
+    // Try to create the directory tree
+    match std::fs::create_dir_all(&current) {
+        Ok(()) => {
+            println!("LONGPATH_MKDIR:OK");
+        }
+        Err(e) => {
+            println!("LONGPATH_MKDIR:FAILED:{e}");
+            return Ok(());
+        }
+    }
+
+    // Try to write a file at the bottom of the tree
+    let test_content = "long-path-test-content";
+    match std::fs::write(&full_path, test_content) {
+        Ok(()) => {
+            println!("LONGPATH_WRITE:OK");
+        }
+        Err(e) => {
+            println!("LONGPATH_WRITE:FAILED:{e}");
+            return Ok(());
+        }
+    }
+
+    // Try to read it back
+    match std::fs::read_to_string(&full_path) {
+        Ok(content) => {
+            println!("LONGPATH_READ:OK:{content}");
+        }
+        Err(e) => {
+            println!("LONGPATH_READ:FAILED:{e}");
+        }
+    }
+
+    Ok(())
+}
+
+// ── Concurrent I/O command ──────────────────────────────────────────────────
+
+fn cmd_concurrent_io(directory: &str, threads: usize, iterations: usize) -> Result<(), String> {
+    println!("CONCURRENT_IO:START:threads={threads},iterations={iterations}");
+
+    // Create the base directory
+    std::fs::create_dir_all(directory)
+        .map_err(|e| format!("failed to create directory: {e}"))?;
+
+    let dir = directory.to_string();
+    let handles: Vec<_> = (0..threads)
+        .map(|thread_id| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let mut errors = 0u64;
+                for iter in 0..iterations {
+                    let filename = format!("thread_{thread_id}_iter_{iter}.txt");
+                    let path = format!("{dir}\\{filename}");
+                    let content = format!("t{thread_id}-i{iter}");
+
+                    // Write
+                    if std::fs::write(&path, &content).is_err() {
+                        errors += 1;
+                        continue;
+                    }
+
+                    // Read back and verify
+                    match std::fs::read_to_string(&path) {
+                        Ok(read_content) => {
+                            if read_content != content {
+                                errors += 1;
+                            }
+                        }
+                        Err(_) => {
+                            errors += 1;
+                        }
+                    }
+
+                    // Delete
+                    let _ = std::fs::remove_file(&path);
+                }
+                (thread_id, errors)
+            })
+        })
+        .collect();
+
+    let mut total_errors = 0u64;
+    for handle in handles {
+        match handle.join() {
+            Ok((thread_id, errors)) => {
+                println!("CONCURRENT_IO:THREAD_{thread_id}:errors={errors}");
+                total_errors += errors;
+            }
+            Err(_) => {
+                println!("CONCURRENT_IO:THREAD_PANICKED");
+                total_errors += 1;
+            }
+        }
+    }
+
+    println!("CONCURRENT_IO:DONE:total_errors={total_errors}");
     Ok(())
 }
 

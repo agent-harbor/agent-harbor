@@ -1077,6 +1077,32 @@ test-llm-proxy-e2e:
 test-llm-proxy-all:
     cargo nextest run -p acp-client-runs-scenario
 
+# ── Windows Sandbox Test Targets ──────────────────────────────────────
+# These targets exercise the Windows sandbox stack specifically.
+# They can run on any Windows dev machine — no admin/elevation required.
+#
+# Test tiers:
+#   smoke       — Fast (~30s): launch, hooks, basic FS/net/proc isolation
+#   integration — Comprehensive (~2min): smoke + approval, network, resource,
+#                 cache, token tests, residue scan, and path bypass regressions
+#   stress      — Extended (~5min): integration + ignored stress scenarios
+#                 for race conditions and resource leaks
+
+# Tier 1: Windows sandbox smoke tests (fast: launch, hooks, basic isolation)
+# Covers: Job Objects, DLL injection, FS path rewriting, basic net/proc hooks
+test-windows-sandbox-smoke:
+    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests --test smoke_tests
+
+# Tier 2: Windows sandbox integration tests (comprehensive: all milestones)
+# Covers: smoke + approval, network, resource, cache, token, residue, regression tests
+test-windows-sandbox-integration:
+    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests
+
+# Tier 3: Windows sandbox stress tests (extended: repeated launch/teardown)
+# Covers: integration + stress scenarios for race conditions and resource leaks
+test-windows-sandbox-stress:
+    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
+
 # Cloud automation mock pipeline (headless, provider streaming)
 test-cloud-automation-mock:
     cargo test -p cloud-automation-core -- driver_mock_provider_streams_events -- --nocapture

@@ -440,4 +440,140 @@ mod tests {
         let reversed = r.reverse_path(&rewritten).unwrap();
         assert_eq!(reversed, original);
     }
+
+    // ── M7 Regression tests: path bypass attempt coverage ───────────────
+
+    /// Dot-dot traversal: `C:\Users\..\admin` is still rewritten (the rewriter
+    /// does not resolve `..\` components — that is the OS's job). The rewrite
+    /// must fire so the OS resolves the `..` within the overlay, not on the host.
+    #[test]
+    fn test_dot_dot_traversal_rewrite() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path(r"C:\Users\..\admin\secret.txt"),
+            Some(r"S:\C\Users\..\admin\secret.txt".to_string())
+        );
+    }
+
+    /// Case variant: mixed-case drive letter must still be rewritten.
+    /// `c:\USERS\test` should produce `S:\C\USERS\test` (uppercase drive letter
+    /// in output, rest preserved).
+    #[test]
+    fn test_case_variant_rewrite() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path(r"c:\USERS\test"),
+            Some(r"S:\C\USERS\test".to_string())
+        );
+    }
+
+    /// Forward slash path: `C:/Users/test` must be rewritten. The Windows API
+    /// accepts forward slashes, so the rewriter must handle them.
+    #[test]
+    fn test_forward_slash_rewrite() {
+        let r = rewriter();
+        // Forward slashes after the drive letter are preserved as-is during
+        // rewrite (the OS will normalize them). The rewriter only looks at
+        // the first two bytes for the drive letter.
+        assert_eq!(
+            r.rewrite_path("C:/Users/test"),
+            Some("S:\\C/Users/test".to_string())
+        );
+    }
+
+    /// Trailing backslash: `C:\path\` must still be rewritten.
+    #[test]
+    fn test_trailing_backslash_rewrite() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path(r"C:\path\"),
+            Some(r"S:\C\path\".to_string())
+        );
+    }
+
+    /// Double backslash in mid-path: `C:\path\\file` must still be rewritten.
+    /// (Not to be confused with UNC path `\\server\share`.)
+    #[test]
+    fn test_double_backslash_mid_path_rewrite() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path(r"C:\path\\file"),
+            Some(r"S:\C\path\\file".to_string())
+        );
+    }
+
+    /// Extended length with dot-dot: `\\?\C:\Users\..\admin` is rewritten.
+    #[test]
+    fn test_extended_length_dot_dot_rewrite() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path(r"\\?\C:\Users\..\admin"),
+            Some(r"\\?\S:\C\Users\..\admin".to_string())
+        );
+    }
+
+    /// NT native prefix with different drive letter: `\??\D:\data`.
+    #[test]
+    fn test_nt_native_different_drive() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path(r"\??\D:\data"),
+            Some(r"\??\S:\D\data".to_string())
+        );
+    }
+
+    /// UNC path with dollar share (admin share) must NOT be rewritten.
+    #[test]
+    fn test_unc_admin_share_bypass() {
+        let r = rewriter();
+        assert_eq!(r.rewrite_path(r"\\server\C$\Windows"), None);
+    }
+
+    /// Device path with named device must NOT be rewritten.
+    #[test]
+    fn test_device_named_path_bypass() {
+        let r = rewriter();
+        assert_eq!(r.rewrite_path(r"\Device\Mup\server\share"), None);
+    }
+
+    /// Single-character path after drive: `C:x` (no backslash) — still rewritten
+    /// because it has a drive letter and colon.
+    #[test]
+    fn test_drive_relative_path_rewrite() {
+        let r = rewriter();
+        assert_eq!(
+            r.rewrite_path("C:foo"),
+            Some(r"S:\Cfoo".to_string())
+        );
+    }
+
+    /// Reverse roundtrip with dot-dot: rewrite then reverse yields original.
+    #[test]
+    fn test_roundtrip_dot_dot() {
+        let r = rewriter();
+        let original = r"C:\Users\..\admin\secret.txt";
+        let rewritten = r.rewrite_path(original).unwrap();
+        let reversed = r.reverse_path(&rewritten).unwrap();
+        assert_eq!(reversed, original);
+    }
+
+    /// Reverse roundtrip with extended-length prefix.
+    #[test]
+    fn test_roundtrip_extended_length() {
+        let r = rewriter();
+        let original = r"\\?\C:\Users\foo\bar.txt";
+        let rewritten = r.rewrite_path(original).unwrap();
+        let reversed = r.reverse_path(&rewritten).unwrap();
+        assert_eq!(reversed, original);
+    }
+
+    /// Reverse roundtrip with NT native prefix.
+    #[test]
+    fn test_roundtrip_nt_native() {
+        let r = rewriter();
+        let original = r"\??\D:\data\file.txt";
+        let rewritten = r.rewrite_path(original).unwrap();
+        let reversed = r.reverse_path(&rewritten).unwrap();
+        assert_eq!(reversed, original);
+    }
 }
