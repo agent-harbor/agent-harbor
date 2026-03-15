@@ -5,6 +5,10 @@
 //!
 //! Hooks Win32 and NT file APIs to rewrite paths from host drives to the
 //! overlay drive where AgentFS provides copy-on-write isolation.
+//!
+//! When dynamic approval is enabled (M3), each filesystem access is checked
+//! against the supervisor before proceeding. If the supervisor denies access,
+//! the hook returns an error (e.g., ERROR_ACCESS_DENIED for CreateFileW).
 #![allow(non_snake_case)]
 
 #[cfg(windows)]
@@ -12,6 +16,7 @@ mod windows_hooks {
     use crate::handle_map::{self, PathInfo};
     use crate::path_rewrite::{self, PathRewriter, RewriteBypass};
     use crate::REWRITER;
+    use ah_sandbox_supervisor_proto::FsOperation;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -21,6 +26,20 @@ mod windows_hooks {
 
     fn get_rewriter() -> Option<&'static PathRewriter> {
         REWRITER.get()
+    }
+
+    /// Check with the supervisor client whether a path access should be allowed.
+    /// Returns `true` if allowed (or if dynamic approval is disabled).
+    ///
+    /// Also returns `true` when [`RewriteBypass`] is active, because the
+    /// supervisor client's own pipe I/O uses `RewriteBypass::enter()` and
+    /// must not re-enter the supervisor check (which would deadlock on
+    /// the pipe mutex).
+    fn check_access(path: &str, op: FsOperation) -> bool {
+        if RewriteBypass::is_active() {
+            return true;
+        }
+        crate::check_supervisor_access(path, op)
     }
 
     // ── CreateFileW ──────────────────────────────────────────────────────
@@ -45,6 +64,19 @@ mod windows_hooks {
                     );
                 }
             };
+
+            // Determine the filesystem operation from the creation disposition
+            let op = classify_create_file_op(dwCreationDisposition);
+
+            // Read the original path for supervisor check
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, op) {
+                    // Denied by supervisor -- set ERROR_ACCESS_DENIED and return
+                    // INVALID_HANDLE_VALUE
+                    windows_sys::Win32::Foundation::SetLastError(5); // ERROR_ACCESS_DENIED
+                    return -1isize as HANDLE; // INVALID_HANDLE_VALUE
+                }
+            }
 
             let rewritten = path_rewrite::rewrite_wide_path(rewriter, lpFileName);
 
@@ -82,6 +114,16 @@ mod windows_hooks {
         }
     }
 
+    /// Classify a CreateFile call into an FsOperation based on creation disposition.
+    fn classify_create_file_op(disposition: FILE_CREATION_DISPOSITION) -> FsOperation {
+        // CREATE_ALWAYS = 2, CREATE_NEW = 1, OPEN_ALWAYS = 4
+        // OPEN_EXISTING = 3, TRUNCATE_EXISTING = 5
+        match disposition {
+            1 | 2 | 4 => FsOperation::Create,
+            _ => FsOperation::Open,
+        }
+    }
+
     // ── CreateFile2 ──────────────────────────────────────────────────────
 
     stackable_hooks::hook! {
@@ -101,6 +143,15 @@ mod windows_hooks {
                     );
                 }
             };
+
+            let op = classify_create_file_op(dwCreationDisposition);
+
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, op) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return -1isize as HANDLE;
+                }
+            }
 
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let original = path_rewrite::wide_ptr_to_string(lpFileName)
@@ -151,6 +202,13 @@ mod windows_hooks {
                 }
             };
 
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, FsOperation::Enumerate) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return -1isize as HANDLE;
+                }
+            }
+
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let _bypass = RewriteBypass::enter();
                 return stackable_hooks::call_next!(
@@ -180,6 +238,13 @@ mod windows_hooks {
                 }
             };
 
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, FsOperation::Enumerate) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return -1isize as HANDLE;
+                }
+            }
+
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let _bypass = RewriteBypass::enter();
                 return stackable_hooks::call_next!(new_path.as_ptr(), lpFindFileData);
@@ -206,6 +271,13 @@ mod windows_hooks {
                 }
             };
 
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, FsOperation::Metadata) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0; // FALSE = failure
+                }
+            }
+
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let _bypass = RewriteBypass::enter();
                 return stackable_hooks::call_next!(
@@ -230,6 +302,13 @@ mod windows_hooks {
                 }
             };
 
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, FsOperation::Metadata) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return u32::MAX; // INVALID_FILE_ATTRIBUTES
+                }
+            }
+
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let _bypass = RewriteBypass::enter();
                 return stackable_hooks::call_next!(new_path.as_ptr());
@@ -252,6 +331,13 @@ mod windows_hooks {
                     return stackable_hooks::call_next!(lpFileName, dwFileAttributes);
                 }
             };
+
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, FsOperation::Metadata) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0;
+                }
+            }
 
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let _bypass = RewriteBypass::enter();
@@ -278,6 +364,20 @@ mod windows_hooks {
                     );
                 }
             };
+
+            // Check access for both source and destination
+            if let Some(src_path) = path_rewrite::wide_ptr_to_string(lpExistingFileName) {
+                if !check_access(&src_path, FsOperation::Rename) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0;
+                }
+            }
+            if let Some(dst_path) = path_rewrite::wide_ptr_to_string(lpNewFileName) {
+                if !check_access(&dst_path, FsOperation::Create) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0;
+                }
+            }
 
             let src = path_rewrite::rewrite_wide_path(rewriter, lpExistingFileName);
             let dst = path_rewrite::rewrite_wide_path(rewriter, lpNewFileName);
@@ -307,6 +407,13 @@ mod windows_hooks {
                 }
             };
 
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpFileName) {
+                if !check_access(&path_str, FsOperation::Delete) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0;
+                }
+            }
+
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpFileName) {
                 let _bypass = RewriteBypass::enter();
                 return stackable_hooks::call_next!(new_path.as_ptr());
@@ -328,6 +435,13 @@ mod windows_hooks {
                     return stackable_hooks::call_next!(lpPathName);
                 }
             };
+
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpPathName) {
+                if !check_access(&path_str, FsOperation::Delete) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0;
+                }
+            }
 
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpPathName) {
                 let _bypass = RewriteBypass::enter();
@@ -352,6 +466,13 @@ mod windows_hooks {
                 }
             };
 
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpPathName) {
+                if !check_access(&path_str, FsOperation::Create) {
+                    windows_sys::Win32::Foundation::SetLastError(5);
+                    return 0;
+                }
+            }
+
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpPathName) {
                 let _bypass = RewriteBypass::enter();
                 return stackable_hooks::call_next!(
@@ -375,6 +496,13 @@ mod windows_hooks {
                     return stackable_hooks::call_next!(lpPathName);
                 }
             };
+
+            if let Some(path_str) = path_rewrite::wide_ptr_to_string(lpPathName) {
+                if !check_access(&path_str, FsOperation::Open) {
+                    windows_sys::Win32::Foundation::SetLastError(5); // ERROR_ACCESS_DENIED
+                    return 0;
+                }
+            }
 
             if let Some(ref new_path) = path_rewrite::rewrite_wide_path(rewriter, lpPathName) {
                 let _bypass = RewriteBypass::enter();
@@ -551,6 +679,12 @@ mod windows_hooks {
                         let name_slice = std::slice::from_raw_parts(name_ptr, name_len_chars);
                         let name_str = String::from_utf16_lossy(name_slice);
 
+                        // Check supervisor access for rename target
+                        if !check_access(&name_str, FsOperation::Rename) {
+                            windows_sys::Win32::Foundation::SetLastError(5);
+                            return 0;
+                        }
+
                         if let Some(rewritten) = rewriter.rewrite_path(&name_str) {
                             // Build a new FILE_RENAME_INFO with the rewritten path
                             let rewritten_wide: Vec<u16> = rewritten.encode_utf16().collect();
@@ -675,6 +809,17 @@ mod windows_hooks {
             let name_slice = std::slice::from_raw_parts((*us).buffer, len_chars);
             let name_str = String::from_utf16_lossy(name_slice);
 
+            // Check supervisor access for NT paths
+            let op = if CreateDisposition <= 2 {
+                FsOperation::Create
+            } else {
+                FsOperation::Open
+            };
+            if !check_access(&name_str, op) {
+                // STATUS_ACCESS_DENIED = 0xC0000022
+                return 0xC0000022u32 as i32;
+            }
+
             if let Some(rewritten) = rewriter.rewrite_path(&name_str) {
                 let mut rewritten_wide: Vec<u16> = rewritten.encode_utf16().collect();
 
@@ -752,6 +897,11 @@ mod windows_hooks {
 
             let name_slice = std::slice::from_raw_parts((*us).buffer, len_chars);
             let name_str = String::from_utf16_lossy(name_slice);
+
+            // Check supervisor access for NtOpenFile
+            if !check_access(&name_str, FsOperation::Open) {
+                return 0xC0000022u32 as i32; // STATUS_ACCESS_DENIED
+            }
 
             if let Some(rewritten) = rewriter.rewrite_path(&name_str) {
                 let mut rewritten_wide: Vec<u16> = rewritten.encode_utf16().collect();
