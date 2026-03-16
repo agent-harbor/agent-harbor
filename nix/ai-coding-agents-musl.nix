@@ -102,19 +102,47 @@ let
   # ==========================================================================
   # Builds codex-acp as a fully static musl binary.
   # This is the ACP (Agent Communication Protocol) compatible wrapper for Codex.
+  #
+  # v0.10.0+ requires two extra build inputs that Cargo vendoring loses:
+  #   1. node-version.txt — codex-core's js_repl/mod.rs uses include_str!
+  #   2. bubblewrap sources — codex-linux-sandbox's build.rs compiles a vendored bwrap
   # ==========================================================================
+  codexAcpVersion = "0.10.0";
+  codexRev = "ab7a5b87a9e455235f65637f1675c03051481c87";
+
+  codexAcpNodeVersionFile = pkgs.fetchurl {
+    url = "https://raw.githubusercontent.com/zed-industries/codex/${codexRev}/codex-rs/node-version.txt";
+    hash = "sha256-QTcJTneSy0n+Gv3cP4cgjw70rf7306zR3vAZh4bTk8I=";
+  };
+
+  codexUpstreamSrc = pkgs.fetchFromGitHub {
+    owner = "zed-industries";
+    repo = "codex";
+    rev = codexRev;
+    hash = "sha256-uhT2jQUKuefLjGl39E2YZ9fRPL/f/TvVldvv/9EKQK8=";
+  };
+
   codex-acp-musl = staticPkgs.rustPlatform.buildRustPackage rec {
     pname = "codex-acp-musl";
-    version = "0.9.2";
+    version = codexAcpVersion;
 
     src = pkgs.fetchFromGitHub {
       owner = "zed-industries";
       repo = "codex-acp";
       rev = "v${version}";
-      hash = "sha256-UtfvuejBnciksytIkTE2yFLTTy5gIB/kbOg7abTBGqQ=";
+      hash = "sha256-pFlQ1ETjSfZ9oDhJ3J6AWgTyfLSPWf6oFJ/UiOTqVU8=";
     };
 
-    cargoHash = "sha256-pCHmYa+5xkON2BoAh7RRe5lQeUqSNgqemt0stHQly6c=";
+    cargoHash = "sha256-70CHZYLRRQJE42ZqARVl4gUryuUGFwhKBHGCALWdCJ4=";
+
+    # Place node-version.txt where codex-core's include_str! expects it.
+    # The vendor dir is named "${pname}-${version}-vendor" by buildRustPackage.
+    preBuild = ''
+      cp ${codexAcpNodeVersionFile} "$NIX_BUILD_TOP/${pname}-${version}-vendor/node-version.txt"
+    '';
+
+    # Point codex-linux-sandbox build.rs at the vendored bubblewrap source
+    CODEX_BWRAP_SOURCE_DIR = "${codexUpstreamSrc}/codex-rs/vendor/bubblewrap";
 
     # Skip tests for packaging
     doCheck = false;
@@ -131,6 +159,7 @@ let
     buildInputs = with staticPkgs; [
       openssl.dev
       openssl.out
+      libcap
     ];
 
     # Static linking for OpenSSL - use Nix-provided OpenSSL, not vendor
