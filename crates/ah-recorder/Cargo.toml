@@ -19,6 +19,7 @@ path = "../../tests/tools/inspect_ahr.rs"
 # Agent Harbor workspace crates
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-ipc = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
 

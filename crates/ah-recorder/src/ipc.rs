@@ -14,6 +14,7 @@
 // Protocol: Length-prefixed SSZ bytes over Unix domain socket
 // Format: [4-byte little-endian length][raw SSZ bytes]
 
+use ah_ipc::{BoxedIpcStream, IpcListener};
 use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
@@ -21,7 +22,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
@@ -154,7 +154,7 @@ impl IpcServer {
             std::fs::create_dir_all(parent)?;
         }
 
-        let listener = UnixListener::bind(&config.socket_path)?;
+        let mut listener = IpcListener::bind(&config.socket_path)?;
         info!("IPC server listening on {:?}", config.socket_path);
 
         let server = Self {
@@ -172,7 +172,7 @@ impl IpcServer {
                 }
 
                 match listener.accept().await {
-                    Ok((stream, _addr)) => {
+                    Ok(stream) => {
                         debug!("IPC server accepted connection");
                         let tx = command_tx.clone();
                         tokio::spawn(async move {
@@ -210,7 +210,7 @@ impl IpcServer {
 
 /// Handle a single IPC connection
 async fn handle_connection(
-    stream: UnixStream,
+    stream: BoxedIpcStream,
     command_tx: mpsc::UnboundedSender<IpcCommand>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
@@ -284,7 +284,7 @@ impl IpcClient {
 
     /// Send a snapshot notification (legacy)
     pub async fn notify_snapshot(&self, snapshot_id: u64, label: String) -> io::Result<Response> {
-        let stream = UnixStream::connect(&self.socket_path).await?;
+        let stream = ah_ipc::connect(&self.socket_path).await?;
         let mut reader = BufReader::new(stream);
 
         // Create and encode request

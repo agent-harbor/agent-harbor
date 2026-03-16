@@ -884,6 +884,7 @@ impl AgentExecutor {
                     recording_disabled: false, // Not relevant for temp executor
                 };
                 let temp_executor = AgentExecutor::new(temp_config);
+                let with_recording = true;
                 match temp_executor.get_agent_command(
                     &session_id,
                     &agent_type,
@@ -893,8 +894,8 @@ impl AgentExecutor {
                     None, // fs_snapshots: default None for backwards compatibility
                     cwd.as_deref(),
                     snapshot_id,
-                    true, // spawn_agent_process always uses recording
-                    true, // spawn_agent_process always persists recording
+                    with_recording,
+                    with_recording, // persist only when recording is enabled
                     task_manager_socket_path
                         .as_ref()
                         .map(|p| p.to_string_lossy().to_string())

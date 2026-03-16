@@ -673,35 +673,19 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    #[cfg(unix)]
-    {
-        info!(
-            exit_code = ?result.exit_status.code,
-            success = result.exit_status.success(),
-            total_output_bytes = result.stats.total_output_bytes,
-            total_lines = result.stats.total_lines,
-            "Passthrough recording completed"
+    info!(
+        exit_code = ?result.exit_status.code,
+        success = result.exit_status.success(),
+        total_output_bytes = result.stats.total_output_bytes,
+        total_lines = result.stats.total_lines,
+        "Passthrough recording completed"
+    );
+
+    if !result.exit_status.success() {
+        anyhow::bail!(
+            "Process exited with non-zero status: {:?}",
+            result.exit_status.code
         );
-
-        if !result.exit_status.success() {
-            anyhow::bail!(
-                "Process exited with non-zero status: {:?}",
-                result.exit_status.code
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        info!(
-            exit_code = ?result.code,
-            success = result.success(),
-            "Passthrough recording completed"
-        );
-
-        if !result.success() {
-            anyhow::bail!("Process exited with non-zero status: {:?}", result.code);
-        }
     }
 
     Ok(())

@@ -74,17 +74,19 @@
 //! }
 //! ```
 
+#[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
 use crate::{AhrWriter, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession, WriterConfig};
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_ipc::{BoxedIpcStream, IpcListener};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Duration;
 use tracing::{debug, error, info, trace, warn};
@@ -232,7 +234,7 @@ impl SessionSocket {
         }
 
         // Bind the socket
-        let listener = UnixListener::bind(path)
+        let mut listener = IpcListener::bind(path)
             .with_context(|| format!("Failed to bind session socket at {}", path.display()))?;
 
         info!(path = %path.display(), "Session socket started");
@@ -249,7 +251,7 @@ impl SessionSocket {
             info!("Session socket accept loop started");
             loop {
                 match listener.accept().await {
-                    Ok((stream, _addr)) => {
+                    Ok(stream) => {
                         debug!("New follower connected to session socket");
                         let tx_clone = tx_main.clone();
                         let backlog = backlog_clone.clone();
@@ -284,7 +286,7 @@ impl SessionSocket {
 
     /// Handle a single follower connection
     async fn handle_follower(
-        stream: UnixStream,
+        stream: BoxedIpcStream,
         tx: broadcast::Sender<Vec<u8>>,
         backlog: Arc<Mutex<SessionBacklog>>,
         inject_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -292,7 +294,7 @@ impl SessionSocket {
         send_timeout_ms: u64,
     ) {
         debug!("New follower connected to session socket");
-        let (mut reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         // Send backlog first
         let frames = backlog.lock().ok().map(|bg| bg.snapshot()).unwrap_or_default();
@@ -479,7 +481,8 @@ pub struct RecordingResult {
 enum PtySource {
     /// Recorder spawned the command and owns the recording session
     Spawned(RecordingSession),
-    /// External PTY master provided by the caller
+    /// External PTY master provided by the caller (Unix only, uses nix::pty)
+    #[cfg(unix)]
     External {
         reader: PtyMasterReader,
         writer: Arc<tokio::sync::Mutex<PtyMasterWriter>>,
@@ -587,41 +590,8 @@ impl PassthroughRecorder {
     /// The recorder will relay data between the PTY master and the session socket,
     /// allowing followers to observe and interact with the remote process.
     ///
-    /// # Arguments
-    ///
-    /// * `pty_master` - An existing PTY master handle to relay
-    /// * `config` - Configuration for the session socket and other settings
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
-    /// use ah_recorder::pty_utils::{create_pty_pair, PtyMasterHandle};
-    /// use std::path::PathBuf;
-    ///
-    /// #[tokio::main]
-    /// async fn main() -> anyhow::Result<()> {
-    ///     // Create a PTY pair
-    ///     let pair = create_pty_pair(80, 24)?;
-    ///
-    ///     // Send pair.slave to another process via SCM_RIGHTS...
-    ///
-    ///     // Create recorder from the master
-    ///     let master = PtyMasterHandle::from_owned_fd(pair.master)?;
-    ///     let config = PassthroughRecorderConfig {
-    ///         session_socket_path: Some(PathBuf::from("/tmp/session.sock")),
-    ///         pty_cols: 80,
-    ///         pty_rows: 24,
-    ///         ..Default::default()
-    ///     };
-    ///
-    ///     let mut recorder = PassthroughRecorder::from_pty_master(master, config).await?;
-    ///     let result = recorder.run().await?;
-    ///     println!("Exit: {:?}, bytes: {}", result.exit_status.code, result.stats.total_output_bytes);
-    ///
-    ///     Ok(())
-    /// }
-    /// ```
+    /// Only available on Unix where `nix::pty::openpty()` is used.
+    #[cfg(unix)]
     pub async fn from_pty_master(
         pty_master: PtyMasterHandle,
         config: PassthroughRecorderConfig,
@@ -680,6 +650,7 @@ impl PassthroughRecorder {
 
         let result = match pty_source {
             PtySource::Spawned(session) => self.run_spawned(session).await?,
+            #[cfg(unix)]
             PtySource::External { reader, writer } => self.run_external_pty(reader, writer).await?,
         };
 
@@ -809,6 +780,7 @@ impl PassthroughRecorder {
     ///
     /// This relays data between the PTY master and the session socket,
     /// handling input injection and resize events from followers.
+    #[cfg(unix)]
     async fn run_external_pty(
         &mut self,
         mut reader: PtyMasterReader,
@@ -986,10 +958,13 @@ mod tests {
         assert_eq!(stats.total_lines, 0);
     }
 
+    #[cfg(unix)]
     use crate::pty_utils::{PtyMasterHandle, create_pty_pair, dup_fd};
+    #[cfg(unix)]
     use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 
     /// Test that from_pty_master creates a recorder with session socket
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_from_pty_master_creates_session_socket() {
         let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
@@ -1020,6 +995,7 @@ mod tests {
     ///
     /// This test uses tokio::task::spawn_local since PassthroughRecorder contains
     /// Rc<RefCell<>> which is not Send. We use LocalSet to run it.
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_external_pty_relay_data() {
         use tokio::net::UnixStream;
@@ -1137,6 +1113,7 @@ mod tests {
     /// timing coordination between the event loop and the inject channel.
     /// The external PTY relay functionality is validated in the integration
     /// tests in crates/ah-cli/tests.
+    #[cfg(unix)]
     #[tokio::test]
     #[ignore = "Requires integration-level timing coordination; see ah-cli tests"]
     async fn test_external_pty_inject_channel() {
