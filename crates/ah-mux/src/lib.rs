@@ -55,7 +55,7 @@ pub use wezterm::WezTermMultiplexer;
 #[cfg(feature = "windows-terminal")]
 pub use windows_terminal::WindowsTerminalMultiplexer;
 #[cfg(feature = "zellij")]
-pub use zellij::ZellijMultiplexer;
+pub use zellij::{ZellijMultiplexer, resolve_zellij_socket_dir, zellij_command};
 
 use ah_mux_core::*;
 
