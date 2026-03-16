@@ -937,14 +937,24 @@ async fn test_tool_validation() -> Result<(), Box<dyn std::error::Error>> {
     ];
 
     let request_body = serde_json::json!({"tools": valid_tools.clone()});
-    assert!(player.validate_tool_definitions(&valid_tools, &request_body).await.is_ok());
+    assert!(
+        player
+            .validate_tool_definitions(&valid_tools, &request_body, &HashMap::new())
+            .await
+            .is_ok()
+    );
 
     // Test invalid tool definition
     let invalid_tools = vec![serde_json::json!({"name": "InvalidTool"})];
 
     let request_body = serde_json::json!({"tools": invalid_tools});
     // Should succeed in non-strict mode
-    assert!(player.validate_tool_definitions(&invalid_tools, &request_body).await.is_ok());
+    assert!(
+        player
+            .validate_tool_definitions(&invalid_tools, &request_body, &HashMap::new())
+            .await
+            .is_ok()
+    );
 
     Ok(())
 }
@@ -970,7 +980,12 @@ async fn test_tool_validation_strict_mode() -> Result<(), Box<dyn std::error::Er
     // Should fail in strict mode
     assert!(
         player
-            .validate_tool_definitions_with_strict(&invalid_tools, &request_body, true)
+            .validate_tool_definitions_with_strict(
+                &invalid_tools,
+                &request_body,
+                true,
+                &HashMap::new()
+            )
             .await
             .is_err()
     );
@@ -1068,14 +1083,24 @@ async fn test_tool_call_validation() -> Result<(), Box<dyn std::error::Error>> {
     let valid_calls = vec![serde_json::json!({"name": "Bash", "id": "call1"})];
 
     let request_body = serde_json::json!({"messages": []});
-    assert!(player.validate_tool_calls(&valid_calls, &request_body).await.is_ok());
+    assert!(
+        player
+            .validate_tool_calls(&valid_calls, &request_body, &HashMap::new())
+            .await
+            .is_ok()
+    );
 
     // Test invalid tool calls
     let invalid_calls = vec![serde_json::json!({"name": "InvalidTool", "id": "call2"})];
 
     let request_body = serde_json::json!({"messages": []});
     // Should succeed in non-strict mode
-    assert!(player.validate_tool_calls(&invalid_calls, &request_body).await.is_ok());
+    assert!(
+        player
+            .validate_tool_calls(&invalid_calls, &request_body, &HashMap::new())
+            .await
+            .is_ok()
+    );
 
     Ok(())
 }
@@ -1108,7 +1133,7 @@ async fn test_tool_changes_tracking_with_version() -> Result<(), Box<dyn std::er
 
     // This should save the request to agent-requests/claude/2.0.5/request.json and fail validation
     let result = player
-        .validate_tool_definitions_with_strict(&invalid_tools, &request_body, true)
+        .validate_tool_definitions_with_strict(&invalid_tools, &request_body, true, &HashMap::new())
         .await;
     assert!(result.is_err()); // Should fail due to strict mode
 

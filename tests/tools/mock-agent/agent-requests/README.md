@@ -19,40 +19,21 @@ agent-requests/
 
 ## File Format
 
-Each `request.json` file contains the **exact raw JSON request** sent by the agent to the mock server:
+Each `request.json` file contains the agent's API request with volatile fields masked out. The following fields are **removed** before saving because they change on every request:
 
-```json
-{
-  "model": "claude-3-5-sonnet-20240620",
-  "messages": [
-    {
-      "role": "user",
-      "content": "Create a hello.py file"
-    }
-  ],
-  "tools": [
-    {
-      "type": "function",
-      "function": {
-        "name": "run_terminal_cmd",
-        "description": "Execute a terminal command",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "command": { "type": "string", "description": "The command to execute" },
-            "cwd": { "type": "string", "description": "Working directory" }
-          },
-          "required": ["command"]
-        }
-      }
-    }
-  ]
-}
-```
+- `messages` — conversation content
+- `metadata` — session-specific user IDs and tokens
+- `max_tokens` — may vary between requests
+- `stream` — streaming preference
 
-**Note**: This example shows a **real Claude Code initial request** with tools definitions, not a synthetic test request. The tools are defined at the top level of the request, following OpenAI API format.
+Everything else is preserved, including:
 
-This preserves the exact format and content of API requests sent by third-party agents.
+- `tools` — tool definitions (the primary thing we track)
+- `system` — system prompt (interesting to track changes)
+- `model` — which model the agent uses
+- `temperature` — agent's temperature setting
+
+Files are only written when the stable content actually changes compared to the previously saved version.
 
 ## Purpose
 
@@ -85,17 +66,11 @@ The `FORCE_TOOLS_VALIDATION_FAILURE=1` environment variable causes the mock serv
 
 ## Version Detection
 
-Agent versions are automatically detected by running the agent's version command:
+Agent versions are resolved in priority order:
 
-- **claude**: `claude --version` → detected dynamically (e.g., `1.0.85`)
-- **codex**: `codex --version` → `unknown` if not available
-- **gemini**: `gemini --version` → `unknown` if not available
-- **opencode**: `opencode --version` → `unknown` if not available
-- **qwen**: `qwen --version` → `unknown` if not available
-- **cursor-cli**: `cursor --version` → `unknown` if not available
-- **goose**: `goose --version` → `unknown` if not available
-
-Versions are extracted using regex pattern `(\d+\.\d+\.\d+)` from command output.
+1. **User-Agent header**: Parsed from the HTTP request (e.g., `claude-cli/2.1.2 (external, cli)` → `2.1.2`)
+2. **Global config**: The `--agent-version` CLI flag passed when starting the proxy
+3. **Fallback**: `unknown` if neither source provides a version
 
 ## Usage
 
