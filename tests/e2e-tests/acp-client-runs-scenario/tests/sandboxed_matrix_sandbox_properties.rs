@@ -67,13 +67,9 @@ async fn test_network_isolation() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -142,13 +138,9 @@ async fn test_secrets_protection() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -213,13 +205,9 @@ async fn test_sandbox_with_working_copy_modes() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -271,13 +259,9 @@ async fn test_process_isolation() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -329,13 +313,9 @@ async fn test_disabled_sandbox_allows_all() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -422,18 +402,9 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            // If the matrix runner itself fails, log and skip rather than panic
-            warn!(
-                "Combined FS+sandbox matrix test infrastructure error: {:#}",
-                e
-            );
-            warn!("SKIP: Test environment may not support this configuration");
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 

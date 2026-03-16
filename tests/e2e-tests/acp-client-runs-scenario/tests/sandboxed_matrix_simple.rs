@@ -67,14 +67,9 @@ async fn test_simple_text_across_working_copy_modes() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            // Log the error but don't fail the test if infrastructure isn't ready
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -122,13 +117,9 @@ async fn test_simple_with_sandbox_profiles() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -171,13 +162,9 @@ async fn test_event_parity_across_modes() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
