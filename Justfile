@@ -667,75 +667,134 @@ user-setup:
         echo "   Device Provisioning UDID: $PROV_UDID"
     fi
 
-    # Expected profiles: name → description
-    EXPECTED_PROFILES=(
-        "Agent Harbor Development:host app (com.agentharbor.AgentHarbor)"
-        "AgentHarborFS Provisioning Profile:FSKit extension (com.agentharbor.AgentHarbor.AgentHarborFS)"
+    # Expected profiles, identified by application-identifier (not name, since
+    # Xcode automatic signing uses different names like "Mac Team Provisioning
+    # Profile: <bundle-id>"). We search all installed profiles for ones whose
+    # com.apple.application-identifier matches, then pick the best candidate
+    # (preferring profiles that include both the developer's cert and device).
+    EXPECTED_APPIDS=(
+        "22N368X833.com.agentharbor.AgentHarbor:host app"
+        "22N368X833.com.agentharbor.AgentHarbor.AgentHarborFS:FSKit extension"
     )
 
     PROFILE_ISSUES=false
     CERT_MISMATCH=false
     DEVICE_MISSING=false
 
-    for entry in "${EXPECTED_PROFILES[@]}"; do
-        PNAME="${entry%%:*}"
+    # Extract all SHA-1 fingerprints from a profile's DeveloperCertificates array.
+    # Uses plutil by-index extraction to handle multi-line base64 data correctly.
+    _profile_cert_fps() {
+        local plist="$1"
+        local count
+        count=$(echo "$plist" | plutil -extract DeveloperCertificates raw -o - - 2>/dev/null || echo 0)
+        for (( ci=0; ci<count; ci++ )); do
+            local data
+            data=$(echo "$plist" | plutil -extract "DeveloperCertificates.$ci" raw -o - - 2>/dev/null || true)
+            [ -n "$data" ] || continue
+            echo "$data" | base64 -d 2>/dev/null | \
+                openssl x509 -inform DER -noout -fingerprint -sha1 2>/dev/null | \
+                sed 's/sha1 Fingerprint=//'
+        done
+    }
+
+    # Collect all profiles into parallel arrays for efficient lookup.
+    # We also pre-compute cert fingerprints (newline-separated) per profile.
+    ALL_PROFILE_FILES=()
+    ALL_PROFILE_PLISTS=()
+    ALL_PROFILE_APPIDS=()
+    ALL_PROFILE_CERTFPS=()
+    for dir in "${PROFILE_DIRS[@]}"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.provisionprofile; do
+            [ -f "$f" ] || continue
+            PLIST=$(security cms -D -i "$f" 2>/dev/null || true)
+            [ -n "$PLIST" ] || continue
+            APPID=$(echo "$PLIST" | plutil -extract 'Entitlements.com\.apple\.application-identifier' raw -o - - 2>/dev/null || true)
+            [ -n "$APPID" ] || continue
+            ALL_PROFILE_FILES+=("$f")
+            ALL_PROFILE_PLISTS+=("$PLIST")
+            ALL_PROFILE_APPIDS+=("$APPID")
+            ALL_PROFILE_CERTFPS+=("$(_profile_cert_fps "$PLIST")")
+        done
+    done
+
+    for entry in "${EXPECTED_APPIDS[@]}"; do
+        TARGET_APPID="${entry%%:*}"
         PDESC="${entry#*:}"
         FOUND=false
 
-        for dir in "${PROFILE_DIRS[@]}"; do
-            [ -d "$dir" ] || continue
-            for f in "$dir"/*.provisionprofile; do
-                [ -f "$f" ] || continue
-                PLIST=$(security cms -D -i "$f" 2>/dev/null || true)
-                fname=$(echo "$PLIST" | plutil -extract Name raw - 2>/dev/null || true)
-                [ "$fname" = "$PNAME" ] || continue
-                FOUND=true
+        # Find the best matching profile for this app-id.
+        # If multiple profiles match, prefer the one with both cert + device.
+        BEST_IDX=-1
+        BEST_SCORE=-1
+        for i in "${!ALL_PROFILE_APPIDS[@]}"; do
+            [ "${ALL_PROFILE_APPIDS[$i]}" = "$TARGET_APPID" ] || continue
+            SCORE=0
+            PLIST="${ALL_PROFILE_PLISTS[$i]}"
 
-                STATUS_PARTS=()
-
-                # Check if the developer's certificate is in this profile
-                if [ -n "$CERT_FP" ]; then
-                    PROFILE_CERTS=$(echo "$PLIST" | \
-                        plutil -extract DeveloperCertificates xml1 -o - - 2>/dev/null | \
-                        sed -n 's/.*<data>\(.*\)<\/data>.*/\1/p' | while IFS= read -r b64; do
-                            echo "$b64" | base64 -d 2>/dev/null | \
-                                openssl x509 -inform DER -noout -fingerprint -sha1 2>/dev/null | \
-                                sed 's/sha1 Fingerprint=//'
-                        done)
-                    if echo "$PROFILE_CERTS" | grep -qF "$CERT_FP"; then
-                        STATUS_PARTS+=("cert ✅")
-                    else
-                        STATUS_PARTS+=("cert ❌")
-                        CERT_MISMATCH=true
-                    fi
+            # Score: +2 for matching cert, +1 for matching device
+            if [ -n "$CERT_FP" ]; then
+                if echo "${ALL_PROFILE_CERTFPS[$i]}" | grep -qF "$CERT_FP"; then
+                    SCORE=$((SCORE + 2))
                 fi
-
-                # Check if this Mac's Provisioning UDID is in the profile
-                if [ -n "$PROV_UDID" ]; then
-                    PROFILE_DEVICES=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
-                    if echo "$PROFILE_DEVICES" | grep -qF "$PROV_UDID"; then
-                        STATUS_PARTS+=("device ✅")
-                    elif [ "$PROFILE_DEVICES" = "[]" ] || [ "$PROFILE_DEVICES" = "NO_DEVICES_KEY" ]; then
-                        # Distribution profiles don't have device lists — that's OK
-                        STATUS_PARTS+=("device n/a")
-                    else
-                        STATUS_PARTS+=("device ❌")
-                        DEVICE_MISSING=true
-                    fi
+            fi
+            if [ -n "$PROV_UDID" ]; then
+                PDEVS=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
+                if echo "$PDEVS" | grep -qF "$PROV_UDID"; then
+                    SCORE=$((SCORE + 1))
                 fi
+            fi
 
-                STATUS=$(IFS=', '; echo "${STATUS_PARTS[*]}")
-                if [ "$CERT_MISMATCH" = false ] && [ "$DEVICE_MISSING" = false ]; then
-                    echo "   ✅ $PNAME ($STATUS)"
-                else
-                    echo "   ⚠️  $PNAME ($STATUS)"
-                fi
-                break 2
-            done
+            if [ "$SCORE" -gt "$BEST_SCORE" ]; then
+                BEST_SCORE=$SCORE
+                BEST_IDX=$i
+            fi
         done
 
+        if [ "$BEST_IDX" -ge 0 ]; then
+            FOUND=true
+            PLIST="${ALL_PROFILE_PLISTS[$BEST_IDX]}"
+            PNAME=$(echo "$PLIST" | plutil -extract Name raw -o - - 2>/dev/null || echo "$TARGET_APPID")
+
+            STATUS_PARTS=()
+            THIS_CERT_OK=true
+            THIS_DEV_OK=true
+
+            # Check certificate (uses pre-cached fingerprints)
+            if [ -n "$CERT_FP" ]; then
+                if echo "${ALL_PROFILE_CERTFPS[$BEST_IDX]}" | grep -qF "$CERT_FP"; then
+                    STATUS_PARTS+=("cert ✅")
+                else
+                    STATUS_PARTS+=("cert ❌")
+                    CERT_MISMATCH=true
+                    THIS_CERT_OK=false
+                fi
+            fi
+
+            # Check device
+            if [ -n "$PROV_UDID" ]; then
+                PROFILE_DEVICES=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
+                if echo "$PROFILE_DEVICES" | grep -qF "$PROV_UDID"; then
+                    STATUS_PARTS+=("device ✅")
+                elif [ "$PROFILE_DEVICES" = "[]" ]; then
+                    STATUS_PARTS+=("device n/a")
+                else
+                    STATUS_PARTS+=("device ❌")
+                    DEVICE_MISSING=true
+                    THIS_DEV_OK=false
+                fi
+            fi
+
+            STATUS=$(IFS=', '; echo "${STATUS_PARTS[*]}")
+            if [ "$THIS_CERT_OK" = true ] && [ "$THIS_DEV_OK" = true ]; then
+                echo "   ✅ $PDESC — $PNAME ($STATUS)"
+            else
+                echo "   ⚠️  $PDESC — $PNAME ($STATUS)"
+            fi
+        fi
+
         if [ "$FOUND" = false ]; then
-            echo "   ❌ $PNAME — $PDESC (not found)"
+            echo "   ❌ $PDESC — no profile with app-id $TARGET_APPID"
             PROFILE_ISSUES=true
         fi
     done
