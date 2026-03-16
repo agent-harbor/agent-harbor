@@ -51,8 +51,9 @@ pub fn resolve_zellij_socket_dir() -> Option<String> {
             "resolve_zellij_socket_dir() called inside cargo-nextest without \
              ZELLIJ_TEST_SOCKET_DIR; using isolated socket dir to protect user sessions"
         );
-        // Use a per-process temp directory so parallel nextest shards don't collide.
-        let dir = format!("/tmp/zellij-test-nextest-{}", std::process::id());
+        // Use a short per-process temp directory so parallel nextest shards don't
+        // collide. Path must stay short — Unix domain sockets are limited to 108 bytes.
+        let dir = format!("/tmp/zt-nx-{}", std::process::id());
         let _ = std::fs::create_dir_all(&dir);
         return Some(dir);
     }
@@ -899,7 +900,9 @@ impl TestMultiplexer for ZellijMultiplexer {
 
         // Create an isolated socket directory for this test session so we
         // never interact with the user's running Zellij instance.
-        let socket_dir = format!("/tmp/zellij-test-{}-{}", name, std::process::id());
+        // Path must stay short — Unix domain sockets are limited to 108 bytes
+        // and zellij appends `/<version>/<session_name>` inside the directory.
+        let socket_dir = format!("/tmp/zt-{}", std::process::id());
         let _ = std::fs::create_dir_all(&socket_dir);
 
         // Helper to build a zellij Command targeting the isolated socket dir.
@@ -1016,8 +1019,10 @@ mod tests {
     ///
     /// Sets `ZELLIJ_TEST_SOCKET_DIR` in the current process so that all
     /// subsequent `zellij_command()` calls target the isolated server.
-    fn setup_test_socket_dir(name: &str) -> String {
-        let socket_dir = format!("/tmp/zellij-test-{}-{}", name, std::process::id());
+    fn setup_test_socket_dir(_name: &str) -> String {
+        // Path must stay short — Unix domain sockets are limited to 108 bytes
+        // and zellij appends `/<version>/<session_name>` inside the directory.
+        let socket_dir = format!("/tmp/zt-{}", std::process::id());
         let _ = std::fs::create_dir_all(&socket_dir);
         // Set in current process so zellij_command() picks it up.
         std::env::set_var("ZELLIJ_TEST_SOCKET_DIR", &socket_dir);
