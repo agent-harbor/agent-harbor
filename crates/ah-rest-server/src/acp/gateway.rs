@@ -10,7 +10,6 @@
 //! changing default REST behavior.
 
 use crate::{auth::AuthConfig, config::AcpConfig, state::AppState};
-#[cfg(unix)]
 use ah_acp_bridge::default_uds_path;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
@@ -51,7 +50,6 @@ impl AcpGateway {
             });
         }
 
-        #[cfg(unix)]
         if config.uds_path.is_none()
             && matches!(config.transport, crate::config::AcpTransportMode::Stdio)
         {

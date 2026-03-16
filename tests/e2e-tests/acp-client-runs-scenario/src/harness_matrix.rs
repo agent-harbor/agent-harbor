@@ -109,9 +109,8 @@ impl HarnessType {
         match self {
             // AcpClient is always available (relies on agent availability check)
             Self::AcpClient => true,
-            // LocalTask requires Unix domain socket support
-            // For now, mark as available on Unix-like systems
-            Self::LocalTask => cfg!(unix),
+            // LocalTask uses ah-ipc for cross-platform IPC (Unix sockets / Windows named pipes)
+            Self::LocalTask => true,
             // RestTask requires REST server infrastructure
             // For now, mark as available (depends on server startup)
             Self::RestTask => true,
@@ -816,12 +815,8 @@ mod tests {
         // AcpClient should always be available
         assert!(HarnessType::AcpClient.is_available());
 
-        // LocalTask availability depends on platform
-        #[cfg(unix)]
+        // LocalTask uses ah-ipc for cross-platform IPC, always available
         assert!(HarnessType::LocalTask.is_available());
-
-        #[cfg(not(unix))]
-        assert!(!HarnessType::LocalTask.is_available());
 
         // RestTask should be available (depends on server startup)
         assert!(HarnessType::RestTask.is_available());

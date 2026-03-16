@@ -1791,6 +1791,7 @@ dependencies = [
  "ah-domain-types",
  "ah-followerd",
  "ah-fs-snapshots",
+ "ah-ipc",
  "ah-local-db",
  "ah-logging",
  "ah-repo",

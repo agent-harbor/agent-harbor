@@ -36,6 +36,7 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 ah-fs-snapshots = { workspace = true, default-features = false, features = [
   "git",
 ] }
+ah-ipc = { workspace = true }
 
 # Database
 ah-local-db = { workspace = true }

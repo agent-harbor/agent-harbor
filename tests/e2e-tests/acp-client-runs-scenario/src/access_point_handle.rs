@@ -51,15 +51,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
-#[cfg(unix)]
-pub type AccessPointStream = UnixStream;
-#[cfg(not(unix))]
 pub type AccessPointStream = ah_ipc::BoxedIpcStream;
 
 /// Builder for configuring an access-point process
@@ -351,30 +346,30 @@ impl Drop for AccessPointHandle {
     }
 }
 
-/// Wait for a Unix domain socket to become available
+/// Wait for an IPC socket (Unix domain socket or Windows named pipe) to become
+/// available.
 ///
-/// This is a standalone helper function for waiting on sockets.
+/// Uses a try-connect loop instead of checking for filesystem presence, since
+/// Windows named pipes have no filesystem entry to check.
 pub async fn wait_for_socket(socket_path: &Path, timeout_duration: Duration) -> Result<()> {
     let start = std::time::Instant::now();
     let poll_interval = Duration::from_millis(50);
 
     timeout(timeout_duration, async {
         loop {
-            if socket_path.exists() {
-                match connect_socket(socket_path).await {
-                    Ok(stream) => {
-                        drop(stream);
-                        let elapsed = start.elapsed();
-                        debug!(
-                            socket = %socket_path.display(),
-                            elapsed_ms = elapsed.as_millis(),
-                            "socket is ready"
-                        );
-                        return Ok::<(), anyhow::Error>(());
-                    }
-                    Err(_) => {
-                        // Socket exists but not connectable yet
-                    }
+            match ah_ipc::connect(socket_path).await {
+                Ok(stream) => {
+                    drop(stream);
+                    let elapsed = start.elapsed();
+                    debug!(
+                        socket = %socket_path.display(),
+                        elapsed_ms = elapsed.as_millis(),
+                        "socket is ready"
+                    );
+                    return Ok::<(), anyhow::Error>(());
+                }
+                Err(_) => {
+                    // Not connectable yet
                 }
             }
             sleep(poll_interval).await;
@@ -386,12 +381,6 @@ pub async fn wait_for_socket(socket_path: &Path, timeout_duration: Duration) -> 
     Ok(())
 }
 
-#[cfg(unix)]
-async fn connect_socket(path: &Path) -> Result<AccessPointStream> {
-    Ok(UnixStream::connect(path).await?)
-}
-
-#[cfg(not(unix))]
 async fn connect_socket(path: &Path) -> Result<AccessPointStream> {
     Ok(ah_ipc::connect(path).await?)
 }

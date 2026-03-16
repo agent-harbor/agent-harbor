@@ -26,7 +26,6 @@ use agent_client_protocol::{
     ResponseResult, SessionId, SessionNotification, SessionUpdate, Side, TextContent,
     ValueDispatcher, WrappedRequest,
 };
-#[cfg(unix)]
 use ah_acp_bridge::ensure_uds_parent;
 use ah_acp_bridge::{
     notification_envelope, session_event_to_notification, value_to_session_notification,
@@ -380,31 +379,29 @@ pub async fn run_stdio(state: AcpTransportState) -> crate::acp::AcpResult<()> {
     Ok(())
 }
 
-/// Run ACP over a Unix-domain socket using the same line-based framing as
-/// stdio. This allows local clients (and ssh port-forwards) to reuse the ACP
-/// gateway without HTTP upgrade when the access point runs as a daemon. The
-/// same dispatcher is used for stdio when launched inline (e.g. by `ah acp`).
-#[cfg(unix)]
+/// Run ACP over a local IPC socket (Unix domain socket or Windows named pipe)
+/// using the same line-based framing as stdio. This allows local clients (and
+/// ssh port-forwards) to reuse the ACP gateway without HTTP upgrade when the
+/// access point runs as a daemon.
 pub async fn run_uds(
     state: AcpTransportState,
     path: std::path::PathBuf,
 ) -> crate::acp::AcpResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::fs;
-    use tokio::net::UnixListener;
-
     ensure_uds_parent(&path).map_err(|e| crate::acp::errors::AcpError::Internal(e.to_string()))?;
-    if path.exists() {
-        let _ = fs::remove_file(&path).await;
-    }
+    // Remove stale socket file (no-op on Windows named pipes)
+    let _ = std::fs::remove_file(&path);
 
-    let listener = UnixListener::bind(&path)?;
+    let mut listener = ah_ipc::IpcListener::bind(&path)?;
     let _cleanup = SocketCleanup(path.clone());
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     let shared_state = Arc::new(state);
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = listener.accept().await?;
         let state_clone = shared_state.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_uds_stream(stream, state_clone).await {
@@ -414,34 +411,22 @@ pub async fn run_uds(
     }
 }
 
-#[cfg(not(unix))]
-pub async fn run_uds(
-    _state: AcpTransportState,
-    _path: std::path::PathBuf,
-) -> crate::acp::AcpResult<()> {
-    Err(crate::acp::errors::AcpError::Internal(
-        "UDS ACP transport not supported on this platform".to_string(),
-    ))
-}
-
 /// Removes the socket file when the listener task exits so repeated invocations
-/// do not fail on stale paths.
-#[cfg(unix)]
+/// do not fail on stale paths. On Windows named pipes this is a no-op (no file
+/// to remove), and `let _ =` already ignores errors.
 struct SocketCleanup(std::path::PathBuf);
 
-#[cfg(unix)]
 impl Drop for SocketCleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-#[cfg(unix)]
 async fn handle_uds_stream(
-    stream: tokio::net::UnixStream,
+    stream: ah_ipc::BoxedIpcStream,
     state: Arc<AcpTransportState>,
 ) -> crate::acp::AcpResult<()> {
-    let (reader_half, writer_half) = stream.into_split();
+    let (reader_half, writer_half) = tokio::io::split(stream);
     let reader = BufReader::new(reader_half);
     let mut lines = reader.lines();
     let writer: AnyWriter = Arc::new(Mutex::new(Box::new(writer_half)));
