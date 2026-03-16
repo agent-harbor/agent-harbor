@@ -124,17 +124,33 @@ echo "CODESIGN_IDENTITY=your-40-char-sha1-hash-here" > ~/.config/agent-harbor-de
 You can also set overrides in the project-local `.env` file (gitignored).
 See `env.sample` at the project root for all available variables.
 
-## Step 5 — Create or Update the Provisioning Profile
+## Step 5 — Register Your Mac and Create Provisioning Profiles
 
 A provisioning profile ties together:
 
 - An **App ID** (e.g. `com.agentharbor.AgentHarbor`)
 - One or more **certificates** (yours must be included)
+- One or more **devices** (your Mac must be included)
 - A set of **entitlements** (including `com.apple.developer.fskit.fsmodule`)
 
-### Option A: Automatic Signing via Xcode (recommended for getting started)
+> **Important:** macOS development profiles are **device-bound**. Each Mac has
+> a unique Provisioning UDID (different from the Hardware UUID on Apple Silicon)
+> that must be registered in the Apple Developer portal and included in the
+> profile. Without this, the profile installation will fail with "This profile
+> does not allow this device."
+>
+> Find your Mac's Provisioning UDID:
+>
+> ```bash
+> system_profiler SPHardwareDataType | grep "Provisioning UDID"
+> ```
 
-1. Open the AgentHarbor Xcode project:
+### Option A: Automatic Signing via Xcode (recommended)
+
+This is the easiest approach — Xcode handles device registration, profile
+creation, and certificate inclusion automatically:
+
+1. Generate and open the AgentHarbor Xcode project:
    ```bash
    just setup-agent-harbor-xcode   # generates .xcodeproj from project.yml
    open apps/macos/AgentHarbor/AgentHarbor.xcodeproj
@@ -142,12 +158,20 @@ A provisioning profile ties together:
 2. Select the **AgentHarbor** target > **Signing & Capabilities**.
 3. Check **Automatically manage signing**.
 4. Select team `22N368X833`.
-5. Xcode will create/update a development provisioning profile that includes
-   your certificate and the required entitlements.
+5. If Xcode shows "Device not registered", click **Register Device** — Xcode
+   will register this Mac's Provisioning UDID in the Apple Developer portal.
+6. Xcode creates/updates a development provisioning profile that includes your
+   certificate, this device, and the required entitlements.
+7. Repeat for the **AgentFSKitExtension** target if present.
 
-The build system searches for profiles by their internal Name field across
-the standard Xcode profile directories, so no manual file copying or
-renaming is needed.
+After Xcode has registered the device and created the profiles, run
+`just user-setup` to verify everything is in order. The build system searches
+for profiles by their internal Name field across the standard Xcode profile
+directories, so no manual file copying or renaming is needed.
+
+> **Note:** If Xcode's automatic signing doesn't properly include restricted
+> entitlements (`fskit.fsmodule`, `system-extension.install`), switch to
+> manual signing (Option B) after the device is registered.
 
 ### Option B: Manual Signing (required for `just build-agent-harbor`)
 
@@ -156,13 +180,29 @@ targets, signing happens via explicit `codesign` calls. These targets read
 the `CODESIGN_IDENTITY` environment variable (your certificate's SHA-1
 fingerprint), which is set up by `just user-setup` in Step 4.
 
-You may also need a provisioning profile:
+You need provisioning profiles that include both your certificate and your
+Mac as a registered device:
 
-1. Go to the [Apple Developer portal > Certificates, Identifiers & Profiles >
-   Profiles](https://developer.apple.com/account/resources/profiles/list).
+**Register your Mac (if not already registered):**
+
+1. Go to the [Apple Developer portal > Devices](https://developer.apple.com/account/resources/devices/list).
+2. Click **+** to register a new device.
+3. Select **macOS** as the platform.
+4. Enter a name (e.g. "John's MacBook Pro") and your Mac's Provisioning UDID:
+   ```bash
+   system_profiler SPHardwareDataType | grep "Provisioning UDID"
+   ```
+5. Click **Continue** then **Register**.
+
+> **Tip:** If you used Xcode automatic signing (Option A) at any point, your
+> Mac is already registered. You can skip the device registration step.
+
+**Create or update the provisioning profiles:**
+
+1. Go to the [Apple Developer portal > Profiles](https://developer.apple.com/account/resources/profiles/list).
 2. Find the existing **"Agent Harbor Development"** profile. If your certificate
-   is not included, a team Admin needs to **edit** the profile and add your
-   certificate to it, then click **Save** / **Generate**.
+   or device is not included, a team Admin needs to **edit** the profile and
+   add them, then click **Save** / **Generate**.
 3. Download the updated profile. For macOS the file will have a
    `.provisionprofile` extension.
 4. Double-click to install it. Xcode will place it in the correct directory

@@ -626,10 +626,12 @@ user-setup:
     # Xcode 16+ stores profiles in a new directory with UUID-based filenames.
     # The build system searches by the profile's internal Name field.
     #
-    # We check two things for each expected profile:
+    # We check three things for each expected profile:
     #   1. The profile exists on disk
     #   2. The developer's certificate is included in the profile's
     #      DeveloperCertificates list (AMFI enforces this at launch time)
+    #   3. This Mac's Provisioning UDID is in the profile's ProvisionedDevices
+    #      list (development profiles are device-bound)
     echo ""
     echo "🔍 Checking provisioning profiles..."
 
@@ -658,6 +660,13 @@ user-setup:
             fi
         done)
 
+    # Get the Mac's Provisioning UDID (different from Hardware UUID on Apple Silicon).
+    # This is the device identifier that Apple uses in provisioning profiles.
+    PROV_UDID=$(system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/{print $NF}')
+    if [ -n "$PROV_UDID" ]; then
+        echo "   Device Provisioning UDID: $PROV_UDID"
+    fi
+
     # Expected profiles: name → description
     EXPECTED_PROFILES=(
         "Agent Harbor Development:host app (com.agentharbor.AgentHarbor)"
@@ -666,6 +675,7 @@ user-setup:
 
     PROFILE_ISSUES=false
     CERT_MISMATCH=false
+    DEVICE_MISSING=false
 
     for entry in "${EXPECTED_PROFILES[@]}"; do
         PNAME="${entry%%:*}"
@@ -676,13 +686,16 @@ user-setup:
             [ -d "$dir" ] || continue
             for f in "$dir"/*.provisionprofile; do
                 [ -f "$f" ] || continue
-                fname=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
+                PLIST=$(security cms -D -i "$f" 2>/dev/null || true)
+                fname=$(echo "$PLIST" | plutil -extract Name raw - 2>/dev/null || true)
                 [ "$fname" = "$PNAME" ] || continue
                 FOUND=true
 
+                STATUS_PARTS=()
+
                 # Check if the developer's certificate is in this profile
                 if [ -n "$CERT_FP" ]; then
-                    PROFILE_CERTS=$(security cms -D -i "$f" 2>/dev/null | \
+                    PROFILE_CERTS=$(echo "$PLIST" | \
                         plutil -extract DeveloperCertificates xml1 -o - - 2>/dev/null | \
                         sed -n 's/.*<data>\(.*\)<\/data>.*/\1/p' | while IFS= read -r b64; do
                             echo "$b64" | base64 -d 2>/dev/null | \
@@ -690,14 +703,32 @@ user-setup:
                                 sed 's/sha1 Fingerprint=//'
                         done)
                     if echo "$PROFILE_CERTS" | grep -qF "$CERT_FP"; then
-                        echo "   ✅ $PNAME — $PDESC (certificate included)"
+                        STATUS_PARTS+=("cert ✅")
                     else
-                        echo "   ⚠️  $PNAME — $PDESC"
-                        echo "      Profile exists but does NOT include your certificate."
+                        STATUS_PARTS+=("cert ❌")
                         CERT_MISMATCH=true
                     fi
+                fi
+
+                # Check if this Mac's Provisioning UDID is in the profile
+                if [ -n "$PROV_UDID" ]; then
+                    PROFILE_DEVICES=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
+                    if echo "$PROFILE_DEVICES" | grep -qF "$PROV_UDID"; then
+                        STATUS_PARTS+=("device ✅")
+                    elif [ "$PROFILE_DEVICES" = "[]" ] || [ "$PROFILE_DEVICES" = "NO_DEVICES_KEY" ]; then
+                        # Distribution profiles don't have device lists — that's OK
+                        STATUS_PARTS+=("device n/a")
+                    else
+                        STATUS_PARTS+=("device ❌")
+                        DEVICE_MISSING=true
+                    fi
+                fi
+
+                STATUS=$(IFS=', '; echo "${STATUS_PARTS[*]}")
+                if [ "$CERT_MISMATCH" = false ] && [ "$DEVICE_MISSING" = false ]; then
+                    echo "   ✅ $PNAME ($STATUS)"
                 else
-                    echo "   ✅ $PNAME — $PDESC (found)"
+                    echo "   ⚠️  $PNAME ($STATUS)"
                 fi
                 break 2
             done
@@ -709,6 +740,29 @@ user-setup:
         fi
     done
 
+    if [ "$DEVICE_MISSING" = true ]; then
+        echo ""
+        echo "⚠️  This Mac is not registered in one or more provisioning profiles."
+        echo "   Provisioning UDID: $PROV_UDID"
+        echo ""
+        echo "   Quickest fix — register via Xcode (handles device + profile automatically):"
+        echo "   1. Run: just setup-agent-harbor-xcode"
+        echo "   2. Open the project: open apps/macos/AgentHarbor/AgentHarbor.xcodeproj"
+        echo "   3. Select the AgentHarbor target > Signing & Capabilities"
+        echo "   4. Check 'Automatically manage signing', select team 22N368X833"
+        echo "   5. Xcode registers this Mac and regenerates profiles automatically"
+        echo "   6. Re-run: just user-setup"
+        echo ""
+        echo "   Manual alternative — via the Apple Developer portal:"
+        echo "   1. Go to https://developer.apple.com/account/resources/devices/list"
+        echo "   2. Click '+' to register a new device (Platform: macOS)"
+        echo "   3. Enter this Mac's Provisioning UDID: $PROV_UDID"
+        echo "   4. Then regenerate each affected profile at:"
+        echo "      https://developer.apple.com/account/resources/profiles/list"
+        echo "   5. Download the updated .provisionprofile(s) and double-click to install"
+        echo ""
+        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    fi
     if [ "$CERT_MISMATCH" = true ]; then
         echo ""
         echo "⚠️  One or more provisioning profiles do not include your certificate."
@@ -721,7 +775,8 @@ user-setup:
         echo "   4. Download the updated .provisionprofile and double-click to install"
         echo ""
         echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-    elif [ "$PROFILE_ISSUES" = true ]; then
+    fi
+    if [ "$PROFILE_ISSUES" = true ]; then
         echo ""
         echo "⚠️  Some provisioning profiles are missing."
         echo ""
@@ -732,9 +787,10 @@ user-setup:
         echo "   b) Download from the Apple Developer portal and double-click to install."
         echo ""
         echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
-    else
+    fi
+    if [ "$CERT_MISMATCH" = false ] && [ "$DEVICE_MISSING" = false ] && [ "$PROFILE_ISSUES" = false ]; then
         echo ""
-        echo "✅ All provisioning profiles found and include your certificate."
+        echo "✅ All provisioning profiles valid (certificate + device included)."
     fi
 
     echo ""
