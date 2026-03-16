@@ -335,6 +335,13 @@ impl TestOrchestrator {
             cmd.env("LLM_API_PROXY_AGENT_REQUESTS_DIR", agent_requests_dir);
         }
 
+        // Detect and pass agent version (overrides User-Agent based detection
+        // which is unreliable for agents like Codex that bake in "0.0.0")
+        if let Some(version) = agent_type.detect_agent_version() {
+            debug!("Detected agent version: {}", version);
+            cmd.arg("--agent-version").arg(version);
+        }
+
         // Add backend style if specified
         if let Some(style) = backend_style {
             cmd.arg("--backend-style").arg(style);

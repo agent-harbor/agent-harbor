@@ -712,8 +712,8 @@ impl ScenarioPlayer {
     /// spurious git modifications.
     ///
     /// Version is resolved in priority order:
-    /// 1. User-Agent header (e.g. `claude-cli/2.1.2`)
-    /// 2. Global config `agent_version`
+    /// 1. Global config `agent_version` (explicit override, when not "unknown")
+    /// 2. User-Agent header (e.g. `claude-cli/2.1.2`)
     /// 3. `"unknown"`
     fn save_agent_request(
         &self,
@@ -723,9 +723,13 @@ impl ScenarioPlayer {
         config_agent_version: &str,
         headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
-        // Resolve version: User-Agent header > global config > "unknown"
-        let agent_version = Self::extract_version_from_user_agent(headers)
-            .unwrap_or_else(|| config_agent_version.to_string());
+        // Resolve version: explicit config > User-Agent header > "unknown"
+        let agent_version = if config_agent_version != "unknown" {
+            config_agent_version.to_string()
+        } else {
+            Self::extract_version_from_user_agent(headers)
+                .unwrap_or_else(|| config_agent_version.to_string())
+        };
 
         // Create directory structure: agent-requests/{agent_name}/{version}/
         let base_dir = std::env::current_dir()
