@@ -515,7 +515,9 @@ impl LlmApiProxy {
         // Validate tool definitions in client requests (strict tools validation)
         if let Some(tools) = request.payload.get("tools").and_then(|t| t.as_array()) {
             let player_guard = player.read().await;
-            player_guard.validate_tool_definitions(tools, &request.payload).await?;
+            player_guard
+                .validate_tool_definitions(tools, &request.payload, &request.headers)
+                .await?;
         }
 
         let mut player = player.write().await;

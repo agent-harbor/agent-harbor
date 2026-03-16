@@ -92,11 +92,16 @@
 //! - Anthropic: {"content": [{"type": "thinking", "thinking": "thinking_content"}, {"type": "text", "text": "text_content"}, {"type": "tool_use", ...}]} - thinking is exposed as separate content blocks
 //!
 //! ## TOOL CHANGES TRACKING:
-//! When tool validation fails in strict mode, the complete API request is saved to:
-//! agent-requests/{agent_name}/{version}/request.json
+//! When tool validation fails in strict mode, the API request is saved (with volatile
+//! fields masked out) to: agent-requests/{agent_name}/{version}/request.json
+//!
+//! Volatile fields (messages, metadata, max_tokens, stream) are removed before saving.
+//! Stable fields (tools, system prompt, model, temperature) are preserved.
+//! Files are only written when their content actually changes.
+//! Agent version is detected from the User-Agent header when available.
 //!
 //! This creates a git-tracked historical record of third-party agent API evolution:
-//! - Captures the exact tool definitions agents send
+//! - Captures tool definitions and system prompts agents send
 //! - Enables updating tool profiles as agents change
 //! - Provides evidence for tool mapping decisions
 //! - Tracks API schema evolution over time
@@ -234,7 +239,7 @@ impl ScenarioPlayer {
         self.log_request(request).await?;
 
         // Handle FORCE_TOOLS_VALIDATION_FAILURE environment variable (tool changes tracking)
-        self.handle_force_validation_failure(&request.payload).await?;
+        self.handle_force_validation_failure(&request.payload, &request.headers).await?;
 
         // Extract session ID from API key (session isolation principle)
         let session_id = self.extract_session_id(request)?;
@@ -321,9 +326,10 @@ impl ScenarioPlayer {
         &self,
         tool_definitions: &[serde_json::Value],
         request_body: &serde_json::Value,
+        headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
         let strict = self.config.read().await.scenario.strict_tools_validation;
-        self.validate_tool_definitions_with_strict(tool_definitions, request_body, strict)
+        self.validate_tool_definitions_with_strict(tool_definitions, request_body, strict, headers)
             .await
     }
 
@@ -333,6 +339,7 @@ impl ScenarioPlayer {
         tool_definitions: &[serde_json::Value],
         request_body: &serde_json::Value,
         strict: bool,
+        headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
         if tool_definitions.is_empty() {
             return Ok(());
@@ -380,7 +387,13 @@ impl ScenarioPlayer {
                     tracing::warn!("TOOLS VALIDATION ERROR: {}", error_msg);
 
                     // Save the request for tracking tool definition changes
-                    self.save_agent_request(request_body, tool_name, &error_msg, agent_version)?;
+                    self.save_agent_request(
+                        request_body,
+                        tool_name,
+                        &error_msg,
+                        agent_version,
+                        headers,
+                    )?;
 
                     // Check if strict validation is enabled
                     if strict {
@@ -399,6 +412,7 @@ impl ScenarioPlayer {
     async fn handle_force_validation_failure(
         &self,
         request_body: &serde_json::Value,
+        headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
         let force_validation_failure = std::env::var("FORCE_TOOLS_VALIDATION_FAILURE")
             .unwrap_or_default()
@@ -418,6 +432,7 @@ impl ScenarioPlayer {
                 &format!("{}_request", agent_type),
                 &format!("Capturing real {} request", agent_type),
                 agent_version,
+                headers,
             )?;
         }
 
@@ -574,9 +589,11 @@ impl ScenarioPlayer {
         &self,
         tool_calls: &[serde_json::Value],
         request_body: &serde_json::Value,
+        headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
         let strict = self.config.read().await.scenario.strict_tools_validation;
-        self.validate_tool_calls_with_strict(tool_calls, request_body, strict).await
+        self.validate_tool_calls_with_strict(tool_calls, request_body, strict, headers)
+            .await
     }
 
     /// Validate tool calls with explicit strict mode control
@@ -585,6 +602,7 @@ impl ScenarioPlayer {
         tool_calls: &[serde_json::Value],
         request_body: &serde_json::Value,
         strict: bool,
+        headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
         if tool_calls.is_empty() {
             return Ok(());
@@ -638,7 +656,13 @@ impl ScenarioPlayer {
                 );
 
                 // Save the request for tracking tool definition changes
-                self.save_agent_request(request_body, tool_name, &error_msg, agent_version)?;
+                self.save_agent_request(
+                    request_body,
+                    tool_name,
+                    &error_msg,
+                    agent_version,
+                    headers,
+                )?;
 
                 // Check if strict validation is enabled
                 if strict {
@@ -652,14 +676,57 @@ impl ScenarioPlayer {
         Ok(())
     }
 
-    /// Save agent request for tracking tool definition changes
+    /// Extract agent version from User-Agent header.
+    ///
+    /// Parses patterns like:
+    /// - `claude-cli/2.1.2 (external, cli)` → `"2.1.2"`
+    /// - `codex_cli_rs/1.2.3 (Mac OS 15.3.0; arm64) iterm` → `"1.2.3"`
+    fn extract_version_from_user_agent(
+        headers: &std::collections::HashMap<String, String>,
+    ) -> Option<String> {
+        let ua = headers.get("user-agent")?;
+        // Find the first "/" and extract version until space or paren
+        let after_slash = ua.split('/').nth(1)?;
+        let version = after_slash.split(|c: char| c.is_whitespace() || c == '(').next()?;
+        if version.is_empty() {
+            None
+        } else {
+            Some(version.to_string())
+        }
+    }
+
+    /// Fields to mask (remove) from the request body before saving.
+    /// These are volatile fields that change on every request and would cause
+    /// spurious git modifications.
+    const MASKED_REQUEST_FIELDS: &'static [&'static str] = &[
+        "messages",   // conversation content changes every request
+        "metadata",   // session-specific user IDs, session tokens
+        "max_tokens", // may vary between requests
+        "stream",     // streaming preference, not a material change
+    ];
+
+    /// Save agent request for tracking tool and system prompt changes.
+    ///
+    /// Saves the full request body with volatile fields masked out.
+    /// The file is only written when its content would actually change, to avoid
+    /// spurious git modifications.
+    ///
+    /// Version is resolved in priority order:
+    /// 1. User-Agent header (e.g. `claude-cli/2.1.2`)
+    /// 2. Global config `agent_version`
+    /// 3. `"unknown"`
     fn save_agent_request(
         &self,
         request_body: &serde_json::Value,
         _tool_name: &str,
         _error_msg: &str,
-        agent_version: &str,
+        config_agent_version: &str,
+        headers: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
+        // Resolve version: User-Agent header > global config > "unknown"
+        let agent_version = Self::extract_version_from_user_agent(headers)
+            .unwrap_or_else(|| config_agent_version.to_string());
+
         // Create directory structure: agent-requests/{agent_name}/{version}/
         let base_dir = std::env::current_dir()
             .map_err(|e| Error::Scenario {
@@ -675,22 +742,53 @@ impl ScenarioPlayer {
                 .unwrap_or_else(|| "claude".to_string())
         };
 
-        let agent_dir = base_dir.join(agent_type);
-        let version_dir = agent_dir.join(agent_version);
+        let agent_dir = base_dir.join(&agent_type);
+        let version_dir = agent_dir.join(&agent_version);
 
         std::fs::create_dir_all(&version_dir).map_err(|e| Error::Scenario {
             message: format!("Failed to create agent-requests directory: {}", e),
         })?;
 
-        // Use simple filename: request.json
         let request_file = version_dir.join("request.json");
 
-        // Save just the raw request JSON as sent by the agent
-        let json_str = serde_json::to_string_pretty(request_body).map_err(|e| Error::Scenario {
-            message: format!("Failed to serialize request: {}", e),
-        })?;
+        // Clone the request and remove volatile fields
+        let mut stable_content = request_body.clone();
+        if let Some(obj) = stable_content.as_object_mut() {
+            for field in Self::MASKED_REQUEST_FIELDS {
+                obj.remove(*field);
+            }
+        }
 
-        std::fs::write(&request_file, json_str).map_err(|e| Error::Scenario {
+        // Skip saving if there's nothing interesting left
+        if stable_content.as_object().is_some_and(|o| o.is_empty()) {
+            tracing::debug!("No stable fields in request body after masking, skipping save");
+            return Ok(());
+        }
+
+        let new_json =
+            serde_json::to_string_pretty(&stable_content).map_err(|e| Error::Scenario {
+                message: format!("Failed to serialize request: {}", e),
+            })?;
+
+        // Compare with existing file — only write if content actually changed
+        if request_file.exists() {
+            if let Ok(existing) = std::fs::read_to_string(&request_file) {
+                // Parse both as Values to compare semantically (ignore formatting differences)
+                let existing_value: std::result::Result<serde_json::Value, _> =
+                    serde_json::from_str(&existing);
+                if let Ok(existing_value) = existing_value {
+                    if existing_value == stable_content {
+                        tracing::debug!(
+                            "Agent request unchanged, skipping write: {}",
+                            request_file.display()
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        std::fs::write(&request_file, &new_json).map_err(|e| Error::Scenario {
             message: format!("Failed to write agent request: {}", e),
         })?;
 
