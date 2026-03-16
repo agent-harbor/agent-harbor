@@ -51,8 +51,9 @@ jobs:
       - name: Install JS deps
         run: yarn install
 
-      - name: Run Electron unit tests
-        run: just electron-test-unit
+      - name: Run Electron unit tests (Xvfb)
+        run: |
+          ./scripts/xvfb-run-test.sh bash -c "just electron-test-unit"
         timeout-minutes: 8
 
       - name: Upload test results
