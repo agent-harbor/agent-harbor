@@ -118,6 +118,8 @@ source ./scripts/windows-devenv/env.sh
   intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and
   prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
+- DIY installs the WinFsp driver (required for AgentFS filesystem
+  hosting). The MSI installation triggers a UAC elevation prompt.
 - Default install root is shared across worktrees:
   `%LOCALAPPDATA%\agent-harbor\windows-diy`.
 - To use a non-default install root in PowerShell, set
