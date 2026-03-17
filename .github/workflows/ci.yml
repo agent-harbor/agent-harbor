@@ -175,6 +175,9 @@ jobs:
       #   if: matrix.name == 'x86_64-linux'
       #   run: just start-ah-fs-snapshots-daemon
 
+      - name: Install Node.js dependencies
+        run: yarn install --frozen-lockfile
+
       - name: Clean CI skipped tests directory
         run: just clean-ci-skipped-tests
 
