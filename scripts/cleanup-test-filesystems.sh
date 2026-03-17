@@ -120,7 +120,8 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
   if [ -f "$WIN_WINFSP_PID_FILE" ]; then
     WINFSP_PID=$(cat "$WIN_WINFSP_PID_FILE" 2>/dev/null || echo "")
     if [ -n "$WINFSP_PID" ]; then
-      kill "$WINFSP_PID" 2>/dev/null || true
+      # Use taskkill to terminate the process tree (cmd.exe + WinFsp host)
+      taskkill //f //t //pid "$WINFSP_PID" >/dev/null 2>&1 || true
       echo "Stopped WinFsp host (PID $WINFSP_PID)"
     fi
     rm -f "$WIN_WINFSP_PID_FILE"

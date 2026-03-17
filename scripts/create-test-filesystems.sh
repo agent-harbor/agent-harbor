@@ -508,11 +508,16 @@ JSONEOF
         echo "Warning: ${WIN_TEST_DRIVE} is already in use by something else."
         echo "Set AH_WIN_TEST_DRIVE to use a different drive letter."
       else
-        # Launch agentfs-winfsp-host in background as a child of this shell
+        # Launch agentfs-winfsp-host in background as a child of this shell.
+        # Use cmd.exe to escape MSYS's DLL interception layer — native
+        # Windows binaries fail to resolve api-ms-win-crt-* API-set DLLs
+        # when launched directly from MSYS bash.
         echo "Launching AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
         echo "  Backing dir: $BACKING_DIR"
         echo "  Config: $WIN_CONFIG_FILE"
-        "$WINFSP_HOST" "${WIN_TEST_DRIVE}" --config "$WIN_CONFIG_FILE" &
+        WINFSP_HOST_WIN="$(cygpath -w "$WINFSP_HOST")"
+        WIN_CONFIG_FILE_WIN="$(cygpath -w "$WIN_CONFIG_FILE")"
+        cmd //c "$WINFSP_HOST_WIN" "${WIN_TEST_DRIVE}" --config "$WIN_CONFIG_FILE_WIN" &
         WINFSP_PID=$!
         echo "$WINFSP_PID" > "$WIN_WINFSP_PID_FILE"
 
@@ -527,7 +532,7 @@ JSONEOF
 
         if [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
           echo "Error: WinFsp host failed to mount within 30s"
-          kill "$WINFSP_PID" 2>/dev/null || true
+          taskkill //f //t //pid "$WINFSP_PID" >/dev/null 2>&1 || true
           rm -f "$WIN_WINFSP_PID_FILE"
         fi
       fi
