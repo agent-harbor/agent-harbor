@@ -1183,7 +1183,8 @@ mod tests {
     #[test]
     fn test_zfs_capabilities_on_non_zfs_path() {
         let provider = ZfsProvider::new();
-        let capabilities = provider.detect_capabilities(Path::new("/boot"));
+        // Use /proc which is never on ZFS (unlike /boot which may be on ZFS-root systems)
+        let capabilities = provider.detect_capabilities(Path::new("/proc"));
 
         // On a non-ZFS path, should have low score
         assert_eq!(capabilities.kind, SnapshotProviderKind::Zfs);
