@@ -77,6 +77,11 @@ prepare_mount_point_for_mount() {
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Source test filesystem config for dataset restriction flags.
+# This provides ZFS_POOL, CACHE_DIR, etc. used to restrict the daemon
+# to only operate on test datasets (preventing accidental host snapshots).
+source "$SCRIPT_DIR/test-filesystems-config.sh"
+
 # Restore terminal settings in case a previous daemon corrupted them.
 stty sane 2>/dev/null || true
 
@@ -182,6 +187,8 @@ sudo -b \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
   AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
   "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
+  --allowed-zfs-dataset "$ZFS_POOL/test_dataset" \
+  --allowed-btrfs-path "$CACHE_DIR/btrfs_mount/test_subvol" \
   >/dev/null 2>&1
 
 # Wait for daemon to be ready by polling with daemonctl ping

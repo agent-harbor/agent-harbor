@@ -425,16 +425,47 @@ pub struct DaemonState {
     log_level: String,
     log_to_file: bool,
     log_dir: std::path::PathBuf,
+    allowed_zfs_datasets: Vec<String>,
+    allowed_btrfs_paths: Vec<String>,
 }
 
 impl DaemonState {
-    pub fn new(log_level: String, log_to_file: bool, log_dir: std::path::PathBuf) -> Self {
+    pub fn new(
+        log_level: String,
+        log_to_file: bool,
+        log_dir: std::path::PathBuf,
+        allowed_zfs_datasets: Vec<String>,
+        allowed_btrfs_paths: Vec<String>,
+    ) -> Self {
+        // Normalize btrfs paths by stripping trailing slashes
+        let allowed_btrfs_paths: Vec<String> = allowed_btrfs_paths
+            .into_iter()
+            .map(|p| p.trim_end_matches('/').to_string())
+            .collect();
+
+        if !allowed_zfs_datasets.is_empty() {
+            info!(
+                operation = "dataset_restriction",
+                allowed_zfs_datasets = ?allowed_zfs_datasets,
+                "ZFS dataset restrictions enabled"
+            );
+        }
+        if !allowed_btrfs_paths.is_empty() {
+            info!(
+                operation = "dataset_restriction",
+                allowed_btrfs_paths = ?allowed_btrfs_paths,
+                "Btrfs path restrictions enabled"
+            );
+        }
+
         Self {
             fuse_manager: Arc::new(AgentfsFuseManager::with_log_level(log_level.clone())),
             interpose_manager: Arc::new(AgentfsInterposeManager::new()),
             log_level,
             log_to_file,
             log_dir,
+            allowed_zfs_datasets,
+            allowed_btrfs_paths,
         }
     }
 
@@ -458,6 +489,84 @@ impl DaemonState {
         &self.log_dir
     }
 
+    /// Check if a ZFS dataset name is allowed by the configured restrictions.
+    ///
+    /// A dataset is allowed if it equals an allowed prefix, or starts with an
+    /// allowed prefix followed by `@` (snapshot), `/` (child dataset), or `-`
+    /// (clone/branch — the ZFS provider names clones as `{dataset}-ah_clone_{id}`).
+    fn validate_zfs_dataset(&self, dataset: &str) -> Result<(), String> {
+        if self.allowed_zfs_datasets.is_empty() {
+            return Ok(());
+        }
+
+        for allowed in &self.allowed_zfs_datasets {
+            if dataset == allowed
+                || dataset.starts_with(&format!("{}@", allowed))
+                || dataset.starts_with(&format!("{}/", allowed))
+                || dataset.starts_with(&format!("{}-", allowed))
+            {
+                return Ok(());
+            }
+        }
+
+        warn!(
+            operation = "dataset_restriction_denied",
+            dataset = %dataset,
+            allowed = ?self.allowed_zfs_datasets,
+            "Rejected ZFS operation on restricted dataset"
+        );
+
+        Err(format!(
+            "Dataset restriction: ZFS dataset '{}' is not within any allowed dataset. \
+             Allowed dataset prefixes: [{}].\n\n\
+             This daemon is configured to restrict snapshot operations to specific test datasets. \
+             If you're writing a test, ensure it uses the test filesystem created by \
+             'just create-test-filesystems'. Tests should create repos inside the test dataset \
+             mount point (e.g. within AH_test_zfs/test_dataset) rather than creating separate \
+             ZFS pools or operating on host system datasets.\n\n\
+             To change allowed datasets, modify --allowed-zfs-dataset flags in \
+             scripts/start-ah-fs-snapshots-daemon.sh, or remove all flags to disable restrictions.",
+            dataset,
+            self.allowed_zfs_datasets.join(", "),
+        ))
+    }
+
+    /// Check if a Btrfs path is allowed by the configured restrictions.
+    ///
+    /// A path is allowed if it equals an allowed prefix, or starts with an
+    /// allowed prefix followed by `/`.
+    fn validate_btrfs_path(&self, path: &str) -> Result<(), String> {
+        if self.allowed_btrfs_paths.is_empty() {
+            return Ok(());
+        }
+
+        for allowed in &self.allowed_btrfs_paths {
+            if path == allowed || path.starts_with(&format!("{}/", allowed)) {
+                return Ok(());
+            }
+        }
+
+        warn!(
+            operation = "dataset_restriction_denied",
+            path = %path,
+            allowed = ?self.allowed_btrfs_paths,
+            "Rejected Btrfs operation on restricted path"
+        );
+
+        Err(format!(
+            "Dataset restriction: Btrfs path '{}' is not within any allowed path. \
+             Allowed path prefixes: [{}].\n\n\
+             This daemon is configured to restrict snapshot operations to specific test paths. \
+             If you're writing a test, ensure it uses the test filesystem created by \
+             'just create-test-filesystems'. Tests should create repos inside the test Btrfs \
+             subvolume rather than creating separate Btrfs loop devices.\n\n\
+             To change allowed paths, modify --allowed-btrfs-path flags in \
+             scripts/start-ah-fs-snapshots-daemon.sh, or remove all flags to disable restrictions.",
+            path,
+            self.allowed_btrfs_paths.join(", "),
+        ))
+    }
+
     pub async fn process_request(
         &self,
         request: Request,
@@ -471,43 +580,82 @@ impl DaemonState {
             Request::Ping(_) => Response::success(),
             Request::ListZfsSnapshots(dataset) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
+                    return Response::error(msg);
+                }
                 handle_zfs_list_snapshots(dataset_str).await
             }
             Request::CloneZfs((snapshot, clone)) => {
                 let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
                 let clone_str = String::from_utf8_lossy(&clone).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
+                    return Response::error(msg);
+                }
+                if let Err(msg) = self.validate_zfs_dataset(&clone_str) {
+                    return Response::error(msg);
+                }
                 handle_zfs_clone(snapshot_str, clone_str).await
             }
             Request::SnapshotZfs((source, snapshot)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let snapshot_str = String::from_utf8_lossy(&snapshot).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&source_str) {
+                    return Response::error(msg);
+                }
+                if let Err(msg) = self.validate_zfs_dataset(&snapshot_str) {
+                    return Response::error(msg);
+                }
                 handle_zfs_snapshot(source_str, snapshot_str).await
             }
             Request::DeleteZfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&target_str) {
+                    return Response::error(msg);
+                }
                 handle_zfs_delete(target_str).await
             }
             Request::SetMountpointZfs((dataset, mountpoint)) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
                 let mountpoint_str = String::from_utf8_lossy(&mountpoint).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
+                    return Response::error(msg);
+                }
                 handle_zfs_set_mountpoint(dataset_str, mountpoint_str).await
             }
             Request::UnmountZfs(dataset) => {
                 let dataset_str = String::from_utf8_lossy(&dataset).to_string();
+                if let Err(msg) = self.validate_zfs_dataset(&dataset_str) {
+                    return Response::error(msg);
+                }
                 handle_zfs_unmount(dataset_str).await
             }
             Request::CloneBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
+                if let Err(msg) = self.validate_btrfs_path(&source_str) {
+                    return Response::error(msg);
+                }
+                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
+                    return Response::error(msg);
+                }
                 handle_btrfs_clone(source_str, destination_str).await
             }
             Request::SnapshotBtrfs((source, destination)) => {
                 let source_str = String::from_utf8_lossy(&source).to_string();
                 let destination_str = String::from_utf8_lossy(&destination).to_string();
+                if let Err(msg) = self.validate_btrfs_path(&source_str) {
+                    return Response::error(msg);
+                }
+                if let Err(msg) = self.validate_btrfs_path(&destination_str) {
+                    return Response::error(msg);
+                }
                 handle_btrfs_snapshot(source_str, destination_str).await
             }
             Request::DeleteBtrfs(target) => {
                 let target_str = String::from_utf8_lossy(&target).to_string();
+                if let Err(msg) = self.validate_btrfs_path(&target_str) {
+                    return Response::error(msg);
+                }
                 handle_btrfs_delete(target_str).await
             }
             Request::MountAgentfsFuse(req) => {
@@ -1646,7 +1794,13 @@ impl DaemonState {
 
 impl Default for DaemonState {
     fn default() -> Self {
-        Self::new("info".to_string(), false, get_log_directory())
+        Self::new(
+            "info".to_string(),
+            false,
+            get_log_directory(),
+            vec![],
+            vec![],
+        )
     }
 }
 
@@ -1771,7 +1925,13 @@ mod tests {
         req.allow_read = vec![b"/".to_vec()];
         req.allow_write = vec![std::env::temp_dir().as_os_str().as_bytes().to_vec()];
 
-        let daemon = DaemonState::new("info".to_string(), false, get_log_directory());
+        let daemon = DaemonState::new(
+            "info".to_string(),
+            false,
+            get_log_directory(),
+            vec![],
+            vec![],
+        );
         let active_sessions = ActiveSessions::new();
         let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new(), active_sessions).await;
         // Response should be success even though child may still be running briefly.
@@ -1830,7 +1990,13 @@ mod tests {
         req.allow_read = vec![b"/".to_vec()];
         req.allow_write = vec![std::env::temp_dir().as_os_str().as_bytes().to_vec()];
 
-        let daemon = DaemonState::new("info".to_string(), false, get_log_directory());
+        let daemon = DaemonState::new(
+            "info".to_string(),
+            false,
+            get_log_directory(),
+            vec![],
+            vec![],
+        );
         let active_sessions = ActiveSessions::new();
         let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new(), active_sessions).await;
         match resp {

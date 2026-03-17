@@ -55,6 +55,21 @@ struct Args {
     #[arg(long, global = true)]
     stdin_mode: bool,
 
+    /// Restrict ZFS operations to datasets under these prefixes (repeatable).
+    /// When specified, the daemon will reject ZFS operations on datasets
+    /// that don't match any allowed prefix. Snapshot names (with @), child
+    /// datasets (with /), and clone/branch names (with -) are matched by prefix.
+    /// Example: --allowed-zfs-dataset AH_test_zfs/test_dataset
+    #[arg(long)]
+    allowed_zfs_dataset: Vec<String>,
+
+    /// Restrict Btrfs operations to paths under these prefixes (repeatable).
+    /// When specified, the daemon will reject Btrfs operations on paths
+    /// that don't start with any allowed prefix.
+    /// Example: --allowed-btrfs-path /home/user/.cache/agent-harbor/btrfs_mount/test_subvol
+    #[arg(long)]
+    allowed_btrfs_path: Vec<String>,
+
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
 }
@@ -179,6 +194,8 @@ async fn main() -> Result<()> {
         log_level_str,
         should_log_to_file,
         log_dir_for_agentfs,
+        args.allowed_zfs_dataset,
+        args.allowed_btrfs_path,
     ));
     debug!(
         operation = "daemon_state_init",
