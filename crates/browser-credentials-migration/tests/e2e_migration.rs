@@ -27,7 +27,6 @@ use std::time::Duration;
 use browser_credentials_migration::chromium::ChromiumCookieStore;
 use browser_credentials_migration::firefox::FirefoxCookieStore;
 use browser_credentials_migration::{CookieReader, CookieWriter};
-use ci_skip_tracker::skip_void;
 
 // ---------------------------------------------------------------------------
 // Test harness paths
@@ -43,24 +42,6 @@ fn repo_root() -> PathBuf {
         .and_then(|p| p.parent()) // browser-automation/
         .expect("could not find repo root")
         .to_path_buf()
-}
-
-// ---------------------------------------------------------------------------
-// Prerequisite checks
-// ---------------------------------------------------------------------------
-
-/// Check if the `playwright` npm module is resolvable from the repo root.
-/// The Rust CI test job does not run `yarn install`, so node_modules may
-/// not be present.  Return false in that case so we can skip gracefully.
-fn is_playwright_available() -> bool {
-    Command::new("node")
-        .args(["-e", "require.resolve('playwright')"])
-        .current_dir(repo_root())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -228,10 +209,6 @@ const SUBPATH_COOKIE: &str = "path_scoped";
 
 #[test]
 fn chromium_to_chromium_migration() {
-    if !is_playwright_available() {
-        skip_void!("playwright npm module not installed (run yarn install)");
-    }
-
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
@@ -322,10 +299,6 @@ fn chromium_to_chromium_migration() {
 
 #[test]
 fn firefox_to_chromium_migration() {
-    if !is_playwright_available() {
-        skip_void!("playwright npm module not installed (run yarn install)");
-    }
-
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
@@ -407,10 +380,6 @@ fn firefox_to_chromium_migration() {
 
 #[test]
 fn migrate_cookies_function_e2e() {
-    if !is_playwright_available() {
-        skip_void!("playwright npm module not installed (run yarn install)");
-    }
-
     // Test the high-level migrate_cookies() function end-to-end
     let server = CookieTestServer::start();
 
