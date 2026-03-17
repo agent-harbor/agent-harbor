@@ -25,6 +25,9 @@ agent-client-protocol = { workspace = true }
 # API contracts
 ah-acp-bridge = { workspace = true }
 
+# AgentFS (FSKit extension enablement)
+agentfs = { workspace = true }
+
 # Core functionality
 ah-agents = { workspace = true }
 ah-command-trace-proto = { workspace = true }

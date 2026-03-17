@@ -164,6 +164,84 @@ pub(crate) mod fskit_impl {
         is_macos_15_4_or_later() && is_fskit_extension_active()
     }
 
+    /// Enable the AgentHarborFS FSKit extension by writing to the
+    /// `enabledModules.plist` and signaling `fskit_agent` to reload.
+    ///
+    /// macOS 15.4's System Settings FSKit UI is broken for third-party
+    /// extensions (team ID filtering bug in fskitd). This function
+    /// enables the extension directly by modifying the user-writable
+    /// plist that fskit_agent reads on SIGHUP.
+    ///
+    /// # Returns
+    ///
+    /// - `Ok(true)` if the extension was newly enabled
+    /// - `Ok(false)` if it was already enabled (no changes made)
+    /// - `Err` on I/O or plist manipulation failure
+    pub fn enable_fskit_extension() -> Result<bool, std::io::Error> {
+        use std::io;
+
+        let home = dirs::home_dir().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cannot determine home directory")
+        })?;
+        let plist_path = home
+            .join("Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist");
+        let bundle_id = FSKIT_EXTENSION_ID;
+
+        // Ensure the Group Container directory exists
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        // Check if already enabled
+        if plist_path.exists() {
+            let output = std::process::Command::new("plutil")
+                .args(["-convert", "json", "-o", "-"])
+                .arg(&plist_path)
+                .output()?;
+            if output.status.success() {
+                if let Ok(modules) = serde_json::from_slice::<Vec<String>>(&output.stdout) {
+                    if modules.contains(&bundle_id.to_string()) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        // Create the plist if it doesn't exist
+        if !plist_path.exists() {
+            let status = std::process::Command::new("plutil")
+                .args(["-create", "array"])
+                .arg(&plist_path)
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("plutil -create array failed"));
+            }
+        }
+
+        // Insert the bundle ID at index 0
+        let status = std::process::Command::new("plutil")
+            .args(["-insert", "0", "-string", bundle_id])
+            .arg(&plist_path)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("plutil -insert failed"));
+        }
+
+        // Signal fskit_agent to reload its configuration
+        let pgrep = std::process::Command::new("pgrep").arg("fskit_agent").output()?;
+        if pgrep.status.success() {
+            let pid_str = String::from_utf8_lossy(&pgrep.stdout).trim().to_string();
+            if let Ok(pid) = pid_str.parse::<i32>() {
+                // SAFETY: Sending SIGHUP to an existing process is safe.
+                unsafe {
+                    libc::kill(pid, libc::SIGHUP);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Create a sparse backing disk image using `mkfile`.
     ///
     /// The image is created inside the given temporary directory. `mkfile -n`
@@ -716,6 +794,21 @@ pub use fskit_impl::supports_fskit;
 #[cfg(not(target_os = "macos"))]
 pub fn supports_fskit() -> bool {
     false
+}
+
+/// Enable the AgentHarborFS FSKit extension via plist modification.
+///
+/// On macOS, writes to the `enabledModules.plist` and signals `fskit_agent`.
+/// On other platforms, returns an error since FSKit is macOS-only.
+#[cfg(target_os = "macos")]
+pub use fskit_impl::enable_fskit_extension;
+
+#[cfg(not(target_os = "macos"))]
+pub fn enable_fskit_extension() -> Result<bool, std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "FSKit is only available on macOS",
+    ))
 }
 
 #[cfg(test)]

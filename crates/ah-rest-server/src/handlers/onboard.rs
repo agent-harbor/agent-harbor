@@ -176,6 +176,20 @@ pub struct CompleteResponse {
     pub onboarding_completed_at: String,
 }
 
+/// Response for POST /api/onboard/enable-fskit
+#[derive(Serialize, ToSchema)]
+pub struct EnableFskitResponse {
+    /// Whether the operation succeeded
+    pub success: bool,
+    /// Whether the extension was newly enabled (false if already enabled)
+    pub newly_enabled: bool,
+    /// Whether the extension is now active
+    pub activated: bool,
+    /// Error message if the operation failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// GET /api/onboard/status - Get comprehensive onboarding status
 ///
 /// Returns all information needed to initialize the onboarding wizard, including
@@ -394,4 +408,34 @@ pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
         success: true,
         onboarding_completed_at: chrono::Utc::now().to_rfc3339(),
     }))
+}
+
+/// POST /api/onboard/enable-fskit - Enable the FSKit extension
+///
+/// Enables the AgentHarborFS FSKit extension by writing to the enabledModules
+/// plist and signaling fskit_agent. This replaces the broken
+/// OSSystemExtensionManager approach. No admin privileges required.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/enable-fskit",
+    responses(
+        (status = 200, description = "FSKit enablement result", body = EnableFskitResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn enable_fskit() -> ServerResult<Json<EnableFskitResponse>> {
+    match agentfs::modes::enable_fskit_extension() {
+        Ok(newly_enabled) => Ok(Json(EnableFskitResponse {
+            success: true,
+            newly_enabled,
+            activated: agentfs::modes::is_fskit_extension_active(),
+            error: None,
+        })),
+        Err(e) => Ok(Json(EnableFskitResponse {
+            success: false,
+            newly_enabled: false,
+            activated: false,
+            error: Some(e.to_string()),
+        })),
+    }
 }
