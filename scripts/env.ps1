@@ -515,12 +515,27 @@ $addlicenseExe = Join-Path $customToolsDir "addlicense.exe"
 $pythonRuntimeTarget = if ($hostArch -eq "arm64") { $pythonRuntimeArm64 } else { $pythonRuntimeX64 }
 $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\\python.exe"
 
+# WinFsp detection (installed by MSI to Program Files)
+$winfspVersion = $versions["DIY_WINFSP_VERSION"]
+$winfspInstalled = $false
+if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
+  foreach ($candidate in @(
+    (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "WinFsp"),
+    (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) "WinFsp")
+  )) {
+    if (Test-Path (Join-Path $candidate "bin")) {
+      $winfspInstalled = $true
+      break
+    }
+  }
+}
+
 $vswherePath = Get-VswherePath
 Ensure-VisualStudioBuildTools -VswherePath $vswherePath
 $vsRequires = Get-VsRequiredComponents -HostArch $hostArch
 Ensure-VisualStudioComponents -RequiresComponents $vsRequires
 
-if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not (Test-Path $neovimExe) -or -not (Test-Path $wtExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe)) {
+if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not (Test-Path $neovimExe) -or -not (Test-Path $wtExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe) -or -not $winfspInstalled) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Join-Path $nodeRoot "node-v$nodeVersion-$nodeTarget"
   $yarnCmd = Join-Path $nodeDir "yarn.cmd"
@@ -571,6 +586,10 @@ if (-not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test
 }
 if (-not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe)) {
   throw "Custom hook tools not found under $customToolsDir. Run scripts/windows-devenv/windows-diy-sync.ps1."
+}
+if (-not $winfspInstalled) {
+  Write-Host "WARNING: WinFsp driver not installed. AgentFS filesystem hosting will not work."
+  Write-Host "  Re-run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows-devenv\windows-diy-sync.ps1"
 }
 
 $env:RUSTUP_HOME = $rustupHome
