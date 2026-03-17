@@ -211,7 +211,7 @@ resources. A separate native SwiftUI application (`AgentHarbor.app`) exists in t
 repository as a development playground but is **not** shipped to end users.
 
 ```
-Agent Harbor.app/                    # Electron app bundle (arch-specific)
+Agent Harbor.app/                    # Electron app bundle (one per architecture)
   Contents/
     MacOS/
       Agent Harbor                   # Electron main process
@@ -219,13 +219,13 @@ Agent Harbor.app/                    # Electron app bundle (arch-specific)
       AgentFSKitExtension.appex/     # FSKit filesystem extension (macOS 15.4+)
     Resources/
       cli/
-        ah-arm64                     # CLI binary (with embedded webui) — in arm64 bundle
-        ah-fs-snapshots-daemon-arm64 # Privileged sandbox daemon (required) — in arm64 bundle
-        llm-api-proxy-arm64          # LLM API proxy (routing, metrics, translation) — in arm64 bundle
-        codex-arm64                  # AI coding agent — in arm64 bundle
-        codex-acp-arm64              # AI coding agent (ACP variant) — in arm64 bundle
-        claude-code-acp-arm64        # AI coding agent (ACP variant) — in arm64 bundle
-        activate-system-extension-arm64 # FSKit extension activator utility
+        ah                           # CLI binary (with embedded webui)
+        ah-fs-snapshots-daemon       # Privileged sandbox daemon (required)
+        llm-api-proxy                # LLM API proxy (routing, metrics, translation)
+        codex                        # AI coding agent
+        codex-acp                    # AI coding agent (ACP variant)
+        claude-code-acp              # AI coding agent (ACP variant)
+        activate-system-extension    # FSKit extension activator utility
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
           bash, grep, sed, ...       # GNU alternatives not protected by SIP
@@ -237,12 +237,12 @@ Agent Harbor.app/                    # Electron app bundle (arch-specific)
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
 
-**Arch-specific bundles:** We build separate DMGs for Apple Silicon (arm64) and Intel
-(x86_64) rather than universal binaries. Each bundle contains only the binaries for its
-target architecture, named with an arch suffix (e.g. `ah-arm64`). The runtime binary
-resolver in `ah-webui-subprocess.ts` selects the correct variant based on `process.arch`.
-The FSKit extension is the one exception — it is built as a universal binary via
-`just build-agentfs-extension-universal` since it's loaded by the system.
+**Per-architecture bundles:** We build separate DMGs for Apple Silicon (arm64) and Intel
+(x86_64). Each DMG contains a single-architecture app bundle with binaries named using
+their original names (e.g. `ah`, not `ah-arm64`). This avoids unnecessary complexity in
+runtime binary resolution and keeps the bundle lean — users download only the DMG for
+their architecture. There is no universal/fat DMG; Apple Silicon is the primary target
+and Intel support is maintained for the small number of remaining x86_64 Macs.
 
 **Why Electron as the host bundle:** The FSKit extension must live inside a `.app` bundle
 in `/Applications`. Rather than shipping two separate apps (a SwiftUI host just for FSKit +
@@ -371,29 +371,25 @@ ah-fs-snapshots-daemon start
 **The `install` subcommand performs these steps:**
 
 1. Verify it's running from `/Applications/Agent Harbor.app/Contents/Resources/cli/`
-2. Detect current architecture (arm64 or x86_64) and create symlink:
-   ```bash
-   ln -sf ah-fs-snapshots-daemon-{arch} ah-fs-snapshots-daemon
-   ```
-3. Copy plist from app bundle to system location:
+2. Copy plist from app bundle to system location:
    ```bash
    cp "/Applications/Agent Harbor.app/Contents/Resources/daemons/com.agentharbor.daemon.plist" \
       /Library/LaunchDaemons/
    chmod 644 /Library/LaunchDaemons/com.agentharbor.daemon.plist
    chown root:wheel /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
-4. Create log directory:
+3. Create log directory:
    ```bash
    mkdir -p /Library/Logs/AgentHarbor
    chmod 755 /Library/Logs/AgentHarbor
    ```
-5. Bootstrap the LaunchDaemon (modern approach):
+4. Bootstrap the LaunchDaemon (modern approach):
    ```bash
    launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
    Falls back to legacy `launchctl load` on older macOS versions.
-6. Wait for daemon socket to appear (verify successful start)
-7. Exit with code 0 on success, non-zero on failure with descriptive stderr
+5. Wait for daemon socket to appear (verify successful start)
+6. Exit with code 0 on success, non-zero on failure with descriptive stderr
 
 **2. Electron App Detection and Installation**
 
@@ -444,7 +440,7 @@ The daemon:
 
 ```typescript
 async function installDaemon(): Promise<void> {
-  const daemonPath = resolveDaemonBinaryPath(); // arch-specific resolution
+  const daemonPath = resolveDaemonBinaryPath();
   const shellCmd = `"${daemonPath}" install`;
 
   // Use osascript to request admin privileges (same as CLI symlink helper)
@@ -809,15 +805,15 @@ When user selects native installation, behavior depends on platform and detected
    - App bundle contains:
      - Electron GUI app
      - CLI binaries in `Contents/Resources/cli/`:
-       - `ah-arm64` / `ah-x64`
-       - `ah-fs-snapshots-daemon-arm64` / `ah-fs-snapshots-daemon-x64`
+       - `ah`
+       - `ah-fs-snapshots-daemon`
      - FSKit extension in `Contents/Extensions/`
    - Use `sudo` if `/Applications` not writable
    - Remove existing installation if present
 
 6. **Install daemon as LaunchDaemon** (using existing sudo)
    - Locate daemon binary from app bundle:
-     - `/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon-{arch}`
+     - `/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon`
    - Execute: `sudo "$daemon_bin" install`
      - Daemon handles plist creation
      - Runs `launchctl bootstrap`
@@ -828,7 +824,7 @@ When user selects native installation, behavior depends on platform and detected
 7. **Create CLI symlink**
    - Symlink `ah` binary from app bundle to `/usr/local/bin/ah`:
      ```bash
-     sudo ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-{arch}' /usr/local/bin/ah
+     sudo ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah' /usr/local/bin/ah
      ```
    - Allows running `ah` from terminal without full path
 
@@ -1317,7 +1313,7 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 | `electron-app/build-resources/afterPack.cjs`                | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
 | `electron-app/build-resources/entitlements.mac.plist`       | macOS host app entitlements (Electron + FSKit + system-extension)            |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                  |
-| `electron-app/src/main/ah-webui-subprocess.ts`              | Runtime `ah` binary resolution (arch-specific)                               |
+| `electron-app/src/main/ah-webui-subprocess.ts`              | Runtime `ah` binary resolution                                               |
 | `nix/packages.nix`                                          | Package derivations, composition, portable/musl builds, sandbox-tools        |
 | `packaging/nfpm/`                                           | Lightweight Linux package configs (agent-harbor, -cli, -fs)                  |
 | `packaging/homebrew/agent-harbor.rb`                        | Homebrew formula                                                             |

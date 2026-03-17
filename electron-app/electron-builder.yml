@@ -61,71 +61,71 @@ mac:
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
   #
   # Bundle CLI and AI agent binaries for the current architecture.
-  # The arch suffix (arm64/x64) is kept in filenames because the runtime
-  # resolver (ah-webui-subprocess.ts, cli-symlink.ts) uses process.arch
-  # to select the correct binary.
+  # Each DMG is single-arch (arm64 or x64), so binaries use their original
+  # names without arch suffixes. electron-builder silently skips entries
+  # whose source file doesn't exist, so both arch entries can coexist.
   # Built by: just build-cli-darwin-arm64 (or build-cli-darwin-x64)
   extraResources:
     - from: ../target/aarch64-apple-darwin/release/ah
-      to: cli/ah-arm64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/ah
-      to: cli/ah-x64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex
-      to: cli/codex-arm64
+      to: cli/codex
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/codex
-      to: cli/codex-x64
+      to: cli/codex
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex-acp
-      to: cli/codex-acp-arm64
+      to: cli/codex-acp
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/codex-acp
-      to: cli/codex-acp-x64
+      to: cli/codex-acp
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/claude-code-acp
-      to: cli/claude-code-acp-arm64
+      to: cli/claude-code-acp
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/claude-code-acp
-      to: cli/claude-code-acp-x64
+      to: cli/claude-code-acp
       filter:
         - '**/*'
     # Privileged sandbox daemon (required for chroot-based isolation)
     # Built by: cargo build --release --target aarch64-apple-darwin -p ah-fs-snapshots-daemon
     - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-arm64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-x64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
     # LLM API proxy for request routing, metrics, and scenario playback
     # Built by: cargo build --release --target aarch64-apple-darwin -p llm-api-proxy
     - from: ../target/aarch64-apple-darwin/release/llm-api-proxy
-      to: cli/llm-api-proxy-arm64
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/llm-api-proxy
-      to: cli/llm-api-proxy-x64
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
     # System extension activator utility for FSKit extension activation
     # Built by: cd adapters/macos/system-extension-activator && make
     - from: ../adapters/macos/system-extension-activator/activate-system-extension-arm64
-      to: cli/activate-system-extension-arm64
+      to: cli/activate-system-extension
       filter:
         - '**/*'
     - from: ../adapters/macos/system-extension-activator/activate-system-extension-x64
-      to: cli/activate-system-extension-x64
+      to: cli/activate-system-extension
       filter:
         - '**/*'
     # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
@@ -201,11 +201,6 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
-    # Keep arch-suffixed alias for current runtime resolver in ah-webui-subprocess.ts
-    - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
-      to: cli/ah-x64.exe
-      filter:
-        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
       to: cli/llm-api-proxy.exe
       filter:
@@ -252,27 +247,27 @@ linux:
   # Built by: cargo build --release -p ah-cli
   extraResources:
     - from: ../target/x86_64-unknown-linux-gnu/release/ah
-      to: cli/ah-x64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah
-      to: cli/ah-arm64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-x64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-arm64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/llm-api-proxy
-      to: cli/llm-api-proxy-x64
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/llm-api-proxy
-      to: cli/llm-api-proxy-arm64
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
   maintainer: Agent Harbor Team <support@agent-harbor.com>

@@ -128,8 +128,7 @@ export const test = base.extend<ElectronFixture>({
 
       // Verify bundled binary exists
       const { existsSync } = await import('fs');
-      const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-      const bundledBinary = join(__dirname, '../../dist-electron/cli', `ah-${arch}`);
+      const bundledBinary = join(__dirname, '../../dist-electron/cli', 'ah');
 
       if (!existsSync(bundledBinary)) {
         throw new Error(

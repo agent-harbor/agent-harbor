@@ -106,9 +106,5 @@ The plist references a symlink at:
 /Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon
 ```
 
-This symlink should point to the architecture-specific binary:
-
-- `ah-fs-snapshots-daemon-arm64` (Apple Silicon)
-- `ah-fs-snapshots-daemon-x64` (Intel)
-
-The app's first-run setup creates this symlink based on the detected architecture.
+Each DMG is single-arch, so the binary is named `ah-fs-snapshots-daemon` without
+an arch suffix.

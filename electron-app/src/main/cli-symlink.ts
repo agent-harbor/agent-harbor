@@ -5,8 +5,8 @@
  * CLI Symlink Helper for macOS Electron app (M22).
  *
  * On first launch from /Applications, this module prompts the user to create
- * a /usr/local/bin/ah symlink pointing to the arch-specific CLI binary bundled
- * inside the Electron app's resources directory.
+ * a /usr/local/bin/ah symlink pointing to the CLI binary bundled inside the
+ * Electron app's resources directory.
  *
  * This is the Electron/TypeScript port of the SwiftUI CLISymlinkHelper.swift
  * that ships with the native macOS app. The behavior is identical:
@@ -40,17 +40,15 @@ const APP_NAME = 'Agent Harbor';
 // ============================================================================
 
 /**
- * Resolve the path to the arch-specific `ah` binary inside the packaged app.
+ * Resolve the path to the `ah` binary inside the packaged app.
  *
  * electron-builder places extraResources in the app's `Resources/` directory.
- * We ship separate arm64 and x64 binaries and pick the one matching the
- * running process architecture.
+ * Each DMG is single-arch, so the binary is simply named `ah`.
  *
- * @returns Absolute path to the `ah` binary for the current architecture.
+ * @returns Absolute path to the `ah` binary.
  */
 function resolveAhBinaryPath(): string {
-  const archSuffix = process.arch === 'arm64' ? 'arm64' : 'x64';
-  return join(process.resourcesPath, 'cli', `ah-${archSuffix}`);
+  return join(process.resourcesPath, 'cli', 'ah');
 }
 
 /**
