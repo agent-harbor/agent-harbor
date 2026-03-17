@@ -508,17 +508,17 @@ JSONEOF
         echo "Warning: ${WIN_TEST_DRIVE} is already in use by something else."
         echo "Set AH_WIN_TEST_DRIVE to use a different drive letter."
       else
-        # Launch agentfs-winfsp-host in background as a child of this shell.
-        # Use cmd.exe to escape MSYS's DLL interception layer — native
-        # Windows binaries fail to resolve api-ms-win-crt-* API-set DLLs
-        # when launched directly from MSYS bash.
+        # Launch agentfs-winfsp-host via PowerShell's Start-Process.
+        # MSYS bash cannot background native Windows binaries — the MSYS
+        # runtime fails to resolve api-ms-win-* API-set DLLs during
+        # fork+exec.  PowerShell creates the process through Windows APIs
+        # which handle API sets correctly.
         echo "Launching AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
         echo "  Backing dir: $BACKING_DIR"
         echo "  Config: $WIN_CONFIG_FILE"
         WINFSP_HOST_WIN="$(cygpath -w "$WINFSP_HOST")"
         WIN_CONFIG_FILE_WIN="$(cygpath -w "$WIN_CONFIG_FILE")"
-        cmd //c "$WINFSP_HOST_WIN" "${WIN_TEST_DRIVE}" --config "$WIN_CONFIG_FILE_WIN" &
-        WINFSP_PID=$!
+        WINFSP_PID=$(powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath '$WINFSP_HOST_WIN' -ArgumentList '${WIN_TEST_DRIVE}','--config','$WIN_CONFIG_FILE_WIN' -PassThru -WindowStyle Hidden; Write-Output \$p.Id")
         echo "$WINFSP_PID" > "$WIN_WINFSP_PID_FILE"
 
         # Wait for mount to appear
