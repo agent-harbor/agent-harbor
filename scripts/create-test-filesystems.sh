@@ -4,8 +4,6 @@
 
 set -euo pipefail
 
-GID=$(id -g "$USER")
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
@@ -20,6 +18,11 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   sudo sysctl -w kernel.unprivileged_userns_clone=1 >/dev/null 2>&1 || echo "Warning: Could not enable unprivileged user namespaces"
 else
   echo "Skipping Linux-specific kernel configuration on $(uname -s)"
+fi
+
+# Compute GID for chown calls (Linux/macOS only; not needed on Windows/MSYS)
+if [[ "$(uname -s)" != MSYS_NT* ]] && [[ "$(uname -s)" != MINGW* ]]; then
+  GID=$(id -g "$USER")
 fi
 
 # Create cache directory
