@@ -3467,6 +3467,7 @@ dependencies = [
 name = "browser-credentials-migration"
 version = "0.2.0"
 dependencies = [
+ "ci-skip-tracker",
  "rusqlite",
  "serde",
  "serde_json",
