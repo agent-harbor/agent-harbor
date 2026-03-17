@@ -38,6 +38,10 @@ fn scenarios_dir() -> PathBuf {
 
 /// Initialize tracing for test output
 fn init_tracing() {
+    // Disable OpenCode's default auth plugin downloads (bun add) which take ~20s
+    // and are unnecessary for test scenarios that use a local LLM proxy.
+    unsafe { std::env::set_var("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true") };
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
