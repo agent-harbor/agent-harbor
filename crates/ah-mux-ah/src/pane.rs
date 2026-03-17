@@ -212,7 +212,7 @@ impl AhPane {
                 // Set the slave as the controlling terminal
                 // SAFETY: TIOCSCTTY is a valid ioctl for setting controlling terminal
                 unsafe {
-                    libc::ioctl(slave_fd.as_raw_fd(), libc::TIOCSCTTY as libc::c_ulong, 0);
+                    libc::ioctl(slave_fd.as_raw_fd(), libc::TIOCSCTTY as _, 0);
                 }
 
                 // Duplicate slave to stdin, stdout, stderr
@@ -445,7 +445,7 @@ impl AhPane {
             let result = unsafe {
                 libc::ioctl(
                     master_fd.as_raw_fd(),
-                    libc::TIOCSWINSZ as libc::c_ulong,
+                    libc::TIOCSWINSZ as _,
                     &winsize as *const Winsize,
                 )
             };

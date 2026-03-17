@@ -10,6 +10,8 @@ use crate::TaskManager;
 use crate::agent_executor::AgentExecutionConfig;
 use crate::local_task_manager::GenericLocalTaskManager;
 use ah_domain_types::MultiplexerType;
+#[cfg(feature = "ah-native")]
+use ah_mux::AhMultiplexer;
 #[cfg(feature = "emacs")]
 use ah_mux::EmacsMultiplexer;
 #[cfg(feature = "ghostty")]

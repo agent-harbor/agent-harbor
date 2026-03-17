@@ -136,10 +136,11 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM
 
-# Windows test exclusions: ah-tui and ah-cli are too large for the MSVC
-# toolchain to compile their test binaries without running out of memory,
-# even with -j 1 and debug=0.
-RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli"
+# Windows test exclusions:
+# - ah-tui and ah-cli are too large for the MSVC toolchain to compile their
+#   test binaries without running out of memory, even with -j 1 and debug=0.
+# - ah-mux-ah is Unix-only (uses PTY, fork, and other POSIX APIs).
+RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli --exclude ah-mux-ah"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
