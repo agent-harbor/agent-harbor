@@ -2,17 +2,16 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Find a macOS provisioning profile by its internal Name field, with
-# automatic fallback to searching by application-identifier.
+# Find a macOS provisioning profile by application-identifier (preferred)
+# or by its internal Name field (fallback).
 #
 # Searches both the Xcode 16+ directory and the legacy MobileDevice directory.
 # Xcode 16 (Sep 2024) moved profiles to a new location; this script checks
 # the new location first, then falls back to the legacy path.
 #
-# The name-based search handles profiles created manually (e.g. via the Apple
-# Developer portal), while the app-id fallback handles profiles created by
-# Xcode automatic signing (which uses names like "Mac Team Provisioning
-# Profile: <bundle-id>").
+# When multiple profiles match, preference is given to profiles whose
+# DeveloperCertificates include a certificate present in the local keychain
+# (i.e. profiles that will actually work for signing on this machine).
 #
 # Usage: find-provisioning-profile.sh [--copy-to <dest>] <profile-name>
 #
@@ -56,10 +55,10 @@ SEARCH_DIRS=(
   "$HOME/Library/MobileDevice/Provisioning Profiles"
 )
 
-# Map known profile names to their application-identifiers for fallback search.
-# Xcode automatic signing creates profiles with different names (e.g.
-# "Mac Team Provisioning Profile: <bundle-id>"), so when the name doesn't
-# match, we try matching by the app-id embedded in the profile's entitlements.
+# Map known profile names to their application-identifiers.
+# This enables matching both manually-created profiles (exact name) and
+# Xcode automatic signing profiles (which use names like "Mac Team
+# Provisioning Profile: <bundle-id>").
 declare -A NAME_TO_APPID=(
   ["Agent Harbor Development"]="22N368X833.com.agentharbor.AgentHarbor"
   ["AgentHarborFS Provisioning Profile"]="22N368X833.com.agentharbor.AgentHarbor.AgentHarborFS"
@@ -77,25 +76,48 @@ output_result() {
   exit 0
 }
 
-# Pass 1: search by Name (exact match)
-for dir in "${SEARCH_DIRS[@]}"; do
-  [ -d "$dir" ] || continue
-  for f in "$dir"/*.provisionprofile; do
-    [ -f "$f" ] || continue
-    name=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
-    if [ "$name" = "$PROFILE_NAME" ]; then
-      output_result "$f"
+# Collect SHA-1 fingerprints of signing certs in the keychain.
+# We use this to prefer profiles whose DeveloperCertificates include a
+# cert we can actually sign with on this machine.
+KEYCHAIN_CERTS=""
+while IFS= read -r line; do
+  # Lines look like:  1) AABBCC... "Apple Development: ..."
+  sha1=$(echo "$line" | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([A-F0-9]*\).*/\1/p')
+  if [ -n "$sha1" ]; then
+    KEYCHAIN_CERTS="${KEYCHAIN_CERTS}${sha1} "
+  fi
+done < <(security find-identity -v -p codesigning 2>/dev/null || true)
+
+# Check whether a profile's DeveloperCertificates contain any cert
+# matching the keychain. Uses python3 to extract cert SHA-1 fingerprints.
+profile_has_keychain_cert() {
+  local profile_file="$1"
+  [ -n "$KEYCHAIN_CERTS" ] || return 1
+  local cert_shas
+  cert_shas=$(security cms -D -i "$profile_file" 2>/dev/null | /usr/bin/python3 -c "
+import plistlib, sys, hashlib
+data = sys.stdin.buffer.read()
+plist = plistlib.loads(data)
+for cert in plist.get('DeveloperCertificates', []):
+    print(hashlib.sha1(cert).hexdigest().upper())
+" 2>/dev/null || true)
+  local sha
+  for sha in $cert_shas; do
+    if [[ "$KEYCHAIN_CERTS" == *"$sha"* ]]; then
+      return 0
     fi
   done
-done
+  return 1
+}
 
-# Pass 2: fallback to application-identifier if we have a mapping.
-# When multiple profiles match the same app-id, pick the one with the latest
-# expiration date (newest profiles are most likely to include the current
-# developer's cert and device).
+# --- Pass 1: search by application-identifier (preferred) ---
+# When we have an app-id mapping, match by app-id rather than name.
+# This finds both manually-created and Xcode-managed profiles.
+# Prefer profiles whose cert matches the keychain.
 TARGET_APPID="${NAME_TO_APPID[$PROFILE_NAME]:-}"
 if [ -n "$TARGET_APPID" ]; then
   BEST_FILE=""
+  BEST_HAS_CERT=false
   BEST_EXPIRY=""
   for dir in "${SEARCH_DIRS[@]}"; do
     [ -d "$dir" ] || continue
@@ -107,8 +129,16 @@ if [ -n "$TARGET_APPID" ]; then
         plutil -extract 'Entitlements.com\.apple\.application-identifier' raw - 2>/dev/null || true)
       if [ "$appid" = "$TARGET_APPID" ]; then
         expiry=$(echo "$plist" | plutil -extract ExpirationDate raw - 2>/dev/null || echo "")
-        if [ -z "$BEST_FILE" ] || [[ "$expiry" > "$BEST_EXPIRY" ]]; then
+        has_cert=false
+        if profile_has_keychain_cert "$f"; then
+          has_cert=true
+        fi
+        # Prefer profiles with matching cert; among equals, pick latest expiry
+        if [ -z "$BEST_FILE" ] ||
+          { "$has_cert" && ! "$BEST_HAS_CERT"; } ||
+          { "$has_cert" == "$BEST_HAS_CERT" && [[ "$expiry" > "$BEST_EXPIRY" ]]; }; then
           BEST_FILE="$f"
+          BEST_HAS_CERT="$has_cert"
           BEST_EXPIRY="$expiry"
         fi
       fi
@@ -118,6 +148,18 @@ if [ -n "$TARGET_APPID" ]; then
     output_result "$BEST_FILE"
   fi
 fi
+
+# --- Pass 2: search by Name (exact match, fallback) ---
+for dir in "${SEARCH_DIRS[@]}"; do
+  [ -d "$dir" ] || continue
+  for f in "$dir"/*.provisionprofile; do
+    [ -f "$f" ] || continue
+    name=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
+    if [ "$name" = "$PROFILE_NAME" ]; then
+      output_result "$f"
+    fi
+  done
+done
 
 echo "Error: No provisioning profile found for '$PROFILE_NAME'." >&2
 if [ -n "$TARGET_APPID" ]; then

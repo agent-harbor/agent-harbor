@@ -65,9 +65,26 @@ exports.default = async function afterPack(context) {
     'AgentFSKitExtension.entitlements',
   );
 
-  const identity = process.env.CODESIGN_IDENTITY || process.env.CSC_NAME;
+  let identity = process.env.CODESIGN_IDENTITY || process.env.CSC_NAME;
   if (!identity) {
-    console.log('  No signing identity (CODESIGN_IDENTITY / CSC_NAME), skipping extension signing');
+    // Auto-discover signing identity from keychain, matching electron-builder behaviour
+    try {
+      const out = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+        encoding: 'utf8',
+      });
+      const match = out.match(/^\s*\d+\)\s+[A-F0-9]+\s+"(Apple Development:[^"]+)"/m);
+      if (match) {
+        identity = match[1];
+        console.log(`  Auto-discovered signing identity: ${identity}`);
+      }
+    } catch {
+      // ignore — will fall through to the skip below
+    }
+  }
+  if (!identity) {
+    console.log(
+      '  No signing identity (CODESIGN_IDENTITY / CSC_NAME / keychain), skipping extension signing',
+    );
     return;
   }
 
