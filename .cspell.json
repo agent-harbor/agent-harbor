@@ -472,6 +472,7 @@
     "endswith",
     "enew",
     "ENFILE",
+    "ENODEV",
     "ENOENT",
     "ENOSPC",
     "ENOSYS",

@@ -195,7 +195,8 @@ final class AgentFsVolume: FSVolume {
     private static let selEgid = NSSelectorFromString("egid")
 
     private var fsHandle: UInt64 {
-        return coreHandle?.load(as: UInt64.self) ?? 0
+        guard let ptr = coreHandle else { return 0 }
+        return UInt64(UInt(bitPattern: ptr))
     }
 
     init(resource: FSResource, coreHandle: UnsafeMutableRawPointer?) {
@@ -212,15 +213,17 @@ final class AgentFsVolume: FSVolume {
     }
 
     /// Attempt to resolve the caller identity from FSKit's thread-local audit token.
+    /// Uses KVC (value(forKey:)) instead of perform() because the token properties
+    /// return primitive types (Int32, UInt32), not objects. KVC auto-wraps them in NSNumber.
     private func resolveAuditTokenIdentity() -> ProcessIdentity? {
         guard
             let cls = AgentFsVolume.auditTokenClass,
             let tokenUnmanaged = cls.perform(AgentFsVolume.selToken),
             let token = tokenUnmanaged.takeUnretainedValue() as? NSObject,
-            let pidValue = token.perform(AgentFsVolume.selPid)?.takeUnretainedValue() as? NSNumber,
-            let pidVersionValue = token.perform(AgentFsVolume.selPidVersion)?.takeUnretainedValue() as? NSNumber,
-            let uidValue = token.perform(AgentFsVolume.selEuid)?.takeUnretainedValue() as? NSNumber,
-            let gidValue = token.perform(AgentFsVolume.selEgid)?.takeUnretainedValue() as? NSNumber
+            let pidValue = token.value(forKey: "pid") as? NSNumber,
+            let pidVersionValue = token.value(forKey: "pidversion") as? NSNumber,
+            let uidValue = token.value(forKey: "euid") as? NSNumber,
+            let gidValue = token.value(forKey: "egid") as? NSNumber
         else {
             return nil
         }
@@ -344,7 +347,7 @@ extension AgentFsVolume: FSVolume.Operations {
 
         // Get actual statistics from AgentFS core
         let fsId = coreQueue.sync { () -> UInt64? in
-            coreHandle?.load(as: UInt64.self)
+            coreHandle.map { UInt64(UInt(bitPattern: $0)) }
         }
 
         guard let fsId = fsId else {
@@ -372,11 +375,11 @@ extension AgentFsVolume: FSVolume.Operations {
             var bytesSpilled: UInt64 = 0
 
             statsBuffer.withUnsafeBytes { bufferPtr in
-                branches = bufferPtr.load(fromByteOffset: 0, as: UInt32.self)
-                snapshots = bufferPtr.load(fromByteOffset: 4, as: UInt32.self)
-                openHandles = bufferPtr.load(fromByteOffset: 8, as: UInt32.self)
-                bytesInMemory = bufferPtr.load(fromByteOffset: 12, as: UInt64.self)
-                bytesSpilled = bufferPtr.load(fromByteOffset: 20, as: UInt64.self)
+                branches = bufferPtr.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
+                snapshots = bufferPtr.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+                openHandles = bufferPtr.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
+                bytesInMemory = bufferPtr.loadUnaligned(fromByteOffset: 12, as: UInt64.self)
+                bytesSpilled = bufferPtr.loadUnaligned(fromByteOffset: 20, as: UInt64.self)
 
                 logger.debug("AgentFS stats: branches=\(branches), snapshots=\(snapshots), open_handles=\(openHandles), memory=\(bytesInMemory), spilled=\(bytesSpilled)")
             }
@@ -442,13 +445,13 @@ extension AgentFsVolume: FSVolume.Operations {
         }
         guard ok else { throw fs_errorForPOSIXError(POSIXError.EIO.rawValue) }
 
-        let size = buffer.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt64.self) }
-        let fileTypeByte = buffer.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt8.self) }
-        let mode = buffer.withUnsafeBytes { $0.load(fromByteOffset: 9, as: UInt32.self) }
-        let atime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 21, as: Int64.self) }
-        let mtime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 29, as: Int64.self) }
-        let ctime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 37, as: Int64.self) }
-        let birthtime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 45, as: Int64.self) }
+        let size = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
+        let fileTypeByte = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt8.self) }
+        let mode = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
+        let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
+        let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
+        let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
+        let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 45, as: Int64.self) }
 
         let attrs = FSItem.Attributes()
         switch fileTypeByte {
@@ -583,14 +586,14 @@ extension AgentFsVolume: FSVolume.Operations {
         // Parse attributes from buffer: size(8) + type(1) + mode(4) + times(4x i64)
         if buffer.count >= 48 {
             let size = buffer.withUnsafeBytes { ptr in
-                ptr.load(fromByteOffset: 0, as: UInt64.self)
+                ptr.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
             }
-            let fileTypeByte = buffer.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt8.self) }
-            let mode = buffer.withUnsafeBytes { $0.load(fromByteOffset: 9, as: UInt32.self) }
-            let atime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 13, as: Int64.self) }
-            let mtime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 21, as: Int64.self) }
-            let ctime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 29, as: Int64.self) }
-            let birthtime = buffer.withUnsafeBytes { $0.load(fromByteOffset: 37, as: Int64.self) }
+            let fileTypeByte = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt8.self) }
+            let mode = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
+            let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: Int64.self) }
+            let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
+            let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
+            let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
 
             item.attributes.size = size
             item.attributes.allocSize = size
@@ -704,8 +707,13 @@ extension AgentFsVolume: FSVolume.Operations {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
-        // Create using byte-safe API with parent ID
-        let parentId = directory.attributes.fileID.rawValue
+        // Resolve the parent's actual Rust node ID from its path.
+        // FSKit's FSItem.Identifier.rootDirectory may differ from the Rust core's root ID.
+        var parentId: UInt64 = 0
+        var _grandparentId: UInt64 = 0
+        withNullTerminatedCStr(directory.pathBytes) { cPath in
+            _ = af_resolve_id(fsHandle, getCallingPid(), cPath, &parentId, &_grandparentId)
+        }
         var createdNodeId: UInt64 = 0
         let mode = UInt32(newAttributes.mode)
         let itemType: UInt32 = (type == .directory) ? 1 : 0
@@ -999,7 +1007,7 @@ extension AgentFsVolume: FSVolume.Operations {
 
                 var entryType: FSItem.ItemType = .file
                 if statResult == 0 && statBuffer.count >= 48 {
-                    let fileTypeByte = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt8.self) }
+                    let fileTypeByte = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt8.self) }
                     switch fileTypeByte {
                     case 1: entryType = .directory
                     case 2: entryType = .symlink
@@ -1010,12 +1018,12 @@ extension AgentFsVolume: FSVolume.Operations {
                 var entryAttributes: FSItem.Attributes? = nil
                 if attributes != nil && statResult == 0 {
                     let attrs = FSItem.Attributes()
-                    let size = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt64.self) }
-                    let mode = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 9, as: UInt32.self) }
-                    let atime = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 13, as: Int64.self) }
-                    let mtime = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 21, as: Int64.self) }
-                    let ctime = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 29, as: Int64.self) }
-                    let birthtime = statBuffer.withUnsafeBytes { $0.load(fromByteOffset: 37, as: Int64.self) }
+                    let size = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
+                    let mode = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
+                    let atime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: Int64.self) }
+                    let mtime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
+                    let ctime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
+                    let birthtime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
                     attrs.type = entryType
                     attrs.size = size
                     attrs.allocSize = size

@@ -49,7 +49,7 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
 
         // Extract filesystem ID from core handle
         if let coreHandle = coreHandle {
-            self.fsId = coreHandle.load(as: UInt64.self)
+            self.fsId = UInt64(UInt(bitPattern: coreHandle))
         }
 
         setupXPCListener()
@@ -180,7 +180,5 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
 @main
 struct AgentFSKitExtension : UnaryFileSystemExtension {
 
-    var fileSystem : FSUnaryFileSystem & FSUnaryFileSystemOperations {
-        AgentFsUnary()
-    }
+    let fileSystem: AgentFsUnary = AgentFsUnary()
 }

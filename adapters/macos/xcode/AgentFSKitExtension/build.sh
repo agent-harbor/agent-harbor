@@ -189,13 +189,21 @@ cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
 		<key>FSShortName</key>
 		<string>AgentHarborFS</string>
 		<key>FSSupportsBlockResources</key>
+		<false/>
+		<key>FSSupportsPathURLs</key>
 		<true/>
+		<key>FSActivateOptionSyntax</key>
+		<dict/>
 		<key>FSPersonalities</key>
 		<dict>
 			<key>AgentHarborFSPersonality</key>
 			<dict>
 				<key>FSName</key>
 				<string>AgentHarborFS</string>
+				<key>FSMountExecutable</key>
+				<string>mount_AgentHarborFS</string>
+				<key>FSMountArguments</key>
+				<string></string>
 			</dict>
 		</dict>
 	</dict>
