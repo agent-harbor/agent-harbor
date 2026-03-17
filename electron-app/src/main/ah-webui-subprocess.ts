@@ -124,7 +124,7 @@ function isProcessRunning(pid: number): boolean {
  */
 async function checkServerHealth(host: string, port: number): Promise<boolean> {
   try {
-    const response = await fetch(`http://${host}:${port}/api/health`);
+    const response = await fetch(`http://${host}:${port}/api/v1/healthz`);
     return response.ok;
   } catch {
     return false;
@@ -235,15 +235,14 @@ function emitStatusUpdate(update: WebuiStatusUpdate): void {
  * Resolve the path to the `ah` CLI binary.
  *
  * Resolution order:
- * 1. Packaged app: `resources/cli/ah-<arch>` (production)
+ * 1. Packaged app: `resources/cli/ah` (production — each DMG is single-arch)
  * 2. AH_BINARY env var: explicit override for testing
- * 3. Dev bundle simulation: `dist-electron/cli/ah-<arch>` (mirrors production layout)
+ * 3. Dev bundle simulation: `dist-electron/cli/ah` (mirrors production layout)
  * 4. Cargo target: `target/debug/ah` or `target/release/ah`
  * 5. PATH fallback: assume `ah` is in system PATH
  */
 function getAhBinaryPath(): string {
-  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-  const binaryName = process.platform === 'win32' ? `ah-${arch}.exe` : `ah-${arch}`;
+  const binaryName = process.platform === 'win32' ? 'ah.exe' : 'ah';
 
   // 1. In packaged app, binaries are in resources/cli/
   if (app.isPackaged) {
@@ -401,21 +400,20 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
   lastStartTime = Date.now();
   weSpawnedProcess = true;
 
-  // Determine WebUI assets directory
-  // In packaged app, use bundled assets from resources/webui-static
-  // In dev, let the binary use its default (embedded or dev build)
-  const webuiDir = app.isPackaged
-    ? join(process.resourcesPath, 'webui-static')
-    : process.env.AH_WEBUI_DIR;
+  // Build the environment for the subprocess.
+  // In packaged app, the ah binary serves from its compile-time embedded
+  // webui assets (via rust-embed), so we do NOT set AH_WEBUI_DIR.
+  // In dev mode, AH_WEBUI_DIR can be set externally to point at a local
+  // webui build for live-reload workflows.
+  const env = { ...process.env };
+  if (app.isPackaged) {
+    delete env.AH_WEBUI_DIR;
+  }
 
   // Spawn without --port flag; ah webui will find a port and write PID file
   ahProcess = spawn(ahBinary, ['webui', '--host', '127.0.0.1'], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      // Point to bundled WebUI assets in packaged app
-      AH_WEBUI_DIR: webuiDir,
-    },
+    env,
   });
 
   // Log subprocess output

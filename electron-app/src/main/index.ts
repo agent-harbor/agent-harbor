@@ -5,6 +5,7 @@
 
 import { app, BrowserWindow, ipcMain } from 'electron';
 import { join, dirname, resolve } from 'path';
+import { appendFileSync, mkdirSync } from 'fs';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import { automationShell } from './browser-automation/automation-shell';
@@ -372,6 +373,23 @@ function createMainWindow(): void {
   // Handle window closed
   mainWindow.on('closed', () => {
     mainWindow = null;
+  });
+
+  // Forward renderer console messages to both stdout and a log file so that
+  // client-side errors are visible even when DevTools is not open and the app
+  // is launched via `open` (where stdout is discarded).
+  const rendererLogDir = join(app.getPath('userData'), 'logs');
+  mkdirSync(rendererLogDir, { recursive: true });
+  const rendererLogPath = join(rendererLogDir, 'renderer.log');
+  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    const tag = ['[verbose]', '[info]', '[warn]', '[error]'][level] ?? `[level=${level}]`;
+    const entry = `${new Date().toISOString()} ${tag} ${message} (${sourceId}:${line})\n`;
+    console.log(`[webui-renderer] ${tag} ${message} (${sourceId}:${line})`);
+    try {
+      appendFileSync(rendererLogPath, entry);
+    } catch {
+      /* best effort */
+    }
   });
 
   // Open DevTools in development

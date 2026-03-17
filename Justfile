@@ -2320,15 +2320,18 @@ electron-build-mock-server:
 
 # Build WebUI in static mode and copy to Electron resources
 electron-build-webui:
-    @echo "Building WebUI in static mode for Electron..."
-    @echo "Note: Using WEBUI_BUILD_MODE=static to build pure CSR (no SSR/hydration)"
-    WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build:client
+    @echo "Building WebUI in CSR mode for Electron (via build-csr.sh)..."
+    cd webui/app && bash scripts/build-csr.sh
     @echo "Copying WebUI client bundle to Electron resources..."
     rm -rf electron-app/resources/webui-static
     mkdir -p electron-app/resources/webui-static
     cp -r webui/app/.vinxi/build/client/_build electron-app/resources/webui-static/
     @echo "Generating index.html with correct asset hashes..."
     ./scripts/generate-electron-index.sh
+    @echo "Preparing WebUI assets for Rust binary embedding..."
+    rm -rf webui/app/dist/client/_build && mkdir -p webui/app/dist/client/_build
+    cp -r webui/app/.vinxi/build/client/_build/* webui/app/dist/client/_build/ && cp -r webui/app/.vinxi/build/client/_build/.vite webui/app/dist/client/_build/
+    ./scripts/generate-embedded-webui-index.sh
     @echo "WebUI client bundle ready for Electron"
 
 # Run Electron GUI in development mode (with hot reload)
@@ -4819,6 +4822,8 @@ build-cli-darwin-current-arch:
     fi; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
     cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    echo "Fixing /nix/store dylib references..."; \
+    ./scripts/fix-macos-nix-refs.sh "target/$TRIPLE/release/ah" "target/$TRIPLE/release/ah-fs-snapshots-daemon" "target/$TRIPLE/release/llm-api-proxy"; \
     echo "CLI binaries built:"; \
     echo "  target/$TRIPLE/release/ah"; \
     echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"; \
@@ -4832,8 +4837,12 @@ build-cli-darwin-universal:
     fi
     @echo "Building CLI binaries for macOS arm64..."
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references (arm64)..."
+    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
     @echo "Building CLI binaries for macOS x64..."
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references (x64)..."
+    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
     @echo "CLI binaries built:"
     @echo "  target/aarch64-apple-darwin/release/ah"
     @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
@@ -4849,6 +4858,8 @@ build-cli-darwin-arm64:
         exit 1; \
     fi
     cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references..."
+    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
 
 # Build CLI binaries for macOS x64 only
 build-cli-darwin-x64:
@@ -4857,6 +4868,8 @@ build-cli-darwin-x64:
         exit 1; \
     fi
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references..."
+    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
 
 # Build AI agent binaries for macOS Electron packaging
 # These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake
@@ -4900,10 +4913,16 @@ build-ai-agents-darwin:
     for BIN in codex codex-acp claude-code-acp; do \
         if [ -f "$NIX_OUT/bin/$BIN" ]; then \
             cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
-            chmod +x "$TARGET_DIR/$BIN"; \
+            chmod +wx "$TARGET_DIR/$BIN"; \
             echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
         else \
             echo "Warning: $NIX_OUT/bin/$BIN not found, skipping"; \
+        fi; \
+    done; \
+    echo "Fixing /nix/store dylib references..."; \
+    for BIN in codex codex-acp claude-code-acp; do \
+        if [ -f "$TARGET_DIR/$BIN" ]; then \
+            ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
