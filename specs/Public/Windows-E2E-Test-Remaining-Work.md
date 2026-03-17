@@ -8,7 +8,7 @@
 | ACP transport (ah-ipc) | Complete | Named pipes on Windows |
 | WinFsp host binary | Complete | Builds, mounts, control plane works |
 | WinFsp in DIY toolchain | Complete | Auto-installed via env.ps1 sync |
-| Test filesystem scripts | In progress | Launching WinFsp host from MSYS bash has DLL issues |
+| Test filesystem scripts | Complete | PowerShell Start-Process + WinFsp bin on PATH |
 | Overlay mode in E2E matrix | Not started | Detection wired, but no scenarios run overlay on Windows yet |
 | NativeTui harness | Not available | Requires ConPTY integration |
 | Electron E2E on Windows | Not started | electron-builder configured, tests not ported |
@@ -22,32 +22,19 @@
 
 ---
 
-## 1. WinFsp Test Filesystem Launch (blocking)
+## 1. WinFsp Test Filesystem Launch — DONE
 
-The `create-test-filesystems.sh` script cannot launch the WinFsp host
-binary from MSYS bash. Two issues encountered:
+Resolved. Three issues were fixed:
 
-1. **MSYS fork+exec breaks API-set DLL resolution.** MSYS bash's
-   process launch mechanism cannot resolve `api-ms-win-*` DLLs for
-   backgrounded native Windows binaries. Current workaround: launch via
-   `powershell.exe -Command "Start-Process ..."`.
+1. **MSYS fork+exec breaks API-set DLL resolution.** Workaround:
+   launch via `powershell.exe -Command "Start-Process ..."`.
+2. **`winfsp-x64.dll` not on PATH.** Fixed: `env.ps1` adds WinFsp's
+   bin directory to PATH.
+3. **FsConfig required all JSON fields.** Fixed: added
+   `#[serde(default)]` to all `FsConfig` fields in agentfs-core.
 
-2. **`winfsp-x64.dll` not on PATH.** The WinFsp driver installs its
-   DLLs to `C:\Program Files (x86)\WinFsp\bin`, which was not on PATH.
-   Fixed in `env.ps1` — needs validation after re-sourcing.
-
-### Files
-
-- `scripts/create-test-filesystems.sh` (lines 263-359)
-- `scripts/cleanup-test-filesystems.sh` (WinFsp cleanup section)
-- `scripts/env.ps1` (WinFsp detection + PATH)
-
-### What to verify
-
-- Re-source `env.ps1`, run `create-test-filesystems.sh`, confirm T:
-  mounts and `T:\.agentfs\control` appears.
-- Confirm `cleanup-test-filesystems.sh` successfully kills the process
-  via `taskkill /f /t`.
+Verified: `create-test-filesystems.sh` mounts T: with `.agentfs/control`,
+`cleanup-test-filesystems.sh` kills the process via `taskkill /f /t`.
 
 ---
 
