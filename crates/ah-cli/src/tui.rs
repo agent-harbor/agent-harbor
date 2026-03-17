@@ -865,7 +865,12 @@ impl TuiArgs {
             Some(TerminalMultiplexer::Tmux) => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
             Some(TerminalMultiplexer::Zellij) => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
             Some(TerminalMultiplexer::Screen) => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
+            #[cfg(unix)]
             Some(TerminalMultiplexer::Ah) => Ok(Box::new(ah_mux::AhMultiplexer::new()?)),
+            #[cfg(not(unix))]
+            Some(TerminalMultiplexer::Ah) => Err(anyhow::anyhow!(
+                "AH native multiplexer is only available on Unix"
+            )),
         }
     }
 
