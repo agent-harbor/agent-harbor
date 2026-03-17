@@ -2443,6 +2443,26 @@ electron-test-integration-ci:
     @# Playwright test fixtures start the Node.js mock server automatically on port 3001
     yarn workspace agent-harbor-gui playwright test --project=electron
 
+# Smoke test: verify `ah webui` serves embedded webui assets correctly
+# Builds CSR static files, compiles them into the ah binary via rust-embed,
+# then launches `ah webui` (without AH_WEBUI_DIR) and checks HTTP responses.
+# This catches bugs where packaged apps fail to serve the webui.
+test-webui-embedded-assets: webui-build-csr
+    @echo "Building ah CLI with embedded webui assets (debug)..."
+    @# Force recompilation so rust-embed picks up the new CSR files
+    touch crates/ah-rest-server/src/webui_assets.rs
+    cargo build -p ah-cli
+    @echo "Running embedded assets smoke test..."
+    ./scripts/test-webui-embedded-assets.sh
+
+# Same as test-webui-embedded-assets but uses a release build
+test-webui-embedded-assets-release: webui-build-csr
+    @echo "Building ah CLI with embedded webui assets (release)..."
+    touch crates/ah-rest-server/src/webui_assets.rs
+    cargo build -p ah-cli --release
+    @echo "Running embedded assets smoke test..."
+    AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
+
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
     just electron-lint
