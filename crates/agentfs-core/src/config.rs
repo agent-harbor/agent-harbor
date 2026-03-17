@@ -72,20 +72,43 @@ impl Default for CachePolicy {
 }
 
 /// Main filesystem configuration
+///
+/// All fields support `#[serde(default)]` so that partial JSON configs
+/// (e.g. from `agentfs-winfsp-host --config`) only need to specify the
+/// fields they want to override.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FsConfig {
+    #[serde(default = "default_case_sensitivity")]
     pub case_sensitivity: CaseSensitivity,
+    #[serde(default)]
     pub memory: MemoryPolicy,
+    #[serde(default)]
     pub limits: FsLimits,
+    #[serde(default)]
     pub cache: CachePolicy,
+    #[serde(default = "default_true")]
     pub enable_xattrs: bool,
+    #[serde(default)]
     pub enable_ads: bool,
+    #[serde(default)]
     pub track_events: bool,
+    #[serde(default)]
     pub security: SecurityPolicy,
+    #[serde(default)]
     pub backstore: BackstoreMode,
+    #[serde(default)]
     pub overlay: OverlayConfig,
+    #[serde(default)]
     pub interpose: InterposeConfig,
+}
+
+fn default_case_sensitivity() -> CaseSensitivity {
+    CaseSensitivity::Sensitive
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for FsConfig {
