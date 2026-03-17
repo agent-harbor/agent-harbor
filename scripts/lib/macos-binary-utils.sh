@@ -55,3 +55,41 @@ list_nix_store_dylibs() {
 
   list_macho_dylibs "$candidate" | grep '^/nix/store/' || true
 }
+
+# Rewrite /nix/store libiconv references to the system /usr/lib/libiconv.2.dylib.
+# Re-signs the binary with an ad-hoc signature afterwards (install_name_tool
+# invalidates the existing code signature).
+rewrite_nix_refs_to_system() {
+  local binary="$1"
+  local install_name_tool_bin="${AH_MACOS_INSTALL_NAME_TOOL_BIN:-/usr/bin/install_name_tool}"
+  local codesign_bin="${AH_MACOS_CODESIGN_BIN:-/usr/bin/codesign}"
+  local needs_resign=false
+  local dep
+
+  while IFS= read -r dep; do
+    [[ -n "$dep" ]] || continue
+
+    case "$dep" in
+    /nix/store/*/lib/libiconv.2.dylib)
+      "$install_name_tool_bin" -change "$dep" /usr/lib/libiconv.2.dylib "$binary"
+      needs_resign=true
+      ;;
+    esac
+  done < <(list_nix_store_dylibs "$binary")
+
+  if [[ "$needs_resign" == "true" ]]; then
+    "$codesign_bin" --force --sign - "$binary"
+  fi
+}
+
+# Verify that a binary has no remaining /nix/store dylib references.
+verify_no_nix_refs() {
+  local binary="$1"
+  local remaining
+
+  remaining="$(list_nix_store_dylibs "$binary")"
+  if [[ -n "$remaining" ]]; then
+    printf 'ERROR: %s still references /nix/store dylibs:\n%s\n' "$binary" "$remaining" >&2
+    return 1
+  fi
+}

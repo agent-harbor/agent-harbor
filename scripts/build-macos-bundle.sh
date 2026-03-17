@@ -338,6 +338,13 @@ step_build_cli_binaries() {
     cargo_profile=""
   fi
 
+  local profile_dir
+  if [[ "$BUILD_CONFIG" == "release" ]]; then
+    profile_dir="release"
+  else
+    profile_dir="debug"
+  fi
+
   if [[ "$ARCH" == "universal" ]]; then
     # Build for both architectures
     echo "Building for aarch64-apple-darwin..."
@@ -346,10 +353,22 @@ step_build_cli_binaries() {
     echo "Building for x86_64-apple-darwin..."
     cargo build $cargo_profile --target "$RUST_TARGET_X86" --package ah-cli --package ah-fs-snapshots-daemon
 
+    echo "Fixing /nix/store dylib references..."
+    "$SCRIPT_DIR/fix-macos-nix-refs.sh" \
+      "$CARGO_TARGET_DIR/$RUST_TARGET_ARM/$profile_dir/ah" \
+      "$CARGO_TARGET_DIR/$RUST_TARGET_ARM/$profile_dir/ah-fs-snapshots-daemon" \
+      "$CARGO_TARGET_DIR/$RUST_TARGET_X86/$profile_dir/ah" \
+      "$CARGO_TARGET_DIR/$RUST_TARGET_X86/$profile_dir/ah-fs-snapshots-daemon"
+
     green "  CLI binaries built for both architectures"
   else
     echo "Building for $RUST_TARGET..."
     cargo build $cargo_profile --target "$RUST_TARGET" --package ah-cli --package ah-fs-snapshots-daemon
+
+    echo "Fixing /nix/store dylib references..."
+    "$SCRIPT_DIR/fix-macos-nix-refs.sh" \
+      "$CARGO_TARGET_DIR/$RUST_TARGET/$profile_dir/ah" \
+      "$CARGO_TARGET_DIR/$RUST_TARGET/$profile_dir/ah-fs-snapshots-daemon"
 
     green "  CLI binaries built successfully"
   fi
