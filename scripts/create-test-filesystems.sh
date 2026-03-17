@@ -7,6 +7,7 @@ set -euo pipefail
 GID=$(id -g "$USER")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 
 echo "Creating reusable test filesystems in $CACHE_DIR"
@@ -446,9 +447,100 @@ else
   echo "FSKit setup skipped on $(uname -s) (macOS only)."
 fi
 
+# Set up WinFsp/AgentFS test filesystem (Windows/MSYS only)
+#
+# On Windows, the WinFsp host runs as a child of the current shell. When the
+# shell exits the host dies and the drive letter disappears. With one dev shell
+# per worktree, reusing the same drive letter (default T:) is safe.
+#
+# The backing store is a directory inside the current git worktree so data
+# persists across test runs but stays isolated per worktree.
+if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
+  echo "Setting up WinFsp/AgentFS test filesystem..."
+
+  # Check if WinFsp is installed
+  if [ ! -d "/c/Program Files (x86)/WinFsp" ] && [ ! -d "/c/Program Files/WinFsp" ]; then
+    echo "WinFsp not installed. Download from https://winfsp.dev"
+    echo "Skipping WinFsp setup."
+  else
+    # Build agentfs-winfsp-host if not already built
+    WINFSP_HOST="$REPO_ROOT/target/debug/agentfs-winfsp-host.exe"
+    if [ ! -f "$WINFSP_HOST" ]; then
+      echo "Building agentfs-winfsp-host..."
+      cargo build -p agentfs-winfsp-host
+    else
+      echo "agentfs-winfsp-host already built."
+    fi
+
+    if [ -f "$WINFSP_HOST" ]; then
+      # Worktree-local backing directory for AgentFS hostfs backstore
+      BACKING_DIR="$REPO_ROOT/tmp/agentfs-hostfs"
+      mkdir -p "$BACKING_DIR"
+
+      # Write config JSON with spill_directory pointing to the worktree backing dir
+      mkdir -p "$CACHE_DIR"
+      WIN_CONFIG_FILE="$CACHE_DIR/winfsp-config.json"
+      BACKING_DIR_WIN="$(cygpath -w "$BACKING_DIR" | sed 's/\\/\\\\/g')"
+      cat > "$WIN_CONFIG_FILE" <<JSONEOF
+{
+  "case_sensitivity": "InsensitivePreserving",
+  "memory": {
+    "max_bytes_in_memory": 536870912,
+    "spill_directory": "$BACKING_DIR_WIN"
+  },
+  "limits": { "max_open_handles": 65536, "max_branches": 256, "max_snapshots": 4096 },
+  "cache": { "attr_ttl_ms": 1000, "entry_ttl_ms": 1000, "negative_ttl_ms": 1000, "enable_readdir_plus": true, "auto_cache": true, "writeback_cache": false },
+  "enable_xattrs": true,
+  "enable_ads": true,
+  "track_events": true
+}
+JSONEOF
+
+      # Check if the test drive is already in use
+      if [ -d "${WIN_TEST_DRIVE}/" ] && [ -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+        echo "AgentFS already mounted at ${WIN_TEST_DRIVE}"
+      elif [ -d "${WIN_TEST_DRIVE}/" ]; then
+        echo "Warning: ${WIN_TEST_DRIVE} is already in use by something else."
+        echo "Set AH_WIN_TEST_DRIVE to use a different drive letter."
+      else
+        # Launch agentfs-winfsp-host in background as a child of this shell
+        echo "Launching AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
+        echo "  Backing dir: $BACKING_DIR"
+        echo "  Config: $WIN_CONFIG_FILE"
+        "$WINFSP_HOST" "${WIN_TEST_DRIVE}" --config "$WIN_CONFIG_FILE" &
+        WINFSP_PID=$!
+        echo "$WINFSP_PID" > "$WIN_WINFSP_PID_FILE"
+
+        # Wait for mount to appear
+        for i in $(seq 1 30); do
+          if [ -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+            echo "AgentFS WinFsp host mounted at ${WIN_TEST_DRIVE} (PID $WINFSP_PID)"
+            break
+          fi
+          sleep 1
+        done
+
+        if [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+          echo "Error: WinFsp host failed to mount within 30s"
+          kill "$WINFSP_PID" 2>/dev/null || true
+          rm -f "$WIN_WINFSP_PID_FILE"
+        fi
+      fi
+
+      echo ""
+      echo "To use overlay mode in tests, set:"
+      echo "  export AGENTFS_FUSE_MOUNT_POINT=${WIN_TEST_DRIVE}\\"
+    else
+      echo "Warning: Failed to build agentfs-winfsp-host"
+    fi
+  fi
+else
+  echo "WinFsp setup skipped on $(uname -s) (Windows only)."
+fi
+
 echo ""
 echo "Test filesystems setup complete!"
-echo "You can now run tests that use ZFS, Btrfs, FUSE, APFS, and FSKit/AgentFS providers."
+echo "You can now run tests that use ZFS, Btrfs, FUSE, APFS, FSKit/AgentFS, and WinFsp/AgentFS providers."
 echo ""
 echo "To clean up later, run:"
 echo "  just cleanup-test-filesystems"

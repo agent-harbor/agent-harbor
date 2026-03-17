@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use std::path::PathBuf;
 
 #[cfg(target_os = "windows")]
 use {
@@ -16,7 +17,7 @@ use {
     ssz::{Decode, Encode},
     std::{
         ffi::c_void,
-        path::{Component, Path, PathBuf},
+        path::{Component, Path},
         sync::{Arc, Mutex},
     },
     tracing::{error, info},
@@ -51,6 +52,10 @@ use windows_sys::Win32::{
 struct Args {
     /// Drive letter to mount (e.g. X:)
     mount_point: String,
+    /// Path to a JSON config file (agentfs_core::FsConfig).
+    /// When omitted, built-in defaults are used.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1035,29 +1040,34 @@ fn main() -> Result<()> {
 
         let _init = winfsp_init()?;
 
-        let config = agentfs_core::FsConfig {
-            case_sensitivity: agentfs_core::CaseSensitivity::InsensitivePreserving,
-            memory: agentfs_core::MemoryPolicy {
-                max_bytes_in_memory: Some(512 * 1024 * 1024),
-                spill_directory: None,
-            },
-            limits: agentfs_core::FsLimits {
-                max_open_handles: 65536,
-                max_branches: 256,
-                max_snapshots: 4096,
-            },
-            cache: agentfs_core::CachePolicy {
-                attr_ttl_ms: 1000,
-                entry_ttl_ms: 1000,
-                negative_ttl_ms: 1000,
-                enable_readdir_plus: true,
-                auto_cache: true,
-                writeback_cache: false,
-            },
-            enable_xattrs: true,
-            enable_ads: true,
-            track_events: true,
-            ..Default::default()
+        let config = if let Some(ref config_path) = args.config {
+            let data = std::fs::read_to_string(config_path)?;
+            serde_json::from_str::<agentfs_core::FsConfig>(&data)?
+        } else {
+            agentfs_core::FsConfig {
+                case_sensitivity: agentfs_core::CaseSensitivity::InsensitivePreserving,
+                memory: agentfs_core::MemoryPolicy {
+                    max_bytes_in_memory: Some(512 * 1024 * 1024),
+                    spill_directory: None,
+                },
+                limits: agentfs_core::FsLimits {
+                    max_open_handles: 65536,
+                    max_branches: 256,
+                    max_snapshots: 4096,
+                },
+                cache: agentfs_core::CachePolicy {
+                    attr_ttl_ms: 1000,
+                    entry_ttl_ms: 1000,
+                    negative_ttl_ms: 1000,
+                    enable_readdir_plus: true,
+                    auto_cache: true,
+                    writeback_cache: false,
+                },
+                enable_xattrs: true,
+                enable_ads: true,
+                track_events: true,
+                ..Default::default()
+            }
         };
 
         let core = Arc::new(FsCore::new(config)?);

@@ -207,34 +207,30 @@ impl TestFilesystemCapabilities {
         let git_ready = true;
         status_messages.push("Git: ready".to_string());
 
-        // Detect AgentFS/daemon availability
-        let agentfs_ready = daemon_available;
-        if agentfs_ready {
+        // Detect AgentFS daemon socket availability
+        if daemon_available {
             status_messages.push("AgentFS: daemon socket available".to_string());
         } else {
             status_messages.push("AgentFS: daemon not running".to_string());
         }
 
-        // Detect AgentFS FUSE mount point (needed for overlay mode temp dir creation).
-        // The AgentFS provider requires source paths to be inside the FUSE mount, so
-        // overlay mode can only work when the mount is accessible and has a control file.
-        let agentfs_mount = if agentfs_ready {
-            let mount_point = ah_domain_types::get_default_mount_point();
-            let control = mount_point.join(".agentfs").join("control");
-            if control.exists() {
-                status_messages.push(format!(
-                    "AgentFS mount: {} (available)",
-                    mount_point.display()
-                ));
-                Some(mount_point)
-            } else {
-                status_messages.push(format!(
-                    "AgentFS mount: {} (control file missing)",
-                    mount_point.display()
-                ));
-                None
-            }
+        // Detect AgentFS mount point availability (needed for overlay mode).
+        // On Unix, the daemon creates a FUSE mount. On Windows, the WinFsp host
+        // provides the mount directly at a drive letter without a daemon socket.
+        // Check the mount point unconditionally so cow-overlay works on both.
+        let mount_point = ah_domain_types::get_default_mount_point();
+        let control = mount_point.join(".agentfs").join("control");
+        let agentfs_mount = if control.exists() {
+            status_messages.push(format!(
+                "AgentFS mount: {} (available)",
+                mount_point.display()
+            ));
+            Some(mount_point)
         } else {
+            status_messages.push(format!(
+                "AgentFS mount: {} (not found)",
+                mount_point.display()
+            ));
             None
         };
 
@@ -264,6 +260,9 @@ impl TestFilesystemCapabilities {
         } else {
             status_messages.push("Interpose: not available (macOS only)".to_string());
         }
+
+        // AgentFS is ready if the daemon socket exists OR the mount is directly accessible
+        let agentfs_ready = daemon_available || agentfs_mount.is_some();
 
         // Detect sandbox availability
         let sandbox_ready = Self::check_user_namespace_support();
@@ -399,6 +398,21 @@ impl TestFilesystemCapabilities {
             if std::path::Path::new(path).exists() {
                 debug!("Found AgentFS socket at: {}", path);
                 return true;
+            }
+        }
+
+        // On Windows, check named pipe location for daemon
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let run_dir = format!("{}\\AgentHarbor\\run", local_app_data);
+                if std::path::Path::new(&run_dir).exists() {
+                    debug!("Found AgentFS run dir on Windows: {}", run_dir);
+                    // The daemon socket on Windows is a named pipe, which doesn't appear
+                    // as a filesystem path. The presence of the run directory suggests
+                    // the daemon may be configured. Full named-pipe connect check could
+                    // be added here in the future.
+                }
             }
         }
 

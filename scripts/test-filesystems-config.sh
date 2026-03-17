@@ -38,6 +38,10 @@ FSKIT_BUMP_FILE="$CACHE_DIR/fskit_bump_backing.dmg"
 FSKIT_BUMP_DEVICE_FILE="$CACHE_DIR/fskit_bump_device.txt"
 FSKIT_BUMP_MOUNT_POINT="$CACHE_DIR/fskit_bump_mount"
 
+# WinFsp/AgentFS configuration (Windows only)
+WIN_TEST_DRIVE="${AH_WIN_TEST_DRIVE:-T:}"
+WIN_WINFSP_PID_FILE="$CACHE_DIR/winfsp-host.pid"
+
 # =============================================================================
 # Daemon Path Configuration
 # =============================================================================

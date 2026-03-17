@@ -114,6 +114,19 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   rm -f "$FSKIT_BUMP_FILE"
 fi
 
+# Clean up WinFsp/AgentFS (Windows/MSYS only)
+if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
+  echo "Cleaning up WinFsp/AgentFS test filesystem..."
+  if [ -f "$WIN_WINFSP_PID_FILE" ]; then
+    WINFSP_PID=$(cat "$WIN_WINFSP_PID_FILE" 2>/dev/null || echo "")
+    if [ -n "$WINFSP_PID" ]; then
+      kill "$WINFSP_PID" 2>/dev/null || true
+      echo "Stopped WinFsp host (PID $WINFSP_PID)"
+    fi
+    rm -f "$WIN_WINFSP_PID_FILE"
+  fi
+fi
+
 # Remove files (only if no filesystems are still mounted under it)
 if mount | grep -q "$CACHE_DIR"; then
   echo "WARNING: Filesystems still mounted under $CACHE_DIR — skipping removal" >&2
