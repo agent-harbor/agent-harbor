@@ -518,13 +518,16 @@ $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\
 # WinFsp detection (installed by MSI to Program Files)
 $winfspVersion = $versions["DIY_WINFSP_VERSION"]
 $winfspInstalled = $false
+$winfspBinDir = $null
 if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
   foreach ($candidate in @(
     (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "WinFsp"),
     (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) "WinFsp")
   )) {
-    if (Test-Path (Join-Path $candidate "bin")) {
+    $candidateBin = Join-Path $candidate "bin"
+    if (Test-Path $candidateBin) {
       $winfspInstalled = $true
+      $winfspBinDir = $candidateBin
       break
     }
   }
@@ -598,7 +601,9 @@ $pythonBin = Split-Path -Parent $pythonExe
 $llvmBin = Join-Path $clangDir.FullName "bin"
 $neovimBin = Split-Path -Parent $neovimExe.FullName
 $wtBin = Split-Path -Parent $wtExe.FullName
-$env:PATH = (($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin) -join ";") + ";" + $env:PATH
+$pathDirs = @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin)
+if ($winfspBinDir) { $pathDirs += $winfspBinDir }
+$env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
 Ensure-MsvcSdkEnvironment -LlvmBinDir $llvmBin -MsvcToolsVersion $msvcToolsVersion -WindowsSdkVersion $windowsSdkVersion
 
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-mark-used.ps1") -InstallRoot $InstallRoot | Out-Null
