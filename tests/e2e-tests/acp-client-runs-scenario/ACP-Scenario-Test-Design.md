@@ -20,6 +20,7 @@ for validating AI coding agent integration. The tests cover multiple concerns:
 > - **Session Watchers**: `crates/ah-agents/src/session_watchers/`
 > - **Task Execution**: `crates/ah-core/src/task_executor.rs`
 > - **Sandbox/FS Isolation**: `crates/ah-sandbox/`, `crates/ah-fs-snapshots/`
+> - **Test Filesystem Setup**: `specs/Public/Test-Filesystem.md`
 > - **E2E Test Harnesses**: `tests/e2e-tests/acp-client-runs-scenario/src/`
 
 ## Table of Contents
