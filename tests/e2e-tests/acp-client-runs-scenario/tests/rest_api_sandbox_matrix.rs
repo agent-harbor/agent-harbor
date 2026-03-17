@@ -208,6 +208,11 @@ use tracing::{debug, info, warn};
 
 /// Initialize tracing for test output.
 fn init_tracing() {
+    // Disable OpenCode's default auth plugin downloads (bun add) which take ~20s
+    // and are unnecessary for test scenarios that use a local LLM proxy.
+    // SAFETY: called before spawning threads; test binary is single-threaded at init.
+    unsafe { std::env::set_var("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true") };
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -2026,25 +2031,48 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 
     let mut passed = 0;
     let mut failed = 0;
+    // Track workspaces created on the test filesystem for cleanup
+    let mut test_root_workspaces: Vec<PathBuf> = vec![];
 
     for mode in modes_to_test {
         info!("--- Testing mode: {} ---", mode);
 
-        let temp_dir = TempDir::new()?;
-        init_git_repo(temp_dir.path())?;
+        // For "snapshot" mode, the workspace must be on the test filesystem
+        // (ZFS/Btrfs) because the daemon restricts snapshot operations to
+        // allowed datasets. Regular /tmp is on the host root filesystem.
+        let (temp_dir, working_dir) = if mode == "snapshot" {
+            if let Some(ref root) = caps.test_root {
+                let ws = root.join(format!("mock_agent_snapshot_{}", std::process::id()));
+                std::fs::create_dir_all(&ws)?;
+                test_root_workspaces.push(ws.clone());
+                (None, ws)
+            } else {
+                warn!(
+                    "Mode {}: Skipping - no test filesystem root configured",
+                    mode
+                );
+                continue;
+            }
+        } else {
+            let td = TempDir::new()?;
+            let wd = td.path().to_path_buf();
+            (Some(td), wd)
+        };
+        init_git_repo(&working_dir)?;
 
         // Mock-agent can be specified directly as a command
         let agent_command = format!("mock-agent --scenario {}", scenario_path.display());
 
-        let cleanup_verifier = CleanupVerifier::capture_before(Some(temp_dir.path()), mode);
+        let cleanup_verifier = CleanupVerifier::capture_before(Some(&working_dir), mode);
 
         let harness_result = RestTaskHarnessBuilder::new_real_agent(&agent_command)
-            .working_dir(temp_dir.path().to_path_buf())
+            .working_dir(working_dir.clone())
             .timeout(Duration::from_secs(60))
             .prompt("Create a file named .fs_test_marker with content 'test'")
             .working_copy_mode(mode)
             .build()
             .await;
+        let _temp_dir = temp_dir; // keep alive until after build
 
         let mut harness = match harness_result {
             Ok(h) => h,
@@ -2066,7 +2094,7 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 
                 // Verify isolation for non-in_place modes
                 if mode != "in_place" {
-                    let verifier = FsVerifier::new(temp_dir.path(), temp_dir.path(), mode);
+                    let verifier = FsVerifier::new(&working_dir, &working_dir, mode);
                     if let Err(e) = verifier.verify_write_isolation(".fs_test_marker") {
                         warn!("Mode {}: Isolation verification failed - {}", mode, e);
                     }
@@ -2089,6 +2117,19 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
                 warn!("Mode {}: Failed to send prompt - {}", mode, e);
                 let _ = harness.cleanup().await;
                 failed += 1;
+            }
+        }
+    }
+
+    // Clean up workspaces created on the test filesystem
+    for workspace in &test_root_workspaces {
+        if workspace.exists() {
+            if let Err(e) = std::fs::remove_dir_all(workspace) {
+                warn!(
+                    "Failed to clean up test workspace {}: {}",
+                    workspace.display(),
+                    e
+                );
             }
         }
     }

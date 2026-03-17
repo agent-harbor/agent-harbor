@@ -827,7 +827,8 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
 
     // Create test dataset
     let test_name = format!("ah_sandbox_test_{}", std::process::id());
-    let dataset = format!("{}/{}", pool, test_name);
+    let source_dataset = ah_cli::test_config::zfs::dataset_path();
+    let dataset = format!("{}/{}", source_dataset, test_name);
 
     // Cleanup any existing test dataset
     let _ = Command::new("zfs").args(["destroy", "-r", &dataset]).output();
@@ -864,7 +865,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
     );
 
     // Create clone from snapshot
-    let clone_name = format!("{}/{}_clone", pool, test_name);
+    let clone_name = format!("{}/{}_clone", source_dataset, test_name);
     let clone_result = Command::new("zfs").args(["clone", &snapshot_name, &clone_name]).output()?;
 
     assert!(

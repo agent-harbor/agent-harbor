@@ -546,7 +546,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     info!("Created snapshot: {}", snapshot_name);
 
     // Create clone from snapshot using daemon
-    let clone_name = format!("{}/{}_clone", pool, test_name);
+    let clone_name = format!("{}/{}_clone", source_dataset, test_name);
     daemon_client
         .clone_zfs(&snapshot_name, &clone_name)
         .map_err(|e| anyhow::anyhow!("Failed to create ZFS clone: {}", e))?;

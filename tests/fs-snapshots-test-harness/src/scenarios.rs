@@ -36,7 +36,9 @@ use ah_fs_snapshots_git::GitProvider;
 use ah_repo::test_helpers::{git_available, initialize_git_repo};
 
 #[cfg(feature = "zfs")]
-use crate::{ZfsHarnessEnvironment, zfs_available, zfs_is_root};
+use crate::zfs::TestZfsChildDataset;
+#[cfg(feature = "zfs")]
+use crate::{zfs_available, zfs_is_root};
 
 #[cfg(feature = "zfs")]
 use ah_fs_snapshots_traits::SnapshotProviderKind;
@@ -45,7 +47,9 @@ use ah_fs_snapshots_traits::SnapshotProviderKind;
 use ah_fs_snapshots_zfs::ZfsProvider;
 
 #[cfg(feature = "btrfs")]
-use crate::{BtrfsHarnessEnvironment, btrfs_available, btrfs_is_root};
+use crate::btrfs::TestBtrfsChildSubvol;
+#[cfg(feature = "btrfs")]
+use crate::{btrfs_available, btrfs_is_root};
 
 #[cfg(feature = "btrfs")]
 use ah_fs_snapshots_btrfs::BtrfsProvider;
@@ -116,21 +120,19 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
         }
         #[cfg(feature = "btrfs")]
         "btrfs" => {
-            if !btrfs_is_root() {
-                tracing::info!("Skipping Btrfs provider matrix: requires root privileges");
-                return Ok(());
-            }
-
             if !btrfs_available() {
                 tracing::info!("Skipping Btrfs provider matrix: Btrfs tooling not available");
                 return Ok(());
             }
 
-            let mut env = BtrfsHarnessEnvironment::new()
-                .context("failed to create Btrfs harness environment")?;
-            let repo_path = env
-                .create_btrfs_test_subvolume("btrfs_matrix", 256)
-                .context("failed to create Btrfs test subvolume")?;
+            let child = match TestBtrfsChildSubvol::new("btrfs_matrix") {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::info!(error = ?err, "Skipping Btrfs provider matrix: shared test filesystem not available. Run 'just create-test-filesystems'");
+                    return Ok(());
+                }
+            };
+            let repo_path = child.path.clone();
 
             populate_test_repo(&repo_path)?;
 
@@ -185,25 +187,19 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
         }
         #[cfg(feature = "zfs")]
         "zfs" => {
-            if !zfs_is_root() {
-                tracing::info!("Skipping ZFS provider matrix: requires root privileges");
-                return Ok(());
-            }
-
             if !zfs_available() {
                 tracing::info!("Skipping ZFS provider matrix: ZFS tooling not available");
                 return Ok(());
             }
 
-            let mut env =
-                ZfsHarnessEnvironment::new().context("failed to create ZFS harness environment")?;
-            let mount_point = match env.create_zfs_test_pool("matrix_zfs_pool", 200) {
-                Ok(path) => path,
+            let child = match TestZfsChildDataset::new("matrix_zfs") {
+                Ok(c) => c,
                 Err(err) => {
-                    tracing::info!(error = ?err, "Skipping ZFS provider matrix: unable to create test pool");
+                    tracing::info!(error = ?err, "Skipping ZFS provider matrix: shared test filesystem not available. Run 'just create-test-filesystems'");
                     return Ok(());
                 }
             };
+            let mount_point = child.mount_point.clone();
 
             populate_test_repo(&mount_point)?;
 
@@ -1225,11 +1221,9 @@ pub fn btrfs_snapshot_scenario() -> Result<()> {
         return Ok(());
     }
 
-    let mut env =
-        BtrfsHarnessEnvironment::new().context("failed to create Btrfs harness environment")?;
-    let repo_path = env
-        .create_btrfs_test_subvolume("btrfs_harness", 256)
-        .context("failed to create Btrfs test subvolume")?;
+    let child = TestBtrfsChildSubvol::new("btrfs_harness")
+        .context("failed to create Btrfs child subvolume in test filesystem")?;
+    let repo_path = child.path.clone();
 
     populate_test_repo(&repo_path)?;
 
@@ -1338,16 +1332,13 @@ pub fn zfs_snapshot_scenario() -> Result<()> {
         return Ok(());
     }
 
-    let mut env =
-        ZfsHarnessEnvironment::new().context("failed to create ZFS harness environment")?;
-    let mount_point = match env.create_zfs_test_pool("integration_zfs_pool", 200) {
-        Ok(path) => path,
-        Err(err) => {
-            tracing::info!("Skipping ZFS snapshot scenario: unable to create test pool: {err}");
-            return Ok(());
-        }
-    };
-    tracing::info!("Successfully created ZFS pool at {}", mount_point.display());
+    let child = TestZfsChildDataset::new("integration_zfs")
+        .context("failed to create ZFS child dataset in test filesystem")?;
+    let mount_point = child.mount_point.clone();
+    tracing::info!(
+        "Successfully created ZFS child dataset at {}",
+        mount_point.display()
+    );
     populate_test_repo(&mount_point)?;
 
     let provider = ZfsProvider::new();
@@ -1414,7 +1405,7 @@ pub fn zfs_snapshot_scenario() -> Result<()> {
         }
     }
 
-    let used_space = env.get_used_space(&mount_point).unwrap_or(0);
+    let used_space = child.get_used_space().unwrap_or(0);
     tracing::info!("ZFS dataset used space (bytes): {}", used_space);
 
     provider

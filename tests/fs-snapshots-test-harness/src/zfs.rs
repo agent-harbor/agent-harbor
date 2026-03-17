@@ -152,6 +152,148 @@ impl Drop for ZfsHarnessEnvironment {
     }
 }
 
+/// ZFS pool name used by the shared test filesystem (from `just create-test-filesystems`).
+/// Must match `scripts/test-filesystems-config.sh` and `ah-cli/src/test_config.rs`.
+pub const TEST_ZFS_POOL: &str = "AH_test_zfs";
+
+/// ZFS dataset name within the test pool.
+pub const TEST_ZFS_DATASET: &str = "test_dataset";
+
+/// Full ZFS dataset path for the shared test filesystem.
+pub fn test_zfs_dataset_path() -> String {
+    format!("{}/{}", TEST_ZFS_POOL, TEST_ZFS_DATASET)
+}
+
+/// Get the mount point of the shared ZFS test dataset.
+///
+/// Returns `Err` if the dataset doesn't exist or isn't mounted.
+pub fn get_zfs_test_mount_point() -> Result<PathBuf> {
+    let dataset = test_zfs_dataset_path();
+
+    let output = Command::new("zfs")
+        .args(["get", "-H", "-o", "value", "mountpoint", &dataset])
+        .output()
+        .context("failed to query ZFS mountpoint")?;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "ZFS test dataset '{}' not found. Run 'just create-test-filesystems'",
+            dataset
+        );
+    }
+
+    let mountpoint = String::from_utf8(output.stdout)
+        .context("ZFS mountpoint output not utf-8")?
+        .trim()
+        .to_string();
+
+    if mountpoint.is_empty() || mountpoint == "-" {
+        anyhow::bail!(
+            "ZFS test dataset '{}' has no mountpoint configured",
+            dataset
+        );
+    }
+
+    // Verify the dataset is actually mounted
+    let mounted_output = Command::new("zfs")
+        .args(["get", "-H", "-o", "value", "mounted", &dataset])
+        .output()
+        .context("failed to query ZFS mounted status")?;
+
+    if mounted_output.status.success() {
+        let mounted =
+            String::from_utf8(mounted_output.stdout).unwrap_or_default().trim().to_string();
+        if mounted != "yes" {
+            anyhow::bail!(
+                "ZFS test dataset '{}' is not mounted. Run 'just create-test-filesystems'",
+                dataset
+            );
+        }
+    }
+
+    Ok(PathBuf::from(mountpoint))
+}
+
+/// An isolated child dataset within the shared `AH_test_zfs/test_dataset`.
+///
+/// This replaces `ZfsHarnessEnvironment` for tests that use the shared dev daemon.
+/// Instead of creating a separate ZFS pool, this creates a child dataset within
+/// the test dataset, ensuring all operations stay within the daemon's allowed
+/// dataset prefix.
+///
+/// The child dataset is recursively destroyed on drop.
+pub struct TestZfsChildDataset {
+    /// Full ZFS dataset name (e.g., `AH_test_zfs/test_dataset/sp_zfs_list_12345`).
+    pub dataset: String,
+    /// Filesystem mount point of the child dataset.
+    pub mount_point: PathBuf,
+}
+
+impl TestZfsChildDataset {
+    /// Create a new child dataset with a unique name derived from `name` and the PID.
+    ///
+    /// Requires the shared test filesystem to be available (via `just create-test-filesystems`)
+    /// and the current user to have delegated ZFS permissions on the test dataset.
+    pub fn new(name: &str) -> Result<Self> {
+        let parent_mount = get_zfs_test_mount_point()?;
+        let parent_dataset = test_zfs_dataset_path();
+        let unique_name = format!("{}_{}", name, std::process::id());
+        let dataset = format!("{}/{}", parent_dataset, unique_name);
+        let mount_point = parent_mount.join(&unique_name);
+
+        // User has delegated create permission on test_dataset
+        let status = Command::new("zfs")
+            .args(["create", &dataset])
+            .status()
+            .with_context(|| format!("failed to create ZFS child dataset '{}'", dataset))?;
+
+        if !status.success() {
+            anyhow::bail!(
+                "Failed to create ZFS child dataset '{}'. Ensure you have delegated \
+                 permissions on '{}' (run 'just create-test-filesystems')",
+                dataset,
+                parent_dataset
+            );
+        }
+
+        Ok(Self {
+            dataset,
+            mount_point,
+        })
+    }
+
+    /// Helper to compute the used space for the child dataset mount point (best effort).
+    pub fn get_used_space(&self) -> Result<u64> {
+        let output = Command::new("df")
+            .arg("-B1")
+            .arg(&self.mount_point)
+            .output()
+            .context("failed to invoke df")?;
+        if !output.status.success() {
+            return Ok(0);
+        }
+
+        let stdout = String::from_utf8(output.stdout).context("df output not valid utf-8")?;
+        let mut lines = stdout.lines();
+        let _header = lines.next();
+        if let Some(data) = lines.next() {
+            let fields: Vec<&str> = data.split_whitespace().collect();
+            if fields.len() >= 3 {
+                return fields[2]
+                    .parse::<u64>()
+                    .map_err(|e| anyhow::anyhow!("failed to parse df used field: {e}"));
+            }
+        }
+        Ok(0)
+    }
+}
+
+impl Drop for TestZfsChildDataset {
+    fn drop(&mut self) {
+        let _ = Command::new("zfs").args(["destroy", "-r", &self.dataset]).status();
+    }
+}
+
 /// Return true when the test is running with elevated privileges.
 #[cfg(unix)]
 pub fn is_root() -> bool {

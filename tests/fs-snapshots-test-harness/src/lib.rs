@@ -17,7 +17,7 @@ pub mod scenarios;
 pub mod zfs;
 
 #[cfg(feature = "zfs")]
-pub use zfs::{ZfsHarnessEnvironment, zfs_available};
+pub use zfs::{TestZfsChildDataset, ZfsHarnessEnvironment, zfs_available};
 
 #[cfg(feature = "zfs")]
 pub fn zfs_is_root() -> bool {
@@ -28,7 +28,7 @@ pub fn zfs_is_root() -> bool {
 pub mod btrfs;
 
 #[cfg(feature = "btrfs")]
-pub use btrfs::{BtrfsHarnessEnvironment, btrfs_available};
+pub use btrfs::{BtrfsHarnessEnvironment, TestBtrfsChildSubvol, btrfs_available};
 
 #[cfg(feature = "btrfs")]
 pub fn btrfs_is_root() -> bool {
