@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('electron', {
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
   wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) =>
     ipcRenderer.invoke('wizard:system-setup', installDaemon, createSymlink),
+  wizardEnableFskit: () => ipcRenderer.invoke('wizard:enable-fskit'),
   wizardFskitActivated: (activated: boolean) =>
     ipcRenderer.invoke('wizard:fskit-activated', activated),
   wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) =>
@@ -103,6 +104,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
   wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) =>
     ipcRenderer.invoke('wizard:system-setup', installDaemon, createSymlink),
+  wizardEnableFskit: () => ipcRenderer.invoke('wizard:enable-fskit'),
   wizardFskitActivated: (activated: boolean) =>
     ipcRenderer.invoke('wizard:fskit-activated', activated),
   wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) =>
@@ -216,6 +218,7 @@ declare global {
       wizardNextStep: () => Promise<any>;
       wizardPreviousStep: () => Promise<any>;
       wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) => Promise<any>;
+      wizardEnableFskit: () => Promise<any>;
       wizardFskitActivated: (activated: boolean) => Promise<any>;
       wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) => Promise<any>;
       wizardImportCredentials: (agent: string, accountName: string) => Promise<any>;
@@ -231,6 +234,7 @@ declare global {
       wizardNextStep: () => Promise<any>;
       wizardPreviousStep: () => Promise<any>;
       wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) => Promise<any>;
+      wizardEnableFskit: () => Promise<any>;
       wizardFskitActivated: (activated: boolean) => Promise<any>;
       wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) => Promise<any>;
       wizardImportCredentials: (agent: string, accountName: string) => Promise<any>;

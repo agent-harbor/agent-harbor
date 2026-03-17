@@ -118,16 +118,6 @@ mac:
       to: cli/llm-api-proxy
       filter:
         - '**/*'
-    # System extension activator utility for FSKit extension activation
-    # Built by: cd adapters/macos/system-extension-activator && make
-    - from: ../adapters/macos/system-extension-activator/activate-system-extension-arm64
-      to: cli/activate-system-extension
-      filter:
-        - '**/*'
-    - from: ../adapters/macos/system-extension-activator/activate-system-extension-x64
-      to: cli/activate-system-extension
-      filter:
-        - '**/*'
     # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
     # These are portable copies (no /nix/store references) of coreutils, bash, grep, etc.
     # Built by: just build-sandbox-tools-darwin
