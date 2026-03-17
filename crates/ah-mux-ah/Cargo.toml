@@ -18,14 +18,6 @@ testing = []
 [dependencies]
 ah-mux-core = { workspace = true }
 crossterm = { workspace = true }
-libc = { workspace = true }
-nix = { workspace = true, features = [
-  "term",
-  "process",
-  "signal",
-  "ioctl",
-  "fs",
-] }
 ratatui = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = "1.0"
@@ -43,3 +35,13 @@ vt100 = { workspace = true }
 [dev-dependencies]
 insta = { version = "1.40", features = ["json"] }
 tokio-test = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = [
+  "term",
+  "process",
+  "signal",
+  "ioctl",
+  "fs",
+] }

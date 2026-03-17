@@ -9,16 +9,25 @@
 //! - Terminal state tracking for accurate rendering
 //! - Input forwarding to the PTY
 //! - Output capture and processing
+//!
+//! This module is fully functional on Unix. On other platforms, the pane can be
+//! created and inspected but PTY operations (spawn, read, write) return errors.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::Arc;
 
 use crate::terminal_state::{TermFeatures, TerminalState};
+#[cfg(unix)]
 use nix::pty::{Winsize, openpty};
+#[cfg(unix)]
 use nix::sys::signal::{self, Signal};
+#[cfg(unix)]
 use nix::unistd::{self, ForkResult, Pid};
 use tokio::sync::mpsc;
 use tracing::{debug, info, instrument, warn};
@@ -40,6 +49,7 @@ pub enum PaneError {
     #[error("Exec failed: {0}")]
     Exec(String),
 
+    #[cfg(unix)]
     #[error("Nix error: {0}")]
     Nix(#[from] nix::Error),
 
@@ -72,9 +82,11 @@ pub struct AhPane {
     terminal_state: TerminalState,
 
     /// Master PTY file descriptor for reading/writing
+    #[cfg(unix)]
     master_fd: Option<OwnedFd>,
 
     /// Child process ID
+    #[cfg(unix)]
     child_pid: Option<Pid>,
 
     /// Current state of the pane
@@ -103,7 +115,9 @@ impl AhPane {
         Self {
             id,
             terminal_state,
+            #[cfg(unix)]
             master_fd: None,
+            #[cfg(unix)]
             child_pid: None,
             state: PaneState::NotStarted,
             title: String::new(),
@@ -160,6 +174,7 @@ impl AhPane {
     }
 
     /// Get the raw file descriptor for the master PTY (for polling)
+    #[cfg(unix)]
     pub fn master_fd(&self) -> Option<RawFd> {
         self.master_fd.as_ref().map(|fd| fd.as_raw_fd())
     }
@@ -169,6 +184,98 @@ impl AhPane {
         self.state == PaneState::Running
     }
 
+    /// Send a key event to the pane
+    pub fn send_key(&mut self, key: &crossterm::event::KeyEvent) -> Result<(), PaneError> {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let mut bytes = Vec::new();
+
+        // Handle special keys and modifiers
+        match key.code {
+            KeyCode::Char(c) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    // Ctrl+A through Ctrl+Z
+                    if c.is_ascii_alphabetic() {
+                        let ctrl_char = (c.to_ascii_lowercase() as u8) - b'a' + 1;
+                        bytes.push(ctrl_char);
+                    }
+                } else if key.modifiers.contains(KeyModifiers::ALT) {
+                    // Alt/Meta prefix
+                    bytes.push(0x1b);
+                    bytes.push(c as u8);
+                } else {
+                    // Regular character (might be multi-byte UTF-8)
+                    let mut buf = [0u8; 4];
+                    let s = c.encode_utf8(&mut buf);
+                    bytes.extend_from_slice(s.as_bytes());
+                }
+            }
+            KeyCode::Enter => bytes.push(b'\r'),
+            KeyCode::Tab => bytes.push(b'\t'),
+            KeyCode::Backspace => bytes.push(0x7f), // DEL
+            KeyCode::Esc => bytes.push(0x1b),
+            KeyCode::Up => bytes.extend_from_slice(b"\x1b[A"),
+            KeyCode::Down => bytes.extend_from_slice(b"\x1b[B"),
+            KeyCode::Right => bytes.extend_from_slice(b"\x1b[C"),
+            KeyCode::Left => bytes.extend_from_slice(b"\x1b[D"),
+            KeyCode::Home => bytes.extend_from_slice(b"\x1b[H"),
+            KeyCode::End => bytes.extend_from_slice(b"\x1b[F"),
+            KeyCode::PageUp => bytes.extend_from_slice(b"\x1b[5~"),
+            KeyCode::PageDown => bytes.extend_from_slice(b"\x1b[6~"),
+            KeyCode::Insert => bytes.extend_from_slice(b"\x1b[2~"),
+            KeyCode::Delete => bytes.extend_from_slice(b"\x1b[3~"),
+            KeyCode::F(n) => {
+                // Function keys F1-F12
+                let seq = match n {
+                    1 => b"\x1bOP".as_slice(),
+                    2 => b"\x1bOQ",
+                    3 => b"\x1bOR",
+                    4 => b"\x1bOS",
+                    5 => b"\x1b[15~",
+                    6 => b"\x1b[17~",
+                    7 => b"\x1b[18~",
+                    8 => b"\x1b[19~",
+                    9 => b"\x1b[20~",
+                    10 => b"\x1b[21~",
+                    11 => b"\x1b[23~",
+                    12 => b"\x1b[24~",
+                    _ => return Ok(()),
+                };
+                bytes.extend_from_slice(seq);
+            }
+            _ => return Ok(()), // Ignore other keys
+        }
+
+        if !bytes.is_empty() {
+            self.write(&bytes)?;
+        }
+
+        Ok(())
+    }
+
+    /// Resize the pane
+    #[instrument(skip(self), fields(pane_id = %self.id))]
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), PaneError> {
+        if cols == self.cols && rows == self.rows {
+            return Ok(());
+        }
+
+        self.cols = cols;
+        self.rows = rows;
+
+        // Resize the terminal state
+        self.terminal_state.resize(cols, rows);
+
+        #[cfg(unix)]
+        self.resize_pty(cols, rows);
+
+        Ok(())
+    }
+}
+
+// ── Unix-specific PTY operations ──────────────────────────────────────────────
+#[cfg(unix)]
+impl AhPane {
     /// Spawn a shell or command in this pane
     ///
     /// # Arguments
@@ -350,88 +457,8 @@ impl AhPane {
         Ok(n as usize)
     }
 
-    /// Send a key event to the pane
-    pub fn send_key(&mut self, key: &crossterm::event::KeyEvent) -> Result<(), PaneError> {
-        use crossterm::event::{KeyCode, KeyModifiers};
-
-        let mut bytes = Vec::new();
-
-        // Handle special keys and modifiers
-        match key.code {
-            KeyCode::Char(c) => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
-                    // Ctrl+A through Ctrl+Z
-                    if c.is_ascii_alphabetic() {
-                        let ctrl_char = (c.to_ascii_lowercase() as u8) - b'a' + 1;
-                        bytes.push(ctrl_char);
-                    }
-                } else if key.modifiers.contains(KeyModifiers::ALT) {
-                    // Alt/Meta prefix
-                    bytes.push(0x1b);
-                    bytes.push(c as u8);
-                } else {
-                    // Regular character (might be multi-byte UTF-8)
-                    let mut buf = [0u8; 4];
-                    let s = c.encode_utf8(&mut buf);
-                    bytes.extend_from_slice(s.as_bytes());
-                }
-            }
-            KeyCode::Enter => bytes.push(b'\r'),
-            KeyCode::Tab => bytes.push(b'\t'),
-            KeyCode::Backspace => bytes.push(0x7f), // DEL
-            KeyCode::Esc => bytes.push(0x1b),
-            KeyCode::Up => bytes.extend_from_slice(b"\x1b[A"),
-            KeyCode::Down => bytes.extend_from_slice(b"\x1b[B"),
-            KeyCode::Right => bytes.extend_from_slice(b"\x1b[C"),
-            KeyCode::Left => bytes.extend_from_slice(b"\x1b[D"),
-            KeyCode::Home => bytes.extend_from_slice(b"\x1b[H"),
-            KeyCode::End => bytes.extend_from_slice(b"\x1b[F"),
-            KeyCode::PageUp => bytes.extend_from_slice(b"\x1b[5~"),
-            KeyCode::PageDown => bytes.extend_from_slice(b"\x1b[6~"),
-            KeyCode::Insert => bytes.extend_from_slice(b"\x1b[2~"),
-            KeyCode::Delete => bytes.extend_from_slice(b"\x1b[3~"),
-            KeyCode::F(n) => {
-                // Function keys F1-F12
-                let seq = match n {
-                    1 => b"\x1bOP".as_slice(),
-                    2 => b"\x1bOQ",
-                    3 => b"\x1bOR",
-                    4 => b"\x1bOS",
-                    5 => b"\x1b[15~",
-                    6 => b"\x1b[17~",
-                    7 => b"\x1b[18~",
-                    8 => b"\x1b[19~",
-                    9 => b"\x1b[20~",
-                    10 => b"\x1b[21~",
-                    11 => b"\x1b[23~",
-                    12 => b"\x1b[24~",
-                    _ => return Ok(()),
-                };
-                bytes.extend_from_slice(seq);
-            }
-            _ => return Ok(()), // Ignore other keys
-        }
-
-        if !bytes.is_empty() {
-            self.write(&bytes)?;
-        }
-
-        Ok(())
-    }
-
-    /// Resize the pane
-    #[instrument(skip(self), fields(pane_id = %self.id))]
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), PaneError> {
-        if cols == self.cols && rows == self.rows {
-            return Ok(());
-        }
-
-        self.cols = cols;
-        self.rows = rows;
-
-        // Resize the terminal state
-        self.terminal_state.resize(cols, rows);
-
+    /// Resize the PTY and signal the child process
+    fn resize_pty(&mut self, cols: u16, rows: u16) {
         // Send SIGWINCH to the child process and resize the PTY
         if let (Some(master_fd), Some(pid)) = (&self.master_fd, self.child_pid) {
             let winsize = Winsize {
@@ -459,8 +486,6 @@ impl AhPane {
 
             debug!(cols, rows, "Pane resized");
         }
-
-        Ok(())
     }
 
     /// Check and update the child process status
@@ -511,12 +536,47 @@ impl AhPane {
     }
 }
 
+#[cfg(unix)]
 impl Drop for AhPane {
     fn drop(&mut self) {
         // Try to gracefully terminate the child process
         if self.child_pid.is_some() {
             self.kill().ok();
         }
+    }
+}
+
+// ── Non-Unix stubs ────────────────────────────────────────────────────────────
+#[cfg(not(unix))]
+impl AhPane {
+    /// Spawn is not supported on this platform.
+    pub fn spawn(
+        &mut self,
+        _command: Option<&str>,
+        _cwd: Option<&Path>,
+        _env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        Err(PaneError::PtyCreation(
+            "PTY operations are not supported on this platform".to_string(),
+        ))
+    }
+
+    /// Read is not supported on this platform.
+    pub fn read_and_process(&mut self) -> Result<usize, PaneError> {
+        Err(PaneError::NotRunning)
+    }
+
+    /// Write is not supported on this platform.
+    pub fn write(&mut self, _data: &[u8]) -> Result<usize, PaneError> {
+        Err(PaneError::NotRunning)
+    }
+
+    /// No-op on non-Unix platforms.
+    pub fn check_child_status(&mut self) {}
+
+    /// No-op on non-Unix platforms.
+    pub fn kill(&mut self) -> Result<(), PaneError> {
+        Ok(())
     }
 }
 

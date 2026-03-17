@@ -10,7 +10,7 @@ use crate::TaskManager;
 use crate::agent_executor::AgentExecutionConfig;
 use crate::local_task_manager::GenericLocalTaskManager;
 use ah_domain_types::MultiplexerType;
-#[cfg(feature = "ah-native")]
+#[cfg(all(unix, feature = "ah-native"))]
 use ah_mux::AhMultiplexer;
 #[cfg(feature = "emacs")]
 use ah_mux::EmacsMultiplexer;
@@ -361,11 +361,11 @@ fn detect_multiplexer() -> Result<Box<dyn Multiplexer + Send + Sync>, String> {
             MultiplexerType::Neovim => Ok(Box::new(TmuxMultiplexer::default())),
             #[cfg(not(feature = "emacs"))]
             MultiplexerType::Emacs => Ok(Box::new(TmuxMultiplexer::default())),
-            #[cfg(feature = "ah-native")]
+            #[cfg(all(unix, feature = "ah-native"))]
             MultiplexerType::Ah => {
                 build_multiplexer_for!(AhMultiplexer, feature = "ah-native", "AH Native")
             }
-            #[cfg(not(feature = "ah-native"))]
+            #[cfg(not(all(unix, feature = "ah-native")))]
             MultiplexerType::Ah => Ok(Box::new(TmuxMultiplexer::default())),
         },
         MultiplexerChoice::InSupportedTerminal => {
@@ -560,7 +560,7 @@ pub async fn create_local_task_manager_with_multiplexer(
         MultiplexerType::Neovim => Err("Neovim multiplexer feature is not enabled".to_string()),
         #[cfg(not(feature = "emacs"))]
         MultiplexerType::Emacs => Err("Emacs multiplexer feature is not enabled".to_string()),
-        #[cfg(feature = "ah-native")]
+        #[cfg(all(unix, feature = "ah-native"))]
         MultiplexerType::Ah => {
             build_task_manager_for!(
                 agent_config,
@@ -571,7 +571,7 @@ pub async fn create_local_task_manager_with_multiplexer(
             )
             .await
         }
-        #[cfg(not(feature = "ah-native"))]
+        #[cfg(not(all(unix, feature = "ah-native")))]
         MultiplexerType::Ah => Err("AH native multiplexer feature is not enabled".to_string()),
         MultiplexerType::ITerm2 => {
             // Use iTerm2 - requires feature + macOS
@@ -696,7 +696,7 @@ pub async fn create_local_task_manager_with_multiplexer(
             build_task_manager_for!(
                 agent_config,
                 AhMultiplexer,
-                feature = "ah-native",
+                all(unix, feature = "ah-native"),
                 "AH Native",
                 tui_user_shell.clone()
             )
