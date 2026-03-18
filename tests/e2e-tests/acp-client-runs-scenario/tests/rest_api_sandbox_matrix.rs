@@ -511,9 +511,9 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
-        // in_place mode with write_marker.yaml scenario fails on Windows — agent exits
-        // with code 1. The sandboxed_matrix_fs_isolation in_place tests pass with
-        // write_marker_test.yaml, suggesting a scenario-specific issue.
+        // `ah agent start` in_place mode fails with "Access is denied" during
+        // TUI session initialization on Windows. The REST executor doesn't pass
+        // --headless for in_place mode, and the TUI spawn fails.
         return Ok(());
     }
 

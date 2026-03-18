@@ -104,7 +104,7 @@ impl HarnessType {
     /// - AcpClient: Always available (just needs agent binary)
     /// - LocalTask: Requires task manager socket infrastructure
     /// - RestTask: Requires REST server infrastructure
-    /// - NativeTui: Requires PTY support (Unix-like systems)
+    /// - NativeTui: Always available (Unix uses direct PTY, Windows uses recorder wrapper)
     pub fn is_available(&self) -> bool {
         match self {
             // AcpClient is always available (relies on agent availability check)
@@ -114,8 +114,9 @@ impl HarnessType {
             // RestTask requires REST server infrastructure
             // For now, mark as available (depends on server startup)
             Self::RestTask => true,
-            // NativeTui requires PTY support (Unix-like systems)
-            Self::NativeTui => cfg!(unix),
+            // NativeTui: Unix uses direct PTY, Windows uses recorder wrapper
+            // (ah agent record handles ConPTY EOF issues internally)
+            Self::NativeTui => true,
         }
     }
 }
@@ -821,12 +822,9 @@ mod tests {
         // RestTask should be available (depends on server startup)
         assert!(HarnessType::RestTask.is_available());
 
-        // NativeTui availability depends on platform (PTY support)
-        #[cfg(unix)]
+        // NativeTui is available on all platforms:
+        // Unix uses direct PTY, Windows uses recorder wrapper
         assert!(HarnessType::NativeTui.is_available());
-
-        #[cfg(not(unix))]
-        assert!(!HarnessType::NativeTui.is_available());
     }
 
     /// Verifies new HarnessMatrixResults initializes with zero counts.

@@ -1721,6 +1721,15 @@ impl NativeTuiHarnessBuilder {
             portpicker::pick_unused_port().unwrap_or(18090)
         });
 
+        // On Windows, always use the recorder wrapper to work around ConPTY EOF
+        // issues where the PTY reader returns immediately.  The `ah agent record`
+        // wrapper handles this with a direct spawn bypass.
+        let use_recorder = if cfg!(windows) {
+            true
+        } else {
+            self.use_recorder
+        };
+
         // Perform session seeding for agents that support it
         // If the scenario has historical events (before sessionStart), seed them
         let seeded_session_id = match self.agent_type {
@@ -1744,7 +1753,7 @@ impl NativeTuiHarnessBuilder {
             proxy_port,
             self.capture_terminal_output,
             seeded_session_id,
-            self.use_recorder,
+            use_recorder,
             self.ahr_output_file,
             self.task_manager_socket,
         ))
