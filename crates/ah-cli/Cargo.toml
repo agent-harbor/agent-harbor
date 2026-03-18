@@ -43,10 +43,7 @@ ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
-ah-fleetctl = { workspace = true }
-ah-followerd = { workspace = true }
-ah-identity-provider = { workspace = true, features = ["spiffe"] }
-ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
+ah-ipc = { workspace = true }
 ah-credentials = { workspace = true }
 ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }

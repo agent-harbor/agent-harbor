@@ -148,7 +148,6 @@ pub enum AgentCommands {
     },
     Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),
-    #[cfg(unix)]
     AccessPoint(agent::access_point::AccessPointArgs),
     /// Enroll this host as a follower with a remote access point.
     ///
