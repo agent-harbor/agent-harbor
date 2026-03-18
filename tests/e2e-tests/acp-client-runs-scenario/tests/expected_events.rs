@@ -248,7 +248,21 @@ async fn wait_for_socket(socket_path: &Path, max_retries: usize) -> Result<()> {
             max_retries
         );
 
-        if socket_path.exists() {
+        // On Windows, named pipes live in a virtual namespace (e.g. \.\pipe\...)
+        // and don't appear as files on disk, so path.exists() is always false.
+        // Instead, we try to connect via ah_ipc which handles the platform-specific
+        // transport (Unix domain sockets on Unix, named pipes on Windows).
+        if cfg!(windows) {
+            match ah_ipc::connect(socket_path).await {
+                Ok(_stream) => {
+                    info!("Notification socket connectable after {} attempts", attempt);
+                    return Ok(());
+                }
+                Err(e) => {
+                    debug!("Connection attempt {} failed: {}", attempt, e);
+                }
+            }
+        } else if socket_path.exists() {
             info!("Notification socket exists after {} attempts", attempt);
             return Ok(());
         }
@@ -401,10 +415,6 @@ async fn e2e_proxy_chain_expected_events_simple() -> Result<()> {
     init_logging();
     info!("Test: e2e_proxy_chain_expected_events_simple");
 
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
-
     // Check binary availability
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
@@ -545,10 +555,6 @@ async fn e2e_proxy_chain_expected_events_multi_tool() -> Result<()> {
     init_logging();
     info!("Test: e2e_proxy_chain_expected_events_multi_tool");
 
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
-
     // Check binary availability
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
 
@@ -674,10 +680,6 @@ async fn e2e_proxy_chain_expected_events_multi_tool() -> Result<()> {
 async fn e2e_proxy_chain_expected_events_cross_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_proxy_chain_expected_events_cross_style");
-
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
 
     // Check binary availability
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
@@ -827,10 +829,6 @@ async fn e2e_proxy_chain_expected_events_cross_style() -> Result<()> {
 async fn e2e_expected_events_taskmanager_integration() -> Result<()> {
     init_logging();
     info!("Test: e2e_expected_events_taskmanager_integration");
-
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
 
     // Check binary availability
     skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");

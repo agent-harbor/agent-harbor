@@ -56,9 +56,6 @@ fn echo_response_scenario() -> PathBuf {
 #[tokio::test]
 async fn test_real_agent_mode_harness_creation() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     let temp_dir = TempDir::new()?;
 
     // Create harness with real agent mode
@@ -101,9 +98,6 @@ fn test_spawn_mode_helpers() {
 #[tokio::test]
 async fn test_real_agent_mode_requires_prompt() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server tests not supported on Windows");
-    }
     let temp_dir = TempDir::new().unwrap();
 
     let result = RestTaskHarnessBuilder::new_real_agent("mock-agent")
@@ -124,9 +118,6 @@ async fn test_real_agent_mode_requires_prompt() {
 #[tokio::test]
 async fn test_real_agent_custom_timeout() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     let temp_dir = TempDir::new()?;
 
     let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
@@ -144,9 +135,6 @@ async fn test_real_agent_custom_timeout() -> Result<()> {
 #[tokio::test]
 async fn test_with_spawn_mode_builder() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     let temp_dir = TempDir::new()?;
 
     // Test simulation mode via with_spawn_mode
@@ -186,9 +174,6 @@ async fn test_with_spawn_mode_builder() -> Result<()> {
 #[tokio::test]
 async fn test_mock_agent_real_mode_execution() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     skip_if_binary_unavailable!(
         "mock-agent",
         "Mock-agent real mode test requires mock-agent binary"
@@ -234,9 +219,6 @@ async fn test_mock_agent_real_mode_execution() -> Result<()> {
 #[tokio::test]
 async fn test_real_agent_file_operations() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     skip_if_binary_unavailable!(
         "mock-agent",
         "Real agent file operations test requires mock-agent binary"
@@ -283,9 +265,6 @@ async fn test_real_agent_file_operations() -> Result<()> {
 #[tokio::test]
 async fn test_real_agent_timeout_handling() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     skip_if_binary_unavailable!(
         "mock-agent",
         "Real agent timeout test requires mock-agent binary"
@@ -334,9 +313,6 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 #[tokio::test]
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     skip_if_binary_unavailable!(
         "opencode-local",
         "OpenCode real agent test requires opencode-local binary"
@@ -380,9 +356,6 @@ async fn test_opencode_real_agent() -> Result<()> {
 #[tokio::test]
 async fn test_real_agent_multi_turn() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     skip_if_binary_unavailable!(
         "mock-agent",
         "Real agent multi-turn test requires mock-agent binary"

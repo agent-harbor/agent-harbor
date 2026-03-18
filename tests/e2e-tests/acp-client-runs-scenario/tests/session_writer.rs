@@ -1164,7 +1164,7 @@ mod e2e_tests {
     use super::*;
     use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
     use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
-    use ci_skip_tracker::{skip, skip_if_path_missing};
+    use ci_skip_tracker::skip_if_path_missing;
     use serial_test::serial;
     use std::time::Duration;
 
@@ -1192,9 +1192,6 @@ mod e2e_tests {
     #[tokio::test]
     #[serial]
     async fn e2e_mock_agent_session_file_generation() -> anyhow::Result<()> {
-        if cfg!(windows) {
-            skip!("LocalTaskHarness/mock-agent tests not supported on Windows");
-        }
         init_tracing();
         tracing::info!("Test: e2e_mock_agent_session_file_generation");
 
@@ -1437,9 +1434,6 @@ mod e2e_tests {
     #[tokio::test]
     #[serial]
     async fn e2e_session_file_with_file_edits() -> anyhow::Result<()> {
-        if cfg!(windows) {
-            skip!("LocalTaskHarness/mock-agent tests not supported on Windows");
-        }
         init_tracing();
         tracing::info!("Test: e2e_session_file_with_file_edits");
 

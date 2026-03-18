@@ -322,9 +322,6 @@ fn assert_source_unchanged(source_path: &Path) -> Result<()> {
 #[tokio::test]
 async fn test_filesystem_isolation_no_persistence() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     let source_dir = create_source_directory(temp_dir.path(), "source")?;
@@ -375,9 +372,6 @@ async fn test_filesystem_isolation_no_persistence() -> Result<()> {
 #[tokio::test]
 async fn test_write_isolation_no_leakage() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     let source_dir = create_source_directory(temp_dir.path(), "source")?;
@@ -418,9 +412,6 @@ async fn test_write_isolation_no_leakage() -> Result<()> {
 #[tokio::test]
 async fn test_read_through_visibility() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     let source_dir = create_source_directory(temp_dir.path(), "source")?;
@@ -466,7 +457,7 @@ async fn test_read_through_visibility() -> Result<()> {
 async fn test_overlay_mode_cow() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
+        ci_skip_tracker::skip!("Requires AgentFS overlay (Linux/macOS)");
     }
 
     // Skip in CI - requires AgentFS daemon which is not started in CI environment
@@ -530,9 +521,6 @@ async fn test_overlay_mode_cow() -> Result<()> {
 #[tokio::test]
 async fn test_git_worktree_isolation() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
-    }
 
     // Create source repository
     let source_dir = TempDir::new()?;
@@ -627,9 +615,6 @@ async fn test_git_worktree_isolation() -> Result<()> {
 #[tokio::test]
 async fn test_cleanup_on_normal_exit() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
@@ -665,9 +650,6 @@ async fn test_cleanup_on_normal_exit() -> Result<()> {
 #[tokio::test]
 async fn test_cleanup_after_error() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     let marker = unique_marker_filename("cleanup_error");
@@ -728,9 +710,6 @@ async fn test_cleanup_after_error() -> Result<()> {
 #[tokio::test]
 async fn test_detect_available_sandbox_modes() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
 
     info!("=== Sandbox Mode Availability Report ===");
     info!("");
@@ -823,7 +802,7 @@ async fn test_detect_available_sandbox_modes() {
 async fn test_zfs_snapshot_isolation() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
+        ci_skip_tracker::skip!("Requires ZFS (Linux only)");
     }
 
     if !is_zfs_available() {
@@ -948,7 +927,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
 async fn test_btrfs_snapshot_isolation() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server/sandbox tests not supported on Windows");
+        ci_skip_tracker::skip!("Requires Btrfs (Linux only)");
     }
 
     // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
