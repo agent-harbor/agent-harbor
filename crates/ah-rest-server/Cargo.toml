@@ -76,6 +76,9 @@ clap = { workspace = true }
 # Concurrent hash maps with fine-grained locking
 dashmap = { workspace = true }
 
+# Windows-safe canonicalize (avoids \\?\ prefix)
+dunce = "1.0"
+
 # SSE streaming
 futures = { workspace = true }
 hyper = "1.5"

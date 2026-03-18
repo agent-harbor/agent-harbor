@@ -833,10 +833,10 @@ impl AcpBridge {
                 };
 
                 // Validate path is within working directory
-                let canonical = resolved.canonicalize().with_context(|| {
+                let canonical = dunce::canonicalize(&resolved).with_context(|| {
                     format!("Failed to canonicalize path: {}", resolved.display())
                 })?;
-                let canonical_working_dir = working_dir.canonicalize()?;
+                let canonical_working_dir = dunce::canonicalize(&working_dir)?;
                 if !canonical.starts_with(&canonical_working_dir) {
                     return Err(anyhow::anyhow!("Path traversal attempt detected"));
                 }
@@ -900,8 +900,8 @@ impl AcpBridge {
 
                 // Validate path is within working directory
                 let parent = resolved.parent().ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
-                let canonical_parent = parent.canonicalize()?;
-                let canonical_working_dir = working_dir.canonicalize()?;
+                let canonical_parent = dunce::canonicalize(parent)?;
+                let canonical_working_dir = dunce::canonicalize(&working_dir)?;
                 if !canonical_parent.starts_with(&canonical_working_dir) {
                     return Err(anyhow::anyhow!("Path traversal attempt detected"));
                 }

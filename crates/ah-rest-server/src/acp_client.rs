@@ -186,7 +186,7 @@ impl RestAcpClient {
         }
 
         // Canonicalize to resolve symlinks and get absolute path
-        let canonical = working_dir.canonicalize().map_err(|e| {
+        let canonical = dunce::canonicalize(&working_dir).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to canonicalize working directory {:?}: {}",
                 working_dir,
@@ -287,7 +287,7 @@ impl RestAcpClient {
         // Canonicalize to resolve any .. or symlinks
         // Note: canonicalize requires the path to exist, so we check parent for new files
         let canonical = if resolved.exists() {
-            resolved.canonicalize().map_err(|e| {
+            dunce::canonicalize(&resolved).map_err(|e| {
                 debug!(
                     session_id = %session_id,
                     path = %resolved.display(),
@@ -320,7 +320,7 @@ impl RestAcpClient {
                 })?;
             }
 
-            let canonical_parent = parent.canonicalize().map_err(|e| {
+            let canonical_parent = dunce::canonicalize(parent).map_err(|e| {
                 debug!(
                     session_id = %session_id,
                     path = %parent.display(),
@@ -341,7 +341,7 @@ impl RestAcpClient {
         };
 
         // Canonicalize working directory for comparison
-        let canonical_working_dir = working_dir.canonicalize().map_err(|e| {
+        let canonical_working_dir = dunce::canonicalize(&working_dir).map_err(|e| {
             debug!(
                 session_id = %session_id,
                 working_dir = %working_dir.display(),
