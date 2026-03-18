@@ -867,7 +867,7 @@ function startMockServer(port = 0): Promise<MockServer> {
   });
 
   return new Promise(resolve => {
-    server.listen(port, () => {
+    server.listen(port, '127.0.0.1', () => {
       const info = server.address() as AddressInfo;
       resolve({
         server,
@@ -1142,7 +1142,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns authenticated when logged_in=true on main page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1155,7 +1155,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns authenticated with custom username', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&username=JaneDoe`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&username=JaneDoe`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1168,7 +1168,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns not_authenticated when logged_in=false on main page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1178,7 +1178,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('finds X profile image when logged in', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const profileImg = await page.$('img[src*="pbs.twimg.com"]');
@@ -1186,7 +1186,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('finds sign-in button when logged out', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const signInBtn = await page.$('[data-testid="sign-in-button"]');
@@ -1194,7 +1194,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('finds chat history sidebar when logged in', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const sidebar = await page.$('[data-testid="conversation-list"]');
@@ -1205,7 +1205,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('input and submit selectors work on mock page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1247,7 +1247,7 @@ test.describe('GrokAdapter - listChats', () => {
   });
 
   test('returns list of chat summaries', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1261,7 +1261,7 @@ test.describe('GrokAdapter - listChats', () => {
   });
 
   test('each chat has valid id extracted from URL', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1276,7 +1276,7 @@ test.describe('GrokAdapter - listChats', () => {
   });
 
   test('each chat has title from text content', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1291,7 +1291,7 @@ test.describe('GrokAdapter - listChats', () => {
   });
 
   test('limit option works', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&chats=5`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&chats=5`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1305,7 +1305,7 @@ test.describe('GrokAdapter - listChats', () => {
   });
 
   test('limit of 0 returns empty array', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1315,7 +1315,7 @@ test.describe('GrokAdapter - listChats', () => {
   });
 
   test('handles empty chat history returns empty array', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&chats=0`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&chats=0`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1351,7 +1351,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
   });
 
   test('extracts all messages from chat page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1362,7 +1362,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
   });
 
   test('messages have correct roles', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1376,7 +1376,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
   });
 
   test('messages have non-empty content', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1389,7 +1389,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
   });
 
   test('messages have correct content', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=1`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=1`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1401,7 +1401,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
   });
 
   test('messages have ids', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1413,7 +1413,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
   });
 
   test('returns empty array for empty chat', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=0`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=0`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1449,7 +1449,7 @@ test.describe('GrokAdapter - Model Selection', () => {
   });
 
   test('currentModel returns auto by default', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1459,7 +1459,7 @@ test.describe('GrokAdapter - Model Selection', () => {
   });
 
   test('currentModel returns configured model', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&model=grok-3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&model=grok-3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1469,7 +1469,7 @@ test.describe('GrokAdapter - Model Selection', () => {
   });
 
   test('selectModel changes current model', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&model=auto`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&model=auto`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1485,7 +1485,7 @@ test.describe('GrokAdapter - Model Selection', () => {
   });
 
   test('selectModel throws for invalid model', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1522,7 +1522,7 @@ test.describe('GrokAdapter - Think Mode', () => {
   });
 
   test('isThinkModeEnabled returns false by default', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1532,7 +1532,7 @@ test.describe('GrokAdapter - Think Mode', () => {
   });
 
   test('isThinkModeEnabled returns true when enabled', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&think_mode=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&think_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1542,7 +1542,7 @@ test.describe('GrokAdapter - Think Mode', () => {
   });
 
   test('setThinkMode enables Think Mode', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1558,7 +1558,7 @@ test.describe('GrokAdapter - Think Mode', () => {
   });
 
   test('setThinkMode disables Think Mode', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&think_mode=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&think_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1574,7 +1574,7 @@ test.describe('GrokAdapter - Think Mode', () => {
   });
 
   test('setExtendedThinking is alias for setThinkMode', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1613,7 +1613,7 @@ test.describe('GrokAdapter - DeepSearch', () => {
   });
 
   test('isDeepsearchEnabled returns false by default', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1623,7 +1623,7 @@ test.describe('GrokAdapter - DeepSearch', () => {
   });
 
   test('isDeepsearchEnabled returns true when enabled', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&deepsearch=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&deepsearch=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1633,7 +1633,7 @@ test.describe('GrokAdapter - DeepSearch', () => {
   });
 
   test('setDeepsearch enables DeepSearch', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1649,7 +1649,7 @@ test.describe('GrokAdapter - DeepSearch', () => {
   });
 
   test('setDeepsearch disables DeepSearch', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&deepsearch=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&deepsearch=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1665,7 +1665,7 @@ test.describe('GrokAdapter - DeepSearch', () => {
   });
 
   test('setWebSearch is alias for setDeepsearch', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1704,7 +1704,7 @@ test.describe('GrokAdapter - Streaming', () => {
   });
 
   test('submitPrompt returns started and completed events', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&word_delay=10`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&word_delay=10`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1720,7 +1720,7 @@ test.describe('GrokAdapter - Streaming', () => {
   });
 
   test('submitPrompt yields text_delta events during streaming', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&word_delay=10`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&word_delay=10`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1736,7 +1736,7 @@ test.describe('GrokAdapter - Streaming', () => {
   });
 
   test('submitAndWait returns complete response', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&word_delay=10`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&word_delay=10`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1746,7 +1746,7 @@ test.describe('GrokAdapter - Streaming', () => {
   });
 
   test('isStreaming returns true during streaming', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&word_delay=50`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&word_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1769,7 +1769,7 @@ test.describe('GrokAdapter - Streaming', () => {
   });
 
   test('stopGeneration stops streaming', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true&word_delay=100`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true&word_delay=100`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1821,7 +1821,7 @@ test.describe('GrokAdapter - loadChat and newChat', () => {
   });
 
   test('loadChat navigates to chat and returns session', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
@@ -1833,13 +1833,13 @@ test.describe('GrokAdapter - loadChat and newChat', () => {
   });
 
   test('loadChat loads messages from existing chat', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());
 
     // Navigate to a chat with messages (add messages param to URL)
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat-1?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const messages = await adapter.enumerateMessages(page.mainFrame());
@@ -1848,7 +1848,7 @@ test.describe('GrokAdapter - loadChat and newChat', () => {
   });
 
   test('newChat creates empty session', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new GrokAdapter(createMockPlaywrightManager());

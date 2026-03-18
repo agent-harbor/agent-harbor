@@ -20,7 +20,7 @@ export async function launchTestBrowser(): Promise<Browser> {
   const args: string[] = [];
 
   if (process.env.CI) {
-    args.push('--no-sandbox', '--disable-dev-shm-usage');
+    args.push('--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage');
   }
 
   return chromium.launch({

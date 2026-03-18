@@ -989,7 +989,7 @@ function startMockServer(port = 0): Promise<MockServer> {
   });
 
   return new Promise(resolve => {
-    server.listen(port, () => {
+    server.listen(port, '127.0.0.1', () => {
       const info = server.address() as AddressInfo;
       resolve({
         server,
@@ -1275,7 +1275,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns authenticated when logged_in=true on main page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1288,7 +1288,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns authenticated with custom username', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&username=JaneDoe`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&username=JaneDoe`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1301,7 +1301,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns not_authenticated when logged_in=false on main page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1311,7 +1311,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns authenticated when logged_in=true on settings page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt/settings?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt/settings?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1321,7 +1321,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('returns not_authenticated when logged_in=false on settings page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt/settings?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt/settings?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1331,7 +1331,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('finds profile button element on logged in page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     // Verify the selector actually matches the element
@@ -1340,7 +1340,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('finds login button element on logged out page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     // Verify the selector actually matches the element
@@ -1349,7 +1349,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('finds chat history sidebar when logged in', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const sidebar = await page.$('nav[aria-label="Chat history"]');
@@ -1360,7 +1360,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('chat history sidebar hidden when logged out', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const sidebar = await page.$('nav[aria-label="Chat history"]');
@@ -1371,7 +1371,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   });
 
   test('input and submit selectors work on mock page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1414,7 +1414,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('returns list of chat summaries', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1428,7 +1428,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('each chat has valid id extracted from URL', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1443,7 +1443,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('each chat has title from text content', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1458,7 +1458,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('each chat has url matching pattern /c/{id}', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1473,7 +1473,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('limit option works', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=5`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=5`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1487,7 +1487,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('limit of 0 returns empty array', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1497,7 +1497,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('handles empty chat history (no chats) returns empty array', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=0`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=0`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1507,7 +1507,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('returns empty array when logged out (sidebar hidden)', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1518,7 +1518,7 @@ test.describe('ChatGptAdapter - listChats', () => {
   });
 
   test('limit larger than available chats returns all available', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chatgpt?logged_in=true&chats=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1557,7 +1557,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('extracts all messages from chat page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/test-chat-1?messages=3`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1568,7 +1568,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('messages have correct roles', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1582,7 +1582,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('messages have non-empty content', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1595,7 +1595,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('messages have correct content', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=1`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/test-chat-1?messages=1`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1607,7 +1607,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('extracts message IDs when available', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=1`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/test-chat-1?messages=1`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1619,7 +1619,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('returns empty array when no messages present', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/empty-chat?messages=0`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/empty-chat?messages=0`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1629,7 +1629,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
   });
 
   test('handles many messages correctly', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/c/long-chat?messages=10`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/c/long-chat?messages=10`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter(createMockPlaywrightManager());
@@ -1654,7 +1654,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -1757,7 +1757,7 @@ test.describe('ChatGptAdapter - newChat', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -1921,7 +1921,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -2073,7 +2073,7 @@ test.describe('ChatGptAdapter - submitAndWait', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -2156,7 +2156,7 @@ test.describe('ChatGptAdapter - isStreaming', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -2242,7 +2242,7 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -2340,7 +2340,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -2569,7 +2569,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     browser = await launchTestBrowser();
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
   });
 
   test.afterAll(async () => {
@@ -2811,7 +2811,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
     browser = await launchTestBrowser();
   });
 
@@ -3063,7 +3063,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
     browser = await launchTestBrowser();
   });
 
@@ -3275,7 +3275,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
     browser = await launchTestBrowser();
   });
 
@@ -3521,7 +3521,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    baseUrl = `http://localhost:${mockServer.port}`;
+    baseUrl = `http://127.0.0.1:${mockServer.port}`;
     browser = await launchTestBrowser();
   });
 

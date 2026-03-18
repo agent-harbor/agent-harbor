@@ -782,7 +782,7 @@ function startMockServer(port = 0): Promise<MockServer> {
   });
 
   return new Promise(resolve => {
-    server.listen(port, () => {
+    server.listen(port, '127.0.0.1', () => {
       const info = server.address() as AddressInfo;
       resolve({
         server,
@@ -1034,7 +1034,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('verifyLogin detects authenticated state from mock server', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=true&username=TestUser`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&username=TestUser`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const status = await adapter.verifyLogin(page.mainFrame());
@@ -1046,7 +1046,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('verifyLogin detects unauthenticated state from mock server', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=false`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const status = await adapter.verifyLogin(page.mainFrame());
@@ -1055,7 +1055,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('listChats returns chat items from sidebar', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&chats=3`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const chats = await adapter.listChats(page.mainFrame(), {});
@@ -1067,7 +1067,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('listChats respects limit option', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=true&chats=5`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&chats=5`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const chats = await adapter.listChats(page.mainFrame(), { limit: 2 });
@@ -1076,7 +1076,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('loadChat navigates to chat and loads messages', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const session = await adapter.loadChat(page.mainFrame(), 'test-chat?messages=2');
@@ -1088,7 +1088,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('newChat creates a new conversation', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const session = await adapter.newChat(page.mainFrame());
@@ -1098,7 +1098,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('enumerateMessages extracts messages from chat page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/app/test-chat?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/app/test-chat?messages=2`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
     const messages = await adapter.enumerateMessages(page.mainFrame());
@@ -1116,7 +1116,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
 
   test('submitPrompt yields streaming events', async () => {
     await page.goto(
-      `http://localhost:${mockServer.port}/gemini?logged_in=true&word_delay=10&stream_words=true`,
+      `http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&word_delay=10&stream_words=true`,
     );
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
@@ -1140,7 +1140,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
 
   test('submitAndWait returns complete response', async () => {
     await page.goto(
-      `http://localhost:${mockServer.port}/gemini?logged_in=true&word_delay=10&stream_words=true`,
+      `http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&word_delay=10&stream_words=true`,
     );
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
@@ -1153,7 +1153,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('quality mode selection works', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=true&mode=quality`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&mode=quality`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
 
@@ -1170,7 +1170,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   });
 
   test('currentModel and selectModel work with quality modes', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/gemini?logged_in=true&mode=quality`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&mode=quality`);
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());
 
@@ -1188,7 +1188,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
 
   test('Gems listing works', async () => {
     await page.goto(
-      `http://localhost:${mockServer.port}/gemini?logged_in=true&gems=true&gem_count=3`,
+      `http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&gems=true&gem_count=3`,
     );
 
     const adapter = new GeminiAdapter(createMockPlaywrightManager());

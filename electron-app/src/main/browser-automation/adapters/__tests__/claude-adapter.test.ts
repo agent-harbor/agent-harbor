@@ -941,7 +941,7 @@ function startMockServer(port = 0): Promise<MockServer> {
   });
 
   return new Promise(resolve => {
-    server.listen(port, () => {
+    server.listen(port, '127.0.0.1', () => {
       const info = server.address() as AddressInfo;
       resolve({
         server,
@@ -1195,7 +1195,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('verifyLogin detects authenticated state from mock server', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=true&username=TestUser`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=true&username=TestUser`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const status = await adapter.verifyLogin(page.mainFrame());
@@ -1207,7 +1207,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('verifyLogin detects unauthenticated state from mock server', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=false`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=false`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const status = await adapter.verifyLogin(page.mainFrame());
@@ -1216,7 +1216,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('listChats returns chat items from sidebar', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=true&chats=3`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=true&chats=3`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const chats = await adapter.listChats(page.mainFrame(), {});
@@ -1228,7 +1228,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('listChats respects limit option', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=true&chats=5`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=true&chats=5`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const chats = await adapter.listChats(page.mainFrame(), { limit: 2 });
@@ -1237,7 +1237,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('loadChat navigates to chat and loads messages', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const session = await adapter.loadChat(page.mainFrame(), 'test-chat?messages=2');
@@ -1249,7 +1249,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('newChat creates a new conversation', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=true`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const session = await adapter.newChat(page.mainFrame());
@@ -1259,7 +1259,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('enumerateMessages extracts messages from chat page', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat?messages=2`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat?messages=2`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const messages = await adapter.enumerateMessages(page.mainFrame());
@@ -1277,7 +1277,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
 
   test('submitPrompt yields streaming events', async () => {
     await page.goto(
-      `http://localhost:${mockServer.port}/claude?logged_in=true&word_delay=10&stream_words=true`,
+      `http://127.0.0.1:${mockServer.port}/claude?logged_in=true&word_delay=10&stream_words=true`,
     );
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
@@ -1301,7 +1301,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
 
   test('submitAndWait returns complete response', async () => {
     await page.goto(
-      `http://localhost:${mockServer.port}/claude?logged_in=true&word_delay=10&stream_words=true`,
+      `http://127.0.0.1:${mockServer.port}/claude?logged_in=true&word_delay=10&stream_words=true`,
     );
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
@@ -1314,7 +1314,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('model selection works', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=true&model=sonnet`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=true&model=sonnet`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
 
@@ -1331,7 +1331,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('artifact detection works', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/chat/test-chat?messages=2&artifacts=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/chat/test-chat?messages=2&artifacts=true`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const artifacts = await adapter.listArtifacts(page.mainFrame());
@@ -1342,7 +1342,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
   });
 
   test('export chat navigates to privacy settings', async () => {
-    await page.goto(`http://localhost:${mockServer.port}/claude?logged_in=true`);
+    await page.goto(`http://127.0.0.1:${mockServer.port}/claude?logged_in=true`);
 
     const adapter = new ClaudeAdapter(createMockPlaywrightManager());
     const result = await adapter.exportChat(page.mainFrame(), 'any-chat', { type: 'json' });
