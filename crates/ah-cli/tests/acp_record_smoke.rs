@@ -80,6 +80,9 @@ fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
 /// Tests ACP recording captures terminal commands from scenario.
 #[test]
 fn acp_recording_captures_terminal_output() {
+    // On Windows, the passthrough recorder bypasses the PTY entirely (spawns
+    // the child directly with inherited stdio) and does NOT write an .ahr
+    // recording file. This test requires the PTY-based recording path.
     if cfg!(windows) {
         return;
     }
@@ -193,10 +196,6 @@ fn acp_recording_captures_terminal_output() {
 /// Tests JSON-normalized output emits expected SessionEvents.
 #[test]
 fn acp_json_normalized_emits_events() {
-    if cfg!(windows) {
-        return;
-    }
-
     #[allow(deprecated)]
     let ah_bin = assert_cmd::cargo::cargo_bin("ah");
     #[allow(deprecated)]
