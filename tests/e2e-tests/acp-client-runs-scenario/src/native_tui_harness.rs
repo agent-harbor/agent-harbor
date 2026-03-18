@@ -1885,8 +1885,14 @@ mod tests {
             .build()
             .await?;
 
-        // Verify recorder is disabled by default
-        assert!(!harness.is_using_recorder());
+        // On Unix, recorder is disabled by default.
+        // On Windows, recorder is always force-enabled (ConPTY workaround),
+        // but ahr_output_file remains None unless explicitly set by the builder.
+        if cfg!(windows) {
+            assert!(harness.is_using_recorder());
+        } else {
+            assert!(!harness.is_using_recorder());
+        }
         assert!(harness.ahr_output_file().is_none());
 
         Ok(())

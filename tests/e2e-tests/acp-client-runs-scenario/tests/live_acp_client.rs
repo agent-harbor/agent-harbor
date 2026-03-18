@@ -71,10 +71,6 @@ fn scenarios_dir() -> PathBuf {
 #[tokio::test]
 async fn e2e_acp_client_single() -> Result<()> {
     init();
-    if cfg!(windows) {
-        // access-point subcommand is #[cfg(unix)] only — uses Unix domain sockets directly
-        return Ok(());
-    }
     info!("Test: e2e_acp_client_single");
 
     // Create temporary directory for test artifacts
@@ -221,9 +217,6 @@ async fn e2e_acp_client_single() -> Result<()> {
 #[tokio::test]
 async fn e2e_acp_client_session_persistence() -> Result<()> {
     init();
-    if cfg!(windows) {
-        return Ok(());
-    }
     info!("Test: e2e_acp_client_session_persistence");
 
     let tmpdir = short_tmpdir()?;
@@ -414,9 +407,6 @@ async fn e2e_acp_client_session_persistence() -> Result<()> {
 #[tokio::test]
 async fn e2e_acp_client_multi_concurrent() -> Result<()> {
     init();
-    if cfg!(windows) {
-        return Ok(());
-    }
     info!("Test: e2e_acp_client_multi_concurrent");
 
     let tmpdir = short_tmpdir()?;
@@ -608,9 +598,6 @@ async fn e2e_acp_client_multi_concurrent() -> Result<()> {
 #[tokio::test]
 async fn e2e_acp_client_daemonize_never_failure() -> Result<()> {
     init();
-    if cfg!(windows) {
-        return Ok(());
-    }
     info!("Test: e2e_acp_client_daemonize_never_failure");
 
     let tmpdir = short_tmpdir()?;
