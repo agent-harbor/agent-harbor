@@ -131,10 +131,15 @@ def run_command(
     )
 
 
+def _exe(name: str) -> str:
+    """Append .exe on Windows."""
+    return f"{name}.exe" if sys.platform == "win32" else name
+
+
 def ensure_ah_binary(project_root: Path, *, release: bool = False) -> Path:
     """Ensure the `ah` CLI binary is built and return its path."""
     profile = "release" if release else "debug"
-    binary = project_root / "target" / profile / "ah"
+    binary = project_root / "target" / profile / _exe("ah")
     if binary.exists():
         return binary
 

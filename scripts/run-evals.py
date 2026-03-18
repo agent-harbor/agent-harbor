@@ -447,7 +447,8 @@ def build_ah_command(
     """Build the ah command for running the agent."""
     project_root = find_project_root()
     binary_dir = "release" if args.release else "debug"
-    ah_binary = project_root / "target" / binary_dir / "ah"
+    ah_name = "ah.exe" if sys.platform == "win32" else "ah"
+    ah_binary = project_root / "target" / binary_dir / ah_name
 
     if args.use_ah_task:
         # Use ah task for full task management (branches, tracking)
