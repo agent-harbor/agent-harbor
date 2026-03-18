@@ -94,10 +94,12 @@ impl MockMultiplexer {
         }
     }
 
-    /// Spawn a command using the shell
+    /// Spawn a command using the platform shell
     ///
-    /// The command is executed via `sh -c` to support shell syntax
-    /// (pipes, environment variables, etc.)
+    /// On Unix, the command is executed via `sh -c` to support shell syntax.
+    /// On Windows, the command string is parsed into arguments and executed
+    /// directly (without a shell) because `cmd /c` doesn't understand the
+    /// single-quote quoting that `shell_words` / `shell-escape` produce.
     fn spawn_command(
         cmd: &str,
         cwd: Option<&std::path::Path>,
@@ -105,10 +107,33 @@ impl MockMultiplexer {
     ) -> Result<Child, std::io::Error> {
         info!("MockMultiplexer: spawning command: {}", cmd);
 
-        let mut command = std::process::Command::new("sh");
+        let mut command;
+        #[cfg(windows)]
+        {
+            // Parse the command string into arguments directly.
+            // The command strings use single-quote quoting (Unix shell style)
+            // which cmd.exe doesn't understand, so we split and exec directly.
+            let args = shell_words::split(cmd).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Failed to parse command string: {}", e),
+                )
+            })?;
+            if args.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Empty command string",
+                ));
+            }
+            command = std::process::Command::new(&args[0]);
+            command.args(&args[1..]);
+        }
+        #[cfg(not(windows))]
+        {
+            command = std::process::Command::new("sh");
+            command.args(["-c", cmd]);
+        }
         command
-            .arg("-c")
-            .arg(cmd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit()); // Temporarily inherit stderr for debugging

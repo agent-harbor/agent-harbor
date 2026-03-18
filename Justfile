@@ -134,7 +134,8 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
   CARGO_BUILD_E2E_SHIM_A + " " + \
   CARGO_BUILD_E2E_SHIM_B + " " + \
-  CARGO_BUILD_AH_COMMAND_TRACE_SHIM
+  CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_LLM_API_PROXY
 
 # Windows test exclusions:
 # - ah-tui and ah-cli are too large for the MSVC toolchain to compile their

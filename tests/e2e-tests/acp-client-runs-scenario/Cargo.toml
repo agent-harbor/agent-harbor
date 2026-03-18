@@ -286,6 +286,7 @@ portable-pty = "0.8"
 
 # Shell escaping for command string generation
 shell-escape = "0.1"
+shell-words = "1.1"
 
 # Port picking (for finding available ports)
 portpicker = "0.1"

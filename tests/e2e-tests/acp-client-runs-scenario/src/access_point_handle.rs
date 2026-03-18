@@ -230,8 +230,15 @@ impl AccessPointHandle {
                     );
                 }
 
-                // Check if socket exists
-                if self.socket_path.exists() {
+                // On Windows, named pipes don't appear as files on disk,
+                // so we skip the exists() check and try connecting directly.
+                let should_try_connect = if cfg!(windows) {
+                    true
+                } else {
+                    self.socket_path.exists()
+                };
+
+                if should_try_connect {
                     // Try to connect to verify it's ready
                     match connect_socket(&self.socket_path).await {
                         Ok(stream) => {
@@ -245,7 +252,7 @@ impl AccessPointHandle {
                             return Ok::<(), anyhow::Error>(());
                         }
                         Err(e) => {
-                            debug!("socket exists but not yet connectable: {}", e);
+                            debug!("socket not yet connectable: {}", e);
                         }
                     }
                 }

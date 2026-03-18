@@ -55,16 +55,22 @@ fn resolve_llm_api_proxy_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
 
+    let binary_name = if cfg!(windows) {
+        "llm-api-proxy.exe"
+    } else {
+        "llm-api-proxy"
+    };
+
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
         // Prefer the workspace-built binary over whatever happens to be on PATH
         // (other checkouts may have a different `target/debug/llm-api-proxy` earlier on PATH).
-        let debug_bin = repo_root.join("target").join("debug").join("llm-api-proxy");
+        let debug_bin = repo_root.join("target").join("debug").join(binary_name);
         if debug_bin.exists() {
             return debug_bin;
         }
 
-        let release_bin = repo_root.join("target").join("release").join("llm-api-proxy");
+        let release_bin = repo_root.join("target").join("release").join(binary_name);
         if release_bin.exists() {
             return release_bin;
         }

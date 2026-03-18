@@ -41,6 +41,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "shell-escape",
+ "shell-words",
  "stuck-binaries",
  "tempfile",
  "thiserror 1.0.69",
