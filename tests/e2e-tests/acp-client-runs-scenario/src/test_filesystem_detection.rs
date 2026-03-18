@@ -76,6 +76,13 @@ pub struct TestFilesystemCapabilities {
     /// requiring FUSE or a daemon socket.
     pub fskit_ready: bool,
 
+    /// Whether AgentFS interpose mode is available (macOS only, daemon running).
+    ///
+    /// True when running on macOS with the AgentFS daemon socket available.
+    /// Interpose mode uses DYLD injection to intercept filesystem calls
+    /// and communicate with the daemon via socket.
+    pub interpose_ready: bool,
+
     /// Path to the AgentFS FUSE mount point, if available and accessible.
     ///
     /// This is used as the temp directory base for overlay mode tests, because
@@ -243,6 +250,21 @@ impl TestFilesystemCapabilities {
             status_messages.push("FSKit: not available".to_string());
         }
 
+        // Detect AgentFS interpose mode availability (macOS only, requires daemon)
+        #[cfg(target_os = "macos")]
+        let interpose_ready = daemon_available;
+        #[cfg(not(target_os = "macos"))]
+        let interpose_ready = false;
+
+        if interpose_ready {
+            status_messages
+                .push("Interpose: available (AgentFS daemon + DYLD injection)".to_string());
+        } else if cfg!(target_os = "macos") {
+            status_messages.push("Interpose: not available (daemon not running)".to_string());
+        } else {
+            status_messages.push("Interpose: not available (macOS only)".to_string());
+        }
+
         // Detect sandbox availability by checking for user namespace support
         let sandbox_ready = Self::check_user_namespace_support();
         if sandbox_ready {
@@ -299,6 +321,7 @@ impl TestFilesystemCapabilities {
             agentfs_ready,
             agentfs_mount,
             fskit_ready,
+            interpose_ready,
             sandbox_ready,
             test_root,
             opencode_available,
@@ -468,10 +491,13 @@ impl TestFilesystemCapabilities {
     pub fn available_working_copy_modes(&self) -> Vec<&'static str> {
         let mut modes = vec!["in_place", "git_worktree"];
 
-        // Overlay mode: available via FSKit (macOS 15.4+ native), FUSE mount, or
-        // native CoW filesystems. FSKit doesn't require a FUSE mount or daemon socket.
-        if self.fskit_ready || self.agentfs_mount.is_some() {
-            modes.push("overlay");
+        // Transport-specific overlay modes. Each uses explicit --fs-snapshots
+        // selection so the agent fails hard if that transport is unavailable.
+        if self.fskit_ready {
+            modes.push("overlay_fskit");
+        }
+        if self.interpose_ready {
+            modes.push("overlay_interpose");
         }
 
         // NOTE: "snapshot" mode is NOT included because the ZFS worktree provider
@@ -494,10 +520,13 @@ impl TestFilesystemCapabilities {
         match mode {
             "in_place" | "in-place" => true,
             "worktree" | "git_worktree" => self.git_ready,
+            // Transport-specific overlay modes
+            "overlay_fskit" | "overlay-fskit" => self.fskit_ready,
+            "overlay_interpose" | "overlay-interpose" => self.interpose_ready,
+            // Generic overlay (any transport)
             "cow_overlay" | "cow-overlay" | "overlay" => {
-                // COW overlay is available via FSKit (macOS 15.4+ native), AgentFS
-                // FUSE mount, or native CoW filesystem (ZFS/Btrfs).
                 self.fskit_ready
+                    || self.interpose_ready
                     || self.agentfs_mount.is_some()
                     || self.zfs_ready
                     || self.btrfs_ready
@@ -636,6 +665,9 @@ impl TestFilesystemCapabilities {
         if self.fskit_ready {
             parts.push("FSKit");
         }
+        if self.interpose_ready {
+            parts.push("Interpose");
+        }
         if self.sandbox_ready {
             parts.push("Sandbox");
         }
@@ -771,6 +803,53 @@ mod tests {
         assert!(SandboxProfile::NetworkIsolated.to_config().is_some());
         assert!(SandboxProfile::WithNetwork.to_config().is_some());
         assert!(SandboxProfile::WithContainers.to_config().is_some());
+    }
+
+    /// Test transport-specific overlay detection (FSKit and Interpose).
+    #[test]
+    fn test_overlay_transport_detection() {
+        let caps = TestFilesystemCapabilities::detect();
+        let modes = caps.available_working_copy_modes();
+        eprintln!("=== Overlay Transport Detection ===");
+        eprintln!("fskit_ready: {}", caps.fskit_ready);
+        eprintln!("interpose_ready: {}", caps.interpose_ready);
+        eprintln!("agentfs_ready: {}", caps.agentfs_ready);
+        eprintln!("agentfs_mount: {:?}", caps.agentfs_mount);
+        eprintln!("summary: {}", caps.summary());
+        eprintln!("available modes: {:?}", modes);
+        for msg in &caps.status_messages {
+            eprintln!("  status: {}", msg);
+        }
+
+        // Transport-specific modes
+        if caps.fskit_ready {
+            assert!(
+                caps.is_mode_available("overlay_fskit"),
+                "overlay_fskit should be available when FSKit is ready"
+            );
+            assert!(
+                modes.contains(&"overlay_fskit"),
+                "overlay_fskit should be in available_working_copy_modes()"
+            );
+        }
+        if caps.interpose_ready {
+            assert!(
+                caps.is_mode_available("overlay_interpose"),
+                "overlay_interpose should be available when interpose is ready"
+            );
+            assert!(
+                modes.contains(&"overlay_interpose"),
+                "overlay_interpose should be in available_working_copy_modes()"
+            );
+        }
+
+        // Generic overlay should work if any transport is available
+        if caps.fskit_ready || caps.interpose_ready {
+            assert!(
+                caps.is_mode_available("overlay"),
+                "generic overlay should be available when any transport is ready"
+            );
+        }
     }
 
     /// Test summary generation.

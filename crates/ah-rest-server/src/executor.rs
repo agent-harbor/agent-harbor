@@ -48,7 +48,10 @@ fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
         "auto" => WorkingCopyMode::Auto,
         "in_place" | "in-place" | "inplace" => WorkingCopyMode::InPlace,
         "git_worktree" | "git-worktree" | "worktree" => WorkingCopyMode::Worktree,
-        "overlay" | "cow_overlay" | "cow-overlay" | "cowoverlay" => WorkingCopyMode::CowOverlay,
+        "overlay" | "cow_overlay" | "cow-overlay" | "cowoverlay" | "overlay_fskit"
+        | "overlay-fskit" | "overlay_interpose" | "overlay-interpose" => {
+            WorkingCopyMode::CowOverlay
+        }
         "snapshot" => WorkingCopyMode::Auto, // Snapshot is handled by Auto with ZFS/Btrfs
         _ => {
             warn!(
@@ -887,14 +890,28 @@ impl TaskExecutor {
         // explicitly select the AgentFS snapshot provider. Without this, auto-detection
         // would pick ZFS (score 90) over AgentFS (score 80), even though the source
         // resides inside the AgentFS FUSE mount.
+        //
+        // Transport-specific modes (overlay_fskit, overlay_interpose) use their
+        // respective --fs-snapshots variant so the agent fails hard if that specific
+        // transport is unavailable, rather than silently falling back.
         if matches!(working_copy_mode, WorkingCopyMode::CowOverlay)
             && provisioned_workspace.is_none()
         {
+            let original_mode = &internal_session.session.workspace.snapshot_provider;
+            let fs_snapshots_arg = if original_mode.contains("fskit") {
+                "agentfs-fskit"
+            } else if original_mode.contains("interpose") {
+                "agentfs-interpose"
+            } else {
+                "agentfs"
+            };
             extra_cli_args.push("--fs-snapshots".to_string());
-            extra_cli_args.push("agentfs".to_string());
+            extra_cli_args.push(fs_snapshots_arg.to_string());
             debug!(
                 session_id = %session_id,
-                "Added --fs-snapshots agentfs for overlay mode delegated to agent"
+                fs_snapshots = fs_snapshots_arg,
+                original_mode = %original_mode,
+                "Added --fs-snapshots for overlay mode delegated to agent"
             );
         }
 
@@ -1234,6 +1251,10 @@ impl TaskExecutor {
             || working_copy_mode == "overlay"
             || working_copy_mode == "cow-overlay"
             || working_copy_mode == "cow_overlay"
+            || working_copy_mode == "overlay_fskit"
+            || working_copy_mode == "overlay-fskit"
+            || working_copy_mode == "overlay_interpose"
+            || working_copy_mode == "overlay-interpose"
         {
             info!(
                 "Using {} mode, no executor-level workspace provisioning needed",

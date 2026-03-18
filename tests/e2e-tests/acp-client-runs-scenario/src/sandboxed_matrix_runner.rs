@@ -736,6 +736,8 @@ async fn run_matrix_cell(
     let temp_base = match working_copy_mode {
         "snapshot" => caps.test_root.clone(),
         "overlay" => caps.agentfs_mount.clone(),
+        // FSKit and Interpose work with any directory (no FUSE mount required)
+        "overlay_fskit" | "overlay_interpose" => None,
         _ => None,
     };
 
