@@ -570,9 +570,16 @@ impl AcpLaunchCommand {
     /// This uses `shell-words` for basic tokenization so callers can pass
     /// full commands such as `mock-agent --scenario foo.yaml` or
     /// `opencode-local acp`.
+    ///
+    /// On Windows, a custom splitter is used that preserves backslashes in
+    /// file paths instead of treating them as POSIX escape characters.
     pub fn from_command_string(cmd: &str) -> Result<Self, String> {
+        #[cfg(windows)]
+        let mut parts = Self::split_windows_cmd(cmd)?;
+        #[cfg(not(windows))]
         let mut parts = shell_words::split(cmd)
             .map_err(|e| format!("failed to parse ACP command \"{cmd}\": {e}"))?;
+
         let binary = parts
             .first()
             .cloned()
@@ -585,6 +592,46 @@ impl AcpLaunchCommand {
             binary: PathBuf::from(binary),
             args: parts,
         })
+    }
+
+    /// Split a command string for Windows, preserving backslashes in paths.
+    ///
+    /// Unlike `shell_words::split()`, this does NOT treat `\` as an escape
+    /// character. It handles both single-quoted and double-quoted arguments
+    /// while keeping backslash path separators intact.
+    #[cfg(windows)]
+    fn split_windows_cmd(cmd: &str) -> Result<Vec<String>, String> {
+        let mut result = Vec::new();
+        let mut current = String::new();
+        let mut in_double_quotes = false;
+        let mut in_single_quotes = false;
+
+        for ch in cmd.chars() {
+            match ch {
+                '"' if !in_single_quotes => {
+                    in_double_quotes = !in_double_quotes;
+                }
+                '\'' if !in_double_quotes => {
+                    in_single_quotes = !in_single_quotes;
+                }
+                ' ' | '\t' if !in_double_quotes && !in_single_quotes => {
+                    if !current.is_empty() {
+                        result.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(ch),
+            }
+        }
+
+        if in_double_quotes || in_single_quotes {
+            return Err(format!("Unclosed quote in command string: \"{cmd}\""));
+        }
+
+        if !current.is_empty() {
+            result.push(current);
+        }
+
+        Ok(result)
     }
 
     /// Render the launch command as a whitespace-joined string (best-effort).

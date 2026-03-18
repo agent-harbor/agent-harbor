@@ -72,7 +72,7 @@ fn normalize_model_id_for_launch(model_id: &str) -> &str {
 ///
 /// Ref: <https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html>
 fn resolve_exe_path(raw_exe: PathBuf) -> Result<PathBuf, String> {
-    match raw_exe.canonicalize() {
+    match dunce::canonicalize(&raw_exe) {
         Ok(canonical) => Ok(canonical),
         Err(_) => {
             let raw_str = raw_exe.to_string_lossy();
@@ -109,7 +109,7 @@ pub fn ah_full_path() -> Result<String, String> {
 
     if let Some(ah_bin) = std::env::var_os("AH_BIN") {
         let configured = PathBuf::from(ah_bin);
-        let canonical = configured.canonicalize().map_err(|e| {
+        let canonical = dunce::canonicalize(&configured).map_err(|e| {
             format!(
                 "Failed to canonicalize AH_BIN '{}': {}",
                 configured.display(),
@@ -131,8 +131,7 @@ pub fn ah_full_path() -> Result<String, String> {
     }
 
     if let Some(candidate) = workspace_ah_from_current_exe(&current_exe) {
-        let canonical = candidate
-            .canonicalize()
+        let canonical = dunce::canonicalize(&candidate)
             .map_err(|e| format!("Failed to canonicalize workspace ah path: {}", e))?;
         tracing::debug!(
             "Using workspace ah binary: {} (current_exe was: {})",
@@ -144,8 +143,7 @@ pub fn ah_full_path() -> Result<String, String> {
 
     // Current exe is not 'ah' (e.g., we're running in a test), look in PATH
     if let Ok(ah_path) = which::which("ah") {
-        let canonical = ah_path
-            .canonicalize()
+        let canonical = dunce::canonicalize(&ah_path)
             .map_err(|e| format!("Failed to canonicalize ah path: {}", e))?;
         tracing::debug!(
             "Using 'ah' from PATH: {} (current_exe was: {})",
