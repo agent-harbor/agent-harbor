@@ -400,6 +400,15 @@ impl FsSnapshotProvider for AgentFsProvider {
                     any(target_os = "linux", target_os = "windows")
                 )))]
                 if !Self::experimental_flag_enabled() {
+                    // On macOS with FSKit, don't suggest the experimental env var
+                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                    if !agentfs::modes::supports_fskit() {
+                        notes.push(
+                            "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
+                                .into(),
+                        );
+                    }
+                    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
                     notes.push(
                         "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
                             .into(),
@@ -445,6 +454,23 @@ impl FsSnapshotProvider for AgentFsProvider {
                         let _ = repo;
                         score = 70;
                     }
+                } else {
+                    // Even without the experimental flag, score FSKit on macOS —
+                    // it's production-ready and doesn't need the env var.
+                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                    {
+                        if agentfs::modes::supports_fskit() {
+                            notes.push(
+                                "FSKit available on macOS 15.4+ (native Apple framework)".into(),
+                            );
+                            let _ = repo;
+                            score = 80;
+                        }
+                    }
+                    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                    {
+                        let _ = repo;
+                    }
                 }
 
                 ProviderCapabilities {
@@ -477,9 +503,24 @@ impl FsSnapshotProvider for AgentFsProvider {
             "AgentFS prepare_writable_workspace invoked"
         );
         if !Self::experimental_flag_enabled() {
-            return Err(Error::provider(
-                "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
-            ));
+            // On macOS with FSKit available, bypass the experimental gate —
+            // FSKit is production-ready and doesn't need the env var.
+            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            {
+                if agentfs::modes::supports_fskit() {
+                    tracing::info!("FSKit available on macOS 15.4+, bypassing experimental gate");
+                } else {
+                    return Err(Error::provider(
+                        "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                    ));
+                }
+            }
+            #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+            {
+                return Err(Error::provider(
+                    "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                ));
+            }
         }
 
         if !repo.exists() {

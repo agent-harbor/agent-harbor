@@ -68,6 +68,14 @@ pub struct TestFilesystemCapabilities {
     /// This indicates that AgentFS has been started for the test session.
     pub agentfs_ready: bool,
 
+    /// Whether FSKit overlay mode is available (macOS 15.4+).
+    ///
+    /// True when running on macOS 15.4+ with the FSKit extension installed
+    /// and activated. Detected via `agentfs::modes::supports_fskit()`.
+    /// FSKit provides native Apple user-space filesystem support without
+    /// requiring FUSE or a daemon socket.
+    pub fskit_ready: bool,
+
     /// Path to the AgentFS FUSE mount point, if available and accessible.
     ///
     /// This is used as the temp directory base for overlay mode tests, because
@@ -223,6 +231,18 @@ impl TestFilesystemCapabilities {
             None
         };
 
+        // Detect FSKit availability (macOS 15.4+ native overlay)
+        #[cfg(target_os = "macos")]
+        let fskit_ready = agentfs::modes::supports_fskit();
+        #[cfg(not(target_os = "macos"))]
+        let fskit_ready = false;
+
+        if fskit_ready {
+            status_messages.push("FSKit: available (macOS 15.4+ native overlay)".to_string());
+        } else {
+            status_messages.push("FSKit: not available".to_string());
+        }
+
         // Detect sandbox availability by checking for user namespace support
         let sandbox_ready = Self::check_user_namespace_support();
         if sandbox_ready {
@@ -278,6 +298,7 @@ impl TestFilesystemCapabilities {
             git_ready,
             agentfs_ready,
             agentfs_mount,
+            fskit_ready,
             sandbox_ready,
             test_root,
             opencode_available,
@@ -447,10 +468,9 @@ impl TestFilesystemCapabilities {
     pub fn available_working_copy_modes(&self) -> Vec<&'static str> {
         let mut modes = vec!["in_place", "git_worktree"];
 
-        // Overlay mode requires the AgentFS FUSE mount to be accessible (not just the
-        // daemon socket), because the provider probes upward for .agentfs/control and
-        // test sources must be created inside the mount.
-        if self.agentfs_mount.is_some() {
+        // Overlay mode: available via FSKit (macOS 15.4+ native), FUSE mount, or
+        // native CoW filesystems. FSKit doesn't require a FUSE mount or daemon socket.
+        if self.fskit_ready || self.agentfs_mount.is_some() {
             modes.push("overlay");
         }
 
@@ -475,10 +495,12 @@ impl TestFilesystemCapabilities {
             "in_place" | "in-place" => true,
             "worktree" | "git_worktree" => self.git_ready,
             "cow_overlay" | "cow-overlay" | "overlay" => {
-                // COW overlay is available if the AgentFS FUSE mount is accessible
-                // (daemon running AND mount point has control file), or if a native
-                // CoW filesystem (ZFS/Btrfs) is ready.
-                self.agentfs_mount.is_some() || self.zfs_ready || self.btrfs_ready
+                // COW overlay is available via FSKit (macOS 15.4+ native), AgentFS
+                // FUSE mount, or native CoW filesystem (ZFS/Btrfs).
+                self.fskit_ready
+                    || self.agentfs_mount.is_some()
+                    || self.zfs_ready
+                    || self.btrfs_ready
             }
             "auto" => true, // Auto mode always available
             _ => false,
@@ -610,6 +632,9 @@ impl TestFilesystemCapabilities {
         }
         if self.agentfs_ready {
             parts.push("AgentFS");
+        }
+        if self.fskit_ready {
+            parts.push("FSKit");
         }
         if self.sandbox_ready {
             parts.push("Sandbox");

@@ -245,6 +245,9 @@ agent-client-protocol-schema = { workspace = true }
 # Agent session watchers (for native TUI mode testing)
 ah-agents = { workspace = true }
 
+# AgentFS transport library (for FSKit detection)
+agentfs = { workspace = true }
+
 # Agent Harbor core (for LocalTaskManager and RestTaskManager)
 ah-core = { workspace = true }
 
