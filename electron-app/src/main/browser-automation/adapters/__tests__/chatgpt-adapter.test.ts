@@ -9,6 +9,7 @@
 import { test, expect } from '@playwright/test';
 import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
 import { chromium } from 'playwright';
+import { launchTestBrowser } from './test-browser-utils.js';
 import { ChatGptAdapter } from '../chatgpt/index.js';
 import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';
 import type { PlaywrightManager } from '../../playwright-manager.js';
@@ -1256,7 +1257,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
   test.beforeAll(async () => {
     // Start mock server on a random port
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1395,7 +1396,7 @@ test.describe('ChatGptAdapter - listChats', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1538,7 +1539,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1652,7 +1653,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -1755,7 +1756,7 @@ test.describe('ChatGptAdapter - newChat', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -1919,7 +1920,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -2071,7 +2072,7 @@ test.describe('ChatGptAdapter - submitAndWait', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -2154,7 +2155,7 @@ test.describe('ChatGptAdapter - isStreaming', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -2240,7 +2241,7 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -2338,7 +2339,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -2567,7 +2568,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
     baseUrl = `http://localhost:${mockServer.port}`;
   });
 
@@ -2811,7 +2812,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     baseUrl = `http://localhost:${mockServer.port}`;
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -3063,7 +3064,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     baseUrl = `http://localhost:${mockServer.port}`;
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -3275,7 +3276,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     baseUrl = `http://localhost:${mockServer.port}`;
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -3521,7 +3522,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
     baseUrl = `http://localhost:${mockServer.port}`;
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {

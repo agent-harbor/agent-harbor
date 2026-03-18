@@ -26,6 +26,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
+// Chromium flags needed for headless CI environments (NixOS runners)
+const ciChromiumArgs = process.env.CI
+  ? ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-zygote']
+  : [];
+
 let mockServer: ChildProcess | null = null;
 
 /**
@@ -59,7 +64,7 @@ async function launchElectronApp(
 
   const app = await electron.launch({
     executablePath: electronExecutable,
-    args: [appPath, userDataArg],
+    args: [appPath, userDataArg, ...ciChromiumArgs],
     timeout: 30000,
     env: {
       ...process.env,

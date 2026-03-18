@@ -10,6 +10,7 @@
 import { test, expect } from '@playwright/test';
 import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
 import { chromium } from 'playwright';
+import { launchTestBrowser } from './test-browser-utils.js';
 import { GrokAdapter } from '../grok/index.js';
 import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';
 import type { PlaywrightManager } from '../../playwright-manager.js';
@@ -1123,7 +1124,7 @@ test.describe('GrokAdapter - verifyLogin with Mock Server', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1228,7 +1229,7 @@ test.describe('GrokAdapter - listChats', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1332,7 +1333,7 @@ test.describe('GrokAdapter - enumerateMessages', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1430,7 +1431,7 @@ test.describe('GrokAdapter - Model Selection', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1503,7 +1504,7 @@ test.describe('GrokAdapter - Think Mode', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1594,7 +1595,7 @@ test.describe('GrokAdapter - DeepSearch', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1685,7 +1686,7 @@ test.describe('GrokAdapter - Streaming', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
@@ -1802,7 +1803,7 @@ test.describe('GrokAdapter - loadChat and newChat', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer(0);
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {

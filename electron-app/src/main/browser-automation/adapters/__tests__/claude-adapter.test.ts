@@ -10,6 +10,7 @@
 import { test, expect } from '@playwright/test';
 import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
 import { chromium } from 'playwright';
+import { launchTestBrowser } from './test-browser-utils.js';
 import { ClaudeAdapter } from '../claude/index.js';
 import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';
 import type { PlaywrightManager } from '../../playwright-manager.js';
@@ -1176,7 +1177,7 @@ test.describe('ClaudeAdapter - Integration with mock server', () => {
 
   test.beforeAll(async () => {
     mockServer = await startMockServer();
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTestBrowser();
   });
 
   test.afterAll(async () => {
