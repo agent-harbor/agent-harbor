@@ -70,11 +70,35 @@
         ./nix/vm-recipes
         ./nix/devshell.nix
         ./nix/nixos-modules.nix
-        # Enable the `bundlers` perSystem option so nix/packages.nix can
-        # re-export bundler functions from NixOS/bundlers and nix-appimage.
-        # This allows `nix bundle --bundler .#toDEB .#agent-harbor` etc.
-        inputs.flake-parts.flakeModules.bundlers
       ];
+
+      # Re-export bundler functions directly on the flake output.
+      # We intentionally bypass flake-parts' perSystem bundlers option because
+      # its `types.functionTo` wraps plain lambdas into functors (attrsets with
+      # __functor), which `nix flake check` rejects ("bundler must be a function").
+      # Setting them here preserves the raw lambdas from the upstream inputs.
+      flake.bundlers =
+        let
+          linuxSystems = [
+            "x86_64-linux"
+            "aarch64-linux"
+          ];
+          mkBundlers =
+            system:
+            (inputs.bundlers.bundlers.${system} or { })
+            // (
+              let
+                appimage = inputs.nix-appimage.bundlers.${system} or { };
+              in
+              if appimage ? default then { toAppImageNS = appimage.default; } else { }
+            );
+        in
+        builtins.listToAttrs (
+          map (system: {
+            name = system;
+            value = mkBundlers system;
+          }) linuxSystems
+        );
     };
 
   # IMPORTANT: Do NOT use `git+file:./vendor/<submodule>` style URLs for flake inputs!

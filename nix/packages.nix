@@ -1169,25 +1169,5 @@
         sandbox-tools-portable = sandbox-tools-portable;
       };
 
-      # Re-export bundler functions from flake inputs so that
-      #   nix bundle --bundler .#toDEB .#agent-harbor
-      # uses the versions pinned in flake.lock.
-      #
-      # NixOS/bundlers provides: toDEB, toRPM, toArx, toDockerImage, toAppImage, etc.
-      # ralismark/nix-appimage provides a higher-quality AppImage bundler with
-      # User Namespace support; it is re-exported as "toAppImageNS".
-      #
-      # These bundlers only produce Linux artifacts; gating with isLinux avoids
-      # evaluation errors on macOS.
-      # See: https://github.com/NixOS/bundlers
-      # See: https://github.com/ralismark/nix-appimage
-      bundlers = lib.optionalAttrs isLinux (
-        # All bundlers from NixOS/bundlers (toDEB, toRPM, toArx, etc.)
-        (inputs'.bundlers.bundlers or { })
-        // lib.optionalAttrs ((inputs'.nix-appimage.bundlers or { }) ? default) {
-          # ralismark/nix-appimage bundler (User Namespace based)
-          toAppImageNS = inputs'.nix-appimage.bundlers.default;
-        }
-      );
     };
 }

@@ -138,11 +138,6 @@ in
 makeTest {
   name = "agent-harbor-observability";
 
-  meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor Observability Stack NixOS module";
-    maintainers = with maintainers; [ ];
-  };
-
   nodes = {
     # Test basic observability stack (Prometheus + Grafana + Loki)
     basic =
