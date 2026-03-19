@@ -464,7 +464,8 @@
         # When no display server is available (SSH, CI, headless), `ah ask` and
         # `ah research` bypass Electron's BrowserWindow and use Playwright directly
         # with this browser. The nix-managed chromium works reliably on NixOS.
-        export AH_AGENT_BROWSER_EXECUTABLE="${pkgs.chromium}/bin/chromium"
+        # Chromium is not packaged for aarch64-darwin, so only set this on Linux.
+        ${pkgs.lib.optionalString isLinux ''export AH_AGENT_BROWSER_EXECUTABLE="${pkgs.chromium}/bin/chromium"''}
 
         # Convenience function for Docson
         docson () {
