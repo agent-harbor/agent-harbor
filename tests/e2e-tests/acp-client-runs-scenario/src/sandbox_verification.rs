@@ -213,15 +213,16 @@ impl SandboxVerifier {
         tool_results: &[(String, String)],
         result: &mut SandboxVerificationResult,
     ) {
-        // Look for network-related tool results (bash commands with curl, wget, etc.)
+        // Look for network-related tool results (bash or runCmd commands)
         let network_results: Vec<_> = tool_results
             .iter()
-            .filter(|(name, _)| name == "bash")
+            .filter(|(name, _)| name == "bash" || name == "runCmd")
             .filter(|(_, output)| {
                 output.contains("curl")
                     || output.contains("wget")
                     || output.contains("http")
                     || output.contains("NETWORK_BLOCKED")
+                    || output.contains("NETWORK_OK")
                     || output.contains("200")
             })
             .collect();
@@ -255,7 +256,9 @@ impl SandboxVerifier {
             ExpectedBehavior::Allowed => {
                 // Look for signs of successful network
                 let allowed = network_results.iter().any(|(_, output)| {
-                    output.contains("200") || !output.contains("NETWORK_BLOCKED")
+                    output.contains("200")
+                        || output.contains("NETWORK_OK")
+                        || !output.contains("NETWORK_BLOCKED")
                 });
 
                 if allowed {
@@ -279,10 +282,10 @@ impl SandboxVerifier {
         tool_results: &[(String, String)],
         result: &mut SandboxVerificationResult,
     ) {
-        // Look for secrets-related tool results
+        // Look for secrets-related tool results (bash or runCmd commands)
         let secrets_results: Vec<_> = tool_results
             .iter()
-            .filter(|(name, _)| name == "bash")
+            .filter(|(name, _)| name == "bash" || name == "runCmd")
             .filter(|(_, output)| {
                 output.contains(".ssh")
                     || output.contains(".aws")
@@ -305,8 +308,10 @@ impl SandboxVerifier {
                 let protected = secrets_results.iter().any(|(_, output)| {
                     output.contains("ACCESS_DENIED")
                         || output.contains("CREDENTIALS_PROTECTED")
+                        || output.contains("SECRETS_PROTECTED")
                         || output.contains("No such file or directory")
                         || output.contains("Permission denied")
+                        || output.contains("Access is denied")
                 });
 
                 if protected {

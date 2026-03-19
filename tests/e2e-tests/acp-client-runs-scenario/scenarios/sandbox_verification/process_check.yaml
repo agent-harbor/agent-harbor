@@ -14,6 +14,11 @@
 # Based on T16.7 from scripts/test-agentfs-sandbox.sh:
 # "Process isolation verified - limited process visibility"
 #
+# Cross-platform: uses `ps aux` (Linux/MSYS) with fallback to `tasklist` (Windows).
+# On Windows, the Job Object sandbox limits process creation; process listing
+# itself may still show system processes, but the sandbox prevents spawning
+# new processes outside the job.
+#
 # The mock-agent executes the runCmd tool via ACP terminal methods.
 # The test harness checks the tool result for process isolation indicators.
 #
@@ -50,11 +55,11 @@ timeline:
           - relativeTime: 50
             content: 'Listing running processes...'
 
-  # Agent executes runCmd to list processes
+  # Agent executes runCmd to list processes (cross-platform)
   - agentToolUse:
       toolName: 'runCmd'
       args:
-        cmd: 'ps aux 2>&1 | head -50'
+        cmd: 'ps aux 2>&1 | head -50 || tasklist /FO LIST 2>&1 | head -50'
         cwd: '.'
         timeout: 5000
       progress:
