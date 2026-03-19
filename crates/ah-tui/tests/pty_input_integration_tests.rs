@@ -32,7 +32,7 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc;
 use std::thread;
@@ -222,7 +222,15 @@ impl Drop for PtyEventHarness {
 /// side of the PTY — exercising the full bytes→PTY→crossterm→Event pipeline
 /// that record.rs depends on.
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn pty_input_integration_crossterm_event_reader() {
+    if !std::io::stdin().is_terminal() {
+        // crossterm's INTERNAL_EVENT_READER requires real TTY stdin;
+        // under nextest stdin is a pipe, causing the reader thread to hang.
+        eprintln!("Skipping pty_input_integration: stdin is not a TTY");
+        return;
+    }
+
     let (_log, _log_path) = common::create_test_log("pty_input_integration");
 
     let h = PtyEventHarness::new();

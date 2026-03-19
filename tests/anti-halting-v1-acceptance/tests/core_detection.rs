@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Test scaffolding — constants and imports will be used as test cases are added.
+#![allow(unused_imports, dead_code)]
+
 //! Core Detection acceptance tests (CD-1 through CD-3).
 //!
 //! These tests verify the detection accuracy requirements from the v1 checklist:

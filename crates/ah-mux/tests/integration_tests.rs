@@ -1248,6 +1248,12 @@ mod tests {
         #[serial_test::file_serial]
         fn test_zellij_comprehensive() {
             skip_in_ci!("zellij comprehensive tests require TTY environment not available in CI");
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                ci_skip_tracker::skip_void!(
+                    "zellij comprehensive test requires a TTY (not available under nextest)"
+                );
+            }
             let log_file = init_tracing_with_file("zellij_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_zellij_comprehensive_test();

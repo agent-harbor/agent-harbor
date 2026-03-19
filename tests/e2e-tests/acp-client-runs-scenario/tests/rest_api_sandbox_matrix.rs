@@ -302,7 +302,9 @@ fn is_sandbox_available() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        true // macOS uses Seatbelt profiles
+        // macOS Seatbelt profiles don't support the Linux namespace-based
+        // network isolation tested here (e.g. /proc/net/route checks).
+        false
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

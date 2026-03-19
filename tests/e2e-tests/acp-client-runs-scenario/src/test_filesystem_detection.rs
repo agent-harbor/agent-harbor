@@ -429,6 +429,11 @@ impl TestFilesystemCapabilities {
     /// The sandbox-core crate uses Linux user namespaces (CLONE_NEWUSER) for isolation.
     /// This checks if unprivileged user namespaces are enabled on the system.
     fn check_user_namespace_support() -> bool {
+        // User namespaces are a Linux-only feature
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+
         // Check if unprivileged user namespaces are enabled
         // This sysctl controls whether unprivileged users can create user namespaces
         if let Ok(content) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
@@ -807,6 +812,7 @@ mod tests {
 
     /// Test transport-specific overlay detection (FSKit and Interpose).
     #[test]
+    #[allow(clippy::disallowed_methods)] // Test diagnostics use eprintln per convention
     fn test_overlay_transport_detection() {
         let caps = TestFilesystemCapabilities::detect();
         let modes = caps.available_working_copy_modes();
