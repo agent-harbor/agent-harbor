@@ -107,10 +107,7 @@ fn get_all_working_copy_modes(caps: &TestFilesystemCapabilities) -> Vec<String> 
 fn get_sandbox_profiles(caps: &TestFilesystemCapabilities) -> Vec<SandboxProfile> {
     let mut profiles = vec![SandboxProfile::Disabled];
 
-    if caps.sandbox_ready && !cfg!(windows) {
-        // Windows: sandbox Job Objects exist but --sandbox flag fails with "Access is denied"
-        // when used with mock-agent. WFP network isolation is not yet implemented.
-        // See Local-Sandboxing-on-Windows.status.md M4 for outstanding tasks.
+    if caps.sandbox_ready {
         profiles.push(SandboxProfile::NetworkIsolated);
         // TODO: WithNetwork profile causes agent failures (exit code 1) with mock-agent.
         // This needs investigation - possibly related to how sandbox network options

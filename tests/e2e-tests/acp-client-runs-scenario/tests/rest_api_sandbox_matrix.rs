@@ -286,16 +286,17 @@ fn sandbox_config_with_network() -> SandboxConfig {
 
 /// Check if sandbox mode is available.
 ///
-/// The project uses its own sandbox implementation (sandbox-core) which uses Linux
-/// user namespaces. Since we control the test environment and user namespaces should
-/// be available, this function always returns true.
+/// Check whether the platform's sandbox provider is available.
 ///
-/// Per CLI.md, sandbox defaults to "local" mode which uses namespaces/seccomp on Linux.
-/// The sandbox is built into the project using Linux user namespaces (sandbox-core crate).
+/// Per CLI.md, sandbox defaults to "local" mode:
+/// - Linux: user namespaces / seccomp (sandbox-core crate)
+/// - macOS: Seatbelt profiles
+/// - Windows: Job Objects + interpose DLL (ah-sandbox-windows crate)
+///
+/// This must stay consistent with `TestFilesystemCapabilities::check_user_namespace_support()`
+/// in `test_filesystem_detection.rs`, which is the canonical availability check used by the
+/// sandboxed matrix runner.
 fn is_sandbox_available() -> bool {
-    // The sandbox implementation uses Linux user namespaces which should be available
-    // in our controlled test environment. If user namespaces are not available,
-    // the sandbox will fail at runtime with an appropriate error message.
     #[cfg(target_os = "linux")]
     {
         true
@@ -306,9 +307,13 @@ fn is_sandbox_available() -> bool {
         // network isolation tested here (e.g. /proc/net/route checks).
         false
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
     {
-        false // Other platforms not supported
+        true // Windows Job Objects + interpose DLL
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
     }
 }
 
@@ -510,13 +515,6 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 #[tokio::test]
 async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        // `ah agent start` in_place mode fails with "Access is denied" during
-        // TUI session initialization on Windows. The REST executor doesn't pass
-        // --headless for in_place mode, and the TUI spawn fails.
-        return Ok(());
-    }
-
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
     info!("Test workspace: {:?}", temp_dir.path());
@@ -755,9 +753,6 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
     skip_in_ci_result!("Sandbox network isolation times out in CI runners");
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires Linux namespace sandboxing");
-    }
 
     if !is_sandbox_available() {
         warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
@@ -778,11 +773,13 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     // Build harness with network-isolated sandbox via REST API
     // Use in_place working copy mode to avoid expensive workspace provisioning.
     // This test only verifies sandbox network isolation, not filesystem isolation.
-    // Timeout reduced to 15s since the network check is now instant (no external requests).
+    // On Windows, the sandbox path adds process-spawning overhead (ConPTY, ACP session,
+    // Job Object creation), so allow more time for events to arrive.
+    let event_timeout = if cfg!(windows) { 90 } else { 15 };
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
         .working_copy_mode("in_place")
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(event_timeout))
         .prompt("Check network configuration")
         .sandbox_config(sandbox_config_network_isolated())
         .build()
@@ -871,9 +868,6 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires Linux namespace sandboxing");
-    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
@@ -976,9 +970,6 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 #[tokio::test]
 async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires Linux namespace sandboxing");
-    }
 
     if !is_sandbox_available() {
         warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
@@ -1223,12 +1214,6 @@ async fn test_report_matrix_capabilities() {
 #[tokio::test]
 async fn test_rest_api_configuration_matrix() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        // in_place cells fail with write_marker.yaml on Windows, and sandbox
-        // (NetworkIsolated) cells fail with "Access is denied". Same root causes
-        // as test_rest_api_working_copy_mode_in_place.
-        return Ok(());
-    }
 
     let temp_base = TempDir::new()?;
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
