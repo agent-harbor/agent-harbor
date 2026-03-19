@@ -100,9 +100,13 @@ impl Default for WindowsSandboxProvider {
 ///
 /// This is the low-level entry point for CLI sandbox integration. It:
 /// 1. Creates a Job Object with `KILL_ON_JOB_CLOSE`
-/// 2. Spawns the process suspended via `CreateProcessW`
-/// 3. Assigns it to the Job Object
+/// 2. Spawns the process suspended via `CreateProcessW` with handle inheritance
+/// 3. Assigns the process to the Job Object
 /// 4. Resumes and waits for completion
+///
+/// DLL injection is intentionally NOT used here because the spawned process
+/// is a management process (`ah tui acp-client`) that needs full system access.
+/// API-level sandbox hooks would interfere with its IPC and process management.
 ///
 /// On non-Windows platforms, returns an error.
 pub fn run_in_job_object(
@@ -117,15 +121,29 @@ pub fn run_in_job_object(
     #[cfg(windows)]
     {
         use std::ffi::c_void;
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
         use windows_sys::Win32::System::Threading::{
-            CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess,
-            WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+            CreateProcessW, GetExitCodeProcess, ResumeThread, STARTF_USESTDHANDLES,
+            TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
+            CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
         };
 
-        let session_id = format!("cli-{}", std::process::id());
-        let job_name = format!("ah-sandbox-{}", session_id);
+        // Note: DLL injection is NOT used here. This function spawns the
+        // management process (ah tui acp-client) which needs full system access
+        // to orchestrate the agent. The interpose DLL hooks would interfere with
+        // its named-pipe IPC, process management, and network operations.
+        // Sandbox isolation is provided by:
+        // 1. Job Object containment (KILL_ON_JOB_CLOSE for the entire process tree)
+        // 2. The agent subprocess itself applies DLL-based hooks when needed
+
+        // Create Job Object
         let job_config = job_object::JobObjectConfig::default();
+        let job_name = format!("ah-sandbox-run-{}", std::process::id());
         let job = job_object::JobObjectContainer::create(&job_name, &job_config)
             .map_err(|e| format!("Failed to create Job Object: {e}"))?;
 
@@ -143,7 +161,6 @@ pub fn run_in_job_object(
                 cmd_line.push_str(arg);
             }
         }
-
         let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
 
         let cwd_wide: Vec<u16> = working_dir
@@ -152,7 +169,7 @@ pub fn run_in_job_object(
             .chain(std::iter::once(0))
             .collect();
 
-        // Build sorted environment block
+        // Build environment block from provided env_vars
         let mut sorted_env: Vec<(String, String)> = env_vars.to_vec();
         sorted_env.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
 
@@ -164,18 +181,36 @@ pub fn run_in_job_object(
         }
         env_block.push(0);
 
+        // Get parent standard handles for inheritance
+        let h_stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let h_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let h_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+
+        for &h in &[h_stdin, h_stdout, h_stderr] {
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                unsafe {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+        }
+
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = h_stdin;
+        si.hStdOutput = h_stdout;
+        si.hStdError = h_stderr;
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-        let create_flags = CREATE_SUSPENDED | 0x00000400; // CREATE_UNICODE_ENVIRONMENT
+        let create_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+
         let result = unsafe {
             CreateProcessW(
                 std::ptr::null(),
                 cmd_wide.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                0,
+                1, // bInheritHandles = TRUE
                 create_flags,
                 env_block.as_ptr() as *const c_void,
                 cwd_wide.as_ptr(),
@@ -191,6 +226,7 @@ pub fn run_in_job_object(
             ));
         }
 
+        // Assign to Job Object before resuming
         if let Err(e) = job.assign_process(pi.hProcess) {
             unsafe {
                 TerminateProcess(pi.hProcess, 1);
@@ -205,9 +241,11 @@ pub fn run_in_job_object(
             CloseHandle(pi.hThread);
         }
 
+        // Wait for process to complete
         let wait_result = unsafe { WaitForSingleObject(pi.hProcess, u32::MAX) };
 
         let exit_code = if wait_result == 0 {
+            // WAIT_OBJECT_0
             let mut code: u32 = 0;
             unsafe {
                 GetExitCodeProcess(pi.hProcess, &mut code);
@@ -243,12 +281,20 @@ impl SandboxProvider for WindowsSandboxProvider {
 
         #[cfg(windows)]
         {
-            use std::ffi::c_void;
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::Threading::{
-                CreateProcessW, GetExitCodeProcess, ResumeThread, WaitForSingleObject,
-                CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+            use std::ffi::{CString, c_void};
+            use windows_sys::Win32::Foundation::{
+                CloseHandle, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
             };
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            };
+            use windows_sys::Win32::System::Threading::{
+                CreateProcessW, GetExitCodeProcess, ResumeThread, STARTF_USESTDHANDLES,
+                WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                PROCESS_INFORMATION, STARTUPINFOW,
+            };
+
+            let interpose_dll = self.find_interpose_dll();
 
             let job_config = job_object::JobObjectConfig::default();
             let job = job_object::JobObjectContainer::create(&job_name, &job_config)
@@ -287,12 +333,26 @@ impl SandboxProvider for WindowsSandboxProvider {
                 env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
                 env_vars.push((key.clone(), value.clone()));
             }
-            if let Some(ref dll_path) = self.find_interpose_dll() {
-                env_vars.push((
-                    "AH_SANDBOX_INTERPOSE_DLL".to_string(),
-                    dll_path.to_string_lossy().to_string(),
-                ));
+            if interpose_dll.is_some() {
+                env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case("AH_SANDBOX_SESSION_ID"));
                 env_vars.push(("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()));
+
+                if !env_vars
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_NET_POLICY"))
+                {
+                    env_vars.push((
+                        "AH_SANDBOX_NET_POLICY".to_string(),
+                        "loopback_only".to_string(),
+                    ));
+                }
+
+                if !env_vars
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_OVERLAY_DRIVE"))
+                {
+                    env_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
+                }
             }
             env_vars.sort_by(|(a, _), (b, _)| a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase()));
 
@@ -304,29 +364,97 @@ impl SandboxProvider for WindowsSandboxProvider {
             }
             env_block.push(0);
 
+            // Get current standard handles to pass to the child process.
+            let h_stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            let h_stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let h_stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+
+            for &h in &[h_stdin, h_stdout, h_stderr] {
+                if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                    }
+                }
+            }
+
             let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = h_stdin;
+            si.hStdOutput = h_stdout;
+            si.hStdError = h_stderr;
             let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-            let create_flags = CREATE_SUSPENDED | 0x00000400; // CREATE_UNICODE_ENVIRONMENT
-            let result = unsafe {
-                CreateProcessW(
-                    std::ptr::null(),
-                    cmd_wide.as_mut_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    create_flags,
-                    env_block.as_ptr() as *const c_void,
-                    cwd_wide.as_ptr(),
-                    &si,
-                    &mut pi,
-                )
+            let create_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+
+            let result = if let Some(ref dll_path) = interpose_dll {
+                #[link(name = "detours", kind = "static")]
+                unsafe extern "system" {
+                    fn DetourCreateProcessWithDllsW(
+                        lpApplicationName: *const u16,
+                        lpCommandLine: *mut u16,
+                        lpProcessAttributes: *const c_void,
+                        lpThreadAttributes: *const c_void,
+                        bInheritHandles: i32,
+                        dwCreationFlags: u32,
+                        lpEnvironment: *const c_void,
+                        lpCurrentDirectory: *const u16,
+                        lpStartupInfo: *const STARTUPINFOW,
+                        lpProcessInformation: *mut PROCESS_INFORMATION,
+                        nDlls: u32,
+                        rlpDlls: *mut *const i8,
+                        pfCreateProcessW: *const c_void,
+                    ) -> i32;
+                }
+
+                let dll_path_str = dll_path.to_string_lossy();
+                let dll_cstring = CString::new(dll_path_str.as_bytes()).map_err(|e| {
+                    ah_sandbox::Error::execution(format!("Invalid DLL path: {e}"))
+                })?;
+                let mut dll_ptrs: Vec<*const i8> = vec![dll_cstring.as_ptr()];
+
+                unsafe {
+                    DetourCreateProcessWithDllsW(
+                        std::ptr::null(),
+                        cmd_wide.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1, // bInheritHandles = TRUE
+                        create_flags,
+                        env_block.as_ptr() as *const c_void,
+                        cwd_wide.as_ptr(),
+                        &si,
+                        &mut pi,
+                        dll_ptrs.len() as u32,
+                        dll_ptrs.as_mut_ptr(),
+                        std::ptr::null(),
+                    )
+                }
+            } else {
+                unsafe {
+                    CreateProcessW(
+                        std::ptr::null(),
+                        cmd_wide.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1, // bInheritHandles = TRUE
+                        create_flags,
+                        env_block.as_ptr() as *const c_void,
+                        cwd_wide.as_ptr(),
+                        &si,
+                        &mut pi,
+                    )
+                }
             };
 
             if result == 0 {
+                let api_name = if interpose_dll.is_some() {
+                    "DetourCreateProcessWithDllsW"
+                } else {
+                    "CreateProcessW"
+                };
                 return Err(ah_sandbox::Error::execution(format!(
-                    "CreateProcessW failed: {}",
+                    "{api_name} failed: {}",
                     std::io::Error::last_os_error()
                 )));
             }

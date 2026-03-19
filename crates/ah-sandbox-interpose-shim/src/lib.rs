@@ -159,8 +159,12 @@ fn initialize_sandbox_shim() {
         config.overlay_drive, config.session_id, config.net_policy, config.dynamic_approval
     ));
 
-    // Initialize path rewriter
-    let _ = REWRITER.set(PathRewriter::new(&config.overlay_drive));
+    // Initialize path rewriter (only when an overlay drive is configured;
+    // an empty overlay_drive means sandbox mode without filesystem isolation,
+    // e.g. Job Object + network isolation only).
+    if !config.overlay_drive.is_empty() {
+        let _ = REWRITER.set(PathRewriter::new(&config.overlay_drive));
+    }
 
     // Initialize network policy
     let _ = NET_POLICY.set(config.net_policy);
