@@ -424,6 +424,78 @@ jobs:
           retention-days: 7
 
   # --------------------------------------------------------------------------
+  # Portable Linux Binaries (aarch64)
+  #
+  # Builds the same portable tarball as the x86_64 variant in build-linux,
+  # but on an aarch64 runner. Produces:
+  #   agent-harbor-portable-<version>-aarch64-linux.tar.gz
+  # --------------------------------------------------------------------------
+  build-portable-linux-aarch64:
+    name: Build portable Linux binaries (aarch64)
+    if: false # Disabled: no arm64 runner available yet
+    runs-on: [self-hosted, nixos, aarch64]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Build portable agentfs-fuse binary
+        run: just build-portable-agentfs-fuse
+
+      - name: Build portable ah CLI binary
+        run: just build-portable-ah
+
+      - name: Build portable ah-fs-snapshots-daemon binary
+        run: just build-portable-ah-fs-snapshots-daemon
+
+      - name: Verify portable binaries
+        run: |
+          just verify-portable-agentfs-fuse
+          just verify-portable-ah
+          just verify-portable-ah-fs-snapshots-daemon
+
+      - name: Create portable binaries tarball
+        run: |
+          bash -c '
+            VERSION="${GITHUB_REF_NAME#v}"
+            TARBALL_DIR="agent-harbor-portable-aarch64-linux"
+
+            mkdir -p "${TARBALL_DIR}/bin"
+
+            cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
+            cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
+            cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
+
+            echo "Binary types:"
+            file "${TARBALL_DIR}/bin/"*
+
+            tar -czvf "agent-harbor-portable-${VERSION}-aarch64-linux.tar.gz" "${TARBALL_DIR}"
+
+            echo "Created portable tarball:"
+            ls -la "agent-harbor-portable-${VERSION}-aarch64-linux.tar.gz"
+            echo ""
+            echo "Contents:"
+            tar -tvf "agent-harbor-portable-${VERSION}-aarch64-linux.tar.gz"
+          '
+
+      - name: Upload portable binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-linux-aarch64
+          path: agent-harbor-portable-*.tar.gz
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
   # Electron Linux Packages (AppImage, .deb, .rpm)
   #
   # Builds cross-platform Electron desktop application for Linux.
@@ -1644,11 +1716,18 @@ jobs:
           name: install-script
           path: dist/
 
-      - name: Download portable Linux binaries
+      - name: Download portable Linux binaries (x86_64)
         uses: actions/download-artifact@v4
         with:
           name: portable-linux-x86_64
           path: dist/
+
+      # aarch64 portable artifacts disabled — no arm64 runner available yet
+      # - name: Download portable Linux binaries (aarch64)
+      #   uses: actions/download-artifact@v4
+      #   with:
+      #     name: portable-linux-aarch64
+      #     path: dist/
 
       - name: List release artifacts
         run: ls -la dist/
