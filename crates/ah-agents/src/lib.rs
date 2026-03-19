@@ -214,6 +214,7 @@ pub use tui_session::{TuiAcpSession, TuiSessionConfig};
 
 // Re-export common types
 pub use common::AgentStatus;
+pub use paths::default_session_socket_dir;
 
 // Re-export core agent types
 pub use ah_core::agent_binary::AgentBinary;

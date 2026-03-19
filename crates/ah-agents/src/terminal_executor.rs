@@ -530,10 +530,23 @@ impl TerminalCommandExecutor {
                 .await
                 {
                     Ok(mut recorder) => {
-                        // Verify socket file exists before signaling readiness
+                        // Verify the session socket is ready.
+                        // On Unix, IpcListener creates a socket file on disk, so
+                        // we verify it exists. On Windows, IpcListener creates a
+                        // named pipe which has no file — if
+                        // PassthroughRecorder::start() succeeded, the pipe is
+                        // already listening.
                         let socket_ready =
                             if let Some(ref socket_path) = recorder_config.session_socket_path {
-                                if socket_path.exists() {
+                                if cfg!(windows) {
+                                    debug!(
+                                        execution_id = %exec_id_clone,
+                                        socket_path = %socket_path.display(),
+                                        pipe_name = %ah_ipc::to_pipe_name(socket_path),
+                                        "Session named pipe ready (bind succeeded)"
+                                    );
+                                    true
+                                } else if socket_path.exists() {
                                     debug!(
                                         execution_id = %exec_id_clone,
                                         socket_path = %socket_path.display(),

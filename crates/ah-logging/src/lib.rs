@@ -359,8 +359,17 @@ pub fn get_standard_log_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         // Windows: %APPDATA%\agent-harbor\agent-harbor.log
-        let mut path = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("C:\\Users\\Default\\AppData\\Roaming"));
+        //
+        // Prefer the APPDATA env var over dirs::data_dir() because the latter
+        // calls SHGetKnownFolderPath which can fail when USERPROFILE is
+        // overridden (e.g., in sandbox environments where agent subprocesses
+        // run with an isolated session-home).  When the API fails,
+        // dirs::data_dir() returns None and the old fallback
+        // (C:\Users\Default\AppData\Roaming) is a protected system directory.
+        let mut path = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| dirs::data_dir())
+            .unwrap_or_else(std::env::temp_dir);
         path.push("agent-harbor");
         path.push("agent-harbor.log");
         path

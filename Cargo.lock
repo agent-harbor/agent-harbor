@@ -648,6 +648,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-ipc",
  "ah-logging",
  "ah-recorder",
  "ah-repo",

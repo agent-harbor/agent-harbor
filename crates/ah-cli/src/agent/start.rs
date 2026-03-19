@@ -1769,7 +1769,7 @@ impl AgentStartArgs {
         let session_config = AcpSessionConfig {
             agent_command: acp_command,
             workspace_dir: Some(config.working_dir.clone()),
-            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            session_socket_dir: ah_agents::default_session_socket_dir(),
             sandbox_config,
             initial_prompt: config.prompt.clone(),
             protocol_version: 1,
