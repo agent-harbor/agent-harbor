@@ -683,6 +683,7 @@ version = "0.2.0"
 dependencies = [
  "agent-browser-profiles",
  "agent-client-protocol",
+ "agentfs",
  "agentfs-proto",
  "ah-access-pointd",
  "ah-acp-bridge",

@@ -2804,15 +2804,13 @@ deploy-fskit-extension-dev:
     @echo "📋 Copying app bundle to /Applications..."
     cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarbor (development signed) installed to /Applications"
+    @echo "🔄 Registering app bundle with LaunchServices..."
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/AgentHarborFSKitTestHost.app"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
-    @echo "🔧 Next Steps - Activate the FSKit Extension:"
-    @echo "   1. Open System Settings → General → Login Items & Extensions"
-    @echo "   2. Find 'AgentFSKitExtension' under File Providers"
-    @echo "   3. Enable the extension toggle"
-    @echo ""
-    @echo "💡 Or run: just open-fskit-settings"
+    @echo "🔧 Enabling FSKit extension..."
+    cargo run -p ah-cli -- system enable-extensions
     @echo ""
     @just verify-fskit-extension
 
@@ -2828,15 +2826,13 @@ deploy-fskit-extension:
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
     ./scripts/install-electron-app.sh
+    @echo "🔄 Registering app bundle with LaunchServices..."
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Agent Harbor.app"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
-    @echo "🔧 Next Steps - Activate the FSKit Extension:"
-    @echo "   1. Open System Settings → General → Login Items & Extensions"
-    @echo "   2. Find 'AgentFSKitExtension' under File Providers"
-    @echo "   3. Enable the extension toggle"
-    @echo ""
-    @echo "💡 Or run: just open-fskit-settings"
+    @echo "🔧 Enabling FSKit extension..."
+    cargo run -p ah-cli -- system enable-extensions
     @echo ""
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"

@@ -205,6 +205,7 @@ async fn main() -> Result<()> {
         Commands::Executor(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
         Commands::StartingPoints(args) => args.run().await,
+        Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),
     }
 }
