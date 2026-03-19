@@ -107,7 +107,7 @@ The FSKit adapter implements the branch directory architecture (see [Branch-Dire
 
 The FSKit adapter exposes an XPC service for control operations. The adapter implements an XPC service that external processes can connect to for performing AgentFS control operations.
 
-The XPC service name is `com.agentfs.AgentFSKitExtension.control` and implements the `AgentFSControlProtocol` with methods for:
+The XPC service name is `com.agentharbor.AgentHarborFS.control` and implements the `AgentFSControlProtocol` with methods for:
 
 - Creating snapshots
 - Creating branches from snapshots

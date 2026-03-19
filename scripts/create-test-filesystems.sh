@@ -244,7 +244,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
           echo "✅ FSKit test filesystem created and mounted"
         else
           echo "❌ Error: Failed to mount FSKit filesystem"
-          echo "   Check system logs: log show --predicate 'subsystem == \"com.agentfs.AgentFSKitExtension\"' --last 1m"
+          echo "   Check system logs: log show --predicate 'subsystem == \"com.agentharbor.AgentHarborFS\"' --last 1m"
           # Clean up disk device
           hdiutil detach "$DISK_DEVICE" 2>/dev/null || true
           rm -f "$FSKIT_DEVICE_FILE"

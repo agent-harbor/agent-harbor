@@ -47,7 +47,7 @@ var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
 
 ```swift
 var volumeStatistics: FSStatFSResult {
-    let result = FSStatFSResult(fileSystemTypeName: "AgentFS")
+    let result = FSStatFSResult(fileSystemTypeName: "AgentHarborFS")
     result.blockSize = 4096
     result.ioSize = 4096
     // ... other statistics

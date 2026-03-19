@@ -226,7 +226,7 @@ log stream --predicate 'process == "fskit_agent"' --style compact
 /bin/bash -c 'log show --predicate "process == \"fskitd\"" --last 5m --style compact'
 
 # Extension-specific (if it were launched):
-log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m
+log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m
 ```
 
 Note: Many fskitd log values are redacted as `<private>`. To see them, install a logging profile or use `sudo log config --mode "level:debug" --subsystem com.apple.FSKit`.

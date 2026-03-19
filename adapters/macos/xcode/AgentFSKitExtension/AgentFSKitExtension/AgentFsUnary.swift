@@ -19,7 +19,7 @@ func agentfs_bridge_core_destroy(_ core: UnsafeMutableRawPointer?)
 @available(macOS 15.4, *)
 final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
-    private let logger = Logger(subsystem: "com.agentfs.AgentFSKitExtension", category: "AgentFsUnary")
+    private let logger = Logger(subsystem: "com.agentharbor.AgentHarborFS", category: "AgentFsUnary")
 
     // AgentFS core handle from Rust
     private var coreHandle: UnsafeMutableRawPointer?
@@ -43,7 +43,7 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         // For AgentFS, we can work with any resource type
         replyHandler(
             FSProbeResult.usable(
-                name: "AgentFS",
+                name: "AgentHarborFS",
                 containerID: FSContainerIdentifier(uuid: Constants.containerIdentifier)
             ),
             nil
@@ -63,7 +63,7 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
         if self.coreHandle == nil {
             logger.error("Failed to create AgentFS core instance")
-            replyHandler(nil, NSError(domain: "AgentFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize filesystem core"]))
+            replyHandler(nil, NSError(domain: "AgentHarborFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize filesystem core"]))
             return
         }
 

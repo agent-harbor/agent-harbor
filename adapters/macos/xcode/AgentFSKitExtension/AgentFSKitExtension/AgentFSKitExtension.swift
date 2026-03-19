@@ -57,14 +57,14 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
 
     private func setupXPCListener() {
         // Create XPC listener for the service
-        listener = NSXPCListener(machServiceName: "com.agentfs.AgentFSKitExtension.control")
+        listener = NSXPCListener(machServiceName: "com.agentharbor.AgentHarborFS.control")
         listener?.delegate = self
         listener?.resume()
     }
 
     func createSnapshot(name: String?, reply: @escaping (Data?, Error?) -> Void) {
         guard let fsId = fsId else {
-            reply(nil, NSError(domain: "AgentFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "No filesystem available"]))
+            reply(nil, NSError(domain: "AgentHarborFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "No filesystem available"]))
             return
         }
 
@@ -79,13 +79,13 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
         if result == 0 { // AfResult::AfOk = 0
             reply(Data(snapshotId), nil)
         } else {
-            reply(nil, NSError(domain: "AgentFS", code: Int(result), userInfo: [NSLocalizedDescriptionKey: "Failed to create snapshot"]))
+            reply(nil, NSError(domain: "AgentHarborFS", code: Int(result), userInfo: [NSLocalizedDescriptionKey: "Failed to create snapshot"]))
         }
     }
 
     func createBranch(fromSnapshot snapshotId: Data, branchName: String, reply: @escaping (Data?, Error?) -> Void) {
         guard let fsId = fsId else {
-            reply(nil, NSError(domain: "AgentFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "No filesystem available"]))
+            reply(nil, NSError(domain: "AgentHarborFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "No filesystem available"]))
             return
         }
 
@@ -100,7 +100,7 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
         if result == 0 { // AfResult::AfOk = 0
             reply(Data(branchId), nil)
         } else {
-            reply(nil, NSError(domain: "AgentFS", code: Int(result), userInfo: [NSLocalizedDescriptionKey: "Failed to create branch"]))
+            reply(nil, NSError(domain: "AgentHarborFS", code: Int(result), userInfo: [NSLocalizedDescriptionKey: "Failed to create branch"]))
         }
     }
 
@@ -108,7 +108,7 @@ class AgentFSControlService: NSObject, AgentFSControlProtocol, NSXPCListenerDele
         // NOTE: Process binding is not used in FSKit mode
         // FSKit uses branch directories for isolation instead
         // This method is kept for XPC protocol compatibility
-        reply(NSError(domain: "AgentFS", code: -2, userInfo: [
+        reply(NSError(domain: "AgentHarborFS", code: -2, userInfo: [
             NSLocalizedDescriptionKey: "Process binding not supported in FSKit mode",
             NSLocalizedRecoverySuggestionErrorKey: "Use branch directories (/branches/<branch-id>/) to access branches"
         ]))

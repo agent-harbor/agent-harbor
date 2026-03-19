@@ -172,20 +172,20 @@ final class AgentFsVolume: FSVolume {
 
     private let resource: FSResource
     private let coreHandle: UnsafeMutableRawPointer?
-    private let coreQueue = DispatchQueue(label: "com.agentfs.AgentFSKitExtension.core")
+    private let coreQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.core")
 
     /// Generate unique item IDs using the shared generator
     private static func generateItemID() -> UInt64 {
         return AgentFsItem.generateUniqueItemID()
     }
 
-    private let logger = Logger(subsystem: "com.agentfs.AgentFSKitExtension", category: "AgentFsVolume")
+    private let logger = Logger(subsystem: "com.agentharbor.AgentHarborFS", category: "AgentFsVolume")
 
     private let root: AgentFsItem
     private var processCache: [ProcessIdentityKey: UInt32] = [:] // caller identity -> registered PID
     private var handleToPid: [UInt64: UInt32] = [:] // Map from handle ID to registered PID
     private var opensByItem: [FSItem.Identifier: [UInt64]] = [:]
-    private let handleStateQueue = DispatchQueue(label: "com.agentfs.AgentFSKitExtension.handleState")
+    private let handleStateQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.handleState")
 
     private static let auditTokenClass: NSObject.Type? = NSClassFromString("FSAuditToken") as? NSObject.Type
     private static let selToken = NSSelectorFromString("token")
@@ -208,7 +208,7 @@ final class AgentFsVolume: FSVolume {
 
         super.init(
             volumeID: FSVolume.Identifier(uuid: Constants.volumeIdentifier),
-            volumeName: FSFileName(string: "AgentFS")
+            volumeName: FSFileName(string: "AgentHarborFS")
         )
     }
 
@@ -343,7 +343,7 @@ extension AgentFsVolume: FSVolume.Operations {
     var volumeStatistics: FSStatFSResult {
         logger.debug("volumeStatistics")
 
-        let result = FSStatFSResult(fileSystemTypeName: "AgentFS")
+        let result = FSStatFSResult(fileSystemTypeName: "AgentHarborFS")
 
         // Get actual statistics from AgentFS core
         let fsId = coreQueue.sync { () -> UInt64? in

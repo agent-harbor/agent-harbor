@@ -249,7 +249,7 @@ just install-agent-harbor
 plutil -p /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/Info.plist | grep -A1 FSName
 
 # Check logs
-log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m
+log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m
 ```
 
 **Expected in Info.plist**:
@@ -269,7 +269,7 @@ log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m
 
 ```bash
 # Check if AgentFS core initialized
-log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m | grep "core initialized"
+log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m | grep "core initialized"
 
 # Try operation manually
 mkdir /tmp/agentfs_mount/test
@@ -288,13 +288,13 @@ mkdir /tmp/agentfs_mount/test
 
 ```bash
 # Last 5 minutes
-log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m
+log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m
 
 # Follow live logs
-log stream --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"'
+log stream --predicate 'subsystem == "com.agentharbor.AgentHarborFS"'
 
 # Verbose logs with debug level
-log stream --level debug --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"'
+log stream --level debug --predicate 'subsystem == "com.agentharbor.AgentHarborFS"'
 ```
 
 ### View FSKit Daemon Logs

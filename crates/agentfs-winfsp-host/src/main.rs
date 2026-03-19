@@ -176,7 +176,7 @@ impl AgentFsWinFsp {
     fn new(core: Arc<FsCore>) -> Self {
         Self {
             core,
-            volume_label: Mutex::new("AgentFS".to_string()),
+            volume_label: Mutex::new("AgentHarborFS".to_string()),
         }
     }
 
@@ -945,7 +945,7 @@ impl FileSystemContext for AgentFsWinFsp {
             .volume_label
             .lock()
             .map(|l| l.clone())
-            .unwrap_or_else(|_| "AgentFS".to_string());
+            .unwrap_or_else(|_| "AgentHarborFS".to_string());
         out_volume_info.set_volume_label(label);
         Ok(())
     }
@@ -1065,7 +1065,7 @@ fn main() -> Result<()> {
 
         let mut volume_params = VolumeParams::new();
         volume_params
-            .filesystem_name("AgentFS")
+            .filesystem_name("AgentHarborFS")
             .case_preserved_names(true)
             .case_sensitive_search(false)
             .unicode_on_disk(true)

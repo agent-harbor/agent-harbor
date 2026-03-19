@@ -302,7 +302,7 @@ All crates target stable Rust. Platform‑specific hosts are conditionally compi
   - `FSVolume.OpenCloseOperations` - File handle management
   - `FSVolume.ReadWriteOperations` - File I/O operations (read/write)
   - `FSVolume.XattrOperations` - Extended attributes support
-- Added XPC service (`com.agentfs.AgentFSKitExtension.control`) with `AgentFSControlProtocol` for snapshots, branches, and process binding
+- Added XPC service (`com.agentharbor.AgentHarborFS.control`) with `AgentFSControlProtocol` for snapshots, branches, and process binding
 - XPC service connects to AgentFS FFI functions for actual control operations
 - Built comprehensive smoke tests demonstrating filesystem operations and control plane functionality
 - C ABI functions in `agentfs-ffi` provide bridge to Swift FSKit extensions

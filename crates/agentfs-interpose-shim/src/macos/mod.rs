@@ -1255,7 +1255,7 @@ static FSEVENTS_PORT_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     let timestamp =
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let pid = std::process::id();
-    format!("com.agentfs.ipc.fsevents.{}.{:x}", pid, timestamp)
+    format!("com.agentharbor.ipc.fsevents.{}.{:x}", pid, timestamp)
 });
 
 // Directory handles are now managed by FsCore directly
