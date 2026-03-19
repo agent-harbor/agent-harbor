@@ -610,6 +610,13 @@ impl AgentStartArgs {
         // Validate command-line arguments
         self.validate_args()?;
 
+        // Detect whether the task-manager-socket was inherited via env var
+        // (set by the outer `ah agent record` process).  When it was, we
+        // skip the direct-connection path because the recorder already has
+        // a connection and the ACP-client forwarder will create another.
+        let socket_from_recorder_env = self.task_manager_socket.is_some()
+            && std::env::var_os("AH_TASK_MANAGER_SOCKET").is_some();
+
         scrub_internal_env_vars();
 
         // Get the agent executor from the abstraction layer
@@ -644,13 +651,17 @@ impl AgentStartArgs {
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
         //
-        // IMPORTANT: When sandbox mode is enabled, we should NOT use the socket forwarding
-        // path because it bypasses sandbox isolation. The outer `ah agent record` process
-        // handles socket forwarding in this case, and we should use the sandbox exec path
-        // which properly isolates the agent in Linux namespaces.
+        // IMPORTANT: When sandbox mode is enabled, or when running inside `ah agent
+        // record` (which sets AH_TASK_MANAGER_SOCKET as an env var), we should NOT use
+        // the socket forwarding path.  In both cases the outer recorder already owns a
+        // connection to the task manager socket, and the ACP-client forwarder
+        // (spawn_task_event_forwarder) will create the second connection for detailed
+        // events.  Using the direct path here would create a redundant third connection
+        // that interferes with event flow and can exhaust Windows named-pipe instances.
         let is_acp_with_socket = agent_software == AgentSoftware::Acp
             && self.task_manager_socket.is_some()
-            && !self.sandbox;
+            && !self.sandbox
+            && !socket_from_recorder_env;
 
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
@@ -1121,6 +1132,16 @@ impl AgentStartArgs {
                 unreachable!("exec() should replace the current process")
             }
         } else {
+            // When running inside a recorder (socket inherited via env var),
+            // re-inject the session ID so the ACP-client forwarder registers
+            // with the correct session.  scrub_internal_env_vars() removed it
+            // earlier to prevent leakage to grandchildren, but exec() replaces
+            // this process so the var only reaches the immediate child.
+            if self.task_manager_socket.is_some() {
+                if let Some(ref session_id) = self.session_id {
+                    std::env::set_var("AH_SESSION_ID", session_id);
+                }
+            }
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")
         }
