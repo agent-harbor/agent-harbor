@@ -72,6 +72,7 @@ enum ResolvedPath {
     BranchPath(BranchId, PathBuf),
     ControlDir,
     ControlFile,
+    WorkspacePath(PathBuf),
     NotFound,
 }
 
@@ -173,7 +174,16 @@ fn resolve_winfsp_path(path: &Path) -> ResolvedPath {
         return ResolvedPath::NotFound;
     }
 
-    ResolvedPath::NotFound
+    // Paths outside branches/ and .agentfs/ live in the default workspace.
+    let mut ws_path = PathBuf::from("/");
+    for component in &components[start..] {
+        if let Component::Normal(s) = component {
+            ws_path.push(s);
+        } else {
+            return ResolvedPath::NotFound;
+        }
+    }
+    ResolvedPath::WorkspacePath(ws_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -442,19 +452,59 @@ impl AgentFsWinFsp {
 
     fn list_virtual_root(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
-        // Fixed entry list in sorted order.  When `marker` contains a name,
-        // skip all entries up to and including it (WinFSP resumes *after* the
-        // marker).
-        let entries: &[&str] = &[".agentfs", "branches"];
-        let start = Self::skip_past_marker(entries, marker);
+        // Fixed virtual entries in sorted order.  When `marker` contains a
+        // name, skip all entries up to and including it (WinFSP resumes
+        // *after* the marker).
+        let virtual_entries: &[&str] = &[".agentfs", "branches"];
+        let start = Self::skip_past_marker(virtual_entries, marker);
 
-        for &name in &entries[start..] {
+        for &name in &virtual_entries[start..] {
             let mut entry = DirInfo::<255>::new();
             entry.set_name(name)?;
             entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
             if !entry.append_to_buffer(buffer, &mut cursor) {
                 return Ok(cursor);
             }
+        }
+
+        // Also enumerate workspace root entries from FsCore.
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+        let pid = self.get_client_pid();
+        if let Ok(dir_handle) = self.core.opendir(&pid, Path::new("/")) {
+            loop {
+                match self.core.readdir(&pid, dir_handle) {
+                    Ok(Some(ws_entry)) => {
+                        // Skip entries that duplicate virtual names.
+                        if ws_entry.name == ".agentfs" || ws_entry.name == "branches" {
+                            continue;
+                        }
+                        // Respect the marker: skip entries <= marker.
+                        if let Some(ref m) = marker_str {
+                            if ws_entry.name.as_str() <= m.as_ref() as &str {
+                                continue;
+                            }
+                        }
+                        let mut entry = DirInfo::<255>::new();
+                        if entry.set_name(&ws_entry.name).is_err() {
+                            continue;
+                        }
+                        let f = entry.file_info_mut();
+                        f.file_attributes = if ws_entry.is_dir {
+                            FILE_ATTRIBUTE_DIRECTORY
+                        } else {
+                            FILE_ATTRIBUTE_ARCHIVE
+                        };
+                        f.file_size = ws_entry.len;
+                        f.allocation_size = ws_entry.len;
+                        if !entry.append_to_buffer(buffer, &mut cursor) {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            let _ = self.core.close(&pid, dir_handle);
         }
 
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
@@ -594,6 +644,22 @@ impl FileSystemContext for AgentFsWinFsp {
                 sz_security_descriptor: 0,
                 attributes: FILE_ATTRIBUTE_ARCHIVE,
             }),
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr(&pid, &ws_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: if attrs.is_dir {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_ARCHIVE
+                    },
+                })
+            }
             ResolvedPath::NotFound => Self::fs_not_found(),
         }
     }
@@ -667,6 +733,32 @@ impl FileSystemContext for AgentFsWinFsp {
                     pending_delete: Mutex::new(false),
                 })
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr(&pid, &ws_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                let handle_id = if attrs.is_dir {
+                    self.core
+                        .opendir(&pid, &ws_path)
+                        .map_err(AgentFsWinFsp::map_fs_error)?
+                } else {
+                    let opts = self.convert_open_options(create_options, granted_access);
+                    self.core
+                        .open(&pid, &ws_path, &opts)
+                        .map_err(AgentFsWinFsp::map_fs_error)?
+                };
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                })
+            }
             ResolvedPath::NotFound => Self::fs_not_found(),
         }
     }
@@ -718,6 +810,36 @@ impl FileSystemContext for AgentFsWinFsp {
                     pending_delete: Mutex::new(false),
                 })
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let handle_id = if is_dir_create {
+                    self.core
+                        .mkdir(&pid, &ws_path, 0o755)
+                        .map_err(AgentFsWinFsp::map_fs_error)?;
+                    self.core
+                        .opendir(&pid, &ws_path)
+                        .map_err(AgentFsWinFsp::map_fs_error)?
+                } else {
+                    let mut opts = self.convert_open_options(create_options, granted_access);
+                    opts.create = true;
+                    self.core
+                        .create(&pid, &ws_path, &opts)
+                        .map_err(AgentFsWinFsp::map_fs_error)?
+                };
+
+                let attrs = self
+                    .core
+                    .getattr(&pid, &ws_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                })
+            }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
     }
@@ -749,17 +871,30 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        if let ResolvedPath::BranchPath(branch_id, branch_path) = resolve_winfsp_path(&virtual_path)
-        {
-            let pid = self.get_client_pid();
-            let result = if context.is_dir {
-                self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
-            } else {
-                self.core.unlink_in_branch(branch_id, &pid, &branch_path)
-            };
-            if let Err(err) = result {
-                error!(?err, "delete-on-close failed");
+        match resolve_winfsp_path(&virtual_path) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
+                } else {
+                    self.core.unlink_in_branch(branch_id, &pid, &branch_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir(&pid, &ws_path)
+                } else {
+                    self.core.unlink(&pid, &ws_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
+            }
+            _ => {}
         }
     }
 
@@ -811,6 +946,15 @@ impl FileSystemContext for AgentFsWinFsp {
                 let attrs = self
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                *file_info = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr(&pid, &ws_path)
                     .map_err(AgentFsWinFsp::map_fs_error)?;
                 *file_info = self.convert_file_info(&attrs);
                 Ok(())
@@ -875,6 +1019,11 @@ impl FileSystemContext for AgentFsWinFsp {
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 self.list_branch_path(handle, buffer)
             }
+            ResolvedPath::WorkspacePath(_) => {
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(handle, buffer)
+            }
             _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
         }
     }
@@ -931,6 +1080,12 @@ impl FileSystemContext for AgentFsWinFsp {
                     .rename_in_branch(old_branch, &pid, &old_rel, &new_rel)
                     .map_err(AgentFsWinFsp::map_fs_error)
             }
+            (ResolvedPath::WorkspacePath(old_ws), ResolvedPath::WorkspacePath(new_ws)) => {
+                let pid = self.get_client_pid();
+                self.core
+                    .rename(&pid, &old_ws, &new_ws)
+                    .map_err(AgentFsWinFsp::map_fs_error)
+            }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
     }
@@ -959,6 +1114,15 @@ impl FileSystemContext for AgentFsWinFsp {
                 let attrs = self
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
+                Ok(())
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs = self
+                    .core
+                    .getattr(&pid, &ws_path)
                     .map_err(AgentFsWinFsp::map_fs_error)?;
                 *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
                 Ok(())
