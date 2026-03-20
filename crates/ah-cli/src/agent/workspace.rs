@@ -194,35 +194,47 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::Agentfs => {
-                #[cfg(all(target_os = "linux", feature = "agentfs"))]
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "windows"),
+                    feature = "agentfs"
+                ))]
                 {
                     tracing::debug!("Selected AgentFS provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())
                 }
-                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+                #[cfg(not(all(
+                    any(target_os = "linux", target_os = "windows"),
+                    feature = "agentfs"
+                )))]
                 {
                     tracing::error!(
-                        "AgentFS provider not available - requires Linux with agentfs feature"
+                        "AgentFS provider not available - requires Linux/Windows with agentfs feature"
                     );
                     anyhow::bail!(
-                        "Provider 'agentfs' is only available on Linux with the agentfs feature. \
+                        "Provider 'agentfs' is only available on Linux/Windows with the agentfs feature. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
             }
             FsSnapshotsType::AgentfsFuse => {
-                #[cfg(all(target_os = "linux", feature = "agentfs"))]
+                #[cfg(all(
+                    any(target_os = "linux", target_os = "windows"),
+                    feature = "agentfs"
+                ))]
                 {
                     tracing::debug!("Selected AgentFS FUSE provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())
                 }
-                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+                #[cfg(not(all(
+                    any(target_os = "linux", target_os = "windows"),
+                    feature = "agentfs"
+                )))]
                 {
                     tracing::error!(
-                        "AgentFS FUSE provider not available - requires Linux with agentfs feature"
+                        "AgentFS FUSE provider not available - requires Linux/Windows with agentfs feature"
                     );
                     anyhow::bail!(
-                        "Provider 'agentfs-fuse' is only available on Linux with the agentfs feature. \
+                        "Provider 'agentfs-fuse' is only available on Linux/Windows with the agentfs feature. \
                          Try --fs-snapshots=git or --fs-snapshots=auto"
                     );
                 }
