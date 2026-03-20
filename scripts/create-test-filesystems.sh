@@ -468,19 +468,39 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
     echo "Or download manually from https://winfsp.dev"
     echo "Skipping WinFsp setup."
   else
-    # Build agentfs-winfsp-host if not already built
     WINFSP_HOST="$REPO_ROOT/target/debug/agentfs-winfsp-host.exe"
-    if [ ! -f "$WINFSP_HOST" ]; then
-      echo "Building agentfs-winfsp-host..."
-      cargo build -p agentfs-winfsp-host
-    else
-      echo "agentfs-winfsp-host already built."
+
+    # Stop any running AgentFS host first — the running process locks the
+    # exe so cargo cannot overwrite it during a rebuild.
+    if [ -d "${WIN_TEST_DRIVE}/" ] && [ -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+      echo "Stopping previous AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
+      if [ -f "$WIN_WINFSP_PID_FILE" ]; then
+        OLD_PID=$(cat "$WIN_WINFSP_PID_FILE")
+        taskkill //f //t //pid "$OLD_PID" >/dev/null 2>&1 || true
+        rm -f "$WIN_WINFSP_PID_FILE"
+      fi
+      # Wait for the drive to disappear
+      for i in $(seq 1 10); do
+        if [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
+          break
+        fi
+        sleep 1
+      done
     fi
+
+    # Always rebuild to pick up latest code changes
+    echo "Building agentfs-winfsp-host..."
+    cargo build -p agentfs-winfsp-host
 
     if [ -f "$WINFSP_HOST" ]; then
       # Worktree-local backing directory for AgentFS hostfs backstore
       BACKING_DIR="$REPO_ROOT/tmp/agentfs-hostfs"
       mkdir -p "$BACKING_DIR"
+
+      # Copy the freshly-built binary so the running host never locks the
+      # cargo output and future rebuilds always succeed.
+      WINFSP_HOST_COPY="$BACKING_DIR/agentfs-winfsp-host.exe"
+      cp -f "$WINFSP_HOST" "$WINFSP_HOST_COPY"
 
       # Write config JSON with spill_directory pointing to the worktree backing dir
       mkdir -p "$CACHE_DIR"
@@ -501,14 +521,12 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
 }
 JSONEOF
 
-      # Check if the test drive is already in use
-      if [ -d "${WIN_TEST_DRIVE}/" ] && [ -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
-        echo "AgentFS already mounted at ${WIN_TEST_DRIVE}"
-      elif [ -d "${WIN_TEST_DRIVE}/" ]; then
+      # Bail out if the drive letter is occupied by something other than AgentFS
+      if [ -d "${WIN_TEST_DRIVE}/" ] && [ ! -f "${WIN_TEST_DRIVE}/.agentfs/control" ]; then
         echo "Warning: ${WIN_TEST_DRIVE} is already in use by something else."
         echo "Set AH_WIN_TEST_DRIVE to use a different drive letter."
       else
-        # Launch agentfs-winfsp-host via PowerShell's Start-Process.
+        # Launch from the copied binary via PowerShell's Start-Process.
         # MSYS bash cannot background native Windows binaries — the MSYS
         # runtime fails to resolve api-ms-win-* API-set DLLs during
         # fork+exec.  PowerShell creates the process through Windows APIs
@@ -516,9 +534,9 @@ JSONEOF
         echo "Launching AgentFS WinFsp host at ${WIN_TEST_DRIVE}..."
         echo "  Backing dir: $BACKING_DIR"
         echo "  Config: $WIN_CONFIG_FILE"
-        WINFSP_HOST_WIN="$(cygpath -w "$WINFSP_HOST")"
+        WINFSP_HOST_COPY_WIN="$(cygpath -w "$WINFSP_HOST_COPY")"
         WIN_CONFIG_FILE_WIN="$(cygpath -w "$WIN_CONFIG_FILE")"
-        WINFSP_PID=$(powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath '$WINFSP_HOST_WIN' -ArgumentList '${WIN_TEST_DRIVE}','--config','$WIN_CONFIG_FILE_WIN' -PassThru -WindowStyle Hidden; Write-Output \$p.Id")
+        WINFSP_PID=$(powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath '$WINFSP_HOST_COPY_WIN' -ArgumentList '${WIN_TEST_DRIVE}','--config','$WIN_CONFIG_FILE_WIN' -PassThru -WindowStyle Hidden; Write-Output \$p.Id")
         echo "$WINFSP_PID" > "$WIN_WINFSP_PID_FILE"
 
         # Wait for mount to appear
