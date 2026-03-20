@@ -767,54 +767,69 @@ async fn run_matrix_cell(
         }
     };
 
-    // Initialize git repo in source
-    if let Err(e) = init_git_repo(source_dir.path()) {
-        return SandboxedCellResult::failed(
-            agent,
-            working_copy_mode.to_string(),
-            sandbox_profile,
-            execution_mode,
-            format!("Failed to initialize git repo: {}", e),
-        );
-    }
-
-    // Seed files for read-through verification in the source directory
-    // Must be done before creating worktree so the files are committed
-    let seed_content = "seeded_content=test";
-    let seed_path = source_dir.path().join(".seed_file");
-    if let Err(e) = std::fs::write(&seed_path, seed_content) {
-        warn!("Failed to write seed file: {}", e);
+    // Overlay mode (AgentFS) does not need a git repo — it uses AgentFS
+    // snapshots and branches for CoW isolation.  On WinFSP mounts `git init`
+    // fails because the host does not implement all FS ops git requires
+    // (e.g. symlinks).  For all other modes, initialise a git repo so that
+    // worktree / in_place provisioning can obtain a commit hash.
+    let commit_hash = if working_copy_mode == "overlay" {
+        // Just write the seed file directly — no git needed.
+        let seed_content = "seeded_content=test";
+        let seed_path = source_dir.path().join(".seed_file");
+        if let Err(e) = std::fs::write(&seed_path, seed_content) {
+            warn!("Failed to write seed file: {}", e);
+        }
+        None
     } else {
-        // Commit the seed file so it's available in worktrees
-        if let Err(e) = std::process::Command::new("git")
-            .args(["add", ".seed_file"])
-            .current_dir(source_dir.path())
-            .output()
-        {
-            warn!("Failed to add seed file to git: {}", e);
-        }
-        if let Err(e) = std::process::Command::new("git")
-            .args(["commit", "-m", "Add seed file"])
-            .current_dir(source_dir.path())
-            .output()
-        {
-            warn!("Failed to commit seed file: {}", e);
-        }
-    }
-
-    // Get the commit hash for workspace provisioning
-    // This is required by TaskExecutor when using DefaultServerDependencies
-    let commit_hash = match get_head_commit_hash(source_dir.path()) {
-        Ok(hash) => {
-            debug!("Got HEAD commit hash: {}", hash);
-            Some(hash)
-        }
-        Err(e) => {
-            warn!(
-                "Failed to get commit hash: {}. Workspace provisioning may fail.",
-                e
+        // Initialize git repo in source
+        if let Err(e) = init_git_repo(source_dir.path()) {
+            return SandboxedCellResult::failed(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                format!("Failed to initialize git repo: {}", e),
             );
-            None
+        }
+
+        // Seed files for read-through verification in the source directory
+        // Must be done before creating worktree so the files are committed
+        let seed_content = "seeded_content=test";
+        let seed_path = source_dir.path().join(".seed_file");
+        if let Err(e) = std::fs::write(&seed_path, seed_content) {
+            warn!("Failed to write seed file: {}", e);
+        } else {
+            // Commit the seed file so it's available in worktrees
+            if let Err(e) = std::process::Command::new("git")
+                .args(["add", ".seed_file"])
+                .current_dir(source_dir.path())
+                .output()
+            {
+                warn!("Failed to add seed file to git: {}", e);
+            }
+            if let Err(e) = std::process::Command::new("git")
+                .args(["commit", "-m", "Add seed file"])
+                .current_dir(source_dir.path())
+                .output()
+            {
+                warn!("Failed to commit seed file: {}", e);
+            }
+        }
+
+        // Get the commit hash for workspace provisioning
+        // This is required by TaskExecutor when using DefaultServerDependencies
+        match get_head_commit_hash(source_dir.path()) {
+            Ok(hash) => {
+                debug!("Got HEAD commit hash: {}", hash);
+                Some(hash)
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to get commit hash: {}. Workspace provisioning may fail.",
+                    e
+                );
+                None
+            }
         }
     };
 
