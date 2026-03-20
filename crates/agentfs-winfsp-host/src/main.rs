@@ -440,34 +440,43 @@ impl AgentFsWinFsp {
         }
     }
 
-    fn list_virtual_root(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_virtual_root(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
+        // Fixed entry list in sorted order.  When `marker` contains a name,
+        // skip all entries up to and including it (WinFSP resumes *after* the
+        // marker).
+        let entries: &[&str] = &[".agentfs", "branches"];
+        let start = Self::skip_past_marker(entries, marker);
 
-        let mut branches = DirInfo::<255>::new();
-        branches.set_name("branches")?;
-        branches.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-        if !branches.append_to_buffer(buffer, &mut cursor) {
-            return Ok(cursor);
-        }
-
-        let mut control = DirInfo::<255>::new();
-        control.set_name(".agentfs")?;
-        control.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-        if !control.append_to_buffer(buffer, &mut cursor) {
-            return Ok(cursor);
+        for &name in &entries[start..] {
+            let mut entry = DirInfo::<255>::new();
+            entry.set_name(name)?;
+            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+            if !entry.append_to_buffer(buffer, &mut cursor) {
+                return Ok(cursor);
+            }
         }
 
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
     }
 
-    fn list_branches(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_branches(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
         let branches = self.core.branch_list();
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
 
+        let mut past_marker = marker.is_none();
         for branch in branches {
+            let name = format!("{:016x}", branch.id.0);
+            if !past_marker {
+                if marker_str.as_deref() == Some(&name) {
+                    past_marker = true;
+                }
+                continue;
+            }
             let mut entry = DirInfo::<255>::new();
-            entry.set_name(format!("{:016x}", branch.id.0))?;
+            entry.set_name(name)?;
             entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
             if !entry.append_to_buffer(buffer, &mut cursor) {
                 break;
@@ -478,14 +487,36 @@ impl AgentFsWinFsp {
         Ok(cursor)
     }
 
-    fn list_control_dir(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_control_dir(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
-        let mut control = DirInfo::<255>::new();
-        control.set_name("control")?;
-        control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
-        let _ = control.append_to_buffer(buffer, &mut cursor);
+        // Only one entry: "control".  If the marker already points at it,
+        // we have exhausted the directory.
+        if marker.is_none() {
+            let mut control = DirInfo::<255>::new();
+            control.set_name("control")?;
+            control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+            let _ = control.append_to_buffer(buffer, &mut cursor);
+        }
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
+    }
+
+    /// Given a sorted list of entry names and a DirMarker, return the index
+    /// of the first entry *after* the marker (i.e. skip the marker itself
+    /// and everything before it).
+    fn skip_past_marker(entries: &[&str], marker: &DirMarker) -> usize {
+        let name = match marker.inner_as_cstr() {
+            Some(m) => m.to_string_lossy(),
+            None => return 0,
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            if **entry == *name {
+                return i + 1;
+            }
+        }
+        // Marker not found in list — return all entries (shouldn't happen in
+        // practice, but safe fallback).
+        0
     }
 
     fn list_branch_path(&self, handle: HandleId, buffer: &mut [u8]) -> WinFspResult<u32> {
@@ -829,9 +860,6 @@ impl FileSystemContext for AgentFsWinFsp {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
-        // We currently ignore marker semantics and serve from current iterator state.
-        let _ = marker;
-
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -839,9 +867,9 @@ impl FileSystemContext for AgentFsWinFsp {
         });
 
         match resolve_winfsp_path(&virtual_path) {
-            ResolvedPath::Root => self.list_virtual_root(buffer),
-            ResolvedPath::BranchesContainer => self.list_branches(buffer),
-            ResolvedPath::ControlDir => self.list_control_dir(buffer),
+            ResolvedPath::Root => self.list_virtual_root(&marker, buffer),
+            ResolvedPath::BranchesContainer => self.list_branches(&marker, buffer),
+            ResolvedPath::ControlDir => self.list_control_dir(&marker, buffer),
             ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPath(_, _) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
