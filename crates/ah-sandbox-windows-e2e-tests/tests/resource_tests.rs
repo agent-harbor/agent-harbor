@@ -222,8 +222,10 @@ mod windows_resource_tests {
 
         let helper_path = find_helper_path();
         let helper_str = helper_path.to_string_lossy();
+        // Use cpu-spin instead of echo so the process burns enough CPU time
+        // to register on Windows performance counters (~15.6ms granularity).
         let (process, thread, _pid) =
-            inject::launch_plain(&helper_str, &["echo", "metrics-test"], CREATE_SUSPENDED)
+            inject::launch_plain(&helper_str, &["cpu-spin", "1"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
         job.assign_process(process.raw())
