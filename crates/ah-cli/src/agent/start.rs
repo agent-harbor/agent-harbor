@@ -699,7 +699,9 @@ impl AgentStartArgs {
                 config
             };
 
-            let result = self.run_acp_with_socket_forwarding(config).await;
+            let result = self
+                .run_acp_with_socket_forwarding(config, prepared_workspace.as_ref())
+                .await;
             if let Err(ref e) = result {
                 tracing::error!("ACP socket forwarding failed: {:?}", e);
             }
@@ -1728,6 +1730,7 @@ impl AgentStartArgs {
     async fn run_acp_with_socket_forwarding(
         &self,
         config: AgentLaunchConfig,
+        prepared_workspace: Option<&ah_fs_snapshots_traits::PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         use ah_agents::AcpSessionConfig;
         use ah_core::task_manager::SessionEvent;
@@ -1849,6 +1852,31 @@ impl AgentStartArgs {
             fn on_session_ended(&mut self, _session_id: &str, _exit_code: Option<i32>) {
                 // Channel will be dropped when sink is dropped
             }
+        }
+
+        // If workspace was provisioned by the agent, emit WorkspacePrepared so
+        // the REST executor (and test harness) learns the actual branch path.
+        if let Some(ws) = prepared_workspace {
+            let working_copy = match ws.working_copy {
+                ah_domain_types::WorkingCopyMode::CowOverlay => "overlay",
+                ah_domain_types::WorkingCopyMode::Worktree => "worktree",
+                ah_domain_types::WorkingCopyMode::InPlace => "in_place",
+                ah_domain_types::WorkingCopyMode::Auto => "auto",
+            };
+            let provider = format!("{:?}", ws.provider).to_lowercase();
+            let _ = event_tx.send((
+                session_id.clone(),
+                SessionEvent::WorkspacePrepared {
+                    working_dir: ws.exec_path.clone(),
+                    working_copy: working_copy.to_string(),
+                    provider,
+                    ts: chrono::Utc::now(),
+                },
+            ));
+            info!(
+                "Emitted WorkspacePrepared event for branch path: {}",
+                ws.exec_path.display()
+            );
         }
 
         // Attach the forwarding sink
@@ -2905,7 +2933,17 @@ fn task_event_to_session_event(
         // status transitions (e.g. marking a session as Failed when a content block merely
         // contains the word "failed" as data).
         CoreSessionEvent::RawAcpMessage { .. } => None,
-        CoreSessionEvent::WorkspacePrepared { .. } => None,
+        CoreSessionEvent::WorkspacePrepared {
+            working_dir,
+            working_copy,
+            provider,
+            ts,
+        } => Some(ApiSessionEvent::workspace_ready(
+            &working_dir.to_string_lossy(),
+            working_copy,
+            provider,
+            ts.timestamp_millis() as u64,
+        )),
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }

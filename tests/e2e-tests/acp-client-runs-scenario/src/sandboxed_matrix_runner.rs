@@ -1141,108 +1141,132 @@ async fn run_matrix_cell(
     let worktree_to_remove = actual_workspace.as_ref().unwrap_or(&actual_workspace_path);
 
     // Only remove if it's different from source (i.e., it's actually a worktree/isolated workspace)
+    let is_overlay = working_copy_mode == "overlay"
+        || working_copy_mode == "cow-overlay"
+        || working_copy_mode == "cow_overlay";
     if working_copy_mode != "in_place" && worktree_to_remove != source_dir.path() {
         debug!(
-            "Cleaning up worktree: {} (source: {})",
+            "Cleaning up workspace: {} (source: {}, overlay: {})",
             worktree_to_remove.display(),
-            source_dir.path().display()
+            source_dir.path().display(),
+            is_overlay
         );
 
-        // For worktree cleanup, the correct approach is:
+        if is_overlay {
+            // For overlay/AgentFS branches, the executor provisioned the workspace
+            // via `ah agent workspace prepare` which stores a cleanup token.
+            // The branch directory lives on the FUSE/WinFSP mount and cannot be
+            // removed via git. The AgentFS host will reclaim it when the branch
+            // is deleted or on next restart.
+            debug!(
+                "Skipping git cleanup for overlay workspace: {}",
+                worktree_to_remove.display()
+            );
+        }
+
+        // For git worktree cleanup, the correct approach is:
         // 1. First try `git worktree remove <path>` from the SOURCE repo (not from within the worktree)
         // 2. If that fails, remove the directory and then run `git worktree prune`
         //
         // NOTE: `git worktree remove .` from within the worktree does NOT work - you must
         // specify the worktree path from the main repo's perspective.
+        if !is_overlay {
+            // First, try the proper git worktree remove from the source repo
+            let git_result = std::process::Command::new("git")
+                .args([
+                    "worktree",
+                    "remove",
+                    "--force",
+                    worktree_to_remove.to_str().unwrap_or(""),
+                ])
+                .current_dir(source_dir.path())
+                .output();
 
-        // First, try the proper git worktree remove from the source repo
-        let git_result = std::process::Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                worktree_to_remove.to_str().unwrap_or(""),
-            ])
-            .current_dir(source_dir.path())
-            .output();
+            match git_result {
+                Ok(output) if output.status.success() => {
+                    debug!(
+                        "Cleaned up git worktree via 'git worktree remove': {}",
+                        worktree_to_remove.display()
+                    );
+                }
+                Ok(output) => {
+                    // Git worktree remove failed - this can happen if:
+                    // - The path is not a worktree (overlay/snapshot modes)
+                    // - Git doesn't recognize the worktree reference
+                    // Fall back to directory removal + prune
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    debug!(
+                        "git worktree remove failed ({}), trying directory removal",
+                        stderr.trim()
+                    );
 
-        match git_result {
-            Ok(output) if output.status.success() => {
-                debug!(
-                    "Cleaned up git worktree via 'git worktree remove': {}",
-                    worktree_to_remove.display()
-                );
-            }
-            Ok(output) => {
-                // Git worktree remove failed - this can happen if:
-                // - The path is not a worktree (overlay/snapshot modes)
-                // - Git doesn't recognize the worktree reference
-                // Fall back to directory removal + prune
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                debug!(
-                    "git worktree remove failed ({}), trying directory removal",
-                    stderr.trim()
-                );
-
-                if worktree_to_remove.exists() {
-                    if let Err(e) = std::fs::remove_dir_all(worktree_to_remove) {
-                        warn!(
-                            "Failed to remove worktree directory {}: {}",
-                            worktree_to_remove.display(),
-                            e
-                        );
-                    } else {
-                        debug!(
-                            "Removed worktree directory: {}",
-                            worktree_to_remove.display()
-                        );
+                    if worktree_to_remove.exists() {
+                        if let Err(e) = std::fs::remove_dir_all(worktree_to_remove) {
+                            warn!(
+                                "Failed to remove worktree directory {}: {}",
+                                worktree_to_remove.display(),
+                                e
+                            );
+                        } else {
+                            debug!(
+                                "Removed worktree directory: {}",
+                                worktree_to_remove.display()
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to execute git worktree remove: {}", e);
+                    // Try directory removal as fallback
+                    if worktree_to_remove.exists() {
+                        let _ = std::fs::remove_dir_all(worktree_to_remove);
                     }
                 }
             }
-            Err(e) => {
-                warn!("Failed to execute git worktree remove: {}", e);
-                // Try directory removal as fallback
-                if worktree_to_remove.exists() {
-                    let _ = std::fs::remove_dir_all(worktree_to_remove);
+
+            // Always run git worktree prune to clean up any dangling references
+            // This is essential for:
+            // - Worktrees whose directories were removed directly (rm -rf)
+            // - Worktrees in global locations (~/.cache/ah/git-worktrees/)
+            // - Any broken worktree references
+            let prune_result = std::process::Command::new("git")
+                .args(["worktree", "prune", "-v"])
+                .current_dir(source_dir.path())
+                .output();
+
+            match prune_result {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if !stdout.is_empty() {
+                        debug!("git worktree prune output: {}", stdout.trim());
+                    }
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    warn!("git worktree prune failed: {}", stderr.trim());
+                }
+                Err(e) => {
+                    warn!("Failed to execute git worktree prune: {}", e);
                 }
             }
-        }
+        } // !is_overlay
 
-        // Always run git worktree prune to clean up any dangling references
-        // This is essential for:
-        // - Worktrees whose directories were removed directly (rm -rf)
-        // - Worktrees in global locations (~/.cache/ah/git-worktrees/)
-        // - Any broken worktree references
-        let prune_result = std::process::Command::new("git")
-            .args(["worktree", "prune", "-v"])
-            .current_dir(source_dir.path())
-            .output();
-
-        match prune_result {
-            Ok(output) if output.status.success() => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if !stdout.is_empty() {
-                    debug!("git worktree prune output: {}", stdout.trim());
-                }
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!("git worktree prune failed: {}", stderr.trim());
-            }
-            Err(e) => {
-                warn!("Failed to execute git worktree prune: {}", e);
-            }
-        }
-
-        // Verify the worktree was actually cleaned up
+        // Verify the workspace was actually cleaned up
         if worktree_to_remove.exists() {
-            warn!(
-                "Worktree directory still exists after cleanup: {}",
-                worktree_to_remove.display()
-            );
+            if is_overlay {
+                debug!(
+                    "Overlay workspace still exists (expected, cleaned by AgentFS): {}",
+                    worktree_to_remove.display()
+                );
+            } else {
+                warn!(
+                    "Worktree directory still exists after cleanup: {}",
+                    worktree_to_remove.display()
+                );
+            }
         } else {
             debug!(
-                "Worktree directory successfully removed: {}",
+                "Workspace directory successfully removed: {}",
                 worktree_to_remove.display()
             );
         }
