@@ -1410,6 +1410,24 @@ main() {
     exit 1
   fi
 
+  # macOS: Enable FSKit extension if the GUI app was installed.
+  # The extension lives inside the app bundle at Contents/Extensions/ and must
+  # be explicitly activated via the SystemExtensions framework. The `ah` CLI
+  # provides a convenience command that handles this.
+  if [ "${DISTRO}" = "macos" ] && [ -d "/Applications/Agent Harbor.app" ]; then
+    AH_CLI="/Applications/Agent Harbor.app/Contents/Resources/cli/ah"
+    if [ -x "$AH_CLI" ]; then
+      log_step "Enabling FSKit extension..."
+      if "$AH_CLI" system enable-extensions 2>/dev/null; then
+        log_info "FSKit extension enabled"
+      else
+        log_warn "Could not enable FSKit extension automatically."
+        log_warn "You can enable it manually later via: ah system enable-extensions"
+        log_warn "Or activate it in System Settings → General → Login Items & Extensions"
+      fi
+    fi
+  fi
+
   # Verify the installation
   if ! verify_installation; then
     log_error "Installation verification failed"

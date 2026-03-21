@@ -551,7 +551,7 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 **Complete Specification:** See [User-Onboarding.md](User-Onboarding.md).
 
-Agent Harbor provides onboarding wizards for initial configuration (selecting terminal multiplexer, configuring AI agents, importing credentials). Some onboarding steps may be performed automatically during installation (e.g., daemon installation), while others require user interaction (e.g., FSKit extension activation on macOS).
+Agent Harbor provides onboarding wizards for initial configuration (selecting terminal multiplexer, configuring AI agents, importing credentials). Most onboarding steps are performed automatically during installation (e.g., daemon installation, FSKit extension activation on macOS), while others require user interaction (e.g., agent credential setup).
 
 ### Packaging-Specific Requirements
 
@@ -821,22 +821,31 @@ When user selects native installation, behavior depends on platform and detected
    - On success: Daemon installed and running
    - On failure: Print warning with manual install instructions
 
-7. **Create CLI symlink**
+7. **Enable FSKit extension**
+   - The FSKit extension lives in `Contents/Extensions/` and must be activated
+     via the SystemExtensions framework before it can mount filesystems.
+   - Execute: `/Applications/Agent Harbor.app/Contents/Resources/cli/ah system enable-extensions`
+   - Does not require `sudo` — SystemExtensions activation is user-scoped.
+   - On success: Extension registered and active
+   - On failure: Print warning with manual activation instructions
+     (System Settings → General → Login Items & Extensions)
+
+8. **Create CLI symlink**
    - Symlink `ah` binary from app bundle to `/usr/local/bin/ah`:
      ```bash
      sudo ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah' /usr/local/bin/ah
      ```
    - Allows running `ah` from terminal without full path
 
-8. **Install tmux** (if needed)
+9. **Install tmux** (if needed)
    - Check if tmux is installed: `which tmux`
    - If not and Homebrew is available: `brew install tmux`
    - If Homebrew not available: Print install instructions
 
-9. **Unmount DMG**
-   - Execute: `hdiutil detach {mount_point} -quiet`
+10. **Unmount DMG**
+    - Execute: `hdiutil detach {mount_point} -quiet`
 
-10. **Prompt to launch GUI app**
+11. **Prompt to launch GUI app**
 
     ```
     ╭──────────────────────────────────────────╮
@@ -858,9 +867,9 @@ When user selects native installation, behavior depends on platform and detected
     - Accepted inputs for "No": `N`, `n`, `no`, `NO`
     - Invalid input: Re-prompt
 
-11a. **If user chooses Yes:** - Execute: `open -a "Agent Harbor"` - Print: "Opening Agent Harbor..." - GUI app launches - GUI wizard runs remaining onboarding steps: - Daemon installation step is skipped (already installed) - FSKit extension activation (cannot be automated) - Agent setup (credential import, selection) - Completion
+12a. **If user chooses Yes:** - Execute: `open -a "Agent Harbor"` - Print: "Opening Agent Harbor..." - GUI app launches - GUI wizard runs remaining onboarding steps: - Daemon installation step is skipped (already installed) - FSKit extension activation step is skipped (already enabled by install script) - Agent setup (credential import, selection) - Completion
 
-11b. **If user chooses No:** - Print next steps:
+12b. **If user chooses No:** - Print next steps:
 
 ````
 You can launch Agent Harbor anytime from:
@@ -996,14 +1005,20 @@ When the install script runs on macOS:
     sudo ah-fs-snapshots-daemon install
   ```
 
-6. **Install tmux** (if needed)
+6. **Enable FSKit extension**
+- Execute: `ah system enable-extensions`
+- Activates the FSKit extension bundled in the app via the SystemExtensions framework
+- Does not require `sudo`
+- On failure: Print warning with manual activation instructions
+
+7. **Install tmux** (if needed)
 - Check if tmux is installed
 - If not found and Homebrew is available:
   - Prompt: "Install tmux via Homebrew? [Y/n]"
   - Run: `brew install tmux`
 - If Homebrew not available: Print install instructions for tmux
 
-7. **Prompt to launch GUI app**
+8. **Prompt to launch GUI app**
 
 ````
 
@@ -1015,6 +1030,7 @@ Agent Harbor has been installed to:
 /Applications/Agent Harbor.app
 
 The daemon has been installed and is running.
+FSKit extension is enabled.
 
 Launch Agent Harbor now? [Y/n]:
 
@@ -1026,18 +1042,18 @@ Launch Agent Harbor now? [Y/n]:
 - Accepted inputs for "No": `N`, `n`, `no`, `NO`
 - Invalid input: Re-prompt
 
-8a. **If user chooses Yes:**
+9a. **If user chooses Yes:**
 
 - Execute: `open -a "Agent Harbor"`
 - Print: "Opening Agent Harbor..."
 - GUI app launches
 - GUI wizard runs remaining onboarding steps:
 - Daemon installation step is skipped (already installed)
-- FSKit extension activation (cannot be automated)
+- FSKit extension activation step is skipped (already enabled by install script)
 - Agent setup (credential import, selection)
 - Completion
 
-8b. **If user chooses No:**
+9b. **If user chooses No:**
 
 - Print next steps:
 
@@ -1074,10 +1090,11 @@ When the GUI app is launched (either by install script or manually):
 2. **Adapt wizard flow:**
  - **Skip daemon installation step**
  - Show notification: "✓ Daemon configured during installation"
- - Proceed to FSKit activation (macOS only)
+ - **Skip FSKit extension activation step** (macOS only)
+ - Show notification: "✓ FSKit extension enabled during installation"
  - Proceed to agent setup
 
-This prevents redundant daemon installation prompts for install script users.
+This prevents redundant daemon installation and FSKit activation prompts for install script users.
 
 ### Error Handling
 
