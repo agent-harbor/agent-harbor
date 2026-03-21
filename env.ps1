@@ -128,9 +128,18 @@ function Ensure-VisualStudioComponents {
     throw "vswhere.exe not found while ensuring Visual Studio components."
   }
 
-  $candidates = Get-VsInstallCandidates -RequiresComponents $RequiresComponents
-  if ($candidates) {
-    return
+  # Use a strict component-filtered query (no fallback) to decide whether the
+  # required components are actually installed.  Get-VsInstallCandidates has a
+  # fallback that returns ALL installations even when the component query fails,
+  # which would cause this function to return early without installing anything.
+  $json = & $vswherePath -products * -requires @($RequiresComponents) -format json 2>$null
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($json)) {
+    try {
+      $result = $json | ConvertFrom-Json
+      if ($result -and $result.Count -gt 0) {
+        return
+      }
+    } catch {}
   }
 
   $allJson = & $vswherePath -products * -format json
