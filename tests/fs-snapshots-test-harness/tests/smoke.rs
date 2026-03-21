@@ -622,16 +622,6 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         "AgentFS FSKit provider-matrix",
     )?;
 
-    // FSKit doesn't implement the snapshot protocol yet.  When the matrix
-    // hits a snapshot operation, the driver exits with the known error.
-    // Treat this as a skip rather than a failure so the test starts passing
-    // automatically once snapshot support lands.
-    let combined = format!("{}\n{}", result.stdout, result.stderr);
-    if combined.contains("not yet supported in FSKit mode") {
-        info!("AgentFS FSKit provider matrix skipped: snapshot operations not yet supported");
-        return Ok(());
-    }
-
     validate_agentfs_matrix_result(result, "FSKit")
 }
 

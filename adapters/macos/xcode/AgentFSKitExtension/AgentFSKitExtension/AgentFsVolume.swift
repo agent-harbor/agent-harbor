@@ -76,6 +76,9 @@ func af_resolve_id(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?, _
 @_silgen_name("af_create_child_by_id")
 func af_create_child_by_id(_ fs: UInt64, _ parent_id: UInt64, _ name_ptr: UnsafePointer<UInt8>?, _ name_len: Int, _ item_type: UInt32, _ mode: UInt32, _ out_node_id: UnsafeMutablePointer<UInt64>?) -> Int32
 
+@_silgen_name("af_control_request")
+func af_control_request(_ fs: UInt64, _ request_data: UnsafePointer<UInt8>?, _ request_len: Int, _ response_data: UnsafeMutablePointer<UInt8>?, _ response_max_len: Int, _ response_actual_len: UnsafeMutablePointer<Int>?) -> Int32
+
 @available(macOS 15.4, *)
 private struct ProcessIdentityKey: Hashable {
     let pid: pid_t
@@ -167,6 +170,62 @@ final class AgentFsVolume: FSVolume {
             return fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
         default:
             return fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
+    }
+
+    // MARK: - Control file (.agentfs/control) support
+    //
+    // The control pseudo-file provides a write+read interface for SSZ-encoded
+    // control plane requests (snapshot create, branch create, etc.).
+    // Protocol: write request bytes → response is stored → read returns response.
+    // This is the FSKit fallback for the ioctl-based FUSE control file.
+    private static let controlPath = Data("/.agentfs/control".utf8)
+    private static let agentfsDir = Data("/.agentfs".utf8)
+    private static let controlNodeId: UInt64 = 0xAF_CTRL_0001  // Synthetic node ID
+    private static let agentfsDirNodeId: UInt64 = 0xAF_CTRL_0002
+    /// Pending control response buffer, keyed by file handle.
+    private var controlResponses: [UInt64: Data] = [:]
+    private let controlQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.control")
+    /// Next synthetic handle ID for control file opens.
+    private var nextControlHandle: UInt64 = 0xAF_0000_0001
+
+    /// Check if an item is the control pseudo-file.
+    private func isControlFile(_ item: AgentFsItem) -> Bool {
+        return item.id == AgentFsVolume.controlNodeId
+    }
+
+    /// Check if an item is the .agentfs pseudo-directory.
+    private func isAgentFsDir(_ item: AgentFsItem) -> Bool {
+        return item.id == AgentFsVolume.agentfsDirNodeId
+    }
+
+    /// Execute a control request: decode SSZ request from `data`, call FsCore,
+    /// return SSZ response bytes.
+    private func executeControlRequest(_ requestData: Data) -> Data {
+        let maxResponseLen = 4096
+        var responseBuffer = [UInt8](repeating: 0, count: maxResponseLen)
+        var actualLen: Int = 0
+
+        let result = requestData.withUnsafeBytes { reqPtr -> Int32 in
+            guard let base = reqPtr.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return -1
+            }
+            return af_control_request(
+                fsHandle,
+                base,
+                requestData.count,
+                &responseBuffer,
+                maxResponseLen,
+                &actualLen
+            )
+        }
+
+        if result == 0 && actualLen > 0 {
+            return Data(responseBuffer.prefix(actualLen))
+        } else {
+            // Return an empty response on error
+            logger.error("af_control_request failed with result \(result)")
+            return Data()
         }
     }
 
@@ -550,6 +609,34 @@ extension AgentFsVolume: FSVolume.Operations {
 
         let fullPathBytes = constructPathBytes(for: name, in: dirItem)
 
+        // Intercept .agentfs directory and .agentfs/control pseudo-file
+        if fullPathBytes == AgentFsVolume.agentfsDir {
+            let item = AgentFsItem(name: name, id: AgentFsVolume.agentfsDirNodeId)
+            item.pathBytes = fullPathBytes
+            item.path = String(decoding: fullPathBytes, as: UTF8.self)
+            item.attributes.fileID = FSItem.Identifier(rawValue: AgentFsVolume.agentfsDirNodeId) ?? .invalid
+            item.attributes.parentID = dirItem.attributes.fileID
+            item.attributes.type = .directory
+            item.attributes.mode = UInt32(S_IFDIR | 0o755)
+            item.attributes.size = 4096
+            item.attributes.allocSize = 4096
+            item.attributes.linkCount = 1
+            return (item, name)
+        }
+        if fullPathBytes == AgentFsVolume.controlPath {
+            let item = AgentFsItem(name: name, id: AgentFsVolume.controlNodeId)
+            item.pathBytes = fullPathBytes
+            item.path = String(decoding: fullPathBytes, as: UTF8.self)
+            item.attributes.fileID = FSItem.Identifier(rawValue: AgentFsVolume.controlNodeId) ?? .invalid
+            item.attributes.parentID = FSItem.Identifier(rawValue: AgentFsVolume.agentfsDirNodeId) ?? .invalid
+            item.attributes.type = .file
+            item.attributes.mode = UInt32(S_IFREG | 0o600)
+            item.attributes.size = 0
+            item.attributes.allocSize = 0
+            item.attributes.linkCount = 1
+            return (item, name)
+        }
+
         var nodeId: UInt64 = 0
         var parentId: UInt64 = 0
         _ = withNullTerminatedCStr(fullPathBytes) { cPath in
@@ -911,6 +998,38 @@ extension AgentFsVolume: FSVolume.Operations {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
+        // Synthetic .agentfs directory: contains only "control"
+        if isAgentFsDir(directory) {
+            if cookie.rawValue == 0 {
+                _ = packer.packEntry(
+                    name: FSFileName(string: "."),
+                    itemType: .directory,
+                    itemID: FSItem.Identifier(rawValue: AgentFsVolume.agentfsDirNodeId) ?? .invalid,
+                    nextCookie: FSDirectoryCookie(1),
+                    attributes: nil
+                )
+            }
+            if cookie.rawValue <= 1 {
+                _ = packer.packEntry(
+                    name: FSFileName(string: ".."),
+                    itemType: .directory,
+                    itemID: directory.attributes.parentID,
+                    nextCookie: FSDirectoryCookie(2),
+                    attributes: nil
+                )
+            }
+            if cookie.rawValue <= 2 {
+                _ = packer.packEntry(
+                    name: FSFileName(string: "control"),
+                    itemType: .file,
+                    itemID: FSItem.Identifier(rawValue: AgentFsVolume.controlNodeId) ?? .invalid,
+                    nextCookie: FSDirectoryCookie(3),
+                    attributes: nil
+                )
+            }
+            return FSDirectoryVerifier(rawValue: 1)
+        }
+
         let dirBytes = directory.pathBytes
         var buffer = [UInt8](repeating: 0, count: 16_384)
         var outLen: size_t = 0
@@ -1147,6 +1266,13 @@ extension AgentFsVolume: FSVolume.OpenCloseOperations {
 
         logger.debug("open: \(String(describing: agentItem.name.string ?? "unknown")), modes: \(String(describing: modes)))")
 
+        // Control file: no FsCore handle needed; just clear pending response
+        if isControlFile(agentItem) {
+            agentItem.data = nil
+            logger.debug("open: control file opened")
+            return
+        }
+
         // Only open handles for regular files
         guard agentItem.attributes.type == .file else {
             return
@@ -1202,6 +1328,13 @@ extension AgentFsVolume: FSVolume.OpenCloseOperations {
 
         logger.debug("close: \(String(describing: agentItem.name.string ?? "unknown")), modes: \(String(describing: modes)))")
 
+        // Control file: clear pending response
+        if isControlFile(agentItem) {
+            agentItem.data = nil
+            logger.debug("close: control file closed")
+            return
+        }
+
         // Only close handles for regular files
         guard agentItem.attributes.type == .file else {
             return
@@ -1242,6 +1375,30 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
         guard let agentItem = item as? AgentFsItem else {
             logger.debug("Read operation: unknown item type, offset: \(offset), length: \(length)")
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
+
+        // Control file read: return the pending response from the last write.
+        // Protocol: client writes SSZ request → response stored → client reads response.
+        if isControlFile(agentItem) {
+            logger.debug("Control file read: offset=\(offset), length=\(length)")
+            // Use the item's stored response data
+            guard let responseData = agentItem.data, !responseData.isEmpty else {
+                logger.debug("Control file read: no pending response")
+                return 0
+            }
+            let startOffset = Int(offset)
+            if startOffset >= responseData.count {
+                return 0
+            }
+            let available = responseData.count - startOffset
+            let toRead = min(available, length)
+            let slice = responseData[startOffset..<(startOffset + toRead)]
+            _ = slice.withUnsafeBytes { srcPtr in
+                buffer.withUnsafeMutableBytes { dstPtr in
+                    memcpy(dstPtr.baseAddress, srcPtr.baseAddress, toRead)
+                }
+            }
+            return toRead
         }
 
         logger.debug("Read operation: \(agentItem.name), offset: \(offset), length: \(length)")
@@ -1288,6 +1445,35 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
         guard let agentItem = item as? AgentFsItem else {
             logger.debug("Write operation: unknown item type, offset: \(offset), length: \(data.count)")
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
+
+        // Control file write: decode SSZ request, execute via FsCore, store response.
+        // The written data is a framed SSZ request: [4-byte LE length][SSZ payload].
+        // The response is stored with the same framing for the subsequent read.
+        if isControlFile(agentItem) {
+            logger.debug("Control file write: \(data.count) bytes")
+            if data.count < 4 {
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            // Parse 4-byte LE length prefix
+            let payloadLen = data.withUnsafeBytes { ptr -> UInt32 in
+                ptr.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
+            }
+            let expectedTotal = 4 + Int(payloadLen)
+            if data.count < expectedTotal {
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            let payload = data.subdata(in: 4..<expectedTotal)
+            let responsePayload = coreQueue.sync { executeControlRequest(payload) }
+            // Frame the response with 4-byte LE length prefix
+            var framedResponse = Data(count: 4)
+            var respLen = UInt32(responsePayload.count)
+            framedResponse.replaceSubrange(0..<4, with: Data(bytes: &respLen, count: 4))
+            framedResponse.append(responsePayload)
+            // Store for subsequent read
+            agentItem.data = framedResponse
+            logger.debug("Control file write: stored \(framedResponse.count) byte response")
+            return data.count
         }
 
         logger.debug("Write operation: \(agentItem.name), offset: \(offset), length: \(data.count)")

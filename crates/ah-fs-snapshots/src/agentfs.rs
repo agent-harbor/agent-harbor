@@ -846,12 +846,39 @@ impl FsSnapshotProvider for AgentFsProvider {
                         meta,
                     });
                 }
-                MacOsSession::FSKit(_) => {
+                MacOsSession::FSKit(fskit_session) => {
+                    let control = fskit_session.control.clone();
+                    let cleanup_token = fskit_session.cleanup_token.clone();
+                    let branch_id = fskit_session.branch_id.clone();
                     drop(state_guard);
-                    return Err(Error::provider(
-                        "Snapshot operations are not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
-                    ));
+
+                    let snapshot = control.snapshot_create(label, Some(&branch_id))?;
+
+                    if let Some(MacOsSession::FSKit(session)) = self
+                        ._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .get(&cleanup_token)
+                    {
+                        *session
+                            .current_snapshot
+                            .lock()
+                            .expect("FSKit session snapshot state poisoned") =
+                            Some(snapshot.id.clone());
+                    }
+
+                    let mut meta = HashMap::new();
+                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token);
+                    meta.insert(META_BRANCH_ID.into(), branch_id);
+                    meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+
+                    return Ok(SnapshotRef {
+                        id: snapshot.id,
+                        label: snapshot.label,
+                        provider: SnapshotProviderKind::AgentFs,
+                        meta,
+                    });
                 }
             }
         }
@@ -1003,9 +1030,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                 }
                 MacOsSession::FSKit(_) => {
                     drop(state_guard);
+                    // FSKit snapshot exports are not yet supported (requires
+                    // SnapshotExport/SnapshotExportRelease in the FSKit control plane).
                     Err(Error::provider(
-                        "Read-only snapshot mounts are not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
+                        "Read-only snapshot mounts are not yet supported in FSKit mode",
                     ))
                 }
             }
@@ -1199,12 +1227,42 @@ impl FsSnapshotProvider for AgentFsProvider {
                         cleanup_token,
                     })
                 }
-                MacOsSession::FSKit(_) => {
+                MacOsSession::FSKit(fskit_session) => {
+                    let control = fskit_session.control.clone();
+                    let mount_point = fskit_session.mount_point.clone();
                     drop(state_guard);
-                    Err(Error::provider(
-                        "Branching from snapshots is not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
-                    ))
+
+                    let branch_name = format!("branch-{}", generate_unique_id());
+                    let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
+
+                    let cleanup_token = generate_unique_id();
+                    let branch_exec_path =
+                        compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
+
+                    // Create a new FSKit session for the branched workspace.
+                    // Reuse the control client (same mount) but track the new branch.
+                    let new_session = FSKitSession {
+                        fskit_mode: agentfs::FSKitMode::new(),
+                        control: control.clone(),
+                        cleanup_token: cleanup_token.clone(),
+                        mount_point: mount_point.clone(),
+                        source_repo: mount_point.clone(),
+                        branch_id: branch.id.clone(),
+                        current_snapshot: Mutex::new(Some(snapshot_id)),
+                    };
+
+                    self._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .insert(cleanup_token.clone(), MacOsSession::FSKit(new_session));
+
+                    Ok(PreparedWorkspace {
+                        exec_path: branch_exec_path,
+                        working_copy: requested_mode,
+                        provider: SnapshotProviderKind::AgentFs,
+                        cleanup_token,
+                    })
                 }
             }
         }
@@ -1401,12 +1459,33 @@ impl FsSnapshotProvider for AgentFsProvider {
                         .collect();
                     return Ok(results);
                 }
-                MacOsSession::FSKit(_) => {
+                MacOsSession::FSKit(fskit_session) => {
+                    let control = fskit_session.control.clone();
+                    let cleanup_token = fskit_session.cleanup_token.clone();
+                    let branch_id = fskit_session.branch_id.clone();
                     drop(state_guard);
-                    return Err(Error::provider(
-                        "Listing snapshots is not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
-                    ));
+
+                    let snapshots = control.snapshot_list()?;
+                    let results = snapshots
+                        .into_iter()
+                        .map(|record| SnapshotInfo {
+                            snapshot: SnapshotRef {
+                                id: record.id.clone(),
+                                label: record.label.clone(),
+                                provider: SnapshotProviderKind::AgentFs,
+                                meta: {
+                                    let mut meta = HashMap::new();
+                                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
+                                    meta.insert(META_BRANCH_ID.into(), branch_id.clone());
+                                    meta.insert(META_SNAPSHOT_ID.into(), record.id);
+                                    meta
+                                },
+                            },
+                            created_at: 0,
+                            session_id: None,
+                        })
+                        .collect();
+                    return Ok(results);
                 }
             }
         }
@@ -1733,13 +1812,23 @@ impl AgentFsProvider {
 
         let mount_point = setup_result.working_dir;
 
-        // Step 3: Register the session for cleanup tracking.
+        // Step 3: Connect the control client to the FSKit extension's control file.
+        let control = fskit_control::FSKitControlClient::new(&mount_point)?;
+
+        // Step 4: Create the initial snapshot and branch for workspace isolation.
+        let snapshot = control.snapshot_create(Some("initial"), None)?;
+        let branch = control.branch_create(&snapshot.id, Some("workspace"))?;
+
+        // Step 5: Register the session for cleanup tracking.
         let cleanup_token = generate_unique_id();
         let session = FSKitSession {
             fskit_mode,
+            control: control.clone(),
             cleanup_token: cleanup_token.clone(),
             mount_point: mount_point.clone(),
             source_repo: repo.to_path_buf(),
+            branch_id: branch.id.clone(),
+            current_snapshot: Mutex::new(Some(snapshot.id.clone())),
         };
 
         self._state
@@ -1748,19 +1837,19 @@ impl AgentFsProvider {
             .sessions
             .insert(cleanup_token.clone(), MacOsSession::FSKit(session));
 
+        let branch_exec_path = compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
+
         tracing::info!(
             provider = "AgentFS",
             mode = "FSKit",
             mount_point = %mount_point.display(),
+            branch_exec_path = %branch_exec_path.display(),
             source_repo = %repo.display(),
             "Successfully prepared FSKit workspace"
         );
 
-        // Return the repo path as exec_path. The FSKit mount provides the
-        // underlying filesystem support, but the agent executes against the
-        // original repo path (similar to interpose mode behavior).
         Ok(PreparedWorkspace {
-            exec_path: repo.to_path_buf(),
+            exec_path: branch_exec_path,
             working_copy: requested_mode,
             provider: SnapshotProviderKind::AgentFs,
             cleanup_token,
@@ -1915,6 +2004,8 @@ enum MacOsSession {
 struct FSKitSession {
     /// The FSKitMode instance managing the mount lifecycle.
     fskit_mode: agentfs::FSKitMode,
+    /// Control client for SSZ control plane operations (snapshots, branches).
+    control: fskit_control::FSKitControlClient,
     /// Cleanup token for this session (used as the HashMap key;
     /// retained here for consistency with other session types).
     #[allow(dead_code)]
@@ -1923,6 +2014,10 @@ struct FSKitSession {
     mount_point: PathBuf,
     /// The original repository path passed to prepare_fskit_workspace.
     source_repo: PathBuf,
+    /// Branch ID for this workspace.
+    branch_id: String,
+    /// Current snapshot tracked for this session.
+    current_snapshot: Mutex<Option<String>>,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -2442,13 +2537,177 @@ mod fuse {
         }
     }
 
-    fn utf8_from_vec(bytes: Vec<u8>) -> Result<String> {
+    pub(super) fn utf8_from_vec(bytes: Vec<u8>) -> Result<String> {
         String::from_utf8(bytes).map_err(|err| {
             Error::provider(format!(
                 "invalid UTF-8 returned by AgentFS control plane: {}",
                 err
             ))
         })
+    }
+}
+
+/// FSKit control client — sends SSZ control messages via the `.agentfs/control`
+/// pseudo-file on the mounted FSKit filesystem.
+///
+/// Protocol: write framed SSZ request (4-byte LE length + payload), then read
+/// framed SSZ response. The FSKit extension intercepts these operations and
+/// routes them through `af_control_request` to the in-process FsCore.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+mod fskit_control {
+    use super::fuse::{BranchRecord, SnapshotRecord};
+    use super::*;
+    use agentfs_proto::{Request, Response};
+    use ssz::{Decode, Encode};
+    use std::fs::OpenOptions;
+    use std::io::{Read as IoRead, Seek, SeekFrom, Write as IoWrite};
+
+    #[derive(Clone)]
+    pub struct FSKitControlClient {
+        control_path: PathBuf,
+    }
+
+    impl FSKitControlClient {
+        pub fn new(mount_point: &Path) -> Result<Self> {
+            let control_path = mount_point.join(".agentfs").join("control");
+            // The control file is a synthetic pseudo-file created by the FSKit extension.
+            // It may not exist immediately after mount, so we wait briefly.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !control_path.exists() {
+                if std::time::Instant::now() > deadline {
+                    return Err(Error::provider(format!(
+                        "FSKit control file not found at {} after waiting 5s",
+                        control_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(Self { control_path })
+        }
+
+        fn send_request(&self, request: Request) -> Result<Response> {
+            let payload = request.as_ssz_bytes();
+
+            // Frame: [4-byte LE length][SSZ payload]
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&payload);
+
+            // Open the control file for read+write
+            let mut file =
+                OpenOptions::new().read(true).write(true).open(&self.control_path).map_err(
+                    |err| {
+                        Error::provider(format!(
+                            "failed to open FSKit control file {}: {}",
+                            self.control_path.display(),
+                            err
+                        ))
+                    },
+                )?;
+
+            // Write the framed request
+            file.write_all(&frame).map_err(|err| {
+                Error::provider(format!("failed to write to FSKit control file: {}", err))
+            })?;
+
+            // Seek back to start and read the framed response
+            file.seek(SeekFrom::Start(0)).map_err(|err| {
+                Error::provider(format!("failed to seek FSKit control file: {}", err))
+            })?;
+
+            let mut response_frame = Vec::new();
+            file.read_to_end(&mut response_frame).map_err(|err| {
+                Error::provider(format!("failed to read FSKit control response: {}", err))
+            })?;
+
+            if response_frame.len() < 4 {
+                return Err(Error::provider(
+                    "FSKit control response truncated".to_string(),
+                ));
+            }
+
+            let mut len_bytes = [0u8; 4];
+            len_bytes.copy_from_slice(&response_frame[..4]);
+            let resp_len = u32::from_le_bytes(len_bytes) as usize;
+            if resp_len == 0 || 4 + resp_len > response_frame.len() {
+                return Err(Error::provider(format!(
+                    "invalid FSKit control response length {}",
+                    resp_len
+                )));
+            }
+
+            let response =
+                Response::from_ssz_bytes(&response_frame[4..4 + resp_len]).map_err(|err| {
+                    Error::provider(format!(
+                        "failed to decode FSKit control response: {:?}",
+                        err
+                    ))
+                })?;
+
+            if let Response::Error(err) = &response {
+                return Err(Error::provider(format!(
+                    "FSKit control error: {} (errno={})",
+                    String::from_utf8_lossy(&err.error),
+                    err.code.unwrap_or_default()
+                )));
+            }
+
+            Ok(response)
+        }
+
+        pub fn snapshot_create(
+            &self,
+            label: Option<&str>,
+            branch_id: Option<&str>,
+        ) -> Result<SnapshotRecord> {
+            let request = Request::snapshot_create(
+                label.map(|s| s.to_string()),
+                branch_id.map(|s| s.to_string()),
+            );
+            match self.send_request(request)? {
+                Response::SnapshotCreate(resp) => Ok(SnapshotRecord {
+                    id: fuse::utf8_from_vec(resp.snapshot.id)?,
+                    label: resp.snapshot.name.map(fuse::utf8_from_vec).transpose()?,
+                }),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_create: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        pub fn branch_create(&self, from: &str, name: Option<&str>) -> Result<BranchRecord> {
+            let request = Request::branch_create(from.to_string(), name.map(|v| v.to_string()));
+            match self.send_request(request)? {
+                Response::BranchCreate(resp) => Ok(BranchRecord {
+                    id: fuse::utf8_from_vec(resp.branch.id)?,
+                    label: resp.branch.name.map(fuse::utf8_from_vec).transpose()?,
+                }),
+                other => Err(Error::provider(format!(
+                    "unexpected response to branch_create: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        pub fn snapshot_list(&self) -> Result<Vec<SnapshotRecord>> {
+            match self.send_request(Request::snapshot_list())? {
+                Response::SnapshotList(resp) => resp
+                    .snapshots
+                    .into_iter()
+                    .map(|info| {
+                        Ok(SnapshotRecord {
+                            id: fuse::utf8_from_vec(info.id)?,
+                            label: info.name.map(fuse::utf8_from_vec).transpose()?,
+                        })
+                    })
+                    .collect(),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_list: {:?}",
+                    other
+                ))),
+            }
+        }
     }
 }
 

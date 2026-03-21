@@ -17,6 +17,10 @@
 use agentfs_core::{
     CachePolicy, CaseSensitivity, FsConfig, FsCore, FsLimits, MemoryPolicy, OpenOptions,
 };
+use agentfs_proto::{
+    BranchInfo, Request, Response, SnapshotCreateRequest, SnapshotInfo, SnapshotListRequest,
+};
+use ssz::{Decode, Encode};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -253,12 +257,15 @@ pub unsafe extern "C" fn af_snapshot_create(
     }
 }
 
-/// Control plane operations - accepts raw SSZ request bytes, returns raw SSZ response bytes
+/// Control plane operations - accepts raw SSZ request bytes, returns raw SSZ response bytes.
+///
+/// Decodes SSZ-encoded `Request`, dispatches to the appropriate FsCore method,
+/// and encodes the SSZ `Response` into the output buffer.
 #[no_mangle]
 pub unsafe extern "C" fn af_control_request(
     fs: AfFs,
     request_data: *const u8,
-    _request_len: usize,
+    request_len: usize,
     response_data: *mut u8,
     response_max_len: usize,
     response_actual_len: *mut usize,
@@ -267,28 +274,151 @@ pub unsafe extern "C" fn af_control_request(
         return AfResult::AfErrInval;
     }
 
-    let instances = FS_INSTANCES.lock().unwrap();
-    match instances.get(&fs) {
-        Some(_) => {} // Core exists, continue
-        None => return AfResult::AfErrInval,
+    let request_bytes = unsafe { std::slice::from_raw_parts(request_data, request_len) };
+
+    let request = match Request::from_ssz_bytes(request_bytes) {
+        Ok(r) => r,
+        Err(_) => {
+            let resp = Response::error("SSZ decode error".into(), Some(22));
+            return write_response(resp, response_data, response_max_len, response_actual_len);
+        }
     };
 
-    // TODO: Implement proper SSZ decoding and processing
-    // For now, create a simple success response to demonstrate the forwarding works
-    // The Swift code forwards raw bytes without parsing, and Rust handles the actual processing
-    let response_bytes = b"{\"status\":\"success\"}";
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => {
+            let resp = Response::error("Invalid filesystem handle".into(), Some(22));
+            return write_response(resp, response_data, response_max_len, response_actual_len);
+        }
+    };
 
-    // Check if response fits in output buffer
-    if response_bytes.len() > response_max_len {
-        return AfResult::AfErrInval; // Buffer too small
+    let response = handle_control_request(core, request);
+    write_response(
+        response,
+        response_data,
+        response_max_len,
+        response_actual_len,
+    )
+}
+
+fn handle_control_request(core: &FsCore, request: Request) -> Response {
+    match request {
+        Request::SnapshotCreate((_, req)) => handle_snapshot_create(core, req),
+        Request::SnapshotList(_) => handle_snapshot_list(core, SnapshotListRequest {}),
+        Request::BranchCreate((_, req)) => handle_branch_create(core, req),
+        Request::BranchList(_) => handle_branch_list(core),
+        Request::SnapshotExport((_, _)) => Response::error(
+            "Snapshot export not supported via FFI control".into(),
+            Some(95),
+        ),
+        Request::SnapshotExportRelease((_, _)) => Response::error(
+            "Snapshot export release not supported via FFI control".into(),
+            Some(95),
+        ),
+        Request::BranchBind((_, _)) => Response::error(
+            "BranchBind not supported in FSKit mode. Use branch directories instead.".into(),
+            Some(95),
+        ),
+        _ => Response::error("Unsupported control operation".into(), Some(95)),
     }
+}
 
-    // Copy response bytes to output buffer
+fn handle_snapshot_create(core: &FsCore, req: SnapshotCreateRequest) -> Response {
+    let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+    match core.snapshot_create(name_str.as_deref()) {
+        Ok(snapshot_id) => {
+            let snapshots = core.snapshot_list();
+            let name = snapshots
+                .iter()
+                .find(|(id, _)| *id == snapshot_id)
+                .and_then(|(_, name)| name.clone());
+
+            Response::snapshot_create(SnapshotInfo {
+                id: snapshot_id.to_string().into_bytes(),
+                name: name.map(|s| s.into_bytes()),
+            })
+        }
+        Err(e) => Response::error(format!("{:?}", e), Some(map_fs_error(&e))),
+    }
+}
+
+fn handle_snapshot_list(core: &FsCore, _req: SnapshotListRequest) -> Response {
+    let snapshots = core.snapshot_list();
+    let infos: Vec<SnapshotInfo> = snapshots
+        .into_iter()
+        .map(|(id, name)| SnapshotInfo {
+            id: id.to_string().into_bytes(),
+            name: name.map(|s| s.into_bytes()),
+        })
+        .collect();
+    Response::snapshot_list(infos)
+}
+
+fn handle_branch_create(core: &FsCore, req: agentfs_proto::BranchCreateRequest) -> Response {
+    let from_str = String::from_utf8_lossy(&req.from).to_string();
+    let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+    let snapshot_id = match from_str.parse() {
+        Ok(id) => id,
+        Err(_) => return Response::error("Invalid snapshot ID".into(), Some(22)),
+    };
+    match core.branch_create_from_snapshot(snapshot_id, name_str.as_deref()) {
+        Ok(branch_id) => {
+            let branches = core.branch_list();
+            match branches.iter().find(|b| b.id == branch_id) {
+                Some(info) => Response::branch_create(BranchInfo {
+                    id: info.id.to_string().into_bytes(),
+                    name: info.name.clone().map(|s| s.into_bytes()),
+                    parent: info.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+                }),
+                None => Response::error("Branch created but not found in list".into(), Some(5)),
+            }
+        }
+        Err(e) => Response::error(format!("{:?}", e), Some(map_fs_error(&e))),
+    }
+}
+
+fn handle_branch_list(core: &FsCore) -> Response {
+    let branches = core.branch_list();
+    let infos: Vec<BranchInfo> = branches
+        .into_iter()
+        .map(|b| BranchInfo {
+            id: b.id.to_string().into_bytes(),
+            name: b.name.clone().map(|s| s.into_bytes()),
+            parent: b.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+        })
+        .collect();
+    Response::branch_list(infos)
+}
+
+fn map_fs_error(error: &agentfs_core::FsError) -> u32 {
+    match error {
+        agentfs_core::FsError::NotFound => 2,
+        agentfs_core::FsError::AlreadyExists => 17,
+        agentfs_core::FsError::AccessDenied => 13,
+        agentfs_core::FsError::OperationNotPermitted => 1,
+        agentfs_core::FsError::InvalidArgument => 22,
+        agentfs_core::FsError::Busy => 16,
+        agentfs_core::FsError::NoSpace => 28,
+        agentfs_core::FsError::Unsupported => 95,
+        _ => 5,
+    }
+}
+
+unsafe fn write_response(
+    response: Response,
+    response_data: *mut u8,
+    response_max_len: usize,
+    response_actual_len: *mut usize,
+) -> AfResult {
+    let response_bytes = response.as_ssz_bytes();
+    if response_bytes.len() > response_max_len {
+        return AfResult::AfErrInval;
+    }
     unsafe {
         std::ptr::copy_nonoverlapping(response_bytes.as_ptr(), response_data, response_bytes.len());
         *response_actual_len = response_bytes.len();
     }
-
     AfResult::AfOk
 }
 
