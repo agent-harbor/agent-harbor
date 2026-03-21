@@ -20,4 +20,4 @@ flags=(
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
 
 # Jump into the flake’s dev-shell, then run the script handed over by `just`
-exec nix develop . "${flags[@]}" --command bash -euo pipefail "$@"
+exec nix --extra-experimental-features 'nix-command flakes' develop . "${flags[@]}" --command bash -euo pipefail "$@"

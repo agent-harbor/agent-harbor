@@ -12,6 +12,10 @@
 
 root-dir := justfile_directory()
 
+# Ensure flake-related experimental features are available regardless of how
+# Nix was installed (classic vs Determinate installer).
+nix := "nix --extra-experimental-features 'nix-command flakes'"
+
 set shell := ["./scripts/nix-env.sh", "-c"]
 set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./scripts/env.ps1"]
 
@@ -208,13 +212,13 @@ ci-lint-test-catalog:
 
 # Build the dev shell cache the same way CI does
 ci-build-devshell:
-    system=$(nix eval --impure --expr 'builtins.currentSystem' --raw)
-    nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#devShells.${system}.default
+    system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+    {{nix}} run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#devShells.${system}.default
 
 # Build the main Agent Harbor package as in CI
 ci-build-package:
-    system=$(nix eval --impure --expr 'builtins.currentSystem' --raw)
-    nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${system}.default
+    system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+    {{nix}} run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${system}.default
 
 # Reproduce the Rust test job from CI
 ci-test:
@@ -297,7 +301,7 @@ test-nix-install-update:
     set -euo pipefail
     INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
     echo "Building .#ah and extracting store path..."
-    STORE_PATH=$(nix build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
+    STORE_PATH=$({{nix}} build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
     if [[ -z "$STORE_PATH" ]]; then
         echo "Warning: No store path available (package not built yet)"
         STORE_PATH="null"
@@ -308,7 +312,7 @@ test-nix-install-update:
     fi
 
     # Detect system and determine which param to update
-    SYSTEM=$(nix eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
+    SYSTEM=$({{nix}} eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
     case "$SYSTEM" in
         x86_64-linux)
             PARAM="x86_64_linux_path"
@@ -601,9 +605,9 @@ user-setup:
     # Create config directory
     mkdir -p "$CONFIG_DIR"
 
-    # Preserve existing non-CODESIGN_IDENTITY settings if the file exists
+    # Preserve existing non-signing settings if the file exists
     if [ -f "$CONFIG_FILE" ]; then
-        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
+        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^CSC_NAME=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
         if [ -n "$EXISTING" ]; then
             echo "$EXISTING" > "$CONFIG_FILE"
         else
@@ -611,16 +615,23 @@ user-setup:
         fi
     fi
 
-    # Append the detected identity
+    # Append the detected identity.
+    # CSC_NAME is the certificate common name — electron-builder uses it to
+    # select the signing identity. Without it, electron-builder auto-discovers
+    # from keychain and may pick a different cert type (e.g. Developer ID)
+    # than CODESIGN_IDENTITY, causing a host/extension signing mismatch that
+    # prevents FSKit extension activation.
     {
         echo "# Auto-detected by 'just user-setup' on $(date -Iseconds)"
         echo "# Certificate: $CERT_NAME"
         echo "CODESIGN_IDENTITY=$SHA1"
+        echo "CSC_NAME=$CERT_NAME"
     } >> "$CONFIG_FILE"
 
     echo ""
     echo "📝 Written to $CONFIG_FILE:"
     echo "   CODESIGN_IDENTITY=$SHA1"
+    echo "   CSC_NAME=$CERT_NAME"
 
     # ---- Verify provisioning profiles ----
     # Xcode 16+ stores profiles in a new directory with UUID-based filenames.
@@ -3313,7 +3324,7 @@ test-darwin-vm-cached-boot-debug vm_dir:
 # This builds a fully automated macOS VM with SSH enabled
 # Note: Requires significant disk space and time
 build-macos-ventura-vm:
-    nix build .#macos-ventura-vm -L
+    {{nix}} build .#macos-ventura-vm -L
 
 # Build and test macOS VM in one command (CI integration)
 # Builds the VM if not cached, then runs the boot test
@@ -3321,12 +3332,12 @@ test-macos-ventura-vm-full:
     @echo "============================================"
     @echo "Building macOS Ventura VM (may take 30-60 min)..."
     @echo "============================================"
-    nix build .#macos-ventura-vm -L
+    {{nix}} build .#macos-ventura-vm -L
     @echo ""
     @echo "============================================"
     @echo "Running cached boot test..."
     @echo "============================================"
-    just test-darwin-vm-cached-boot $(nix build .#macos-ventura-vm --print-out-paths --no-link)
+    just test-darwin-vm-cached-boot $({{nix}} build .#macos-ventura-vm --print-out-paths --no-link)
 
 # ==========================================
 # Windows VM Testing (Multi-OS Fleet Infrastructure)
@@ -3367,7 +3378,7 @@ build-windows-vm:
         echo "  https://www.microsoft.com/software-download/windows11"; \
         exit 1; \
     fi
-    nix build .#windows-11-vm --arg windowsIsoPath "${WINDOWS_ISO_PATH}" -L
+    {{nix}} build .#windows-11-vm --arg windowsIsoPath "${WINDOWS_ISO_PATH}" -L
 
 # Build container enforcement test binaries (podman_container_tester, container_resource_tester, docker_socket_tester, container_test_orchestrator)
 build-container-test-binaries:
@@ -3408,7 +3419,7 @@ register-fskit-extension:
 
 # Download macOS sandbox documentation
 download-mac-sandbox-docs:
-    nix run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
+    {{nix}} run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
 
 # Run a program with MITM proxy capturing all HTTP(S) traffic
 # Usage: just mitm claude
@@ -4395,7 +4406,7 @@ test-install-script-e2e distro="ubuntu:24.04":
 
 # Build Docker image via Nix (outputs a tarball)
 build-docker:
-    nix build .#docker-image -o result-docker
+    {{nix}} build .#docker-image -o result-docker
     @echo "Docker image built: result-docker"
     @echo "Load with: docker load < result-docker"
 
@@ -4431,7 +4442,7 @@ push-docker version:
 
 # Build Admin API Docker image via Nix (outputs a tarball)
 build-docker-admin-api:
-    nix build .#docker-image-admin-api -o result-docker-admin-api
+    {{nix}} build .#docker-image-admin-api -o result-docker-admin-api
     @echo "Admin API Docker image built: result-docker-admin-api"
     @echo "Load with: docker load < result-docker-admin-api"
 
@@ -4502,7 +4513,7 @@ build-and-measure-binaries:
 
 # Build portable agentfs-fuse binary via Nix (Linux only)
 build-portable-agentfs-fuse:
-    nix build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
+    {{nix}} build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
     @echo "Portable agentfs-fuse binary built: result-agentfs-fuse-portable/bin/agentfs-fuse"
     @echo "Test with: ./result-agentfs-fuse-portable/bin/agentfs-fuse --version"
 
@@ -4536,7 +4547,7 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
 
 # Build portable ah CLI binary via musl static linking in Nix (Linux only)
 build-portable-ah:
-    nix build .#ah-portable -o result-ah-portable
+    {{nix}} build .#ah-portable -o result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
@@ -4570,7 +4581,7 @@ verify-portable-ah binary_path="result-ah-portable":
 
 # Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
 build-portable-ah-fs-snapshots-daemon:
-    nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
@@ -4594,7 +4605,7 @@ verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemo
 
 # Build portable AI tools package
 build-portable-ai-tools:
-    nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
+    {{nix}} build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
 
 # Verify portable AI tools work on Ubuntu 24.04 (without Nix)
 verify-portable-ai-tools package_path="result-ai-coding-agents-portable":
@@ -4671,14 +4682,14 @@ verify-package-deps-verbose package_path:
 
 # Build musl-static agentfs-fuse binary
 build-musl-agentfs-fuse:
-    nix build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
+    {{nix}} build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
     @echo "Musl static agentfs-fuse built: result-agentfs-fuse-musl/bin/agentfs-fuse"
     @file result-agentfs-fuse-musl/bin/agentfs-fuse
     @ls -lh result-agentfs-fuse-musl/bin/agentfs-fuse
 
 # Build musl-static ah CLI binary
 build-musl-ah:
-    nix build .#ah-musl -o result-ah-musl
+    {{nix}} build .#ah-musl -o result-ah-musl
     @echo "Musl static ah built: result-ah-musl/bin/ah"
     @file result-ah-musl/bin/ah
     @ls -lh result-ah-musl/bin/ah
@@ -4918,7 +4929,7 @@ build-ai-agents-darwin:
     fi; \
     echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
     echo "Building ai-coding-agents package..."; \
-    NIX_OUT=$(nix build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
+    NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
     if [ -z "$NIX_OUT" ]; then \
         echo "Error: nix build .#ai-coding-agents failed"; \
         exit 1; \
@@ -5018,7 +5029,7 @@ build-sandbox-tools-darwin:
     fi
     @echo "Building portable sandbox-tools for macOS..."
     @mkdir -p nix-out/sandbox-tools
-    @SANDBOX_TOOLS_PATH=$(nix build .#sandbox-tools-portable --print-out-paths --no-link) && \
+    @SANDBOX_TOOLS_PATH=$({{nix}} build .#sandbox-tools-portable --print-out-paths --no-link) && \
         echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
         rm -rf nix-out/sandbox-tools/* && \
         cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
