@@ -87,15 +87,16 @@ function Ensure-VisualStudioBuildTools {
     throw "Missing Visual Studio Build Tools."
   }
 
-  $wingetArgs = "install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget"
+  $wingetArgs = @("install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e", "--source", "winget")
   if (-not (Test-IsAdmin)) {
-    Write-Host "Visual Studio Build Tools are missing (vswhere.exe not found)."
-    Write-Host "Run in an elevated PowerShell:"
-    Write-Host "  winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget"
-    throw "Missing Visual Studio Build Tools."
+    Write-Host "Visual Studio Build Tools are missing. Installing via winget (requesting elevation)..."
+    $proc = Start-Process -FilePath $winget.Source -ArgumentList $wingetArgs -Wait -PassThru -Verb RunAs
+    if ($proc.ExitCode -ne 0) {
+      throw "winget failed to install Visual Studio Build Tools (exit code $($proc.ExitCode))."
+    }
   } else {
     Write-Host "Installing Visual Studio Build Tools 2022 via winget (elevated)."
-    & $winget.Source $wingetArgs.Split(" ")
+    & $winget.Source @wingetArgs
     if ($LASTEXITCODE -ne 0) {
       throw "winget failed to install Visual Studio Build Tools (exit code $LASTEXITCODE)."
     }
@@ -180,27 +181,22 @@ function Ensure-VisualStudioComponents {
     throw "Visual Studio Installer not found at $vsInstaller. Please install required components manually."
   }
 
-  $componentArgs = $RequiresComponents | ForEach-Object { "--add `"$($_)`"" }
-  $argList = @(
-    "modify",
-    "--installPath `"$installPath`"",
-    "--passive",
-    "--wait",
-    "--norestart",
-    "--includeRecommended"
-  ) + $componentArgs
-  $argString = $argList -join " "
+  $argList = @("modify", "--installPath", "`"$installPath`"", "--passive", "--norestart", "--includeRecommended")
+  foreach ($comp in $RequiresComponents) {
+    $argList += @("--add", $comp)
+  }
   if (-not (Test-IsAdmin)) {
-    Write-Host "Required Visual Studio components are missing."
-    Write-Host "Run this in an elevated PowerShell to add them:"
-    Write-Host ("  & `"{0}`" {1}" -f $vsInstaller, $argString)
+    Write-Host "Required Visual Studio components are missing. Installing (requesting elevation)..."
     Write-Host ("Required components: {0}" -f ($RequiresComponents -join ", "))
-    throw "Missing required Visual Studio components."
+    $proc = Start-Process -FilePath $vsInstaller -ArgumentList $argList -Wait -PassThru -Verb RunAs
+    if ($proc.ExitCode -ne 0) {
+      throw "Visual Studio Installer failed to add required components (exit code $($proc.ExitCode)). Check the Visual Studio Installer UI. Required components: $($RequiresComponents -join ', ')"
+    }
   } else {
     Write-Host "Adding required Visual Studio components via installer."
-    & $vsInstaller $argList
-    if ($LASTEXITCODE -ne 0) {
-      throw "Visual Studio Installer failed to add required components (exit code $LASTEXITCODE)). Check the Visual Studio Installer UI. Required components: $($RequiresComponents -join ', ')"
+    $proc = Start-Process -FilePath $vsInstaller -ArgumentList $argList -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+      throw "Visual Studio Installer failed to add required components (exit code $($proc.ExitCode)). Check the Visual Studio Installer UI. Required components: $($RequiresComponents -join ', ')"
     }
   }
 }
