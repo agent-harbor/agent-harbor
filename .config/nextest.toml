@@ -81,8 +81,9 @@ test-group = 'agentfs-shared-mount'
 # Serialize tests that contend on the AgentFS daemon. This covers:
 # - Interpose tests (case_1_interpose) which create fresh mounts through the daemon
 # - Tests with "agentfs" in the name in other packages (smoke tests, etc.)
+# - Tests with "winfsp" in the name (covers case_4_winfsp variants that mount drive letters)
 # - Provider core behavior tests, snapshot tests, external YAML tests
-filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs-daemon'
 
 [[profile.default.overrides]]
@@ -238,7 +239,7 @@ filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
 
 [[profile.single.overrides]]
-filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs-daemon'
 
 [[profile.single.overrides]]

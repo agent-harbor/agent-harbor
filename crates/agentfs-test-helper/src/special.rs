@@ -83,14 +83,26 @@ pub fn test_namespace_operations(args: &[String]) {
         libc::close(fd1);
 
         // Test link (hard link)
+        // WinFSP does not support hard links at the kernel driver level
+        // (FileLinkInformation class 11 is not dispatched to user-mode),
+        // so this operation is expected to fail on WinFSP mounts.
         println!("Testing link (hard link)...");
         let link_result = libc::link(c_file1.as_ptr(), c_link.as_ptr());
+        let hard_link_created;
         if link_result < 0 {
             let err = std::io::Error::last_os_error();
-            eprintln!("link failed: {}", err);
-            std::process::exit(1);
+            if cfg!(windows) && err.raw_os_error() == Some(50) {
+                // ERROR_NOT_SUPPORTED — expected on WinFSP
+                println!("link not supported on this filesystem (expected on WinFSP), continuing");
+                hard_link_created = false;
+            } else {
+                eprintln!("link failed: {}", err);
+                std::process::exit(1);
+            }
+        } else {
+            println!("link succeeded");
+            hard_link_created = true;
         }
-        println!("link succeeded");
 
         // Test symlink
         // Note: symlink target must be a relative path for FsCore security validation
@@ -168,15 +180,27 @@ pub fn test_namespace_operations(args: &[String]) {
         libc::close(verify_fd);
         println!("Renamed file verified successfully");
 
-        // Test unlink (regular file)
-        println!("Testing unlink...");
-        let unlink_result = libc::unlink(c_link.as_ptr());
-        if unlink_result < 0 {
-            let err = std::io::Error::last_os_error();
-            eprintln!("unlink failed: {}", err);
-            std::process::exit(1);
+        // Test unlink (regular file) — only if the hard link was created
+        if hard_link_created {
+            println!("Testing unlink...");
+            let unlink_result = libc::unlink(c_link.as_ptr());
+            if unlink_result < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("unlink failed: {}", err);
+                std::process::exit(1);
+            }
+            println!("unlink succeeded");
+        } else {
+            // Exercise unlink on the renamed file instead to still test the operation
+            println!("Testing unlink (on renamed file, since hard link was not created)...");
+            let unlink_result = libc::unlink(c_renamed.as_ptr());
+            if unlink_result < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("unlink failed: {}", err);
+                std::process::exit(1);
+            }
+            println!("unlink succeeded");
         }
-        println!("unlink succeeded");
 
         // Test remove (alias for unlink)
         println!("Testing remove...");
