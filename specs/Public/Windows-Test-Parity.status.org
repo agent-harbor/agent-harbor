@@ -34,7 +34,7 @@
 
 *** Implementation Details
     - Resolved the initial `aws-lc-sys v0.36.0` ARM64 build failure by ensuring Windows ARM64 uses `clang-cl`
-      instead of `cl.exe` in the deterministic env. Updated `scripts/env.ps1` and `scripts/windows-devenv/env.sh`.
+      instead of `cl.exe` in the deterministic env. Updated `env.ps1` and `scripts/windows-devenv/env.sh`.
     - Gated Unix-only integration tests that were failing to compile on Windows:
       `crates/libah-expected-events-notifier/tests/ffi_tests.rs`,
       `crates/ah-cli/tests/show_sandbox_execution.rs`,
@@ -53,7 +53,7 @@
 *** Key Source Files
     - Justfile - Defines `test-rust` and platform selectors.
     - .config/nextest.toml - Nextest profiles and test groups.
-    - scripts/env.ps1 - Windows deterministic environment setup (clang-cl selection).
+    - env.ps1 - Windows deterministic environment setup (clang-cl selection).
     - scripts/windows-devenv/env.sh - Bash env wrapper (clang-cl selection).
     - crates/agentfs-fskit-bridge/src/lib.rs - Non-macOS FFI stubs for FSKit bridge.
     - crates/libah-expected-events-notifier/tests/ffi_tests.rs - Unix-only FFI socket tests.

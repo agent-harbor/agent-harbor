@@ -6,9 +6,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$envScriptsDir = Join-Path $scriptRoot "windows-devenv"
-$repoRoot = (Resolve-Path (Join-Path $scriptRoot "..")).Path
+$repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$envScriptsDir = Join-Path $repoRoot "scripts\windows-devenv"
 $worktreeEnvDir = Join-Path $repoRoot ".windows-diy"
 
 # Design principle: the dev environment must be fully reproducible and deterministic.

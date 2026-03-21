@@ -133,7 +133,7 @@ context).
 
 ### Windows
 
-Isolation is achieved at the shell level. Each dev shell (`scripts/env.ps1` +
+Isolation is achieved at the shell level. Each dev shell (`env.ps1` +
 MSYS bash) launches its own WinFsp host as a child process mounted at `T:` (the
 well-known test drive letter, overridable via `AH_WIN_TEST_DRIVE`). Because the
 host is a child of the shell process, it dies when the shell exits, so `T:` is
@@ -276,7 +276,7 @@ Linux/macOS without removing the filesystem backing stores.
 
 - **Setup scripts**: `scripts/create-test-filesystems.sh`,
   `scripts/test-filesystems-config.sh`, `scripts/cleanup-test-filesystems.sh`
-- **Windows dev shell**: `scripts/env.ps1`
+- **Windows dev shell**: `env.ps1`
 - **Daemon path logic**: `crates/ah-domain-types/src/workspace.rs`
   (`DaemonPaths`)
 - **Test detection**:
