@@ -216,17 +216,23 @@ impl HarnessMatrixResults {
             return true;
         }
 
-        // Count only "content" events (Text, ToolUse, ToolResult, Thinking, FileEdit,
-        // FileRead) and exclude Status events from the parity count comparison.
-        // Status events are pipeline-level lifecycle signals whose frequency depends
-        // heavily on the harness architecture (e.g. LocalTask emits granular state
-        // transitions through the task-manager socket, while RestTask receives a single
-        // terminal status over SSE).  The meaningful parity check is on content events.
+        // Count only "structural" events (ToolUse, ToolResult, Thinking, FileEdit,
+        // FileRead) and exclude Status and Text events from the parity count
+        // comparison.  Status events are pipeline-level lifecycle signals whose
+        // frequency depends on the harness architecture.  Text events have the
+        // same issue: LocalTask streams individual assistant-step chunks while
+        // RestTask coalesces them into fewer, larger events.  The meaningful
+        // parity check is on structural event types, not streaming granularity.
         let content_event_counts: Vec<usize> = self
             .harness_events
             .iter()
             .map(|(_, events)| {
-                events.iter().filter(|e| !matches!(e, TestEvent::Status { .. })).count()
+                events
+                    .iter()
+                    .filter(|e| {
+                        !matches!(e, TestEvent::Status { .. } | TestEvent::Text { .. })
+                    })
+                    .count()
             })
             .collect();
 
@@ -237,12 +243,7 @@ impl HarnessMatrixResults {
         let min_count = *content_event_counts.iter().min().unwrap();
         let max_count = *content_event_counts.iter().max().unwrap();
 
-        // Allow up to 50% variation in content event counts.
-        // Different harnesses naturally generate different numbers of events due to their
-        // different architectures:
-        // - LocalTaskHarness uses mock-agent streaming events through task manager socket
-        // - RestTaskHarness uses scenario playback generating events from scenario file
-        // The key parity check is on event types (ToolUse, ToolResult, Thinking), not counts.
+        // Allow up to 50% variation in structural event counts.
         // Use a minimum threshold of 4 to handle small scenarios with few events.
         let threshold = (min_count as f64 * 0.5) as usize;
         let within_threshold = (max_count - min_count) <= threshold.max(4);

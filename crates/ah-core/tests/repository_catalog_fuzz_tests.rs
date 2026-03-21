@@ -107,14 +107,25 @@ fn make_registry(rt: &tokio::runtime::Runtime) -> (Arc<RepositoryRegistry>, Name
 // ---------------------------------------------------------------------------
 
 fn proptest_config() -> ProptestConfig {
+    // Default to 64 cases (not 256) because each case creates a fresh
+    // tokio runtime + on-disk SQLite database with migrations — much
+    // heavier per-case I/O than in-memory fuzz tests.  256 cases took
+    // ~45 s locally but exceeded the 120 s nextest timeout under CI
+    // shard contention.  On Windows, file I/O is slower and the nextest
+    // Job Object will kill the process at 120 s, so default to 32 cases.
+    // Override via PROPTEST_CASES for deeper runs.
+    let default_cases: u32 = if cfg!(windows) { 32 } else { 64 };
     ProptestConfig {
-        // Default to 64 cases (not 256) because each case creates a fresh
-        // tokio runtime + on-disk SQLite database with migrations — much
-        // heavier per-case I/O than in-memory fuzz tests.  256 cases took
-        // ~45 s locally but exceeded the 120 s nextest timeout under CI
-        // shard contention.  Override via PROPTEST_CASES for deeper runs.
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(64),
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default_cases),
         max_shrink_iters: 2048,
+        // Explicitly use WithSource to avoid SourceParallel's directory
+        // traversal which fails in integration-test crates (no lib.rs/main.rs).
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"),
+        )),
         ..ProptestConfig::default()
     }
 }

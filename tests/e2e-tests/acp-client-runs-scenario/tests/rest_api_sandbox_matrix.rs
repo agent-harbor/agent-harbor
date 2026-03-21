@@ -754,6 +754,11 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
     skip_in_ci_result!("Sandbox network isolation times out in CI runners");
 
+    if cfg!(windows) {
+        warn!("SKIP: Sandbox network isolation test uses Linux-specific route checks");
+        return Ok(());
+    }
+
     if !is_sandbox_available() {
         warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
         return Ok(());
@@ -868,6 +873,11 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_tracing();
+
+    if cfg!(windows) {
+        warn!("SKIP: Network check scenario uses Linux-specific route commands");
+        return Ok(());
+    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
