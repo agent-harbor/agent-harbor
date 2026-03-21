@@ -9,11 +9,15 @@ if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
   $InstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
 }
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
-  $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-  if ([string]::IsNullOrWhiteSpace($localAppData)) {
-    throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
+  if (Test-Path "D:\") {
+    $InstallRoot = "D:\blocksense-dev-deps"
+  } else {
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+      throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
+    }
+    $InstallRoot = (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
   }
-  $InstallRoot = (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
 }
 
 function Get-Versions {

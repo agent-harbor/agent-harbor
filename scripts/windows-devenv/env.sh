@@ -28,16 +28,20 @@ done
 source "$script_dir/toolchain-versions.env"
 
 if [[ -z "${WINDOWS_DIY_INSTALL_ROOT:-}" ]]; then
-  if [[ -n "${LOCALAPPDATA:-}" ]]; then
-    if command -v cygpath >/dev/null 2>&1; then
-      windows_diy_local_app_data="$(cygpath -u "$LOCALAPPDATA")"
-    else
-      windows_diy_local_app_data="$LOCALAPPDATA"
-    fi
+  if [[ -d "/d/" ]]; then
+    WINDOWS_DIY_INSTALL_ROOT="/d/blocksense-dev-deps"
   else
-    windows_diy_local_app_data="$HOME/AppData/Local"
+    if [[ -n "${LOCALAPPDATA:-}" ]]; then
+      if command -v cygpath >/dev/null 2>&1; then
+        windows_diy_local_app_data="$(cygpath -u "$LOCALAPPDATA")"
+      else
+        windows_diy_local_app_data="$LOCALAPPDATA"
+      fi
+    else
+      windows_diy_local_app_data="$HOME/AppData/Local"
+    fi
+    WINDOWS_DIY_INSTALL_ROOT="$windows_diy_local_app_data/agent-harbor/windows-diy"
   fi
-  WINDOWS_DIY_INSTALL_ROOT="$windows_diy_local_app_data/agent-harbor/windows-diy"
 fi
 install_root="$WINDOWS_DIY_INSTALL_ROOT"
 export WINDOWS_DIY_INSTALL_ROOT
