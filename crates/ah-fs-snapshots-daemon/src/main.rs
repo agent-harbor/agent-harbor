@@ -248,7 +248,7 @@ fn try_systemd_listener() -> Option<tokio::net::UnixListener> {
     tokio::net::UnixListener::from_std(std_listener).ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn try_systemd_listener() -> Option<tokio::net::UnixListener> {
     None
 }
