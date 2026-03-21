@@ -81,10 +81,7 @@ impl OnboardingState {
             None
         };
 
-        // TODO: Implement macOS-specific status checks
-        let daemon_installed = false;
-        let cli_symlink_exists = false;
-        let fskit_activated = false;
+        let (daemon_installed, cli_symlink_exists, fskit_activated) = Self::detect_macos_status();
 
         Ok(Self {
             multiplexers,
@@ -100,5 +97,31 @@ impl OnboardingState {
     pub fn persist_selections(&self, selections: &UserSelections) -> anyhow::Result<()> {
         super::persist_selections(selections)?;
         Ok(())
+    }
+
+    /// Detect macOS-specific system state: daemon, CLI symlink, and FSKit extension.
+    ///
+    /// Returns `(daemon_installed, cli_symlink_exists, fskit_activated)`.
+    /// On non-macOS platforms, all values are `false`.
+    fn detect_macos_status() -> (bool, bool, bool) {
+        if cfg!(not(target_os = "macos")) {
+            return (false, false, false);
+        }
+
+        let daemon_installed =
+            std::path::Path::new("/Library/LaunchDaemons/com.agentharbor.daemon.plist").exists();
+
+        let cli_symlink_exists = std::path::Path::new("/usr/local/bin/ah").exists();
+
+        let fskit_activated = std::process::Command::new("pluginkit")
+            .args(["-m", "-p", "com.apple.fskit.fsmodule"])
+            .output()
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .contains("com.agentharbor.AgentHarbor.AgentHarborFS")
+            })
+            .unwrap_or(false);
+
+        (daemon_installed, cli_symlink_exists, fskit_activated)
     }
 }
