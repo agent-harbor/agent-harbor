@@ -1238,12 +1238,11 @@ impl TaskExecutor {
         let source_path = &session.workspace.mount_path;
 
         // For in_place mode, no provisioning needed - use source directory directly.
-        // All other modes (git_worktree, overlay, snapshot, cow-overlay) are provisioned
-        // by calling `ah agent workspace prepare`, which returns a separate exec_path:
+        // All other modes are provisioned by calling `ah agent workspace prepare`,
+        // which returns a separate exec_path:
         //   - git_worktree: creates a git worktree directory
-        //   - overlay: creates an AgentFS branch; exec_path is the FUSE branch directory
-        //     at /branches/<id>/<workspace-relative-path> (see AgentFS.md §Branch Directory Model)
-        //   - cow-overlay: ZFS/Btrfs clone or AgentFS branch
+        //   - overlay/cow-overlay: creates an AgentFS branch; exec_path is the FUSE
+        //     branch directory at /branches/<id>/<workspace-relative-path>
         //   - snapshot: ZFS/Btrfs snapshot
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
@@ -1318,7 +1317,8 @@ impl TaskExecutor {
         //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
         let fs_snapshots = match working_copy_mode.as_str() {
             "git_worktree" => Some("git"),
-            _ => None, // Use auto-detection for cow-overlay and other modes
+            "overlay" | "cow-overlay" | "cow_overlay" => Some("agentfs"),
+            _ => None, // Use auto-detection for snapshot and other modes
         };
 
         // Find the ah binary
