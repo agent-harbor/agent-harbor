@@ -40,7 +40,12 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   # Unmount if mounted
   if mount | grep -q "$FSKIT_MOUNT_POINT"; then
     echo "Unmounting FSKit filesystem..."
-    umount "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+    if ! umount "$FSKIT_MOUNT_POINT" 2>/dev/null; then
+      echo "Normal unmount failed, trying force unmount..."
+      if ! umount -f "$FSKIT_MOUNT_POINT" 2>/dev/null; then
+        echo "ERROR: Failed to unmount $FSKIT_MOUNT_POINT — skipping directory cleanup" >&2
+      fi
+    fi
   fi
 
   # Detach disk device if it exists
@@ -62,7 +67,13 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   rm -f "$FSKIT_FILE"
 fi
 
-# Remove files
-rm -rf "$CACHE_DIR"
+# Remove files (only if no filesystems are still mounted under it)
+if mount | grep -q "$CACHE_DIR"; then
+  echo "WARNING: Filesystems still mounted under $CACHE_DIR — skipping removal" >&2
+  echo "Run 'mount | grep $CACHE_DIR' to see what's still mounted." >&2
+  exit 1
+else
+  rm -rf "$CACHE_DIR"
+fi
 
 echo "Cleanup complete."
