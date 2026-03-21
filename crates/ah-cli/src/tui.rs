@@ -2742,6 +2742,8 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::io::FromRawFd;
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -3028,6 +3030,30 @@ exit 0
         let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/tmux-1018/default,123,0");
         let _tmux_pane_guard = EnvVarGuard::set("TMUX_PANE", "%1");
         let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-35");
+        // Allocate a real PTY so the SSH_TTY path points to an actual terminal
+        // device.  This lets the TTY availability check and the TIOCSCTTY
+        // ioctl succeed even when stdin/stdout are captured by cargo-nextest.
+        let (_pty_master, pty_slave_path) = unsafe {
+            let mut master: libc::c_int = 0;
+            let mut slave: libc::c_int = 0;
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0,
+                "openpty failed"
+            );
+            let slave_name = libc::ttyname(slave);
+            assert!(!slave_name.is_null(), "ttyname failed");
+            let path = std::ffi::CStr::from_ptr(slave_name).to_str().unwrap().to_owned();
+            libc::close(slave);
+            (std::fs::File::from_raw_fd(master), path)
+        };
+        let _ssh_tty_guard = EnvVarGuard::set("SSH_TTY", &pty_slave_path);
 
         let args = make_tui_args_with_name(None);
         let mux = FakeTmuxSessionMultiplexer;
