@@ -552,30 +552,44 @@ impl AgentFsWinFsp {
     }
 
     /// Given a sorted list of entry names and a DirMarker, return the index
-    /// of the first entry *after* the marker (i.e. skip the marker itself
-    /// and everything before it).
+    /// of the first entry *after* the marker.  Entries whose name is
+    /// lexicographically <= the marker are skipped.  This handles both exact
+    /// matches and markers that refer to entries outside the virtual list
+    /// (e.g. workspace files that sort after "branches").
     fn skip_past_marker(entries: &[&str], marker: &DirMarker) -> usize {
         let name = match marker.inner_as_cstr() {
             Some(m) => m.to_string_lossy(),
             None => return 0,
         };
+        let mut start = 0;
         for (i, entry) in entries.iter().enumerate() {
-            if **entry == *name {
-                return i + 1;
+            if *entry <= &*name {
+                start = i + 1;
             }
         }
-        // Marker not found in list — return all entries (shouldn't happen in
-        // practice, but safe fallback).
-        0
+        start
     }
 
-    fn list_branch_path(&self, handle: HandleId, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_branch_path(
+        &self,
+        handle: HandleId,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
         let mut cursor = 0;
         let pid = self.get_client_pid();
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
 
         loop {
             match self.core.readdir(&pid, handle).map_err(Self::map_fs_error)? {
                 Some(entry) => {
+                    // Skip entries up to and including the marker so WinFSP
+                    // resumes after the last entry it already returned.
+                    if let Some(ref m) = marker_str {
+                        if entry.name.as_str() <= m.as_ref() as &str {
+                            continue;
+                        }
+                    }
                     let mut dir_info = DirInfo::<255>::new();
                     dir_info.set_name(entry.name)?;
                     let f = dir_info.file_info_mut();
@@ -1017,12 +1031,12 @@ impl FileSystemContext for AgentFsWinFsp {
             ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPath(_, _) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, buffer)
+                self.list_branch_path(handle, &marker, buffer)
             }
             ResolvedPath::WorkspacePath(_) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, buffer)
+                self.list_branch_path(handle, &marker, buffer)
             }
             _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
         }
@@ -1269,7 +1283,7 @@ fn main() -> Result<()> {
         volume_params
             .filesystem_name("AgentHarborFS")
             .case_preserved_names(true)
-            .case_sensitive_search(false)
+            .case_sensitive_search(true)
             .unicode_on_disk(true)
             .persistent_acls(false)
             .reparse_points(false)
