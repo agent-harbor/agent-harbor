@@ -115,9 +115,29 @@ pub struct DaemonServer {
     listener: Option<UnixListener>,
     state: Arc<DaemonState>,
     active_sessions: ActiveSessions,
+    /// When true, the socket is managed externally (e.g., systemd) and should
+    /// not be removed on shutdown.
+    externally_managed_socket: bool,
 }
 
 impl DaemonServer {
+    /// Create a server from a pre-existing listener (e.g., systemd socket activation).
+    /// Skips socket creation and permission setup since systemd owns the socket lifecycle.
+    pub fn from_listener(
+        listener: UnixListener,
+        socket_path: PathBuf,
+        state: Arc<DaemonState>,
+    ) -> Self {
+        info!(operation = "start_server", socket_path = %socket_path.display(), "Daemon using pre-existing listener (socket activation)");
+        Self {
+            socket_path,
+            listener: Some(listener),
+            state,
+            active_sessions: ActiveSessions::new(),
+            externally_managed_socket: true,
+        }
+    }
+
     pub fn new(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<Self> {
         debug!(operation = "server_new", socket_path = %socket_path.display(), "Initializing daemon server");
 
@@ -158,6 +178,7 @@ impl DaemonServer {
             listener: Some(listener),
             state,
             active_sessions: ActiveSessions::new(),
+            externally_managed_socket: false,
         })
     }
 
@@ -252,8 +273,10 @@ impl DaemonServer {
             }
         }
 
-        // Remove the socket file
-        if self.socket_path.exists() {
+        // Remove the socket file (unless managed by systemd)
+        if self.externally_managed_socket {
+            debug!(operation = "shutdown_skip_socket_removal", socket_path = %self.socket_path.display(), "Skipping socket removal (externally managed)");
+        } else if self.socket_path.exists() {
             debug!(operation = "shutdown_remove_socket", socket_path = %self.socket_path.display(), "Removing socket file");
             std::fs::remove_file(&self.socket_path)?;
             debug!(operation = "shutdown_socket_removed", socket_path = %self.socket_path.display(), "Socket file removed successfully");

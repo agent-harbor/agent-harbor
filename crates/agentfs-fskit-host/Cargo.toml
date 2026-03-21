@@ -12,7 +12,7 @@ repository.workspace = true
 [features]
 default = []
 # Feature flags for different build configurations
-xpc = [] # Enable XPC control plane
+xpc = []
 
 [dependencies]
 # AgentFS crates
