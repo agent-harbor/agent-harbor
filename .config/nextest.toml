@@ -70,6 +70,10 @@ command-trace-e2e-serial = { max-threads = 1 }
 # and running 3 VMs in parallel would consume 6GB+ memory, potentially causing OOM
 # on CI runners or slower systems. VM tests also contend for KVM resources.
 vm-tests = { max-threads = 1 }
+# Serialize Windows sandbox E2E tests. These tests create named pipes and
+# AppContainer profiles that the residue scanner checks for after each test.
+# Running them concurrently causes the scanner to see pipes from in-flight tests.
+windows-sandbox-e2e = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -324,3 +328,9 @@ package(ah-tui) & test(/^fuzz_/)
 | package(agentfs-concurrency-stress-tests)
 '''
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+# Serialize all Windows sandbox E2E tests so the residue scanner doesn't see
+# named pipes / AppContainer profiles from concurrently-running sandbox tests.
+[[profile.default.overrides]]
+filter = 'package(ah-sandbox-windows-e2e-tests)'
+test-group = 'windows-sandbox-e2e'
