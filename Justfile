@@ -2634,7 +2634,7 @@ build-fskit-test-host-release:
     # FSKit extensions should be in Extensions/, not PlugIns/
     cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
@@ -2678,7 +2678,7 @@ build-fskit-test-host-release-adhoc:
     @echo "📦 Copying extension to app bundle..."
     cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
@@ -2710,7 +2710,7 @@ build-fskit-test-host-release-dev:
     @echo "📦 Copying extension to app bundle..."
     cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
@@ -2812,11 +2812,14 @@ deploy-fskit-extension-dev:
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "🗑️  Removing old versions from /Applications..."
+    -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
+    -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
-    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
-    @echo "✅ AgentHarbor (development signed) installed to /Applications"
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" "/Applications/Agent Harbor.app"
+    @echo "✅ AgentHarbor (development signed) installed to /Applications/Agent Harbor.app"
     @echo "🔄 Registering app bundle with LaunchServices..."
-    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/AgentHarborFSKitTestHost.app"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Agent Harbor.app"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
