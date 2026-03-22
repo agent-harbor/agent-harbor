@@ -742,6 +742,8 @@ impl TestContext {
             .arg("false")
             .arg("--acp-agent-cmd")
             .arg(agent_cmd)
+            .arg("--fs-snapshots")
+            .arg("disable")
             .env("AH_LOG_LEVEL", "debug")
             .env("RUST_LOG", "debug")
             .stdin(std::process::Stdio::null())

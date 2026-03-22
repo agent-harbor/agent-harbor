@@ -71,6 +71,8 @@ timeline: []
         .arg(&uds_path)
         .arg("--acp-agent-cmd")
         .arg(format!("mock-agent --scenario {}", scenario_path.display()))
+        .arg("--fs-snapshots")
+        .arg("disable")
         .arg("--acp-agent-cmd")
         .arg("opencode-local acp")
         .stdin(Stdio::null())

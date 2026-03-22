@@ -100,7 +100,7 @@ async fn main() -> Result<()> {
                 None,
                 None,
                 None,
-                cli.fs_snapshots.clone(),
+                cli.fs_snapshots,
                 cli.experimental_features.clone(),
                 config.repositories().cloned(),
                 config.tui().clone(),
@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
         }
         Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
         Commands::Task { subcommand } => {
-            let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
+            let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
             subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
         }
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {

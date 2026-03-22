@@ -1263,6 +1263,11 @@ pub struct AccessPointArgs {
     /// Executor identity validation policy for incoming QUIC connections.
     #[command(flatten)]
     pub executor_policy: ExecutorPolicyArgs,
+
+    /// Filesystem snapshot provider for workspace isolation.
+    /// Use "disable" to skip workspace snapshotting (useful for tests).
+    #[arg(long = "fs-snapshots", value_enum, default_value_t = FsSnapshotsType::Auto)]
+    pub fs_snapshots: FsSnapshotsType,
 }
 
 impl AccessPointArgs {
@@ -1404,6 +1409,7 @@ impl AccessPointArgs {
         registry: SessionRegistry,
         agent_pool: AgentProcessPool,
     ) -> Result<()> {
+        let fs_snapshots = self.fs_snapshots;
         loop {
             let (stream, _) = listener.accept().await?;
             let cmds = agents.clone();
@@ -1412,7 +1418,9 @@ impl AccessPointArgs {
             let pool = agent_pool.clone();
             tokio::spawn(async move {
                 debug!("accepted ACP client connection");
-                if let Err(err) = handle_connection(stream, cmds, idx, registry, pool).await {
+                if let Err(err) =
+                    handle_connection(stream, cmds, idx, registry, pool, fs_snapshots).await
+                {
                     warn!(?err, "access-point connection closed with error");
                 }
             });
@@ -2466,6 +2474,7 @@ async fn handle_connection(
     idx: Arc<Mutex<usize>>,
     registry: SessionRegistry,
     agent_pool: AgentProcessPool,
+    fs_snapshots: FsSnapshotsType,
 ) -> Result<()> {
     // Derive next agent in round-robin as default for sessions that do not
     // specify a prefixed model.
@@ -2476,7 +2485,15 @@ async fn handle_connection(
         cmd
     };
 
-    run_prefixed_proxy(stream, agents, default_agent, registry, agent_pool).await
+    run_prefixed_proxy(
+        stream,
+        agents,
+        default_agent,
+        registry,
+        agent_pool,
+        fs_snapshots,
+    )
+    .await
 }
 
 async fn run_prefixed_proxy(
@@ -2485,6 +2502,7 @@ async fn run_prefixed_proxy(
     default_agent: AgentDescriptor,
     registry: SessionRegistry,
     agent_pool: AgentProcessPool,
+    fs_snapshots: FsSnapshotsType,
 ) -> Result<()> {
     let (client_read, client_write) = stream.into_split();
     let mut client_reader = FramedRead::new(client_read, LinesCodec::new());
@@ -2569,6 +2587,7 @@ async fn run_prefixed_proxy(
                 registry,
                 agent_pool,
                 init_params,
+                fs_snapshots,
             )
             .await
         }
@@ -2594,6 +2613,7 @@ async fn create_new_session(
     registry: SessionRegistry,
     agent_pool: AgentProcessPool,
     init_params: Value,
+    fs_snapshots: FsSnapshotsType,
 ) -> Result<()> {
     let session_id = session_msg.get("id").cloned().unwrap_or(json!(null));
     let session_params_readonly = session_msg.get("params").and_then(|v| v.as_object());
@@ -2606,7 +2626,7 @@ async fn create_new_session(
     let mut workspace_dir: Option<PathBuf> = None;
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
-        match prepare_workspace_with_fallback(&cwd_path, FsSnapshotsType::Auto, None, None).await {
+        match prepare_workspace_with_fallback(&cwd_path, fs_snapshots, None, None).await {
             Ok(prepared) => {
                 workspace_dir = Some(prepared.exec_path.clone());
                 // Point upstream agent at the isolated workspace.
@@ -3284,6 +3304,7 @@ mod tests {
                 spiffe_server_id: None,
             },
             executor_policy: ExecutorPolicyArgs::default(),
+            fs_snapshots: FsSnapshotsType::Auto,
         };
 
         let result = args.load_fleet_config();
@@ -3311,6 +3332,7 @@ mod tests {
                 spiffe_server_id: None,
             },
             executor_policy: ExecutorPolicyArgs::default(),
+            fs_snapshots: FsSnapshotsType::Auto,
         };
 
         let result = args.load_fleet_config();

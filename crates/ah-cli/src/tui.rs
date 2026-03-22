@@ -86,6 +86,7 @@ pub enum TerminalEmulator {
 /// Filesystem snapshot provider type
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,

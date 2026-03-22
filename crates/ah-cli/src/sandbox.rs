@@ -580,7 +580,7 @@ impl SandboxRunArgs {
 
         let prepared_workspace = prepare_workspace_with_fallback(
             &workspace_path,
-            fs_snapshots.clone(),
+            fs_snapshots,
             agentfs_socket.as_deref(),
             branch_id.as_deref(),
         )
