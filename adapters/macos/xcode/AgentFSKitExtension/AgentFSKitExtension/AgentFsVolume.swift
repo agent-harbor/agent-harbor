@@ -688,8 +688,12 @@ extension AgentFsVolume: FSVolume.Operations {
 
         var nodeId: UInt64 = 0
         var parentId: UInt64 = 0
-        _ = withNullTerminatedCStr(fullPathBytes) { cPath in
+        let resolveResult = withNullTerminatedCStr(fullPathBytes) { cPath in
             af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+        }
+        if resolveResult != 0 {
+            let debugPath = String(decoding: fullPathBytes, as: UTF8.self)
+            logger.debug("lookupItem: af_resolve_id failed for \(debugPath), error: \(resolveResult)")
         }
 
         var buffer = [CChar](repeating: 0, count: 64)
@@ -757,8 +761,11 @@ extension AgentFsVolume: FSVolume.Operations {
             item.attributes.allocSize = 0
         }
 
-        // Set the parent ID to link it to the directory
-        item.attributes.parentID = dirItem.attributes.fileID
+        // Set the parent ID to link it to the directory (only as fallback
+        // if af_resolve_id didn't provide one, e.g. for synthetic paths).
+        if parentId == 0 {
+            item.attributes.parentID = dirItem.attributes.fileID
+        }
 
         logger.debug("lookupItem: found item \(name.string ?? "unnamed")")
         return (item, name)
@@ -1228,8 +1235,16 @@ extension AgentFsVolume: FSVolume.Operations {
 
                 var nodeId: UInt64 = 0
                 var parentId: UInt64 = 0
-                _ = withNullTerminatedCStr(entryPathBytes) { cPath in
+                let resolveRes = withNullTerminatedCStr(entryPathBytes) { cPath in
                     af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+                }
+                if resolveRes != 0 {
+                    let debugPath = String(decoding: entryPathBytes, as: UTF8.self)
+                    logger.debug("enumerateDirectory: af_resolve_id failed for \(debugPath), error: \(resolveRes)")
+                }
+                // Update parentID if af_resolve_id returned one (for synthetic paths)
+                if parentId != 0, let pid = FSItem.Identifier(rawValue: parentId) {
+                    entryAttributes?.parentID = pid
                 }
 
                 let packResult = packer.packEntry(

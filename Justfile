@@ -2845,11 +2845,12 @@ deploy-fskit-extension:
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
-    @echo "🔧 Enabling FSKit extension..."
-    cargo run -p ah-cli -- system enable-extensions
-    @echo ""
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
+    @echo "⏳ Waiting for app to register with LaunchServices..."
+    @sleep 3
+    @echo "🔧 Enabling FSKit extension..."
+    cargo run -p ah-cli -- system enable-extensions
 
 # Open System Settings to FSKit extension activation page
 open-fskit-settings:

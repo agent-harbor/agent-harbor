@@ -235,12 +235,30 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
         # Create mount point
         mkdir -p "$FSKIT_MOUNT_POINT"
 
-        # Mount with FSKit
-        if mount -F -t "$FSKIT_FS_TYPE" "$DISK_DEVICE" "$FSKIT_MOUNT_POINT" 2>/dev/null; then
+        # Mount with FSKit (use timeout since mount -F hangs on failure)
+        FSKIT_MOUNTED=false
+        if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$DISK_DEVICE" "$FSKIT_MOUNT_POINT" 2>/dev/null; then
+          FSKIT_MOUNTED=true
+        else
+          # After a fresh deploy, fskit_agent may have a stale extension cache.
+          # Sending SIGHUP forces it to re-discover the extension.
+          echo "⚠️  First mount attempt failed, refreshing fskit_agent..."
+          FSKIT_AGENT_PID=$(pgrep fskit_agent 2>/dev/null || true)
+          if [ -n "$FSKIT_AGENT_PID" ]; then
+            kill -HUP "$FSKIT_AGENT_PID"
+            sleep 2
+            if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$DISK_DEVICE" "$FSKIT_MOUNT_POINT" 2>/dev/null; then
+              FSKIT_MOUNTED=true
+            fi
+          fi
+        fi
+
+        if $FSKIT_MOUNTED; then
           echo "✅ FSKit filesystem mounted at $FSKIT_MOUNT_POINT"
 
-          # Set ownership
-          sudo chown -R "$USER:$GID" "$FSKIT_MOUNT_POINT"
+          # Set ownership on mount point only (not recursive — AgentFS is a
+          # virtual filesystem with synthetic inodes that confuse chown -R).
+          sudo chown "$USER:$GID" "$FSKIT_MOUNT_POINT"
           echo "✅ FSKit test filesystem created and mounted"
         else
           echo "❌ Error: Failed to mount FSKit filesystem"
