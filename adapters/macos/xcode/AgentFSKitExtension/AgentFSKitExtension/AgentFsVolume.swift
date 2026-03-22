@@ -79,6 +79,9 @@ func af_create_child_by_id(_ fs: UInt64, _ parent_id: UInt64, _ name_ptr: Unsafe
 @_silgen_name("af_control_request")
 func af_control_request(_ fs: UInt64, _ request_data: UnsafePointer<UInt8>?, _ request_len: Int, _ response_data: UnsafeMutablePointer<UInt8>?, _ response_max_len: Int, _ response_actual_len: UnsafeMutablePointer<Int>?) -> Int32
 
+@_silgen_name("af_set_overlay_root")
+func af_set_overlay_root(_ fs: UInt64, _ lower_root: UnsafePointer<CChar>?) -> Int32
+
 @available(macOS 15.4, *)
 private struct ProcessIdentityKey: Hashable {
     let pid: pid_t
@@ -175,19 +178,30 @@ final class AgentFsVolume: FSVolume {
 
     // MARK: - Control file (.agentfs/control) support
     //
-    // The control pseudo-file provides a write+read interface for SSZ-encoded
+    // The control pseudo-file provides an xattr-based RPC interface for SSZ-encoded
     // control plane requests (snapshot create, branch create, etc.).
-    // Protocol: write request bytes → response is stored → read returns response.
-    // This is the FSKit fallback for the ioctl-based FUSE control file.
+    // Protocol: client sets xattr "user.afs.rpc" with framed request → extension
+    // processes it and stores the framed response → client gets xattr "user.afs.rpc"
+    // to retrieve the response.
+    // Note: We use xattrs instead of write+read because FSKit's VFS layer caches
+    // written data and serves it for subsequent reads without calling the volume's
+    // read handler.
     private static let controlPath = Data("/.agentfs/control".utf8)
     private static let agentfsDir = Data("/.agentfs".utf8)
-    private static let controlNodeId: UInt64 = 0xAF_CTRL_0001  // Synthetic node ID
-    private static let agentfsDirNodeId: UInt64 = 0xAF_CTRL_0002
+    private static let controlNodeId: UInt64 = 0xAF_C0DE_0001  // Synthetic node ID for .agentfs/control
+    private static let agentfsDirNodeId: UInt64 = 0xAF_C0DE_0002  // Synthetic node ID for .agentfs/
+    /// The xattr name used for control RPC requests and responses.
+    private static let controlRpcXattr = "user.afs.rpc"
+    /// The xattr name used for overlay root configuration.
+    private static let overlayXattr = "user.afs.overlay"
+    private static let controlRpcXattrBytes = Data("user.afs.rpc".utf8)
     /// Pending control response buffer, keyed by file handle.
     private var controlResponses: [UInt64: Data] = [:]
     private let controlQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.control")
     /// Next synthetic handle ID for control file opens.
-    private var nextControlHandle: UInt64 = 0xAF_0000_0001
+    private var nextControlHandle: UInt64 = 0xAF_00_0001
+    /// Pending xattr-based RPC response (set by setXattr, read by xattr).
+    private var controlRpcResponse: Data?
 
     /// Check if an item is the control pseudo-file.
     private func isControlFile(_ item: AgentFsItem) -> Bool {
@@ -199,32 +213,51 @@ final class AgentFsVolume: FSVolume {
         return item.id == AgentFsVolume.agentfsDirNodeId
     }
 
+    /// Read the af_fs_create handle ID from the bridge.
+    /// The C bridge's agentfs_bridge_core_create() returns (void*)handle, so
+    /// the handle IS the pointer value, not a pointee.
+    /// This is the same value as fsHandle.
+    private var coreHandleId: UInt64 {
+        return fsHandle
+    }
+
     /// Execute a control request: decode SSZ request from `data`, call FsCore,
     /// return SSZ response bytes.
     private func executeControlRequest(_ requestData: Data) -> Data {
+        let handleId = coreHandleId
+        AgentFsVolume.debugLog("executeControlRequest: handleId=\(handleId), requestLen=\(requestData.count)")
+
         let maxResponseLen = 4096
         var responseBuffer = [UInt8](repeating: 0, count: maxResponseLen)
         var actualLen: Int = 0
 
+        AgentFsVolume.debugLog("executeControlRequest: about to call af_control_request")
         let result = requestData.withUnsafeBytes { reqPtr -> Int32 in
             guard let base = reqPtr.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                AgentFsVolume.debugLog("executeControlRequest: base pointer is nil")
                 return -1
             }
-            return af_control_request(
-                fsHandle,
+            AgentFsVolume.debugLog("executeControlRequest: calling FFI with handleId=\(handleId), base=\(base), len=\(requestData.count)")
+            let r = af_control_request(
+                handleId,
                 base,
                 requestData.count,
                 &responseBuffer,
                 maxResponseLen,
                 &actualLen
             )
+            AgentFsVolume.debugLog("executeControlRequest: FFI returned r=\(r), actualLen=\(actualLen)")
+            return r
         }
 
+        AgentFsVolume.debugLog("executeControlRequest: result=\(result), actualLen=\(actualLen)")
+
         if result == 0 && actualLen > 0 {
-            return Data(responseBuffer.prefix(actualLen))
+            let responseData = Data(responseBuffer.prefix(actualLen))
+            logger.info("Control response: \(actualLen) bytes, first bytes: \(responseData.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))")
+            return responseData
         } else {
-            // Return an empty response on error
-            logger.error("af_control_request failed with result \(result)")
+            logger.error("af_control_request failed with result \(result), actualLen=\(actualLen)")
             return Data()
         }
     }
@@ -538,8 +571,10 @@ extension AgentFsVolume: FSVolume.Operations {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
-        // Root: return cached
-        if agentItem.attributes.fileID == FSItem.Identifier.rootDirectory {
+        // Root and synthetic items: return cached attributes
+        if agentItem.attributes.fileID == FSItem.Identifier.rootDirectory
+            || isControlFile(agentItem)
+            || isAgentFsDir(agentItem) {
             return agentItem.attributes
         }
 
@@ -620,7 +655,14 @@ extension AgentFsVolume: FSVolume.Operations {
             item.attributes.mode = UInt32(S_IFDIR | 0o755)
             item.attributes.size = 4096
             item.attributes.allocSize = 4096
-            item.attributes.linkCount = 1
+            item.attributes.linkCount = 2
+            item.attributes.uid = 0
+            item.attributes.gid = 0
+            let now = timespec(tv_sec: Int(time(nil)), tv_nsec: 0)
+            item.attributes.accessTime = now
+            item.attributes.modifyTime = now
+            item.attributes.changeTime = now
+            item.attributes.birthTime = now
             return (item, name)
         }
         if fullPathBytes == AgentFsVolume.controlPath {
@@ -634,6 +676,13 @@ extension AgentFsVolume: FSVolume.Operations {
             item.attributes.size = 0
             item.attributes.allocSize = 0
             item.attributes.linkCount = 1
+            item.attributes.uid = 0
+            item.attributes.gid = 0
+            let now = timespec(tv_sec: Int(time(nil)), tv_nsec: 0)
+            item.attributes.accessTime = now
+            item.attributes.modifyTime = now
+            item.attributes.changeTime = now
+            item.attributes.birthTime = now
             return (item, name)
         }
 
@@ -794,33 +843,55 @@ extension AgentFsVolume: FSVolume.Operations {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
-        // Resolve the parent's actual Rust node ID from its path.
-        // FSKit's FSItem.Identifier.rootDirectory may differ from the Rust core's root ID.
-        var parentId: UInt64 = 0
-        var _grandparentId: UInt64 = 0
-        withNullTerminatedCStr(directory.pathBytes) { cPath in
-            _ = af_resolve_id(fsHandle, getCallingPid(), cPath, &parentId, &_grandparentId)
-        }
-        var createdNodeId: UInt64 = 0
+        // Build the full path for the new item (includes branch prefix if inside /branches/<id>/)
+        let pathBytes = constructPathBytes(for: name, in: directory)
+        let fullPath = String(decoding: pathBytes, as: UTF8.self)
+        let callingPid = getCallingPid()
         let mode = UInt32(newAttributes.mode)
-        let itemType: UInt32 = (type == .directory) ? 1 : 0
-        let result = coreQueue.sync { () -> Int32 in
-            let data = name.data
-            return data.withUnsafeBytes { rawPtr in
-                let base = rawPtr.bindMemory(to: UInt8.self).baseAddress
-                return af_create_child_by_id(fsHandle, parentId, base, data.count, itemType, mode, &createdNodeId)
+
+        if type == .directory {
+            // Use path-based af_mkdir which is branch-aware via resolve_branch_path
+            let result: Int32 = fullPath.withCString { cPath in
+                coreQueue.sync {
+                    af_mkdir(fsHandle, callingPid, cPath, mode)
+                }
+            }
+            if result != 0 {
+                if let error = afResultToFSKitError(result) { throw error }
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+            }
+        } else {
+            // Use path-based af_open with create=true which is branch-aware
+            var handle: UInt64 = 0
+            let optionsJson = "{\"read\":true,\"write\":true,\"create\":true,\"truncate\":false}"
+            let result: Int32 = fullPath.withCString { cPath in
+                optionsJson.withCString { options_cstr in
+                    coreQueue.sync {
+                        af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
+                    }
+                }
+            }
+            if result != 0 {
+                if let error = afResultToFSKitError(result) { throw error }
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+            }
+            // Close the handle immediately — openItem will re-open when needed
+            coreQueue.sync {
+                _ = af_close(fsHandle, callingPid, handle)
             }
         }
-        if result != 0 {
-            if let error = afResultToFSKitError(result) { throw error }
-            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+
+        // Resolve the node ID for the newly created item
+        var createdNodeId: UInt64 = 0
+        var _parentId: UInt64 = 0
+        withNullTerminatedCStr(pathBytes) { cPath in
+            _ = af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
         }
 
-        // Build AgentFsItem and set path via parent + name bytes
+        // Build AgentFsItem and set path
         let item = AgentFsItem(name: name)
-        let pathBytes = constructPathBytes(for: name, in: directory)
         item.pathBytes = pathBytes
-        item.path = String(decoding: pathBytes, as: UTF8.self)
+        item.path = fullPath
         mergeAttributes(item.attributes, request: newAttributes)
         item.attributes.parentID = directory.attributes.fileID
         item.attributes.fileID = FSItem.Identifier(rawValue: createdNodeId) ?? .invalid
@@ -1290,11 +1361,11 @@ extension AgentFsVolume: FSVolume.OpenCloseOperations {
         let wantsTruncate = false
         let optionsJson = "{\"read\":\(wantsRead),\"write\":\(wantsWrite),\"create\":\(wantsCreate),\"truncate\":\(wantsTruncate)}"
 
-        let result = coreQueue.sync { () -> Int32 in
-            return optionsJson.withCString { options_cstr in
-                // Prefer opening by node ID to avoid path decoding issues
-                let nodeId = agentItem.attributes.fileID.rawValue
-                return af_open_by_id(fsHandle, callingPid, nodeId, options_cstr, &handle)
+        let result: Int32 = withNullTerminatedCStr(agentItem.pathBytes) { cPath in
+            optionsJson.withCString { options_cstr in
+                coreQueue.sync {
+                    af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
+                }
             }
         }
 
@@ -1380,19 +1451,21 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
         // Control file read: return the pending response from the last write.
         // Protocol: client writes SSZ request → response stored → client reads response.
         if isControlFile(agentItem) {
-            logger.debug("Control file read: offset=\(offset), length=\(length)")
+            logger.info("Control file READ called: offset=\(offset), length=\(length), has_data=\(agentItem.data != nil), data_count=\(agentItem.data?.count ?? 0)")
             // Use the item's stored response data
             guard let responseData = agentItem.data, !responseData.isEmpty else {
-                logger.debug("Control file read: no pending response")
+                logger.info("Control file read: no pending response, returning 0")
                 return 0
             }
             let startOffset = Int(offset)
             if startOffset >= responseData.count {
+                logger.info("Control file read: offset \(startOffset) >= data count \(responseData.count), returning 0")
                 return 0
             }
             let available = responseData.count - startOffset
             let toRead = min(available, length)
             let slice = responseData[startOffset..<(startOffset + toRead)]
+            logger.info("Control file read: returning \(toRead) bytes from offset \(startOffset)")
             _ = slice.withUnsafeBytes { srcPtr in
                 buffer.withUnsafeMutableBytes { dstPtr in
                     memcpy(dstPtr.baseAddress, srcPtr.baseAddress, toRead)
@@ -1451,7 +1524,7 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
         // The written data is a framed SSZ request: [4-byte LE length][SSZ payload].
         // The response is stored with the same framing for the subsequent read.
         if isControlFile(agentItem) {
-            logger.debug("Control file write: \(data.count) bytes")
+            logger.info("Control file write: \(data.count) bytes, first 16: \(data.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))")
             if data.count < 4 {
                 throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
             }
@@ -1460,6 +1533,7 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
                 ptr.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
             }
             let expectedTotal = 4 + Int(payloadLen)
+            logger.info("Control file write: payloadLen=\(payloadLen), expectedTotal=\(expectedTotal), data.count=\(data.count)")
             if data.count < expectedTotal {
                 throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
             }
@@ -1472,7 +1546,9 @@ extension AgentFsVolume: FSVolume.ReadWriteOperations {
             framedResponse.append(responsePayload)
             // Store for subsequent read
             agentItem.data = framedResponse
-            logger.debug("Control file write: stored \(framedResponse.count) byte response")
+            // Update the item's attributes.size so FSKit knows the file size changed
+            agentItem.attributes.size = UInt64(framedResponse.count)
+            logger.info("Control file write: stored \(framedResponse.count) byte framed response, first 16: \(framedResponse.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " "))")
             return data.count
         }
 
@@ -1520,6 +1596,16 @@ extension AgentFsVolume: FSVolume.XattrOperations {
             throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
         }
 
+        // Control RPC: the xattr "user.afs.rpc" on ANY item acts as the RPC channel.
+        // We use the root directory (mount point) as the RPC target to avoid
+        // path resolution issues with synthetic items.
+        if name.string == AgentFsVolume.controlRpcXattr {
+            guard let response = controlQueue.sync(execute: { controlRpcResponse }) else {
+                throw fs_errorForPOSIXError(POSIXError.ENOATTR.rawValue)
+            }
+            return response
+        }
+
         var nameBytes = [UInt8](name.data)
         nameBytes.append(0)
 
@@ -1556,10 +1642,92 @@ extension AgentFsVolume: FSVolume.XattrOperations {
         }
     }
 
+    /// Write diagnostic line to a temp file for debugging.
+    private static func debugLog(_ msg: String) {
+        let path = "/tmp/agentfs-xattr-debug.log"
+        let line = "\(Date()): \(msg)\n"
+        if let fh = FileHandle(forWritingAtPath: path) {
+            fh.seekToEndOfFile()
+            fh.write(line.data(using: .utf8) ?? Data())
+            fh.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: path, contents: line.data(using: .utf8))
+        }
+    }
+
     func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy) async throws {
-        logger.debug("setXattrOf: \(item)")
+        AgentFsVolume.debugLog("setXattr called: name=\(name.string ?? "nil"), nameBytes=\(name.data.map { String(format: "%02x", $0) }.joined(separator: " ")), valueLen=\(value?.count ?? -1)")
         guard let agentItem = item as? AgentFsItem else {
+            AgentFsVolume.debugLog("setXattr: cast to AgentFsItem FAILED")
             throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+        }
+
+        let nameStr = name.string
+        let isControlRpc = nameStr == AgentFsVolume.controlRpcXattr
+        AgentFsVolume.debugLog("setXattr: nameStr=\(nameStr ?? "nil"), isControlRpc=\(isControlRpc), itemPath=\(agentItem.path), itemId=\(agentItem.id)")
+        if isControlRpc {
+            guard let data = value, data.count >= 4 else {
+                AgentFsVolume.debugLog("setXattr RPC: EINVAL (no data or too short)")
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            // Parse 4-byte LE length prefix
+            let payloadLen = data.withUnsafeBytes { ptr -> UInt32 in
+                ptr.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
+            }
+            let expectedTotal = 4 + Int(payloadLen)
+            AgentFsVolume.debugLog("setXattr RPC: payloadLen=\(payloadLen), expectedTotal=\(expectedTotal), dataCount=\(data.count)")
+            if data.count < expectedTotal {
+                AgentFsVolume.debugLog("setXattr RPC: EINVAL (data too short for payload)")
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            let payload = data.subdata(in: 4..<expectedTotal)
+            AgentFsVolume.debugLog("setXattr RPC: v2 inlined, payload \(payload.count) bytes")
+            // Inline the FFI call directly to isolate crash point
+            let handleId = coreHandleId
+            AgentFsVolume.debugLog("setXattr RPC: handleId=\(handleId)")
+            let maxResponseLen = 4096
+            var responseBuffer = [UInt8](repeating: 0, count: maxResponseLen)
+            var actualLen: Int = 0
+            AgentFsVolume.debugLog("setXattr RPC: calling af_control_request")
+            let ffiResult = payload.withUnsafeBytes { reqPtr -> Int32 in
+                guard let base = reqPtr.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return -1
+                }
+                return af_control_request(handleId, base, payload.count, &responseBuffer, maxResponseLen, &actualLen)
+            }
+            AgentFsVolume.debugLog("setXattr RPC: FFI returned \(ffiResult), actualLen=\(actualLen)")
+            let responsePayload: Data
+            if ffiResult == 0 && actualLen > 0 {
+                responsePayload = Data(responseBuffer.prefix(actualLen))
+            } else {
+                responsePayload = Data()
+            }
+            AgentFsVolume.debugLog("setXattr RPC: got response \(responsePayload.count) bytes")
+            // Frame the response with 4-byte LE length prefix
+            var framedResponse = Data(count: 4)
+            var respLen = UInt32(responsePayload.count)
+            framedResponse.replaceSubrange(0..<4, with: Data(bytes: &respLen, count: 4))
+            framedResponse.append(responsePayload)
+            controlQueue.sync { controlRpcResponse = framedResponse }
+            AgentFsVolume.debugLog("setXattr RPC: stored \(framedResponse.count) byte response, returning success")
+            return
+        }
+        // Handle overlay root configuration: user.afs.overlay
+        if nameStr == AgentFsVolume.overlayXattr {
+            guard let data = value else {
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            let pathStr = String(decoding: data, as: UTF8.self)
+            AgentFsVolume.debugLog("setXattr overlay: path=\(pathStr)")
+            let handleId = coreHandleId
+            let rc = pathStr.withCString { cPath in
+                af_set_overlay_root(handleId, cPath)
+            }
+            AgentFsVolume.debugLog("setXattr overlay: result=\(rc)")
+            if rc != 0 {
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+            }
+            return
         }
         var nameBytes = [UInt8](name.data)
         nameBytes.append(0)

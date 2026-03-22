@@ -6130,6 +6130,30 @@ impl FsCore {
         Ok((node_id.0, parent_id))
     }
 
+    /// Public helper to resolve path within a specific branch (for FSKit /branches/<id>/path)
+    pub fn resolve_path_in_branch_public(
+        &self,
+        branch_id: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(u64, Option<u64>)> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch_id, path, user_opt)?;
+        let parent_id = parent_info.map(|(pid, _name)| pid.0);
+        Ok((node_id.0, parent_id))
+    }
+
+    /// Configure overlay root after FsCore creation (for FSKit extension).
+    /// This enables overlay mode with the given lower filesystem root path,
+    /// allowing the VFS to serve files from the host filesystem.
+    pub fn set_overlay_root(&mut self, lower_root: &Path) -> FsResult<()> {
+        let lower_fs = crate::overlay::create_lower_fs(lower_root)?;
+        self.lower_fs = Some(lower_fs);
+        self.config.overlay.enabled = true;
+        self.config.overlay.lower_root = Some(lower_root.to_path_buf());
+        Ok(())
+    }
+
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
         let (node_id, _) = self.resolve_path(pid, path)?;

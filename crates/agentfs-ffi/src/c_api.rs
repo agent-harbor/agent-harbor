@@ -171,6 +171,174 @@ pub unsafe extern "C" fn af_fs_destroy(fs: AfFs) -> AfResult {
     AfResult::AfOk
 }
 
+/// Configure overlay root on an existing FsCore (for FSKit extension).
+/// This allows the VFS to serve files from the host filesystem at `lower_root`.
+#[no_mangle]
+pub unsafe extern "C" fn af_set_overlay_root(fs: AfFs, lower_root: *const c_char) -> AfResult {
+    if lower_root.is_null() {
+        return AfResult::AfErrInval;
+    }
+    let path_str = match unsafe { CStr::from_ptr(lower_root) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+    let mut instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get_mut(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+    match core.set_overlay_root(Path::new(path_str)) {
+        Ok(()) => AfResult::AfOk,
+        Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
+/// Classification of paths in the synthetic branch directory structure.
+///
+/// The FSKit mount exposes branches as `/branches/<16-hex-id>/...` paths.
+/// This enum classifies a mount-relative path for dispatch to the right core method.
+enum ResolvedBranchPath<'a> {
+    /// Root directory "/"
+    Root,
+    /// The /branches container directory
+    BranchesContainer,
+    /// Root of a specific branch: /branches/<16-hex>
+    BranchRoot(agentfs_core::BranchId),
+    /// Path within a branch: /branches/<16-hex>/path/to/file
+    BranchPath(agentfs_core::BranchId, &'a str),
+    /// Regular path (not a branch path) — pass through to default branch
+    Regular,
+}
+
+/// Parse a mount-relative path into its branch classification.
+fn resolve_branch_path(path: &str) -> ResolvedBranchPath<'_> {
+    if path == "/" {
+        return ResolvedBranchPath::Root;
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    if trimmed == "branches" {
+        return ResolvedBranchPath::BranchesContainer;
+    }
+    if let Some(rest) = trimmed.strip_prefix("branches/") {
+        // rest is "<hex-id>" or "<hex-id>/subpath"
+        let (hex_id, subpath) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], Some(&rest[pos..])),
+            None => (rest, None),
+        };
+        if let Ok(branch_id) = hex_id.parse::<agentfs_core::BranchId>() {
+            match subpath {
+                Some(p) => return ResolvedBranchPath::BranchPath(branch_id, p),
+                None => return ResolvedBranchPath::BranchRoot(branch_id),
+            }
+        }
+    }
+    ResolvedBranchPath::Regular
+}
+
+/// Write synthetic directory attributes into the output buffer (same binary format as af_getattr).
+fn write_synthetic_dir_attrs(out_attrs: *mut u8, attrs_size: usize) -> AfResult {
+    let min = 56usize;
+    if attrs_size < min {
+        return AfResult::AfErrInval;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    unsafe {
+        let base = out_attrs;
+        // len = 4096 (directory size)
+        std::ptr::copy_nonoverlapping(4096u64.to_le_bytes().as_ptr(), base.add(0), 8);
+        // file_type = 1 (directory)
+        *base.add(8) = 1u8;
+        // mode = drwxr-xr-x (0o40755)
+        std::ptr::copy_nonoverlapping(0o40755u32.to_le_bytes().as_ptr(), base.add(9), 4);
+        // uid = 0, gid = 0
+        std::ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), base.add(13), 4);
+        std::ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), base.add(17), 4);
+        // times = now
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(21), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(29), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(37), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(45), 8);
+    }
+    AfResult::AfOk
+}
+
+/// Write Attributes to the binary output buffer (same format as af_getattr).
+fn write_attrs_to_buffer(
+    attrs: &agentfs_core::Attributes,
+    out_attrs: *mut u8,
+    attrs_size: usize,
+) -> AfResult {
+    let min = 56usize;
+    if attrs_size < min {
+        return AfResult::AfErrInval;
+    }
+
+    let file_type = if attrs.is_symlink {
+        2u8
+    } else if attrs.is_dir {
+        1u8
+    } else {
+        0u8
+    };
+
+    let mut mode: u32 = 0;
+    if attrs.mode_user.read {
+        mode |= 0o400;
+    }
+    if attrs.mode_user.write {
+        mode |= 0o200;
+    }
+    if attrs.mode_user.exec {
+        mode |= 0o100;
+    }
+    if attrs.mode_group.read {
+        mode |= 0o040;
+    }
+    if attrs.mode_group.write {
+        mode |= 0o020;
+    }
+    if attrs.mode_group.exec {
+        mode |= 0o010;
+    }
+    if attrs.mode_other.read {
+        mode |= 0o004;
+    }
+    if attrs.mode_other.write {
+        mode |= 0o002;
+    }
+    if attrs.mode_other.exec {
+        mode |= 0o001;
+    }
+    if attrs.is_dir {
+        mode |= 0o040000;
+    } else if attrs.is_symlink {
+        mode |= 0o120000;
+    } else {
+        mode |= 0o100000;
+    }
+
+    unsafe {
+        let base = out_attrs;
+        std::ptr::copy_nonoverlapping(attrs.len.to_le_bytes().as_ptr(), base.add(0), 8);
+        *base.add(8) = file_type;
+        std::ptr::copy_nonoverlapping(mode.to_le_bytes().as_ptr(), base.add(9), 4);
+        std::ptr::copy_nonoverlapping(attrs.uid.to_le_bytes().as_ptr(), base.add(13), 4);
+        std::ptr::copy_nonoverlapping(attrs.gid.to_le_bytes().as_ptr(), base.add(17), 4);
+        std::ptr::copy_nonoverlapping(attrs.times.atime.to_le_bytes().as_ptr(), base.add(21), 8);
+        std::ptr::copy_nonoverlapping(attrs.times.mtime.to_le_bytes().as_ptr(), base.add(29), 8);
+        std::ptr::copy_nonoverlapping(attrs.times.ctime.to_le_bytes().as_ptr(), base.add(37), 8);
+        std::ptr::copy_nonoverlapping(
+            attrs.times.birthtime.to_le_bytes().as_ptr(),
+            base.add(45),
+            8,
+        );
+    }
+    AfResult::AfOk
+}
+
 /// Convert FsError to AfResult
 fn fs_error_to_af_result(err: &agentfs_core::FsError) -> AfResult {
     match err {
@@ -208,17 +376,65 @@ pub unsafe extern "C" fn af_resolve_id(
         None => return AfResult::AfErrInval,
     };
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.resolve_path_public(pid_ref, Path::new(path_str)) {
-        Ok((nid, pid_opt)) => {
+
+    // Handle synthetic branch paths: /branches, /branches/<id>, /branches/<id>/path
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::Root | ResolvedBranchPath::Regular => {
+            // Pass through to default resolution
+            match core.resolve_path_public(pid_ref, Path::new(path_str)) {
+                Ok((nid, pid_opt)) => {
+                    unsafe {
+                        *out_node_id = nid;
+                        if !out_parent_id.is_null() {
+                            *out_parent_id = pid_opt.unwrap_or(0);
+                        }
+                    }
+                    AfResult::AfOk
+                }
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        ResolvedBranchPath::BranchesContainer => {
+            // Synthetic /branches directory — use a well-known synthetic ID
             unsafe {
-                *out_node_id = nid;
+                *out_node_id = 0xAF_B0A0_0000u64;
                 if !out_parent_id.is_null() {
-                    *out_parent_id = pid_opt.unwrap_or(0);
+                    *out_parent_id = 1; // root
                 }
             }
             AfResult::AfOk
         }
-        Err(e) => fs_error_to_af_result(&e),
+        ResolvedBranchPath::BranchRoot(branch_id) => {
+            // Validate the branch exists
+            let branches = core.branch_list();
+            if branches.iter().any(|b| b.id == branch_id) {
+                unsafe {
+                    // Use branch ID as the node ID (shifted to avoid collisions)
+                    *out_node_id = 0xAF_B0000000 | (branch_id.0 & 0x00FF_FFFF);
+                    if !out_parent_id.is_null() {
+                        *out_parent_id = 0xAF_B0A0_0000u64;
+                    }
+                }
+                AfResult::AfOk
+            } else {
+                AfResult::AfErrNotFound
+            }
+        }
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            // Resolve path within the branch
+            match core.resolve_path_in_branch_public(branch_id, pid_ref, Path::new(subpath)) {
+                Ok((nid, pid_opt)) => {
+                    unsafe {
+                        *out_node_id = nid;
+                        if !out_parent_id.is_null() {
+                            *out_parent_id = pid_opt.unwrap_or(0);
+                        }
+                    }
+                    AfResult::AfOk
+                }
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
     }
 }
 
@@ -574,7 +790,13 @@ pub unsafe extern "C" fn af_mkdir(fs: AfFs, pid: u32, path: *const c_char, mode:
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.mkdir(pid_ref, Path::new(path_str), mode) {
+    let result = match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            core.mkdir_in_branch(branch_id, pid_ref, Path::new(subpath), mode)
+        }
+        _ => core.mkdir(pid_ref, Path::new(path_str), mode),
+    };
+    match result {
         Ok(()) => AfResult::AfOk,
         Err(e) => fs_error_to_af_result(&e),
     }
@@ -625,10 +847,23 @@ pub unsafe extern "C" fn af_open(
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
-    let result = if open_options.create {
-        core.create(pid_ref, Path::new(path_str), &open_options)
-    } else {
-        core.open(pid_ref, Path::new(path_str), &open_options)
+
+    // Handle branch paths: /branches/<id>/path → open_in_branch
+    let result = match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            if open_options.create {
+                core.create_in_branch(branch_id, pid_ref, Path::new(subpath), &open_options)
+            } else {
+                core.open_in_branch(branch_id, pid_ref, Path::new(subpath), &open_options)
+            }
+        }
+        _ => {
+            if open_options.create {
+                core.create(pid_ref, Path::new(path_str), &open_options)
+            } else {
+                core.open(pid_ref, Path::new(path_str), &open_options)
+            }
+        }
     };
 
     match result {
@@ -660,7 +895,14 @@ pub unsafe extern "C" fn af_create_child_by_id(
         None => return AfResult::AfErrInval,
     };
     let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
-    match core.create_child_by_id(parent_id, name, item_type, mode) {
+    // Map synthetic branch root IDs to the actual root node (1).
+    // af_resolve_id returns 0xAF_B0000000 | branch_bits for branch roots.
+    let actual_parent_id = if parent_id & 0xFF_FF00_0000u64 == 0xAF_B000_0000u64 {
+        1u64 // root node
+    } else {
+        parent_id
+    };
+    match core.create_child_by_id(actual_parent_id, name, item_type, mode) {
         Ok(nid) => {
             unsafe {
                 *out_node_id = nid;
@@ -861,6 +1103,33 @@ pub unsafe extern "C" fn af_getattr(
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
+
+    // Handle synthetic branch paths
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchesContainer => {
+            return write_synthetic_dir_attrs(out_attrs, attrs_size);
+        }
+        ResolvedBranchPath::BranchRoot(branch_id) => {
+            // Validate branch exists, then return synthetic dir attrs
+            let branches = core.branch_list();
+            if branches.iter().any(|b| b.id == branch_id) {
+                return write_synthetic_dir_attrs(out_attrs, attrs_size);
+            } else {
+                return AfResult::AfErrNotFound;
+            }
+        }
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            // Dispatch to branch-specific getattr
+            match core.getattr_in_branch(branch_id, pid_ref, std::path::Path::new(subpath)) {
+                Ok(attrs) => {
+                    return write_attrs_to_buffer(&attrs, out_attrs, attrs_size);
+                }
+                Err(e) => return fs_error_to_af_result(&e),
+            }
+        }
+        _ => {} // Root and Regular fall through to default
+    }
+
     match core.getattr(pid_ref, std::path::Path::new(path_str)) {
         Ok(attrs) => {
             // Rich binary format for FSKit bridge (little endian):
@@ -1007,9 +1276,18 @@ pub unsafe extern "C" fn af_set_times(
         birthtime,
         birthtime_nsec: 0,
     };
-    match core.set_times(pid_ref, std::path::Path::new(path_str), times) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.set_times_in_branch(branch_id, pid_ref, std::path::Path::new(subpath), times)
+            {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.set_times(pid_ref, std::path::Path::new(path_str), times) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
     }
 }
 
@@ -1034,9 +1312,17 @@ pub unsafe extern "C" fn af_set_mode(
         None => return AfResult::AfErrInval,
     };
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.set_mode(pid_ref, std::path::Path::new(path_str), mode) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.set_mode_in_branch(branch_id, pid_ref, std::path::Path::new(subpath), mode) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.set_mode(pid_ref, std::path::Path::new(path_str), mode) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
     }
 }
 
@@ -1062,9 +1348,23 @@ pub unsafe extern "C" fn af_set_owner(
         None => return AfResult::AfErrInval,
     };
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.set_owner(pid_ref, std::path::Path::new(path_str), uid, gid) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.set_owner_in_branch(
+                branch_id,
+                pid_ref,
+                std::path::Path::new(subpath),
+                uid,
+                gid,
+            ) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.set_owner(pid_ref, std::path::Path::new(path_str), uid, gid) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
     }
 }
 
@@ -1093,13 +1393,37 @@ pub unsafe extern "C" fn af_rename(
         None => return AfResult::AfErrInval,
     };
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.rename(
-        pid_ref,
-        std::path::Path::new(old_str),
-        std::path::Path::new(new_str),
-    ) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match (resolve_branch_path(old_str), resolve_branch_path(new_str)) {
+        (
+            ResolvedBranchPath::BranchPath(old_branch, old_sub),
+            ResolvedBranchPath::BranchPath(new_branch, new_sub),
+        ) => {
+            if old_branch != new_branch {
+                return AfResult::AfErrInval; // cross-branch rename not supported
+            }
+            match core.rename_in_branch(
+                old_branch,
+                pid_ref,
+                std::path::Path::new(old_sub),
+                std::path::Path::new(new_sub),
+            ) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        (ResolvedBranchPath::BranchPath(..), _) | (_, ResolvedBranchPath::BranchPath(..)) => {
+            AfResult::AfErrInval // cross-branch rename not supported
+        }
+        _ => {
+            match core.rename(
+                pid_ref,
+                std::path::Path::new(old_str),
+                std::path::Path::new(new_str),
+            ) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
     }
 }
 
@@ -1126,6 +1450,135 @@ pub unsafe extern "C" fn af_readdir(
         None => return AfResult::AfErrInval,
     };
     let pid_ref = &agentfs_core::PID::new(pid);
+
+    // Handle synthetic branch paths in readdir
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::Root => {
+            // Root directory: return real entries + synthetic "branches" and ".agentfs"
+            let mut offset = 0usize;
+            // First add entries from the default branch's root
+            if let Ok(entries) = core_ref.readdir_plus_raw(pid_ref, std::path::Path::new("/")) {
+                for (name_bytes, _attrs) in entries {
+                    let need = name_bytes.len() + 1;
+                    if offset + need > buf_size {
+                        break;
+                    }
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            name_bytes.as_ptr(),
+                            out_buf.add(offset),
+                            name_bytes.len(),
+                        );
+                        *out_buf.add(offset + name_bytes.len()) = 0;
+                    }
+                    offset += need;
+                }
+            }
+            // Add synthetic "branches" entry
+            let branches_name = b"branches";
+            if offset + branches_name.len() < buf_size {
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        branches_name.as_ptr(),
+                        out_buf.add(offset),
+                        branches_name.len(),
+                    );
+                    *out_buf.add(offset + branches_name.len()) = 0;
+                }
+                offset += branches_name.len() + 1;
+            }
+            unsafe {
+                *out_len = offset;
+            }
+            return AfResult::AfOk;
+        }
+        ResolvedBranchPath::BranchesContainer => {
+            // List all branch IDs as directory entries
+            let branches = core_ref.branch_list();
+            let mut offset = 0usize;
+            for branch in branches {
+                let name = format!("{}", branch.id);
+                let name_bytes = name.as_bytes();
+                let need = name_bytes.len() + 1;
+                if offset + need > buf_size {
+                    break;
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        name_bytes.as_ptr(),
+                        out_buf.add(offset),
+                        name_bytes.len(),
+                    );
+                    *out_buf.add(offset + name_bytes.len()) = 0;
+                }
+                offset += need;
+            }
+            unsafe {
+                *out_len = offset;
+            }
+            return AfResult::AfOk;
+        }
+        ResolvedBranchPath::BranchRoot(branch_id) => {
+            // List root of specific branch
+            let handle =
+                match core_ref.opendir_in_branch(branch_id, pid_ref, std::path::Path::new("/")) {
+                    Ok(h) => h,
+                    Err(e) => return fs_error_to_af_result(&e),
+                };
+            let mut offset = 0usize;
+            while let Ok(Some(entry)) = core_ref.readdir(pid_ref, handle) {
+                let name_bytes = entry.name.as_bytes();
+                let need = name_bytes.len() + 1;
+                if offset + need > buf_size {
+                    break;
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        name_bytes.as_ptr(),
+                        out_buf.add(offset),
+                        name_bytes.len(),
+                    );
+                    *out_buf.add(offset + name_bytes.len()) = 0;
+                }
+                offset += need;
+            }
+            unsafe {
+                *out_len = offset;
+            }
+            return AfResult::AfOk;
+        }
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            let handle =
+                match core_ref.opendir_in_branch(branch_id, pid_ref, std::path::Path::new(subpath))
+                {
+                    Ok(h) => h,
+                    Err(e) => return fs_error_to_af_result(&e),
+                };
+            let mut offset = 0usize;
+            while let Ok(Some(entry)) = core_ref.readdir(pid_ref, handle) {
+                let name_bytes = entry.name.as_bytes();
+                let need = name_bytes.len() + 1;
+                if offset + need > buf_size {
+                    break;
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        name_bytes.as_ptr(),
+                        out_buf.add(offset),
+                        name_bytes.len(),
+                    );
+                    *out_buf.add(offset + name_bytes.len()) = 0;
+                }
+                offset += need;
+            }
+            unsafe {
+                *out_len = offset;
+            }
+            return AfResult::AfOk;
+        }
+        ResolvedBranchPath::Regular => {}
+    }
+
     match core_ref.readdir_plus_raw(pid_ref, std::path::Path::new(path_str)) {
         Ok(entries) => {
             let mut offset = 0usize;
@@ -1304,9 +1757,17 @@ pub unsafe extern "C" fn af_rmdir(fs: AfFs, pid: u32, path: *const c_char) -> Af
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.rmdir(pid_ref, std::path::Path::new(path_str)) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.rmdir_in_branch(branch_id, pid_ref, std::path::Path::new(subpath)) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.rmdir(pid_ref, std::path::Path::new(path_str)) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
     }
 }
 
@@ -1329,9 +1790,17 @@ pub unsafe extern "C" fn af_unlink(fs: AfFs, pid: u32, path: *const c_char) -> A
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.unlink(pid_ref, std::path::Path::new(path_str)) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.unlink_in_branch(branch_id, pid_ref, std::path::Path::new(subpath)) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.unlink(pid_ref, std::path::Path::new(path_str)) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
     }
 }
 
@@ -1364,9 +1833,22 @@ pub unsafe extern "C" fn af_symlink(
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.symlink(pid_ref, target_str, std::path::Path::new(linkpath_str)) {
-        Ok(()) => AfResult::AfOk,
-        Err(e) => fs_error_to_af_result(&e),
+    match resolve_branch_path(linkpath_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.symlink_in_branch(
+                branch_id,
+                pid_ref,
+                std::path::Path::new(target_str),
+                std::path::Path::new(subpath),
+            ) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.symlink(pid_ref, target_str, std::path::Path::new(linkpath_str)) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
     }
 }
 
@@ -1395,7 +1877,13 @@ pub unsafe extern "C" fn af_readlink(
     };
 
     let pid_ref = &agentfs_core::PID::new(pid);
-    match core.readlink(pid_ref, std::path::Path::new(path_str)) {
+    let result = match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            core.readlink_in_branch(branch_id, pid_ref, std::path::Path::new(subpath))
+        }
+        _ => core.readlink(pid_ref, std::path::Path::new(path_str)),
+    };
+    match result {
         Ok(target) => {
             let target_bytes = target.as_bytes();
             let len = target_bytes.len().min(target_size - 1);
@@ -1408,5 +1896,169 @@ pub unsafe extern "C" fn af_readlink(
             AfResult::AfOk
         }
         Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssz::{Decode, Encode};
+    use std::ffi::CString;
+
+    fn create_test_fs() -> u64 {
+        let config = r#"{"max_memory_bytes": 67108864, "max_open_handles": 1024, "max_branches": 10, "max_snapshots": 10}"#;
+        let c_config = CString::new(config).unwrap();
+        let mut handle: u64 = 0;
+        let result = unsafe { af_fs_create(c_config.as_ptr(), &mut handle) };
+        assert_eq!(result as i32, 0, "af_fs_create should succeed");
+        assert!(handle > 0, "handle should be non-zero");
+        handle
+    }
+
+    fn do_control_request(fs: u64, request: Request) -> Response {
+        let request_bytes = request.as_ssz_bytes();
+        let mut response_buf = vec![0u8; 4096];
+        let mut actual_len: usize = 0;
+
+        let result = unsafe {
+            af_control_request(
+                fs,
+                request_bytes.as_ptr(),
+                request_bytes.len(),
+                response_buf.as_mut_ptr(),
+                response_buf.len(),
+                &mut actual_len,
+            )
+        };
+        assert_eq!(result as i32, 0, "af_control_request should return Ok");
+        assert!(actual_len > 0, "response should have non-zero length");
+
+        Response::from_ssz_bytes(&response_buf[..actual_len])
+            .expect("Response SSZ decode should succeed")
+    }
+
+    #[test]
+    fn test_control_request_snapshot_create_roundtrip() {
+        let fs = create_test_fs();
+
+        let request = Request::snapshot_create(Some("test-snap".to_string()), None);
+        let response = do_control_request(fs, request);
+
+        match &response {
+            Response::SnapshotCreate(resp) => {
+                assert!(!resp.snapshot.id.is_empty());
+            }
+            Response::Error(err) => {
+                panic!(
+                    "Got error: {} (code={:?})",
+                    String::from_utf8_lossy(&err.error),
+                    err.code
+                );
+            }
+            other => panic!("Expected SnapshotCreate, got: {:?}", other),
+        }
+
+        let list_resp = do_control_request(fs, Request::snapshot_list());
+        match &list_resp {
+            Response::SnapshotList(resp) => {
+                assert!(!resp.snapshots.is_empty());
+            }
+            other => panic!("Expected SnapshotList, got: {:?}", other),
+        }
+
+        unsafe { af_fs_destroy(fs) };
+    }
+
+    #[test]
+    fn test_control_request_with_framing_like_fskit() {
+        // Simulates the FSKit protocol: client frames SSZ, extension strips/reframes
+        let fs = create_test_fs();
+
+        let request = Request::snapshot_create(Some("framed-test".to_string()), None);
+        let payload = request.as_ssz_bytes();
+
+        // Client framing: [4-byte LE length][SSZ payload]
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+
+        // Swift side: strip frame, call af_control_request
+        let frame_len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        let ssz_payload = &frame[4..4 + frame_len];
+
+        let mut response_buf = vec![0u8; 4096];
+        let mut actual_len: usize = 0;
+        let result = unsafe {
+            af_control_request(
+                fs,
+                ssz_payload.as_ptr(),
+                ssz_payload.len(),
+                response_buf.as_mut_ptr(),
+                response_buf.len(),
+                &mut actual_len,
+            )
+        };
+        assert_eq!(result as i32, 0);
+        assert!(actual_len > 0);
+
+        // Swift side: frame the response
+        let mut framed_response = Vec::with_capacity(4 + actual_len);
+        framed_response.extend_from_slice(&(actual_len as u32).to_le_bytes());
+        framed_response.extend_from_slice(&response_buf[..actual_len]);
+
+        // Client side: strip frame, decode
+        let resp_len = u32::from_le_bytes([
+            framed_response[0],
+            framed_response[1],
+            framed_response[2],
+            framed_response[3],
+        ]) as usize;
+        let resp_ssz = &framed_response[4..4 + resp_len];
+
+        let response = Response::from_ssz_bytes(resp_ssz)
+            .expect("Response SSZ decode should succeed after framing roundtrip");
+
+        match response {
+            Response::SnapshotCreate(_) => {}
+            other => panic!("Expected SnapshotCreate, got: {:?}", other),
+        }
+
+        unsafe { af_fs_destroy(fs) };
+    }
+
+    #[test]
+    fn test_control_request_invalid_handle_returns_valid_error() {
+        let request = Request::snapshot_create(Some("test".to_string()), None);
+        let request_bytes = request.as_ssz_bytes();
+        let mut response_buf = vec![0u8; 4096];
+        let mut actual_len: usize = 0;
+
+        let result = unsafe {
+            af_control_request(
+                999999,
+                request_bytes.as_ptr(),
+                request_bytes.len(),
+                response_buf.as_mut_ptr(),
+                response_buf.len(),
+                &mut actual_len,
+            )
+        };
+
+        assert_eq!(
+            result as i32, 0,
+            "should return Ok even for error responses"
+        );
+        assert!(actual_len > 0);
+
+        let response = Response::from_ssz_bytes(&response_buf[..actual_len])
+            .expect("Error response should be valid SSZ");
+
+        match response {
+            Response::Error(err) => {
+                let msg = String::from_utf8_lossy(&err.error);
+                assert!(msg.contains("Invalid filesystem handle"), "got: {}", msg);
+            }
+            other => panic!("Expected Error, got: {:?}", other),
+        }
     }
 }
