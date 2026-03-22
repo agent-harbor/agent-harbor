@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3176abff4c7faa2e01e5d37b83e2f10fc1490ef1190bc3830bc028ed847027a9 # shrinks to (width, height) = (353, 119), keys = [KeyEvent { code: Tab, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Left, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Tab, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Up, modifiers: KeyModifiers(CONTROL), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Up, modifiers: KeyModifiers(CONTROL), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Enter, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Up, modifiers: KeyModifiers(CONTROL), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Right, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Left, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }, KeyEvent { code: Char('W'), modifiers: KeyModifiers(CONTROL), kind: Press, state: KeyEventState(0x0) }]

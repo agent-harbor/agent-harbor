@@ -10349,6 +10349,34 @@ impl ViewModel {
         &self.task_search_filtered_indices
     }
 
+    /// Ensure `task_search_filtered_indices` is consistent with `task_cards`.
+    ///
+    /// External code (tests, event handlers) may mutate `task_cards` directly
+    /// without calling `rebuild_task_search_filter()`.  This method detects the
+    /// most common staleness pattern — the filtered-indices vec is empty (or
+    /// references out-of-range indices) while `task_cards` is not — and
+    /// rebuilds the index when necessary.
+    pub fn sync_task_filter_if_stale(&mut self) {
+        if self.task_cards.is_empty() {
+            // No tasks — indices must also be empty.
+            if !self.task_search_filtered_indices.is_empty() {
+                self.task_search_filtered_indices.clear();
+            }
+            return;
+        }
+        let stale =
+            if self.task_search_query.is_empty() && self.task_search_filtered_indices.is_empty() {
+                true
+            } else {
+                self.task_search_filtered_indices
+                    .iter()
+                    .any(|&idx| idx >= self.task_cards.len())
+            };
+        if stale {
+            self.rebuild_task_search_filter();
+        }
+    }
+
     pub fn filtered_task_position(&self, task_index: usize) -> Option<usize> {
         self.task_search_filtered_indices.iter().position(|idx| *idx == task_index)
     }

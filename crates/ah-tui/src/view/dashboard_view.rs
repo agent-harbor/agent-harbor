@@ -452,6 +452,12 @@ fn render_tasks_grid(
     // - Optional draft cards.
     // - Filter bar (always, if there is space).
     // - Grid of existing task cards.
+
+    // Ensure filtered indices are in sync with the actual task_cards vec.
+    // External code (tests, direct mutations) may replace task_cards without
+    // rebuilding the search filter, leaving the index stale.
+    view_model.sync_task_filter_if_stale();
+
     let filtered_task_indices: Vec<usize> = view_model.filtered_task_indices().to_vec();
     let has_tasks = !filtered_task_indices.is_empty();
     let max_y = area.y.saturating_add(area.height);
