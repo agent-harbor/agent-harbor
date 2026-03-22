@@ -1815,6 +1815,10 @@ impl AgentFsProvider {
         // Step 3: Connect the control client to the FSKit extension's control file.
         let control = fskit_control::FSKitControlClient::new(&mount_point)?;
 
+        // Step 3b: Configure the overlay root so the FsCore serves files
+        // from the source repo as the lower (read-only) layer.
+        control.set_overlay_root(repo)?;
+
         // Step 4: Create the initial snapshot and branch for workspace isolation.
         let snapshot = control.snapshot_create(Some("initial"), None)?;
         let branch = control.branch_create(&snapshot.id, Some("workspace"))?;
@@ -2559,33 +2563,31 @@ mod fskit_control {
     use super::*;
     use agentfs_proto::{Request, Response};
     use ssz::{Decode, Encode};
-    use std::fs::OpenOptions;
-    use std::io::{Read as IoRead, Seek, SeekFrom, Write as IoWrite};
 
     #[derive(Clone)]
     pub struct FSKitControlClient {
+        /// The mount point root directory, used as the xattr RPC target.
         control_path: PathBuf,
     }
 
     impl FSKitControlClient {
         pub fn new(mount_point: &Path) -> Result<Self> {
-            let control_path = mount_point.join(".agentfs").join("control");
-            // The control file is a synthetic pseudo-file created by the FSKit extension.
-            // It may not exist immediately after mount, so we wait briefly.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !control_path.exists() {
-                if std::time::Instant::now() > deadline {
-                    return Err(Error::provider(format!(
-                        "FSKit control file not found at {} after waiting 5s",
-                        control_path.display()
-                    )));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            // Use the mount point root directory as the xattr RPC target.
+            // We verify the mount point exists and is a directory.
+            if !mount_point.is_dir() {
+                return Err(Error::provider(format!(
+                    "FSKit mount point is not a directory: {}",
+                    mount_point.display()
+                )));
             }
-            Ok(Self { control_path })
+            Ok(Self {
+                control_path: mount_point.to_path_buf(),
+            })
         }
 
         fn send_request(&self, request: Request) -> Result<Response> {
+            use std::os::unix::ffi::OsStrExt;
+
             let payload = request.as_ssz_bytes();
 
             // Frame: [4-byte LE length][SSZ payload]
@@ -2593,32 +2595,68 @@ mod fskit_control {
             frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             frame.extend_from_slice(&payload);
 
-            // Open the control file for read+write
-            let mut file =
-                OpenOptions::new().read(true).write(true).open(&self.control_path).map_err(
-                    |err| {
-                        Error::provider(format!(
-                            "failed to open FSKit control file {}: {}",
-                            self.control_path.display(),
-                            err
-                        ))
-                    },
-                )?;
+            // Use xattrs for the RPC protocol to bypass FSKit's VFS data cache.
+            // The write+seek+read approach doesn't work because FSKit caches
+            // written data and serves it for subsequent reads without calling
+            // the volume's read handler.
+            let xattr_name = std::ffi::CString::new("user.afs.rpc").unwrap();
+            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
+                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
 
-            // Write the framed request
-            file.write_all(&frame).map_err(|err| {
-                Error::provider(format!("failed to write to FSKit control file: {}", err))
-            })?;
+            // Set the request xattr (triggers processing in the extension)
+            let rc = unsafe {
+                libc::setxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    frame.as_ptr() as *const libc::c_void,
+                    frame.len(),
+                    0, // position (macOS-specific, 0 for normal)
+                    0, // options
+                )
+            };
+            if rc != 0 {
+                return Err(Error::provider(format!(
+                    "failed to set FSKit control xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
 
-            // Seek back to start and read the framed response
-            file.seek(SeekFrom::Start(0)).map_err(|err| {
-                Error::provider(format!("failed to seek FSKit control file: {}", err))
-            })?;
+            // Get the response xattr
+            let resp_size = unsafe {
+                libc::getxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    0, // position
+                    0, // options
+                )
+            };
+            if resp_size < 0 {
+                return Err(Error::provider(format!(
+                    "failed to get FSKit control xattr size: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
 
-            let mut response_frame = Vec::new();
-            file.read_to_end(&mut response_frame).map_err(|err| {
-                Error::provider(format!("failed to read FSKit control response: {}", err))
-            })?;
+            let mut response_frame = vec![0u8; resp_size as usize];
+            let actual_size = unsafe {
+                libc::getxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    response_frame.as_mut_ptr() as *mut libc::c_void,
+                    response_frame.len(),
+                    0, // position
+                    0, // options
+                )
+            };
+            if actual_size < 0 {
+                return Err(Error::provider(format!(
+                    "failed to read FSKit control xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            response_frame.truncate(actual_size as usize);
 
             if response_frame.len() < 4 {
                 return Err(Error::provider(
@@ -2636,8 +2674,20 @@ mod fskit_control {
                 )));
             }
 
+            let resp_bytes = &response_frame[4..4 + resp_len];
+            tracing::debug!(
+                total_frame_len = response_frame.len(),
+                resp_len = resp_len,
+                resp_hex = %resp_bytes.iter().take(32).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
+                "FSKit control response bytes"
+            );
             let response =
-                Response::from_ssz_bytes(&response_frame[4..4 + resp_len]).map_err(|err| {
+                Response::from_ssz_bytes(resp_bytes).map_err(|err| {
+                    tracing::error!(
+                        resp_len = resp_len,
+                        resp_hex = %resp_bytes.iter().take(64).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
+                        "Failed to decode FSKit control response"
+                    );
                     Error::provider(format!(
                         "failed to decode FSKit control response: {:?}",
                         err
@@ -2688,6 +2738,42 @@ mod fskit_control {
                     other
                 ))),
             }
+        }
+
+        /// Set the overlay root directory on the FSKit extension.
+        /// This configures the FsCore to serve files from the given host
+        /// directory as the lower (read-only) layer of the overlay filesystem.
+        pub fn set_overlay_root(&self, path: &Path) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+
+            let xattr_name = std::ffi::CString::new("user.afs.overlay").unwrap();
+            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
+                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+            let path_bytes = path.as_os_str().as_bytes();
+
+            let rc = unsafe {
+                libc::setxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    path_bytes.as_ptr() as *const libc::c_void,
+                    path_bytes.len(),
+                    0, // position (macOS-specific)
+                    0, // options
+                )
+            };
+            if rc != 0 {
+                return Err(Error::provider(format!(
+                    "failed to set overlay root via xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            tracing::info!(
+                overlay_root = %path.display(),
+                "Set FSKit overlay root"
+            );
+            Ok(())
         }
 
         pub fn snapshot_list(&self) -> Result<Vec<SnapshotRecord>> {
