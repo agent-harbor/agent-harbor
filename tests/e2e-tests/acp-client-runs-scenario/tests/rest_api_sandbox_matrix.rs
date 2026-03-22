@@ -868,7 +868,7 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 /// making actual HTTP requests. This avoids hanging on DNS resolution or slow network
 /// connections.
 ///
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
