@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/dashboard_view_render.rs
-assertion_line: 732
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -17,10 +16,10 @@ expression: snapshot
 ║  │   Devcontainer Path/Tag     :             │ ─ Focus variants             │  ║
 ║──│   Allow Egress              : no          │ T Launch in new tab and focu │ l║
 ║  │   Allow Containers          : no          │ S Launch in split view and f │  ║
-║  │   Allow VMs                 : no          │ H Launch in horizontal split │  ║
-║  │   Allow Web Search          : no          │ V Launch in vertical split a │  ║
-║  │                                           │                              │  ║
-║  │ Agent Configuration                       │                              │  ║
+║ ╭│   Allow VMs                 : no          │ H Launch in horizontal split │  ║
+║ ││   Allow Web Search          : no          │ V Launch in vertical split a │  ║
+║ ││                                           │                              │  ║
+║ ╰│ Agent Configuration                       │                              │  ║
 ║  │                                           │                              │  ║
 ║  │                                                                          │  ║
 ║  │ ENTER Apply • Esc Cancel • SPACE Edit Value          ⚙ Advanced Settings │  ║

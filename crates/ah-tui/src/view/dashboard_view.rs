@@ -529,6 +529,7 @@ fn render_tasks_grid(
                 | DashboardFocusState::RepositoryButton
                 | DashboardFocusState::BranchButton
                 | DashboardFocusState::ModelButton
+                | DashboardFocusState::ModalElement
         )
         || keep_drafts_visible_at_top;
 

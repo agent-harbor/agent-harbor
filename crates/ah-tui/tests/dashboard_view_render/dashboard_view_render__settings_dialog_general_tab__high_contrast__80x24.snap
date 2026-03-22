@@ -16,10 +16,10 @@ expression: snapshot
 ║  ╰─│   Font Style          Unicode                  Font rendering style  │ ╯  ║
 ║────│   High Contrast       Off                      Enhanced contrast for │ all║
 ║    │ accessibility                                                        │    ║
-║    │   Activity Lines      3                        Number of activity    │    ║
-║    │ lines per card                                                       │    ║
-║    │   Card Height         20                       Default height for    │    ║
-║    │ task cards                                                           │    ║
+║ ╭Ta│   Activity Lines      3                        Number of activity    │ ─╮ ║
+║ │  │ lines per card                                                       │  │ ║
+║ │  │   Card Height         20                       Default height for    │  │ ║
+║ ╰─●│ task cards                                                           │ ─╯ ║
 ║    │ Scope:  [User] |  Project  |  Repo-User  |  System (Read-Only)    [T │    ║
 ║    │                                                                      │    ║
 ║    │                                                                      │    ║
