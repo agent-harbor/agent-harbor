@@ -542,7 +542,16 @@ fn handle_control_request(core: &FsCore, request: Request) -> Response {
 
 fn handle_snapshot_create(core: &FsCore, req: SnapshotCreateRequest) -> Response {
     let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
-    match core.snapshot_create(name_str.as_deref()) {
+    let snapshot_result = if let Some(ref branch_bytes) = req.branch_id {
+        let branch_hex = String::from_utf8_lossy(branch_bytes);
+        match branch_hex.parse::<agentfs_core::types::BranchId>() {
+            Ok(bid) => core.snapshot_create_for_branch(bid, name_str.as_deref()),
+            Err(_) => Err(agentfs_core::FsError::InvalidArgument),
+        }
+    } else {
+        core.snapshot_create(name_str.as_deref())
+    };
+    match snapshot_result {
         Ok(snapshot_id) => {
             let snapshots = core.snapshot_list();
             let name = snapshots
