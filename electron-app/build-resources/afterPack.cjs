@@ -67,15 +67,17 @@ exports.default = async function afterPack(context) {
 
   let identity = process.env.CODESIGN_IDENTITY || process.env.CSC_NAME;
   if (!identity) {
-    // Auto-discover signing identity from keychain, matching electron-builder behaviour
+    // Auto-discover signing identity from keychain, matching electron-builder behaviour.
+    // Use the SHA-1 hash instead of the name to avoid "ambiguous" errors when
+    // multiple certificates share the same common name.
     try {
       const out = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
         encoding: 'utf8',
       });
-      const match = out.match(/^\s*\d+\)\s+[A-F0-9]+\s+"(Apple Development:[^"]+)"/m);
+      const match = out.match(/^\s*\d+\)\s+([A-F0-9]+)\s+"(Apple Development:[^"]+)"/m);
       if (match) {
         identity = match[1];
-        console.log(`  Auto-discovered signing identity: ${identity}`);
+        console.log(`  Auto-discovered signing identity: ${match[2]} (${identity})`);
       }
     } catch {
       // ignore — will fall through to the skip below
