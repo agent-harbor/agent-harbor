@@ -889,8 +889,11 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     // Build harness WITHOUT sandbox (disabled) via REST API
     // Note: Not setting sandbox_config means no sandbox
     // Timeout reduced to 15s since the network check is now instant (no external requests).
+    // Use in_place working copy mode to avoid expensive workspace provisioning.
+    // This test only verifies network availability without sandbox, not filesystem isolation.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
+        .working_copy_mode("in_place")
         .timeout(Duration::from_secs(15))
         .prompt("Check network configuration")
         .build()
