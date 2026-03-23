@@ -53,15 +53,13 @@ timeline:
   # - In a network-isolated sandbox: no default route exists
   # - Without isolation: default route to gateway exists
   #
-  # The command checks /proc/net/route for non-loopback routes (Gateway != 00000000
-  # for destinations != loopback). In an isolated network namespace, only loopback
-  # routes exist.
-  #
-  # Fallback: If ip command is available, use `ip route show default` which is clearer.
+  # Platform-specific checks:
+  # - Linux: `ip route show default` or `/proc/net/route` for non-loopback routes
+  # - macOS: `route -n get default` which exits 0 when a default route exists
   - agentToolUse:
       toolName: 'runCmd'
       args:
-        cmd: 'if ip route show default 2>/dev/null | grep -q default; then echo "NETWORK_OK"; elif grep -v "^lo" /proc/net/route 2>/dev/null | grep -vq "^Iface"; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi'
+        cmd: 'if [ "$(uname)" = "Darwin" ]; then if route -n get default >/dev/null 2>&1; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi; else if ip route show default 2>/dev/null | grep -q default; then echo "NETWORK_OK"; elif grep -v "^lo" /proc/net/route 2>/dev/null | grep -vq "^Iface"; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi; fi'
         cwd: '.'
         timeout: 2000
       progress:
