@@ -875,6 +875,11 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
 
+    if !is_sandbox_available() {
+        warn!("SKIP: Sandbox not available (test uses Linux-specific network checks)");
+        return Ok(());
+    }
+
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
     info!("Test workspace: {:?}", temp_dir.path());
