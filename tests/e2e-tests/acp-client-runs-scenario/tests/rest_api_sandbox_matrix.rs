@@ -875,11 +875,6 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
 
-    if cfg!(target_os = "macos") {
-        warn!("SKIP: ACP agent process hangs on macOS (sandbox tests use Linux network checks)");
-        return Ok(());
-    }
-
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
     info!("Test workspace: {:?}", temp_dir.path());
@@ -893,13 +888,13 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 
     // Build harness WITHOUT sandbox (disabled) via REST API
     // Note: Not setting sandbox_config means no sandbox
-    // Timeout reduced to 15s since the network check is now instant (no external requests).
+    // Timeout set to 30s to allow for agent startup, command execution, and shutdown.
     // Use in_place working copy mode to avoid expensive workspace provisioning.
     // This test only verifies network availability without sandbox, not filesystem isolation.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
         .working_copy_mode("in_place")
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
         .prompt("Check network configuration")
         .build()
         .await

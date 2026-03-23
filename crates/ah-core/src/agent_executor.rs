@@ -12,7 +12,7 @@ use anyhow::Result;
 use chrono::{Datelike, Utc};
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
+use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
@@ -930,7 +930,7 @@ impl AgentExecutor {
                 cmd.env(key, value);
             }
 
-            match cmd.status() {
+            match cmd.status().await {
                 Ok(status) => {
                     if status.success() {
                         info!(

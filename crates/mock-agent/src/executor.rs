@@ -505,19 +505,33 @@ impl Agent for ScenarioAgent {
                 // Wait for all pending terminal tasks to complete before returning.
                 // This ensures that ToolCallUpdate notifications with terminal output
                 // are sent before we signal EndTurn, which triggers agent shutdown.
+                // Use a timeout to prevent blocking indefinitely if a terminal hangs
+                // (e.g., PTY issues on macOS).
                 if !pending_terminals.is_empty() {
                     tracing::info!(
                         session_id = %session_id,
                         count = pending_terminals.len(),
                         "Waiting for pending terminal tasks to complete"
                     );
-                    for handle in pending_terminals {
-                        let _ = handle.await;
+                    let join_all = async {
+                        for handle in pending_terminals {
+                            let _ = handle.await;
+                        }
+                    };
+                    match tokio::time::timeout(Duration::from_secs(10), join_all).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                session_id = %session_id,
+                                "All pending terminal tasks completed"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                "Timed out waiting for pending terminal tasks after 10s"
+                            );
+                        }
                     }
-                    tracing::info!(
-                        session_id = %session_id,
-                        "All pending terminal tasks completed"
-                    );
                 }
             }
         }
@@ -2584,10 +2598,12 @@ async fn stream_terminal_output(
                 break;
             }
         }
-        // Poll for up to 60 seconds (1200 attempts at 50ms each).
-        // This gives enough time for commands like curl with 5-second connect timeout.
-        if attempts > 1200 {
-            tracing::warn!(%tool_id, attempts, "terminal_output polling timed out after 60 seconds");
+        // Poll for up to 10 seconds (200 attempts at 50ms each).
+        // This gives enough time for commands to complete without blocking
+        // the mock-agent for too long (especially on macOS where PTY nesting
+        // can cause delays).
+        if attempts > 200 {
+            tracing::warn!(%tool_id, attempts, "terminal_output polling timed out after 10 seconds");
             // Send a timeout notification so test harness can detect the failure
             let _ = conn.notify(
                 CLIENT_METHOD_NAMES.session_update,
@@ -2605,7 +2621,7 @@ async fn stream_terminal_output(
                                         content: Some(vec![ToolCallContent::Content {
                                             content: ContentBlock::Text(TextContent {
                                                 annotations: None,
-                                                text: "Terminal output polling timed out after 60 seconds".to_string(),
+                                                text: "Terminal output polling timed out after 10 seconds".to_string(),
                                                 meta: None,
                                             }),
                                         }]),
