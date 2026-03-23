@@ -1919,8 +1919,45 @@ impl FsCore {
         name: Option<&str>,
     ) -> FsResult<SnapshotId> {
         let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+        let branch = branches.get(&branch_id).ok_or_else(|| {
+            warn!(
+                %branch_id,
+                branch_count = branches.len(),
+                branch_keys = ?branches.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
+                "snapshot_create_for_branch: branch NOT FOUND in branches map"
+            );
+            FsError::NotFound
+        })?;
         let branch_root_id = branch.root_id;
+        debug!(
+            %branch_id,
+            ?branch_root_id,
+            ?name,
+            "snapshot_create_for_branch"
+        );
+        // Log children count of the branch root
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&branch_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    debug!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "snapshot_create_for_branch: branch root children"
+                    );
+                } else {
+                    warn!(
+                        kind = ?std::mem::discriminant(&root_node.kind),
+                        "snapshot_create_for_branch: branch root is NOT a directory"
+                    );
+                }
+            } else {
+                warn!(
+                    ?branch_root_id,
+                    "snapshot_create_for_branch: branch root node NOT FOUND in nodes map"
+                );
+            }
+        }
         drop(branches);
 
         let snapshot_id = SnapshotId::new();
@@ -2285,11 +2322,61 @@ impl FsCore {
         name: Option<&str>,
     ) -> FsResult<BranchId> {
         let snapshots = self.snapshots.lock().unwrap();
-        let snapshot = snapshots.get(&snapshot_id).ok_or(FsError::NotFound)?;
+        let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
+            warn!(
+                %snapshot_id,
+                "branch_create_from_snapshot: snapshot NOT FOUND"
+            );
+            FsError::NotFound
+        })?;
+        let snapshot_root_id = snapshot.root_id;
+        debug!(
+            %snapshot_id,
+            ?snapshot_root_id,
+            ?name,
+            "branch_create_from_snapshot"
+        );
+        // Log snapshot root children before cloning
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&snapshot_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    debug!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "branch_create_from_snapshot: snapshot root children"
+                    );
+                } else {
+                    warn!(
+                        kind = ?std::mem::discriminant(&root_node.kind),
+                        "branch_create_from_snapshot: snapshot root is NOT a directory"
+                    );
+                }
+            } else {
+                warn!(
+                    ?snapshot_root_id,
+                    "branch_create_from_snapshot: snapshot root node NOT FOUND"
+                );
+            }
+        }
 
         // Clone the snapshot's root directory for the branch (immediate CoW for directory structure)
         let branch_root_id = self.clone_node_cow(snapshot.root_id)?;
         drop(snapshots);
+        debug!(?branch_root_id, "branch_create_from_snapshot: cloned root");
+        // Log new branch root children after cloning
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&branch_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    debug!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "branch_create_from_snapshot: new branch root children"
+                    );
+                }
+            }
+        }
 
         let materialization_mode = self.config.overlay.materialization;
 

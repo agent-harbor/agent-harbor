@@ -542,17 +542,35 @@ fn handle_control_request(core: &FsCore, request: Request) -> Response {
 
 fn handle_snapshot_create(core: &FsCore, req: SnapshotCreateRequest) -> Response {
     let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
+    tracing::debug!(
+        ?name_str,
+        branch_id = ?req.branch_id.as_ref().map(|b| String::from_utf8_lossy(b).to_string()),
+        "handle_snapshot_create"
+    );
     let snapshot_result = if let Some(ref branch_bytes) = req.branch_id {
         let branch_hex = String::from_utf8_lossy(branch_bytes);
+        tracing::debug!(
+            branch_hex = %branch_hex,
+            branch_bytes_len = branch_bytes.len(),
+            "snapshot_create: parsing branch_id"
+        );
         match branch_hex.parse::<agentfs_core::types::BranchId>() {
-            Ok(bid) => core.snapshot_create_for_branch(bid, name_str.as_deref()),
-            Err(_) => Err(agentfs_core::FsError::InvalidArgument),
+            Ok(bid) => {
+                tracing::debug!(%bid, "snapshot_create: parsed BranchId, calling snapshot_create_for_branch");
+                core.snapshot_create_for_branch(bid, name_str.as_deref())
+            }
+            Err(e) => {
+                tracing::warn!(?e, "snapshot_create: FAILED to parse BranchId");
+                Err(agentfs_core::FsError::InvalidArgument)
+            }
         }
     } else {
+        tracing::debug!("snapshot_create: no branch_id, calling snapshot_create on default branch");
         core.snapshot_create(name_str.as_deref())
     };
     match snapshot_result {
         Ok(snapshot_id) => {
+            tracing::debug!(%snapshot_id, "snapshot_create: SUCCESS");
             let snapshots = core.snapshot_list();
             let name = snapshots
                 .iter()
@@ -564,7 +582,10 @@ fn handle_snapshot_create(core: &FsCore, req: SnapshotCreateRequest) -> Response
                 name: name.map(|s| s.into_bytes()),
             })
         }
-        Err(e) => Response::error(format!("{:?}", e), Some(map_fs_error(&e))),
+        Err(e) => {
+            tracing::warn!(?e, "snapshot_create: ERROR");
+            Response::error(format!("{:?}", e), Some(map_fs_error(&e)))
+        }
     }
 }
 
@@ -583,23 +604,44 @@ fn handle_snapshot_list(core: &FsCore, _req: SnapshotListRequest) -> Response {
 fn handle_branch_create(core: &FsCore, req: agentfs_proto::BranchCreateRequest) -> Response {
     let from_str = String::from_utf8_lossy(&req.from).to_string();
     let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
-    let snapshot_id = match from_str.parse() {
-        Ok(id) => id,
-        Err(_) => return Response::error("Invalid snapshot ID".into(), Some(22)),
+    tracing::debug!(?from_str, ?name_str, "handle_branch_create");
+    let snapshot_id: agentfs_core::SnapshotId = match from_str.parse() {
+        Ok(id) => {
+            tracing::debug!(%id, "branch_create: parsed snapshot_id");
+            id
+        }
+        Err(_) => {
+            tracing::warn!(?from_str, "branch_create: FAILED to parse snapshot_id");
+            return Response::error("Invalid snapshot ID".into(), Some(22));
+        }
     };
     match core.branch_create_from_snapshot(snapshot_id, name_str.as_deref()) {
         Ok(branch_id) => {
+            tracing::debug!(%branch_id, "branch_create: SUCCESS");
             let branches = core.branch_list();
             match branches.iter().find(|b| b.id == branch_id) {
-                Some(info) => Response::branch_create(BranchInfo {
-                    id: info.id.to_string().into_bytes(),
-                    name: info.name.clone().map(|s| s.into_bytes()),
-                    parent: info.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
-                }),
-                None => Response::error("Branch created but not found in list".into(), Some(5)),
+                Some(info) => {
+                    tracing::debug!(
+                        ?info.name,
+                        ?info.parent,
+                        "branch_create: found in list"
+                    );
+                    Response::branch_create(BranchInfo {
+                        id: info.id.to_string().into_bytes(),
+                        name: info.name.clone().map(|s| s.into_bytes()),
+                        parent: info.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+                    })
+                }
+                None => {
+                    tracing::warn!("branch_create: branch NOT found in list after creation");
+                    Response::error("Branch created but not found in list".into(), Some(5))
+                }
             }
         }
-        Err(e) => Response::error(format!("{:?}", e), Some(map_fs_error(&e))),
+        Err(e) => {
+            tracing::warn!(?e, "branch_create: ERROR");
+            Response::error(format!("{:?}", e), Some(map_fs_error(&e)))
+        }
     }
 }
 
