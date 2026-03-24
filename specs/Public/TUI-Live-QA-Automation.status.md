@@ -183,7 +183,7 @@ Corrected scenario outcomes after reviewing artifacts:
 Notes:
 
 - The ad-hoc one-off runner script produced several false negatives (`LQ-003`, `LQ-014`, `LQ-015`, `LQ-017`, `LQ-018`) because the script itself had tuple/lambda bookkeeping bugs. The artifact review above corrects those outcomes.
-- `LQ-002`, `LQ-004`, and `LQ-016` share the same underlying product failure: simple live tasks did not naturally transition into a clearable completed state.
+- `LQ-002`, `LQ-004`, and `LQ-016` were originally filed as product failures, but follow-up investigation showed the pack was exercising interactive live Codex sessions with completion-style assertions. These scenarios need a non-interactive completion profile and a wait-for-clear step, not a dashboard code change.
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
@@ -214,6 +214,22 @@ Notes:
 7. Agent selector row clicks can land on the wrong filtered model.
    Affects: `LQ-019`
    Observed: the filtered click intended for `GPT-5.2 Codex (medium)` closed the selector but left the draft on a different Codex model (`GPT-5.2 Codex (extra-high thinking)`), so click targeting/model application is still not deterministic.
+
+## Follow-Up Fix Status
+
+- Fixed in code:
+  - dashboard key input now has a control-socket path with redraw acknowledgement, so modal filtering and multiline draft entry no longer depend on raw tmux key timing
+  - dashboard automation inspect now exposes draft text, modal input/options, inline modal messages, and stable modal option target ids for runner assertions
+  - repository selector now renders visible inline hint/error text for typed path entry
+  - repository and branch specialized modal key handling now refreshes the legacy filtered options used by the automation layer
+  - `ah tui click --target active` now falls back to a tmux pane-selection route instead of hard-failing when an agent pane is active
+- Deferred product bug:
+  - `LQ-009` live repo/branch metadata propagation from real agent activity
+- Reclassified verification issues:
+  - `LQ-002`, `LQ-004`, `LQ-016` should use a non-interactive completion profile plus explicit wait-for-clear verification
+  - `LQ-010` should assert draft text via `tui.inspect` and treat pane capture as artifact evidence, not as the source of truth for multiline text
+  - `LQ-013` must explicitly switch the draft working-copy mode away from `in-place` before asserting free-text branch selection
+  - `LQ-019` should click the exact stable modal option id discovered from `tui.inspect`, not a hard-coded row index
 
 ## Run Artifact Contract
 

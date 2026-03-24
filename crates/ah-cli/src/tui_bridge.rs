@@ -164,6 +164,23 @@ pub async fn click_tui_named(
     call_named(name, "tui.click", params).await
 }
 
+/// Dispatch normalized keyboard input through a named control socket.
+pub async fn send_tui_keys_named(
+    name: Option<&str>,
+    literal: Option<&str>,
+    keys: &[String],
+) -> Option<ControlResponse> {
+    call_named(
+        name,
+        "tui.key_input",
+        serde_json::json!({
+            "literal": literal,
+            "keys": keys,
+        }),
+    )
+    .await
+}
+
 /// Replace the contents of a live dashboard draft textarea.
 pub async fn set_tui_draft_text_named(
     name: Option<&str>,

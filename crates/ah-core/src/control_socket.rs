@@ -166,6 +166,8 @@ pub struct DashboardControlBridge {
     pub inspect: Arc<DashboardBridgeFn>,
     /// Resolve a click target and dispatch the click into the live dashboard UI.
     pub click: Arc<DashboardBridgeFn>,
+    /// Inject normalized keyboard input into the live dashboard UI.
+    pub key_input: Arc<DashboardBridgeFn>,
     /// Replace the contents of a live dashboard draft textarea.
     pub draft_set_text: Arc<DashboardBridgeFn>,
 }
@@ -291,6 +293,7 @@ async fn dispatch_request(
         "session.inject_input" => handle_session_inject_input(req, task_manager).await,
         "tui.inspect" => handle_tui_inspect(req, dashboard_bridge),
         "tui.click" => handle_tui_click(req, dashboard_bridge),
+        "tui.key_input" => handle_tui_key_input(req, dashboard_bridge),
         "tui.draft.set_text" => handle_tui_draft_set_text(req, dashboard_bridge),
         "tui.refresh" => {
             notify_refresh(refresh_tx);
@@ -692,6 +695,20 @@ fn handle_tui_click(
     };
 
     match (bridge.click)(&req.params) {
+        Ok(value) => ControlResponse::ok(req.id, value),
+        Err(message) => ControlResponse::err(req.id, -32000, message),
+    }
+}
+
+fn handle_tui_key_input(
+    req: &ControlRequest,
+    dashboard_bridge: &Option<DashboardControlBridge>,
+) -> ControlResponse {
+    let Some(bridge) = dashboard_bridge else {
+        return ControlResponse::err(req.id, -32601, "Dashboard key input is not available");
+    };
+
+    match (bridge.key_input)(&req.params) {
         Ok(value) => ControlResponse::ok(req.id, value),
         Err(message) => ControlResponse::err(req.id, -32000, message),
     }

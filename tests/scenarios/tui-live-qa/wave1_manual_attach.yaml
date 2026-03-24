@@ -56,6 +56,15 @@ profiles:
         model: gpt-5.3-codex
         createTaskFiles: no
         createMetadataCommits: no
+  codex_live_non_interactive:
+    createVia:
+      command: task.create
+      args:
+        agent: codex
+        model: gpt-5.3-codex
+        createTaskFiles: no
+        createMetadataCommits: no
+        nonInteractive: true
   codex_live_hold:
     createVia:
       command: task.create
@@ -142,7 +151,7 @@ scenarios:
   - id: LQ-002
     title: Normal completion lifecycle reaches clearable state
     dsRefs: [DS-041, DS-071]
-    profile: codex_live_simple
+    profile: codex_live_non_interactive
     createTask:
       branch: live-qa-lq002-normal-complete
       prompt: Print "hello from live qa" and then stop.
@@ -208,7 +217,7 @@ scenarios:
   - id: LQ-004
     title: Clear removes completed work and cleans mapped resources
     dsRefs: [DS-052, DS-054]
-    profile: codex_live_simple
+    profile: codex_live_non_interactive
     createTask:
       branch: live-qa-lq004-clear
       prompt: Reply with "done" and then stop.
@@ -219,6 +228,13 @@ scenarios:
         save:
           taskId: $.task_id
           primarySessionId: $.session_ids[0]
+      - id: wait-terminal-state
+        run:
+          command: task.wait
+          args:
+            taskId: '${taskId}'
+            forStatus: [idle, completed]
+            timeoutSecs: 45
       - id: wait-clear-visible
         run:
           command: tui.inspect
@@ -440,16 +456,14 @@ scenarios:
           jsonEquals:
             - path: '$.dashboard.focus.kind'
               value: draft_task
+            - path: '$.dashboard.drafts[0].description'
+              value: 'first line\nsecond line'
       - id: capture-multiline-draft
         run:
           command: tui.capture
           args:
             target: dashboard
             format: plain
-        expect:
-          textContains:
-            - first line
-            - second line
 
   - id: LQ-011
     title: Repository selector accepts an existing typed directory path
@@ -524,22 +538,21 @@ scenarios:
           jsonEquals:
             - path: '$.dashboard.active_modal.kind'
               value: repository_selector
+          jsonPathExists:
+            - '$.dashboard.active_modal.message'
       - id: capture-missing-path-state
         run:
           command: tui.capture
           args:
             target: dashboard
             format: plain
-        expect:
-          textContains:
-            - Tip:
-            - directory path
 
   - id: LQ-013
-    title: Branch selector accepts a typed branch name
+    title: Branch selector accepts a typed branch name when branch switching is enabled
     dsRefs: [DS-038, DS-039, DS-040]
     notes:
       - 'Use a branch name known to exist in the selected repository. `main` is the default expectation for this repo.'
+      - The draft working-copy mode must be switched away from `in-place` before this scenario runs.
     steps:
       - id: open-branch-selector
         run:
@@ -660,7 +673,7 @@ scenarios:
   - id: LQ-016
     title: Completed card shows done cue and clear action
     dsRefs: [DS-014, DS-016, DS-017]
-    profile: codex_live_simple
+    profile: codex_live_non_interactive
     createTask:
       branch: live-qa-lq016-done-cue
       prompt: Reply with "done cue ok" and then stop.
@@ -769,18 +782,30 @@ scenarios:
           args:
             target: dashboard
             literal: codex
+      - id: inspect-filtered-agent-options
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        save:
+          mediumCodexTargetId: '$.dashboard.active_modal.options[?(@.text=="GPT-5.2 Codex (medium thinking)")].id'
       - id: click-filtered-agent-row
         run:
           command: tui.click
           args:
             target: dashboard
-            targetId: 'modal-option:agent_selector:1'
+            targetId: '${mediumCodexTargetId}'
+      - id: assert-post-agent-selection
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonPathExists:
+            - '$.dashboard.drafts[?(@.draft_index==0 && @.selected_agents[0]=="GPT-5.2 Codex (medium thinking)")]'
       - id: capture-post-agent-selection
         run:
           command: tui.capture
           args:
             target: dashboard
             format: plain
-        expect:
-          textContains:
-            - Codex

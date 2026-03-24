@@ -8,7 +8,7 @@
 //! Dependencies are injected, making this module independent of specific service implementations.
 
 use crossbeam_channel as chan;
-use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -199,7 +199,8 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 };
 
                 let control_reply = match &msg {
-                    ViewModelMsg::ControlMouseClick { reply, .. }
+                    ViewModelMsg::ControlKeyInput { reply, .. }
+                    | ViewModelMsg::ControlMouseClick { reply, .. }
                     | ViewModelMsg::ControlSetDraftText { reply, .. } => Some(reply.clone()),
                     _ => None,
                 };
@@ -674,6 +675,7 @@ fn build_dashboard_control_bridge(
     let inspect_snapshot = snapshot.clone();
     let click_snapshot = snapshot;
     let click_tx_ui = tx_ui;
+    let key_input_tx_ui = click_tx_ui.clone();
     let draft_set_tx_ui = click_tx_ui.clone();
 
     ah_core::control_socket::DashboardControlBridge {
@@ -783,6 +785,57 @@ fn build_dashboard_control_bridge(
                 }
             }))
         }),
+        key_input: Arc::new(move |params| {
+            let literal = params.get("literal").and_then(|value| value.as_str());
+            let keys = params
+                .get("keys")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut normalized_keys = Vec::new();
+            if let Some(literal) = literal {
+                normalized_keys.extend(parse_literal_key_events(literal)?);
+            }
+            for key in keys {
+                let key = key.as_str().ok_or_else(|| {
+                    "Dashboard key input expects string entries in 'keys'".to_string()
+                })?;
+                normalized_keys.push(parse_automation_key_event(key)?);
+            }
+
+            if normalized_keys.is_empty() {
+                return Err("Dashboard key input requires either 'literal' or 'keys'".to_string());
+            }
+
+            let (reply_tx, reply_rx) = chan::bounded(1);
+            let sent_count = normalized_keys.len();
+
+            key_input_tx_ui
+                .send(ViewModelMsg::ControlKeyInput {
+                    keys: normalized_keys,
+                    reply: reply_tx,
+                })
+                .map_err(|error| format!("Failed to dispatch dashboard key input: {}", error))?;
+
+            reply_rx
+                .recv_timeout(CONTROL_ACTION_TIMEOUT)
+                .map_err(|error| {
+                    format!(
+                        "Timed out waiting for dashboard key input to apply: {}",
+                        error
+                    )
+                })?
+                .map_err(|error| format!("Dashboard key input failed: {}", error))?;
+
+            Ok(serde_json::json!({
+                "sent": true,
+                "route": "control_socket",
+                "target": "dashboard",
+                "key_count": sent_count,
+                "literal_length": literal.map(|value| value.chars().count()).unwrap_or(0),
+            }))
+        }),
         draft_set_text: Arc::new(move |params| {
             let draft_index = params
                 .get("draft_index")
@@ -816,6 +869,178 @@ fn build_dashboard_control_bridge(
                 "draft_index": draft_index,
                 "text_length": text.chars().count(),
             }))
+        }),
+    }
+}
+
+fn parse_literal_key_events(literal: &str) -> Result<Vec<KeyEvent>, String> {
+    literal.chars().map(parse_literal_char_event).collect()
+}
+
+fn parse_literal_char_event(ch: char) -> Result<KeyEvent, String> {
+    match ch {
+        '\n' => Ok(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+        '\t' => Ok(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())),
+        c if c.is_control() => Err(format!(
+            "Unsupported control character U+{:04X} in dashboard literal input",
+            c as u32
+        )),
+        c => Ok(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty())),
+    }
+}
+
+fn parse_automation_key_event(raw: &str) -> Result<KeyEvent, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Dashboard key input cannot contain an empty key".to_string());
+    }
+
+    let normalized = trimmed.replace('+', "-");
+    let parts = normalized.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>();
+    if parts.is_empty() {
+        return Err(format!("Unsupported dashboard key syntax '{}'", raw));
+    }
+
+    let mut modifiers = KeyModifiers::empty();
+    let base = *parts
+        .last()
+        .ok_or_else(|| format!("Unsupported dashboard key syntax '{}'", raw))?;
+
+    for modifier in &parts[..parts.len().saturating_sub(1)] {
+        match modifier.to_ascii_lowercase().as_str() {
+            "c" | "ctrl" | "control" => modifiers |= KeyModifiers::CONTROL,
+            "s" | "shift" => modifiers |= KeyModifiers::SHIFT,
+            "a" | "alt" | "meta" => modifiers |= KeyModifiers::ALT,
+            _ => {
+                return Err(format!(
+                    "Unsupported dashboard key modifier '{}' in '{}'",
+                    modifier, raw
+                ));
+            }
+        }
+    }
+
+    let base_lower = base.to_ascii_lowercase();
+    if modifiers.contains(KeyModifiers::CONTROL) && base_lower == "j" {
+        return Ok(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    }
+
+    let code = match base_lower.as_str() {
+        "backspace" | "bs" => KeyCode::Backspace,
+        "enter" | "return" | "ret" => KeyCode::Enter,
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
+        "esc" | "escape" => KeyCode::Esc,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "delete" | "del" => KeyCode::Delete,
+        "insert" | "ins" => KeyCode::Insert,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        _ if base_lower.starts_with('f') => {
+            let num = base_lower[1..]
+                .parse::<u8>()
+                .map_err(|_| format!("Unsupported function key '{}'", raw))?;
+            KeyCode::F(num)
+        }
+        _ => {
+            let mut chars = base.chars();
+            let ch = chars.next().ok_or_else(|| format!("Unsupported dashboard key '{}'", raw))?;
+            if chars.next().is_some() {
+                return Err(format!("Unsupported dashboard key '{}'", raw));
+            }
+            KeyCode::Char(ch)
+        }
+    };
+
+    Ok(KeyEvent::new(code, modifiers))
+}
+
+fn automation_slug(text: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_was_separator = false;
+
+    for ch in text.trim().chars() {
+        let lowered = ch.to_ascii_lowercase();
+        if lowered.is_ascii_alphanumeric() {
+            slug.push(lowered);
+            previous_was_separator = false;
+        } else if !previous_was_separator {
+            slug.push('-');
+            previous_was_separator = true;
+        }
+    }
+
+    slug.trim_matches('-').to_string()
+}
+
+fn modal_option_target_id(view_model: &ViewModel, kind: &str, index: usize) -> String {
+    let descriptor = modal_option_descriptor(view_model, kind, index)
+        .map(|value| automation_slug(&value))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| index.to_string());
+
+    format!("modal-option:{kind}:{index}:{descriptor}")
+}
+
+fn modal_group_target_id(view_model: &ViewModel, kind: &str, index: usize) -> String {
+    let descriptor = modal_group_descriptor(view_model, kind, index)
+        .map(|value| automation_slug(&value))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| index.to_string());
+
+    format!("modal-group:{kind}:{index}:{descriptor}")
+}
+
+fn modal_group_descriptor(view_model: &ViewModel, kind: &str, index: usize) -> Option<String> {
+    match kind {
+        "agent_selector" => view_model.active_modal.as_ref().and_then(|modal| {
+            modal.filtered_options.get(index).and_then(|option| match option {
+                crate::view_model::agents_selector_model::FilteredOption::Separator { label } => {
+                    label
+                        .as_ref()
+                        .map(|value| value.trim_start_matches('▾').trim_start_matches('▸').trim())
+                        .filter(|value| !value.is_empty())
+                        .map(ToString::to_string)
+                }
+                _ => None,
+            })
+        }),
+        _ => None,
+    }
+}
+
+fn modal_option_descriptor(view_model: &ViewModel, kind: &str, index: usize) -> Option<String> {
+    match kind {
+        "repository_selector" => view_model
+            .repository_selector
+            .as_ref()
+            .and_then(|selector| selector.filtered_repositories.get(index))
+            .map(|item| item.full_path.clone()),
+        "branch_selector" => view_model
+            .branch_selector
+            .as_ref()
+            .and_then(|selector| selector.filtered_branches.get(index))
+            .map(|item| item.name.clone()),
+        "agent_selector" => view_model.active_modal.as_ref().and_then(|modal| {
+            modal.filtered_options.get(index).and_then(|option| match option {
+                crate::view_model::agents_selector_model::FilteredOption::Option {
+                    text, ..
+                } => Some(text.trim().to_string()),
+                _ => None,
+            })
+        }),
+        _ => view_model.active_modal.as_ref().and_then(|modal| {
+            modal.filtered_options.get(index).and_then(|option| match option {
+                crate::view_model::agents_selector_model::FilteredOption::Option {
+                    text, ..
+                } => Some(text.clone()),
+                _ => None,
+            })
         }),
     }
 }
@@ -887,6 +1112,22 @@ fn build_automation_inspect_payload(
         })
         .collect::<Vec<_>>();
 
+    let drafts = view_model
+        .draft_cards
+        .iter()
+        .enumerate()
+        .map(|(draft_index, card)| {
+            serde_json::json!({
+                "draft_index": draft_index,
+                "description": card.description.lines().join("\n"),
+                "repository": card.repository.clone(),
+                "branch": card.branch.clone(),
+                "selected_agents": card.selected_agents.iter().map(|agent| agent.display_name.clone()).collect::<Vec<_>>(),
+                "working_copy_mode": card.advanced_options.as_ref().map(|options| options.working_copy_mode.clone()),
+            })
+        })
+        .collect::<Vec<_>>();
+
     let targets = build_automation_targets(view_model, hit_registry)
         .into_iter()
         .map(|target| {
@@ -911,6 +1152,11 @@ fn build_automation_inspect_payload(
         "dashboard": {
             "focus": describe_dashboard_focus(view_model),
             "active_modal": describe_active_modal(view_model),
+            "drafts": drafts,
+            "status_bar": {
+                "status_message": view_model.status_bar.status_message.clone(),
+                "error_message": view_model.status_bar.error_message.clone(),
+            },
             "visible_tasks": visible_tasks,
             "visible_sessions": [],
             "targets": targets,
@@ -983,7 +1229,11 @@ fn target_id_for_action(view_model: &ViewModel, action: &MouseAction) -> Option<
         }
         MouseAction::ModalSelectOption(index) => {
             let kind = active_modal_kind(view_model)?;
-            Some(format!("modal-option:{}:{}", kind, index))
+            Some(modal_option_target_id(view_model, kind, *index))
+        }
+        MouseAction::ToggleAgentGroup(index) => {
+            let kind = active_modal_kind(view_model)?;
+            Some(modal_group_target_id(view_model, kind, *index))
         }
         MouseAction::ModalApplyChanges => {
             let kind = active_modal_kind(view_model)?;
@@ -1017,28 +1267,150 @@ fn describe_active_modal(view_model: &ViewModel) -> serde_json::Value {
         return serde_json::Value::Null;
     };
 
-    let selected_index = view_model
-        .active_modal
-        .as_ref()
-        .map(|modal| modal.selected_index)
-        .unwrap_or_default();
-    let option_count = view_model
-        .active_modal
-        .as_ref()
-        .map(|modal| modal.filtered_options.len())
-        .unwrap_or_default();
     let title = view_model
         .active_modal
         .as_ref()
         .map(|modal| modal.title.clone())
         .unwrap_or_default();
+    let input_value = view_model
+        .active_modal
+        .as_ref()
+        .map(|modal| modal.input_value.clone())
+        .unwrap_or_default();
+    let options = describe_active_modal_options(view_model, kind);
+    let selected_index = active_modal_selected_index(view_model, kind);
+    let message = match kind {
+        "repository_selector" => view_model
+            .repository_selector
+            .as_ref()
+            .and_then(|selector| selector.error_message.clone()),
+        "branch_selector" => view_model
+            .branch_selector
+            .as_ref()
+            .and_then(|selector| selector.error_message.clone()),
+        _ => view_model.status_bar.error_message.clone(),
+    };
+    let restriction_hint = if kind == "branch_selector" {
+        view_model
+            .branch_selector
+            .as_ref()
+            .and_then(|selector| selector.restriction_hint.clone())
+    } else {
+        None
+    };
+    let restricted = if kind == "branch_selector" {
+        view_model
+            .branch_selector
+            .as_ref()
+            .map(|selector| selector.is_in_place_restricted)
+    } else {
+        None
+    };
 
     serde_json::json!({
         "kind": kind,
         "title": title,
+        "input_value": input_value,
         "selected_index": selected_index,
-        "option_count": option_count,
+        "option_count": options.len(),
+        "options": options,
+        "message": message,
+        "restriction_hint": restriction_hint,
+        "restricted": restricted,
     })
+}
+
+fn active_modal_selected_index(view_model: &ViewModel, kind: &str) -> usize {
+    match kind {
+        "repository_selector" => view_model
+            .repository_selector
+            .as_ref()
+            .map(|selector| selector.selected_index)
+            .unwrap_or_default(),
+        "branch_selector" => view_model
+            .branch_selector
+            .as_ref()
+            .map(|selector| selector.selected_index)
+            .unwrap_or_default(),
+        _ => view_model
+            .active_modal
+            .as_ref()
+            .map(|modal| modal.selected_index)
+            .unwrap_or_default(),
+    }
+}
+
+fn describe_active_modal_options(view_model: &ViewModel, kind: &str) -> Vec<serde_json::Value> {
+    match kind {
+        "repository_selector" => view_model
+            .repository_selector
+            .as_ref()
+            .map(|selector| {
+                selector
+                    .filtered_repositories
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        serde_json::json!({
+                            "id": modal_option_target_id(view_model, kind, index),
+                            "kind": "option",
+                            "text": item.full_path,
+                            "selected": index == selector.selected_index,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "branch_selector" => view_model
+            .branch_selector
+            .as_ref()
+            .map(|selector| {
+                selector
+                    .filtered_branches
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        serde_json::json!({
+                            "id": modal_option_target_id(view_model, kind, index),
+                            "kind": "option",
+                            "text": item.name,
+                            "selected": index == selector.selected_index,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => view_model
+            .active_modal
+            .as_ref()
+            .map(|modal| {
+                modal
+                    .filtered_options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| match option {
+                        crate::view_model::agents_selector_model::FilteredOption::Option {
+                            text,
+                            ..
+                        } => serde_json::json!({
+                            "id": modal_option_target_id(view_model, kind, index),
+                            "kind": "option",
+                            "text": text.trim(),
+                            "selected": index == modal.selected_index,
+                        }),
+                        crate::view_model::agents_selector_model::FilteredOption::Separator {
+                            label,
+                        } => serde_json::json!({
+                            "id": modal_group_target_id(view_model, kind, index),
+                            "kind": "group",
+                            "text": label.as_deref().unwrap_or_default(),
+                            "selected": index == modal.selected_index,
+                        }),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 fn describe_dashboard_focus(view_model: &ViewModel) -> serde_json::Value {
@@ -1164,4 +1536,39 @@ fn sync_mouse_capture_setting(
     terminal::set_mouse_capture_enabled(desired_mouse_capture)?;
     *applied_mouse_capture = desired_mouse_capture;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_key_parser_maps_ctrl_j_to_shift_enter() {
+        let key = parse_automation_key_event("C-j").expect("parse ctrl+j");
+        assert_eq!(key.code, KeyCode::Enter);
+        assert_eq!(key.modifiers, KeyModifiers::SHIFT);
+    }
+
+    #[test]
+    fn literal_key_parser_preserves_newlines_as_multiline_insertions() {
+        let keys = parse_literal_key_events("hi\n").expect("parse literal");
+        assert_eq!(keys.len(), 3);
+        assert_eq!(
+            keys[0],
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::empty())
+        );
+        assert_eq!(
+            keys[1],
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::empty())
+        );
+        assert_eq!(keys[2], KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    }
+
+    #[test]
+    fn automation_slug_normalizes_modal_option_labels() {
+        assert_eq!(
+            automation_slug("  GPT-5.2 Codex (medium thinking)  "),
+            "gpt-5-2-codex-medium-thinking"
+        );
+    }
 }

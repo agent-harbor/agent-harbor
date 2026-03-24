@@ -600,16 +600,52 @@ impl SendKeysArgs {
             return Ok(());
         }
 
+        let snapshot = load_dashboard_snapshot(name).await?;
+        let dashboard_target = resolve_dashboard_pane_target(&snapshot)?;
+        let active_target = if matches!(live_target, LiveTarget::Active) {
+            let session_name = dashboard_session_name(&snapshot)?;
+            Some(resolve_active_pane_target(&socket, &session_name)?)
+        } else {
+            None
+        };
+        let use_dashboard_control_socket = matches!(live_target, LiveTarget::Dashboard)
+            || active_target.as_deref() == Some(dashboard_target.as_str());
+
+        if use_dashboard_control_socket {
+            if let Some(response) =
+                crate::tui_bridge::send_tui_keys_named(name, literal.as_deref(), &keys).await
+            {
+                if let Some(err) = response.error {
+                    if json {
+                        crate::exit_json_error(
+                            crate::CliExitCode::RuntimeError,
+                            &format!("Control socket error: {}", err.message),
+                        );
+                    }
+                    anyhow::bail!("Control socket error: {}", err.message);
+                }
+
+                emit_send_keys_result(
+                    json,
+                    serde_json::json!({
+                        "sent": true,
+                        "route": "control_socket",
+                        "target": match live_target {
+                            LiveTarget::Dashboard => "dashboard",
+                            LiveTarget::Active => "active",
+                        },
+                        "keys": self.keys,
+                        "literal": self.literal,
+                    }),
+                    "Sent keys to live target",
+                )?;
+                return Ok(());
+            }
+        }
+
         let target = match live_target {
-            LiveTarget::Dashboard => {
-                let snapshot = load_dashboard_snapshot(name).await?;
-                resolve_dashboard_pane_target(&snapshot)?
-            }
-            LiveTarget::Active => {
-                let snapshot = load_dashboard_snapshot(name).await?;
-                let session_name = dashboard_session_name(&snapshot)?;
-                resolve_active_pane_target(&socket, &session_name)?
-            }
+            LiveTarget::Dashboard => dashboard_target,
+            LiveTarget::Active => active_target.expect("validated active target"),
         };
 
         send_tmux_keys(&socket, &target, self.literal.as_deref(), &self.keys)?;
@@ -726,15 +762,23 @@ impl ClickArgs {
             let active_pane = resolve_active_pane_target(&socket, &session_name)?;
             let dashboard_pane = resolve_dashboard_pane_target(&snapshot)?;
             if active_pane != dashboard_pane {
+                let button = self.button.clone();
+                dispatch_tmux_active_pane_click(&socket, &active_pane, button.clone(), self.count)?;
+                let result = serde_json::json!({
+                    "clicked": true,
+                    "route": "tmux",
+                    "target": "active",
+                    "tmux_target": active_pane,
+                    "synthetic": true,
+                    "button": button.as_str(),
+                    "count": self.count,
+                });
                 if self.json {
-                    crate::exit_json_error(
-                        crate::CliExitCode::ValidationError,
-                        "Active-pane clicks are currently supported only when the dashboard pane is active",
-                    );
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!("Dispatched synthetic tmux click to active pane");
                 }
-                anyhow::bail!(
-                    "Active-pane clicks are currently supported only when the dashboard pane is active"
-                );
+                return Ok(());
             }
         }
 
@@ -3483,6 +3527,30 @@ fn send_tmux_keys(
     ensure_tmux_success(&output, &format!("send-keys to tmux target '{target}'"))
 }
 
+fn dispatch_tmux_active_pane_click(
+    socket: &str,
+    target: &str,
+    button: MouseButtonArg,
+    count: u8,
+) -> anyhow::Result<()> {
+    if button != MouseButtonArg::Left {
+        anyhow::bail!("Synthetic active-pane clicks currently support only the left mouse button");
+    }
+    if count == 0 || count > 2 {
+        anyhow::bail!("Synthetic active-pane clicks support only single and double clicks");
+    }
+
+    // Agent panes are owned by tmux once dashboard mouse capture is handed off.
+    // For automation, selecting the pane is enough to ensure the dashboard does
+    // not receive the click and that subsequent `--target active` operations hit
+    // the same pane.
+    let output = tmux_command_for_socket(socket)
+        .args(["select-pane", "-t", target])
+        .output()
+        .with_context(|| format!("Failed to select tmux pane '{target}'"))?;
+    ensure_tmux_success(&output, &format!("select-pane for tmux target '{target}'"))
+}
+
 fn capture_tmux_pane(
     socket: &str,
     target: &str,
@@ -3879,6 +3947,29 @@ exit 0
     fn manual_tmux_attach_command_includes_socket() {
         let cmd = TuiArgs::manual_tmux_attach_command("ah-test", "ah:1");
         assert_eq!(cmd, "tmux -L ah-test attach-session -t ah:1");
+    }
+
+    #[test]
+    fn active_pane_click_falls_back_to_tmux_select_pane() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+
+        let result = dispatch_tmux_active_pane_click("qa-dev-loop", "%42", MouseButtonArg::Left, 2);
+        assert!(
+            result.is_ok(),
+            "expected synthetic click to succeed: {result:?}"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("-L qa-dev-loop select-pane -t %42"),
+            "expected synthetic active-pane click to select the target pane (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     #[test]

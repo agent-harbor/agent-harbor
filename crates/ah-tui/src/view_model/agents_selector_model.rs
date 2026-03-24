@@ -1367,6 +1367,7 @@ impl ViewModel {
                 // Build new query with the typed character
                 let new_query = format!("{}{}", repo_selector.search_query, ch);
                 repo_selector.set_search_query(&new_query);
+                repo_selector.error_message = None;
 
                 // Sync the search query to active_modal.input_value and refresh
                 // filtered_options so the fallback paths (filesystem path entry,
@@ -1569,6 +1570,8 @@ impl ViewModel {
                     let mut new_query = repo_selector.search_query.clone();
                     new_query.pop();
                     repo_selector.set_search_query(&new_query);
+                    repo_selector.error_message = Some(REPOSITORY_PATH_HINT_MESSAGE.to_string());
+                    self.status_bar.error_message = None;
 
                     if let Some(modal) = self.active_modal.as_mut() {
                         modal.input_value = new_query;
@@ -3704,6 +3707,9 @@ impl ViewModel {
                         }
                     }
 
+                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                        repo_selector.error_message = None;
+                    }
                     // Trigger branch loading for the new repository (outside the card borrow scope)
                     if let Some(repo_path) = new_repo_for_branch_load {
                         self.request_branch_loading(&repo_path);
@@ -4161,6 +4167,12 @@ fn task_matches_query(card: &TaskExecutionViewModel, query: &str) -> bool {
 pub enum Msg {
     /// User keyboard input events (translated to domain messages by ViewModel)
     Key(KeyEvent),
+    /// Control-socket keyboard input that should acknowledge only after the
+    /// dashboard event loop has processed and redrawn the UI.
+    ControlKeyInput {
+        keys: Vec<KeyEvent>,
+        reply: crossbeam_channel::Sender<Result<(), String>>,
+    },
     /// Mouse click on a registered interactive element
     MouseClick {
         action: MouseAction,
@@ -4239,6 +4251,14 @@ impl PartialEq for Msg {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Key(left), Self::Key(right)) => left == right,
+            (
+                Self::ControlKeyInput {
+                    keys: left_keys, ..
+                },
+                Self::ControlKeyInput {
+                    keys: right_keys, ..
+                },
+            ) => left_keys == right_keys,
             (
                 Self::MouseClick {
                     action: left_action,
@@ -5345,13 +5365,11 @@ impl ViewModel {
 
         match msg {
             Msg::Key(key_event) => {
-                // Ignore key up events - we only want to process key down events
-                // to avoid double processing (key down and key up)
-                use ratatui::crossterm::event::KeyEventKind;
-                if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                    && self.handle_key_event(key_event)
-                {
-                    self.needs_redraw = true;
+                self.apply_key_event_message(key_event);
+            }
+            Msg::ControlKeyInput { keys, reply: _ } => {
+                for key_event in keys {
+                    self.apply_key_event_message(key_event);
                 }
             }
             Msg::MouseClick {
@@ -6469,6 +6487,11 @@ impl ViewModel {
                                             }
                                         }
 
+                                        if let Some(repo_selector) =
+                                            self.repository_selector.as_mut()
+                                        {
+                                            repo_selector.error_message = Some(err.clone());
+                                        }
                                         self.status_bar.error_message = Some(err);
                                         self.needs_redraw = true;
                                         return true;
@@ -6534,6 +6557,9 @@ impl ViewModel {
                 if self.modal_state == ModalState::RepositorySearch {
                     if let Some(repo_selector) = self.repository_selector.as_mut() {
                         repo_selector.set_search_query("");
+                        repo_selector.error_message =
+                            Some(REPOSITORY_PATH_HINT_MESSAGE.to_string());
+                        self.status_bar.error_message = None;
                         if let Some(modal) = self.active_modal.as_mut() {
                             modal.input_value.clear();
                         }
@@ -6615,6 +6641,18 @@ impl ViewModel {
         }
 
         false
+    }
+
+    fn apply_key_event_message(&mut self, key_event: KeyEvent) {
+        use ratatui::crossterm::event::KeyEventKind;
+
+        // Ignore key up events - we only want to process key down events
+        // to avoid double processing (key down and key up).
+        if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            && self.handle_key_event(key_event)
+        {
+            self.needs_redraw = true;
+        }
     }
 
     /// Handle keyboard events by translating to KeyboardOperation and dispatching
@@ -7256,11 +7294,13 @@ impl ViewModel {
                         // Build new query with the typed character
                         let new_query = format!("{}{}", repo_selector.search_query, c);
                         repo_selector.set_search_query(&new_query);
+                        repo_selector.error_message = None;
 
                         // Sync the search query to active_modal.input_value for backwards compatibility
                         if let Some(modal) = self.active_modal.as_mut() {
                             modal.input_value = new_query;
                         }
+                        let _ = self.refresh_active_search_modal_options();
 
                         self.needs_redraw = true;
                         return true;
@@ -7294,6 +7334,7 @@ impl ViewModel {
                         if let Some(modal) = self.active_modal.as_mut() {
                             modal.input_value = new_query;
                         }
+                        let _ = self.refresh_active_search_modal_options();
 
                         self.needs_redraw = true;
                         return true;
@@ -10723,12 +10764,13 @@ impl ViewModel {
                 self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
 
             // Create the specialized RepositorySelectorViewModel from raw repositories
-            self.repository_selector = Some(
+            let mut repository_selector =
                 crate::view_model::RepositorySelectorViewModel::from_simple_repositories(
                     self.raw_repositories.clone(),
                     current_repo_id.as_deref(),
-                ),
-            );
+                );
+            repository_selector.error_message = Some(REPOSITORY_PATH_HINT_MESSAGE.to_string());
+            self.repository_selector = Some(repository_selector);
         } else {
             // Clear repository selector for other modals
             self.repository_selector = None;
@@ -13595,6 +13637,112 @@ fn create_status_bar_view_model(
 mod tests {
     use super::*;
     use ah_core::{DefaultWorkspaceTermsEnumerator, EmptyWorkspaceFilesEnumerator};
+    use async_trait::async_trait;
+
+    struct NullTaskManager {
+        tx: tokio::sync::broadcast::Sender<ah_core::task_manager::SessionEvent>,
+    }
+
+    #[async_trait]
+    impl ah_core::TaskManager for NullTaskManager {
+        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+
+        async fn launch_task(
+            &self,
+            _params: ah_core::task_manager::TaskLaunchParams,
+        ) -> ah_core::task_manager::TaskLaunchResult {
+            ah_core::task_manager::TaskLaunchResult::Failure {
+                error: "disabled in tests".to_string(),
+            }
+        }
+
+        fn task_events_receiver(
+            &self,
+            _task_id: &str,
+        ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
+            self.tx.subscribe()
+        }
+
+        async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+            (Vec::new(), Vec::new())
+        }
+
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[AgentChoice],
+        ) -> ah_core::task_manager::SaveDraftResult {
+            ah_core::task_manager::SaveDraftResult::Failure {
+                error: "disabled in tests".to_string(),
+            }
+        }
+
+        async fn stop_task(&self, _task_id: &str) -> ah_core::task_manager::TaskStopResult {
+            ah_core::task_manager::TaskStopResult::Failure {
+                error: "disabled in tests".to_string(),
+            }
+        }
+
+        fn description(&self) -> &str {
+            "null-task-manager"
+        }
+    }
+
+    struct EmptyRepositoriesEnumerator;
+
+    #[async_trait]
+    impl ah_core::RepositoriesEnumerator for EmptyRepositoriesEnumerator {
+        async fn list_repositories(&self) -> Vec<ah_domain_types::Repository> {
+            Vec::new()
+        }
+
+        fn description(&self) -> &str {
+            "empty-repositories"
+        }
+    }
+
+    struct EmptyBranchesEnumerator;
+
+    #[async_trait]
+    impl ah_core::BranchesEnumerator for EmptyBranchesEnumerator {
+        async fn list_branches(&self, _repository_id: &str) -> Vec<ah_domain_types::Branch> {
+            Vec::new()
+        }
+
+        fn description(&self) -> &str {
+            "empty-branches"
+        }
+    }
+
+    fn make_test_view_model() -> ViewModel {
+        let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+        let (task_events_tx, _task_events_rx) = tokio::sync::broadcast::channel(8);
+        ViewModel::new(
+            Arc::new(EmptyWorkspaceFilesEnumerator),
+            Arc::new(ah_workflows::WorkflowProcessor::new(
+                ah_workflows::WorkflowConfig::default(),
+            )),
+            Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::new(
+                EmptyWorkspaceFilesEnumerator,
+            ))),
+            Arc::new(NullTaskManager { tx: task_events_tx }),
+            Arc::new(EmptyRepositoriesEnumerator),
+            Arc::new(EmptyBranchesEnumerator),
+            Arc::new(ah_core::MockAgentsEnumerator::new(
+                ah_domain_types::AgentCatalog {
+                    agents: Vec::new(),
+                    last_updated: None,
+                    source: None,
+                },
+            )),
+            Settings::default(),
+            crate::tui_config::TuiConfig::default(),
+            ui_tx,
+        )
+    }
 
     /// Regression test for DS-160: tests must never operate on the production
     /// tmux server.
@@ -13983,5 +14131,99 @@ mod tests {
         );
         assert_eq!(focus, DashboardFocusState::ExistingTask(2));
         assert_eq!(selected_card_for_focus(focus), Some(3));
+    }
+
+    #[test]
+    fn repository_search_keypress_refreshes_legacy_modal_options() {
+        let mut view_model = make_test_view_model();
+        view_model.available_repositories =
+            vec!["/work/main-repo".to_string(), "/work/docs".to_string()];
+        view_model.raw_repositories = vec![
+            ah_domain_types::Repository {
+                id: "repo-main".to_string(),
+                name: "main-repo".to_string(),
+                path: "/work/main-repo".to_string(),
+                url: String::new(),
+                default_branch: "main".to_string(),
+                last_accessed: 0,
+            },
+            ah_domain_types::Repository {
+                id: "repo-docs".to_string(),
+                name: "docs".to_string(),
+                path: "/work/docs".to_string(),
+                url: String::new(),
+                default_branch: "main".to_string(),
+                last_accessed: 0,
+            },
+        ];
+        view_model.open_modal(ModalState::RepositorySearch);
+
+        assert!(
+            view_model.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty(),))
+        );
+
+        let modal = view_model.active_modal.as_ref().expect("repository modal should stay open");
+        assert_eq!(modal.input_value, "m");
+        assert!(
+            modal.filtered_options.iter().any(|option| matches!(
+                option,
+                FilteredOption::Option { text, .. } if text == "/work/main-repo"
+            )),
+            "legacy modal options should be refreshed for typed repository input"
+        );
+    }
+
+    #[test]
+    fn branch_search_keypress_refreshes_legacy_modal_options() {
+        let mut view_model = make_test_view_model();
+        view_model.available_branches = vec![
+            ah_domain_types::Branch {
+                name: "main".to_string(),
+                is_default: true,
+                is_current: false,
+                is_protected: false,
+                state: "active".to_string(),
+                ahead_count: None,
+                behind_count: None,
+                tip_commit_time: None,
+                tip_commit_message: None,
+                last_commit: None,
+            },
+            ah_domain_types::Branch {
+                name: "feature/live-qa".to_string(),
+                is_default: false,
+                is_current: true,
+                is_protected: false,
+                state: "active".to_string(),
+                ahead_count: None,
+                behind_count: None,
+                tip_commit_time: None,
+                tip_commit_message: None,
+                last_commit: None,
+            },
+        ];
+        if let Some(card) = view_model.draft_cards.first_mut() {
+            card.repository = "/work/main-repo".to_string();
+            card.branch = "feature/live-qa".to_string();
+            card.advanced_options = Some(AdvancedLaunchOptions {
+                working_copy_mode: "worktree".to_string(),
+                ..AdvancedLaunchOptions::default()
+            });
+        }
+        view_model.open_modal(ModalState::BranchSearch);
+
+        assert!(
+            view_model.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::empty(),))
+        );
+
+        let modal = view_model.active_modal.as_ref().expect("branch modal should stay open");
+        assert_eq!(modal.input_value, "m");
+        assert!(
+            modal.filtered_options.iter().any(|option| matches!(
+                option,
+                FilteredOption::Option { text, .. } if text == "main"
+            )),
+            "legacy modal options should be refreshed for typed branch input"
+        );
     }
 }

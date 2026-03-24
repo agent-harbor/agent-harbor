@@ -31,6 +31,8 @@ use crate::view_model::{
     MouseAction, RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel,
 };
 
+const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
+
 /// Render the repository selector modal
 ///
 /// This renders a centered modal overlay with the repository list,
@@ -87,6 +89,7 @@ pub fn render_repository_selector(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Input area with separator
+            Constraint::Length(1), // Hint or error line
             Constraint::Min(0),    // Options area
             Constraint::Length(2), // Footer for keyboard shortcuts
         ])
@@ -125,8 +128,16 @@ pub fn render_repository_selector(
     let cursor_y = input_area.y;
     frame.set_cursor_position((cursor_x, cursor_y));
 
+    let message_text = view_model.error_message.as_deref().unwrap_or(REPOSITORY_PATH_HINT_MESSAGE);
+    let message_style = if view_model.error_message.is_some() {
+        Style::default().fg(theme.error)
+    } else {
+        Style::default().fg(theme.muted).add_modifier(Modifier::DIM)
+    };
+    frame.render_widget(Paragraph::new(message_text).style(message_style), layout[1]);
+
     // Options section
-    let options_area = layout[1];
+    let options_area = layout[2];
 
     // Show loading message if repositories are being loaded
     if view_model.is_loading {
@@ -163,7 +174,7 @@ pub fn render_repository_selector(
     }
 
     // Render keyboard shortcuts footer (same style as agent selection)
-    let footer_area = layout[2];
+    let footer_area = layout[3];
     let footer_text = Line::from(vec![
         Span::styled(
             "↑/↓",
@@ -374,6 +385,8 @@ fn highlight_matches(text: &str, ranges: &[(usize, usize)], theme: &Theme) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use std::time::SystemTime;
 
     fn make_test_item(name: &str, _pinned: bool) -> RepositoryDisplayItem {
@@ -390,6 +403,14 @@ mod tests {
             last_accessed: SystemTime::now(),
             is_pinned: false,
         }
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let area = buffer.area();
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -412,5 +433,52 @@ mod tests {
         let item = make_test_item("test-repo", false);
         assert_eq!(item.name, "test-repo");
         assert_eq!(item.branch, Some("main".to_string()));
+    }
+
+    #[test]
+    fn repository_selector_renders_path_hint_message() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let theme = Theme::default();
+        let mut hit_registry = HitTestRegistry::new();
+        let view_model = RepositorySelectorViewModel::default();
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_repository_selector(frame, &view_model, area, &theme, &mut hit_registry);
+            })
+            .expect("draw repository selector");
+
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(
+            rendered.contains(REPOSITORY_PATH_HINT_MESSAGE),
+            "expected repository selector hint in rendered buffer, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn repository_selector_renders_error_message_inline() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let theme = Theme::default();
+        let mut hit_registry = HitTestRegistry::new();
+        let view_model = RepositorySelectorViewModel {
+            error_message: Some("Repository path does not exist".to_string()),
+            ..RepositorySelectorViewModel::default()
+        };
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_repository_selector(frame, &view_model, area, &theme, &mut hit_registry);
+            })
+            .expect("draw repository selector");
+
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(
+            rendered.contains("Repository path does not exist"),
+            "expected repository selector error in rendered buffer, got:\n{rendered}"
+        );
     }
 }
