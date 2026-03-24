@@ -100,7 +100,7 @@ impl WorkspacePrepareArgs {
                     task_id = %task_id,
                     "Creating task branch in in-place mode. Note: This modifies the original repository."
                 );
-                match ensure_task_branch(&cwd, task_id, self.base_branch.as_deref()) {
+                match ensure_task_branch(&cwd, task_id, self.base_branch.as_deref(), false) {
                     Ok(()) => {
                         tracing::info!(task_id = %task_id, "Created/checked out task branch");
                         Some(task_id.clone())
@@ -311,7 +311,12 @@ impl WorkspacePrepareArgs {
                 base_branch = ?self.base_branch,
                 "Creating task branch in prepared workspace"
             );
-            match ensure_task_branch(&workspace.exec_path, task_id, self.base_branch.as_deref()) {
+            match ensure_task_branch(
+                &workspace.exec_path,
+                task_id,
+                self.base_branch.as_deref(),
+                true,
+            ) {
                 Ok(()) => {
                     tracing::info!(
                         task_id = %task_id,
@@ -381,6 +386,9 @@ impl WorkspacePrepareArgs {
 /// * `task_id` - The task ID to use as the branch name
 /// * `base_branch` - Optional base branch to create the task branch from. If None,
 ///   creates from the current HEAD.
+/// * `allow_dirty_worktree` - When true, skip the pre-check that blocks branch
+///   creation on tracked-but-uncommitted files. This is intended for prepared
+///   isolated workspaces that intentionally carry over dirty development state.
 ///
 /// # Returns
 /// * `Ok(())` if the branch was successfully created/checked out
@@ -395,11 +403,13 @@ pub fn ensure_task_branch(
     working_dir: &Path,
     task_id: &str,
     base_branch: Option<&str>,
+    allow_dirty_worktree: bool,
 ) -> anyhow::Result<()> {
     tracing::debug!(
         working_dir = %working_dir.display(),
         task_id = %task_id,
         base_branch = ?base_branch,
+        allow_dirty_worktree,
         "Ensuring task branch exists"
     );
 
@@ -444,27 +454,23 @@ pub fn ensure_task_branch(
         }
     }
 
-    // Check for uncommitted changes before attempting to switch branches
-    // Note: We only check for modified/staged files, not untracked files
-    let status_check = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(working_dir)
-        .output()
-        .context("Failed to check git status")?;
-
-    // Filter out untracked files (lines starting with "??")
-    // Only fail if there are actual uncommitted changes (modified, staged, etc.)
-    let status_output = String::from_utf8_lossy(&status_check.stdout);
-    let uncommitted_changes: Vec<&str> =
-        status_output.lines().filter(|line| !line.starts_with("??")).collect();
-
+    let uncommitted_changes = tracked_uncommitted_changes(working_dir)?;
     if !uncommitted_changes.is_empty() {
-        anyhow::bail!(
-            "Cannot switch branches: working directory has uncommitted changes.\n\
-             Please commit or stash your changes before creating/switching to a task branch.\n\
-             Uncommitted files:\n{}",
-            uncommitted_changes.join("\n")
-        );
+        if allow_dirty_worktree {
+            tracing::warn!(
+                working_dir = %working_dir.display(),
+                task_id = %task_id,
+                change_count = uncommitted_changes.len(),
+                "Prepared workspace contains tracked modifications; attempting branch creation anyway"
+            );
+        } else {
+            anyhow::bail!(
+                "Cannot switch branches: working directory has uncommitted changes.\n\
+                 Please commit or stash your changes before creating/switching to a task branch.\n\
+                 Uncommitted files:\n{}",
+                uncommitted_changes.join("\n")
+            );
+        }
     }
 
     // Check if the branch already exists (locally or remotely)
@@ -527,4 +533,168 @@ pub fn ensure_task_branch(
     }
 
     Ok(())
+}
+
+fn tracked_uncommitted_changes(working_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let status_check = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to check git status")?;
+
+    Ok(String::from_utf8_lossy(&status_check.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("??"))
+        .map(|line| line.to_owned())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_task_branch;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_cli_workspace_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("run git command")
+    }
+
+    fn create_temp_git_repo() -> tempfile::TempDir {
+        let temp_dir = tempfile::TempDir::new().expect("create temp directory");
+        let repo = temp_dir.path();
+
+        let init = run_git(repo, &["init"]);
+        assert!(init.status.success(), "git init failed");
+
+        let email = run_git(repo, &["config", "user.email", "test@example.com"]);
+        assert!(email.status.success(), "git config user.email failed");
+
+        let name = run_git(repo, &["config", "user.name", "Test User"]);
+        assert!(name.status.success(), "git config user.name failed");
+
+        let gpg = run_git(repo, &["config", "commit.gpgsign", "false"]);
+        assert!(gpg.status.success(), "git config commit.gpgsign failed");
+
+        std::fs::write(repo.join("README.md"), "# Test Repository\n").expect("write README");
+
+        let add = run_git(repo, &["add", "README.md"]);
+        assert!(add.status.success(), "git add failed");
+
+        let commit = run_git(repo, &["commit", "-m", "Initial commit"]);
+        assert!(commit.status.success(), "git commit failed");
+
+        temp_dir
+    }
+
+    fn current_branch(repo: &Path) -> String {
+        let output = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert!(output.status.success(), "git rev-parse failed");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn ensure_task_branch_rejects_dirty_worktree_when_not_allowed() {
+        let mut log = TestLog::new("ensure_task_branch_rejects_dirty_worktree_when_not_allowed");
+        let repo = create_temp_git_repo();
+        let repo_path = repo.path();
+        let initial_branch = current_branch(repo_path);
+
+        std::fs::write(repo_path.join("README.md"), "# Dirty change\n").expect("modify README");
+
+        let err = ensure_task_branch(repo_path, "dirty-blocked", None, false)
+            .expect_err("dirty in-place worktree should be rejected");
+
+        let status = run_git(repo_path, &["status", "--porcelain"]);
+        let _ = writeln!(log.file, "error: {err:#}");
+        let _ = writeln!(
+            log.file,
+            "status: {}",
+            String::from_utf8_lossy(&status.stdout).trim()
+        );
+
+        assert!(
+            err.to_string().contains("uncommitted changes"),
+            "expected dirty-worktree error, got: {err:#}"
+        );
+        assert_eq!(
+            current_branch(repo_path),
+            initial_branch,
+            "branch should remain unchanged when dirty in-place checkout is blocked"
+        );
+    }
+
+    #[test]
+    fn ensure_task_branch_allows_dirty_prepared_workspace_when_requested() {
+        let mut log =
+            TestLog::new("ensure_task_branch_allows_dirty_prepared_workspace_when_requested");
+        let repo = create_temp_git_repo();
+        let repo_path = repo.path();
+
+        std::fs::write(repo_path.join("README.md"), "# Dirty change\n").expect("modify README");
+
+        ensure_task_branch(repo_path, "dirty-allowed", None, true)
+            .expect("dirty prepared workspace should still branch");
+
+        let status = run_git(repo_path, &["status", "--porcelain"]);
+        let status_text = String::from_utf8_lossy(&status.stdout).trim().to_string();
+        let _ = writeln!(log.file, "status: {status_text}");
+        let _ = writeln!(log.file, "branch: {}", current_branch(repo_path));
+
+        assert_eq!(
+            current_branch(repo_path),
+            "dirty-allowed",
+            "prepared workspace branch should be created and checked out"
+        );
+        assert!(
+            status_text.contains("README.md"),
+            "dirty tracked change should remain present after branch creation"
+        );
+    }
 }

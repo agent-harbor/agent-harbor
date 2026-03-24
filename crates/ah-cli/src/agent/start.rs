@@ -85,7 +85,7 @@ pub fn is_already_isolated_workspace(path: &Path) -> bool {
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
     /// Agent type to start (includes `acp` to wrap an external ACP-compliant binary)
-    #[arg(long, default_value = "mock")]
+    #[arg(long)]
     pub agent: AgentSoftware,
 
     /// Output format: text (default), basic-text, json, or stream-json
@@ -163,23 +163,53 @@ pub struct AgentStartArgs {
     pub sandbox_type: String,
 
     /// Allow network access in sandbox
-    #[arg(long, value_parser = parse_bool)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "yes",
+        value_parser = parse_bool
+    )]
     pub allow_network: Option<bool>,
 
     /// Allow container access in sandbox
-    #[arg(long, value_parser = parse_bool)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "yes",
+        value_parser = parse_bool
+    )]
     pub allow_containers: Option<bool>,
 
     /// Allow KVM access in sandbox
-    #[arg(long, value_parser = parse_bool)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "yes",
+        value_parser = parse_bool
+    )]
     pub allow_kvm: Option<bool>,
 
     /// Enable seccomp filtering
-    #[arg(long, value_parser = parse_bool)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "yes",
+        value_parser = parse_bool
+    )]
     pub seccomp: Option<bool>,
 
     /// Enable seccomp debugging
-    #[arg(long, value_parser = parse_bool)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "yes",
+        value_parser = parse_bool
+    )]
     pub seccomp_debug: Option<bool>,
 
     /// Allow web search capabilities for agents that support it
@@ -2191,6 +2221,86 @@ mod tests {
         let launch = config.acp_stdio_command.expect("command parsed");
         assert_eq!(launch.binary, PathBuf::from("/tmp/acp-agent"));
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
+    }
+
+    /// Verifies bare sandbox bool flags parse as `Some(true)` for compatibility
+    /// with internal launchers that still emit the switch without an explicit value.
+    #[test]
+    fn parse_bare_sandbox_bool_flags_as_true() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--allow-network",
+            "--allow-containers",
+            "--allow-kvm",
+            "--seccomp",
+            "--seccomp-debug",
+        ]);
+
+        assert_eq!(wrapper.args.allow_network, Some(true));
+        assert_eq!(wrapper.args.allow_containers, Some(true));
+        assert_eq!(wrapper.args.allow_kvm, Some(true));
+        assert_eq!(wrapper.args.seccomp, Some(true));
+        assert_eq!(wrapper.args.seccomp_debug, Some(true));
+    }
+
+    /// Verifies explicit yes/no values still parse for sandbox bool flags.
+    #[test]
+    fn parse_explicit_sandbox_bool_flag_values() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--allow-network",
+            "no",
+            "--allow-containers",
+            "yes",
+            "--allow-kvm",
+            "0",
+            "--seccomp",
+            "1",
+            "--seccomp-debug",
+            "false",
+        ]);
+
+        assert_eq!(wrapper.args.allow_network, Some(false));
+        assert_eq!(wrapper.args.allow_containers, Some(true));
+        assert_eq!(wrapper.args.allow_kvm, Some(false));
+        assert_eq!(wrapper.args.seccomp, Some(true));
+        assert_eq!(wrapper.args.seccomp_debug, Some(false));
+    }
+
+    /// Verifies `--agent` is required and no stale hidden default is accepted.
+    #[test]
+    fn parse_requires_explicit_agent_selection() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let err = match Wrapper::try_parse_from(["cmd", "--prompt", "test", "--non-interactive"]) {
+            Ok(_) => panic!("missing --agent should be rejected"),
+            Err(err) => err,
+        };
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("--agent"),
+            "missing-agent error should mention --agent, got: {rendered}"
+        );
     }
 
     /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.

@@ -1631,7 +1631,6 @@ where
             );
         }
 
-        // Check for uncommitted changes (excluding untracked files)
         let status_check = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(workspace_path)
@@ -1643,10 +1642,11 @@ where
             status_output.lines().filter(|line| !line.starts_with("??")).collect();
 
         if !uncommitted_changes.is_empty() {
-            anyhow::bail!(
-                "Cannot switch branches: working directory has uncommitted changes.\n\
-                 Uncommitted files:\n{}",
-                uncommitted_changes.join("\n")
+            tracing::warn!(
+                workspace = %workspace_path.display(),
+                branch = %branch_name,
+                change_count = uncommitted_changes.len(),
+                "Arena workspace contains tracked modifications; attempting branch creation anyway"
             );
         }
 
@@ -4077,7 +4077,7 @@ pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send +
 #[cfg(test)]
 mod tests {
     use super::{
-        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
+        GenericLocalTaskManager, PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
         log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
         log_is_user_prompt_line, partial_running_is_stale_artifact, resolve_user_shell,
     };
@@ -4091,7 +4091,8 @@ mod tests {
         CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
     };
     use std::io::Write;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::time::SystemTime;
     use tokio::io::AsyncWriteExt;
 
@@ -4160,6 +4161,47 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("run git command")
+    }
+
+    fn create_temp_git_repo() -> tempfile::TempDir {
+        let temp_dir = tempfile::TempDir::new().expect("create temp directory");
+        let repo = temp_dir.path();
+
+        let init = run_git(repo, &["init"]);
+        assert!(init.status.success(), "git init failed");
+
+        let email = run_git(repo, &["config", "user.email", "test@example.com"]);
+        assert!(email.status.success(), "git config user.email failed");
+
+        let name = run_git(repo, &["config", "user.name", "Test User"]);
+        assert!(name.status.success(), "git config user.name failed");
+
+        let gpg = run_git(repo, &["config", "commit.gpgsign", "false"]);
+        assert!(gpg.status.success(), "git config commit.gpgsign failed");
+
+        std::fs::write(repo.join("README.md"), "# Test Repository\n").expect("write README");
+
+        let add = run_git(repo, &["add", "README.md"]);
+        assert!(add.status.success(), "git add failed");
+
+        let commit = run_git(repo, &["commit", "-m", "Initial commit"]);
+        assert!(commit.status.success(), "git commit failed");
+
+        temp_dir
+    }
+
+    fn current_branch(repo: &Path) -> String {
+        let output = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert!(output.status.success(), "git rev-parse failed");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     #[test]
@@ -5949,6 +5991,35 @@ mod tests {
             rewritten.matches(&preferred_str).count(),
             1,
             "expected preferred dir to appear once"
+        );
+    }
+
+    #[test]
+    fn create_git_branch_in_workspace_allows_dirty_prepared_workspace() {
+        let mut log =
+            TestLog::new("create_git_branch_in_workspace_allows_dirty_prepared_workspace");
+        let repo = create_temp_git_repo();
+        let repo_path = repo.path();
+
+        std::fs::write(repo_path.join("README.md"), "# Dirty change\n").expect("modify README");
+
+        GenericLocalTaskManager::<NoopMux>::create_git_branch_in_workspace(
+            repo_path,
+            "arena-dirty-ok",
+            "",
+        )
+        .expect("arena workspace should still branch with dirty tracked changes");
+
+        let status = run_git(repo_path, &["status", "--porcelain"]);
+        let status_text = String::from_utf8_lossy(&status.stdout).trim().to_string();
+        let branch = current_branch(repo_path);
+        let _ = writeln!(log.file, "branch: {branch}");
+        let _ = writeln!(log.file, "status: {status_text}");
+
+        assert_eq!(branch, "arena-dirty-ok");
+        assert!(
+            status_text.contains("README.md"),
+            "dirty tracked change should remain after arena branch creation"
         );
     }
 
