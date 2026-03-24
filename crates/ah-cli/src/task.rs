@@ -4774,6 +4774,27 @@ exit {}
         }
     }
 
+    fn assert_no_cli_contract_regressions(output: &std::process::Output) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("unexpected argument '--output'"),
+            "Codex integration harness still invokes the deprecated --output flag:\n{}",
+            stderr
+        );
+        assert!(
+            !stderr.contains(
+                "The --prompt parameter is required when --non-interactive is specified."
+            ),
+            "Codex integration harness must provide --prompt in non-interactive mode:\n{}",
+            stderr
+        );
+        assert!(
+            !stderr.contains("invalid value 'sandbox' for '--working-copy <WORKING_COPY>'"),
+            "Codex integration harness still uses the removed sandbox working-copy enum value:\n{}",
+            stderr
+        );
+    }
+
     /// Tests Codex CLI integration with in-place working copy mode.
     #[test]
     fn integration_test_codex_in_place() -> Result<()> {
@@ -4796,7 +4817,9 @@ exit {}
                 .arg("--agent")
                 .arg("codex")
                 .arg("--non-interactive")
-                .arg("--output")
+                .arg("--prompt")
+                .arg("Write hello.py that prints Hello, World!")
+                .arg("--output-format")
                 .arg("json")
                 .arg("--working-copy")
                 .arg("in-place")
@@ -4812,6 +4835,7 @@ exit {}
 
             eprintln!("Running AH CLI with codex agent...");
             let output = cmd.output()?;
+            assert_no_cli_contract_regressions(&output);
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -4888,7 +4912,9 @@ exit {}
                 .arg("--agent")
                 .arg("codex")
                 .arg("--non-interactive")
-                .arg("--output")
+                .arg("--prompt")
+                .arg("Write hello.py that prints Hello, World!")
+                .arg("--output-format")
                 .arg("json")
                 .arg("--working-copy")
                 .arg("snapshots")
@@ -4909,6 +4935,7 @@ exit {}
 
             eprintln!("Running AH CLI with codex agent in FS snapshots mode...");
             let output = cmd.output()?;
+            assert_no_cli_contract_regressions(&output);
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -4974,10 +5001,12 @@ exit {}
                 .arg("--agent")
                 .arg("codex")
                 .arg("--non-interactive")
-                .arg("--output")
+                .arg("--prompt")
+                .arg("Write hello.py that prints Hello, World!")
+                .arg("--output-format")
                 .arg("json")
                 .arg("--working-copy")
-                .arg("sandbox")
+                .arg("cow-overlay")
                 .current_dir(repo_dir.path())
                 .env("AH_HOME", ah_home_dir.path())
                 .env(
@@ -4990,6 +5019,7 @@ exit {}
 
             eprintln!("Running AH CLI with codex agent in sandbox mode...");
             let output = cmd.output()?;
+            assert_no_cli_contract_regressions(&output);
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -5058,7 +5088,9 @@ exit {}
                 .arg("--agent")
                 .arg("mock")
                 .arg("--non-interactive")
-                .arg("--output")
+                .arg("--prompt")
+                .arg("Write hello.py that prints Hello, World!")
+                .arg("--output-format")
                 .arg("json")
                 .arg("--working-copy")
                 .arg("in-place")
@@ -5069,6 +5101,7 @@ exit {}
 
             eprintln!("Running AH CLI agent record with mock agent...");
             let output = cmd.output()?;
+            assert_no_cli_contract_regressions(&output);
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -5179,7 +5212,9 @@ exit {}
                 .arg("--agent")
                 .arg("codex")
                 .arg("--non-interactive")
-                .arg("--output")
+                .arg("--prompt")
+                .arg("Write hello.py that prints Hello, World!")
+                .arg("--output-format")
                 .arg("json")
                 .arg("--working-copy")
                 .arg("in-place")
@@ -5195,6 +5230,7 @@ exit {}
 
             eprintln!("Running AH CLI agent record with Codex CLI...");
             let output = cmd.output()?;
+            assert_no_cli_contract_regressions(&output);
 
             eprintln!("AH CLI exit code: {}", output.status);
 

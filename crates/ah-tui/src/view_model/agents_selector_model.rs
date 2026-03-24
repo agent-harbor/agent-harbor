@@ -822,6 +822,19 @@ impl ViewModel {
         }
     }
 
+    fn should_apply_existing_agent_selection(modal: &ModalViewModel) -> bool {
+        let Some(FilteredOption::Option { .. }) = modal.filtered_options.get(modal.selected_index)
+        else {
+            return false;
+        };
+
+        let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+            return false;
+        };
+
+        options.iter().any(|option| option.count > 0)
+    }
+
     fn handle_modal_navigation(&mut self, direction: NavigationDirection) -> bool {
         if self.modal_state == ModalState::None {
             return false;
@@ -6404,6 +6417,12 @@ impl ViewModel {
                             options: _,
                             group_states: _,
                         } => {
+                            if Self::should_apply_existing_agent_selection(modal) {
+                                let modal_type = modal.modal_type.clone();
+                                self.apply_modal_selection(modal_type, String::new());
+                                return true;
+                            }
+
                             match Self::activate_agent_selection_row(modal, modal.selected_index) {
                                 AgentSelectionActivation::Apply(modal_type) => {
                                     self.apply_modal_selection(*modal_type, String::new());
@@ -14083,6 +14102,54 @@ mod tests {
         assert!(
             !options[1].is_selected,
             "previous selection should no longer be marked selected"
+        );
+    }
+
+    #[test]
+    fn agent_selection_enter_applies_existing_selection_without_quick_pick() {
+        let modal = ModalViewModel {
+            title: "Agent Selection".to_string(),
+            input_value: String::new(),
+            filtered_options: vec![
+                FilteredOption::Separator {
+                    label: Some("▾ Claude".to_string()),
+                },
+                FilteredOption::Option {
+                    text: "  Claude Opus 4.6".to_string(),
+                    selected: true,
+                    original_index: Some(0),
+                },
+                FilteredOption::Option {
+                    text: "  Claude Sonnet 4.5".to_string(),
+                    selected: false,
+                    original_index: Some(1),
+                },
+            ],
+            selected_index: 1,
+            modal_type: ModalType::AgentSelection {
+                options: vec![
+                    AgentSelectionViewModel {
+                        name: "Claude Opus 4.6".to_string(),
+                        group_label: "Claude".to_string(),
+                        count: 0,
+                        is_selected: false,
+                        original_index: 0,
+                    },
+                    AgentSelectionViewModel {
+                        name: "Claude Sonnet 4.5".to_string(),
+                        group_label: "Claude".to_string(),
+                        count: 1,
+                        is_selected: true,
+                        original_index: 1,
+                    },
+                ],
+                group_states: std::collections::HashMap::from([("Claude".to_string(), true)]),
+            },
+        };
+
+        assert!(
+            ViewModel::should_apply_existing_agent_selection(&modal),
+            "keyboard Enter should apply the current non-empty selection instead of quick-picking the highlighted zero-count row"
         );
     }
 
