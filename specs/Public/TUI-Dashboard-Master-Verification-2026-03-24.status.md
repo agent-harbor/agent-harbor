@@ -79,3 +79,19 @@ These were regressions or verification blockers encountered while bringing the m
 ## Conclusion
 
 The master dashboard scenario list is green for all `236` automated scenarios. The remaining manual gap is `DS-140`, which needs deterministic auth-failure injection rather than another product fix. The only manual failure observed in this pass was `DS-151`, and it is attributable to host credential-helper configuration, matching the spec’s stated expectations.
+
+## Rerun Confirmation
+
+Fresh rerun on branch `live-qa-contract-probe` reconfirmed the automated coverage with the same outcomes:
+
+- `ah-core`: `448 passed`, `2 skipped`
+- `ah-recorder`: `119 passed`, `1 skipped`
+- `ah-agents`: `718 passed`, `3 skipped`
+- `ah-tui --lib`: `466 passed`
+- referenced `ah-tui` integration bins: `390 passed`, `1 skipped`
+- targeted `ah-cli`: `11 passed`
+- targeted `ah-mux`: `4 passed`
+- `just lint-rust`: passed
+- `prek run`: passed
+
+The live dashboard control socket for `qa-dev-loop-6` is still reachable via `ah tui --name qa-dev-loop-6 inspect`, and the rerun did not reveal any new master-list product regressions beyond the previously documented manual classifications.
