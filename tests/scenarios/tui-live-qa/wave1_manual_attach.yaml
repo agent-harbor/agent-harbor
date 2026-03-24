@@ -788,7 +788,7 @@ scenarios:
           args:
             scope: all
         save:
-          mediumCodexTargetId: '$.dashboard.active_modal.options[?(@.text=="GPT-5.2 Codex (medium thinking)")].id'
+          mediumCodexTargetId: '$.dashboard.active_modal.options[?(@.text=="GPT-5.2 Codex (medium)")].id'
       - id: click-filtered-agent-row
         run:
           command: tui.click
@@ -802,10 +802,511 @@ scenarios:
             scope: all
         expect:
           jsonPathExists:
-            - '$.dashboard.drafts[?(@.draft_index==0 && @.selected_agents[0]=="GPT-5.2 Codex (medium thinking)")]'
+            - '$.dashboard.drafts[?(@.draft_index==0 && @.selected_agents[0]=="GPT-5.2 Codex (medium)")]'
       - id: capture-post-agent-selection
         run:
           command: tui.capture
           args:
             target: dashboard
             format: plain
+
+  - id: LQ-020
+    title: Dashboard keyboard scroll reaches overflow rows and returns to the draft card
+    dsRefs: [DS-085]
+    notes:
+      requiresTaskOverflow: true
+      recommendedVisibleTaskCount: 8
+    steps:
+      - id: capture-pre-scroll-dashboard
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+      - id: scroll-dashboard-down
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            keys: [Down, Down, Down, Down, Down, Down]
+      - id: capture-after-scroll-down
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+      - id: scroll-dashboard-up
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            keys: [Up, Up, Up, Up, Up, Up]
+      - id: assert-draft-card-visible-again
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - New Task
+
+  - id: LQ-021
+    title: Tab in a live agent pane is forwarded to the PTY and not consumed by the dashboard
+    dsRefs: [DS-087]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq021-tab-forward
+      prompt: Reply with "ready for tab" and wait for my next prompt.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: send-tab-to-agent
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [Tab]
+      - id: assert-no-dashboard-modal
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal'
+              value: null
+      - id: capture-agent-after-tab
+        run:
+          command: tui.capture
+          args:
+            target: active
+            format: plain
+
+  - id: LQ-022
+    title: Running to Idle fires exactly once for a single prompt
+    dsRefs: [DS-092]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq022-single-cycle
+      prompt: Reply with "single cycle ok" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-running
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [running]
+            timeoutSecs: 45
+      - id: wait-idle-or-completed
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [idle, completed]
+            timeoutSecs: 120
+      - id: capture-terminal-state
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+
+  - id: LQ-023
+    title: Multiple reprompt cycles stay stable without spurious transitions
+    dsRefs: [DS-093]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq023-multi-cycle
+      prompt: Reply with "cycle zero ready" and wait for my next prompt.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: reprompt-one
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            literal: 'say cycle one ready'
+      - id: reprompt-one-submit
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [Enter]
+      - id: wait-idle-after-first-reprompt
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [idle]
+            timeoutSecs: 180
+      - id: reprompt-two
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            literal: 'say cycle two ready'
+      - id: reprompt-two-submit
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [Enter]
+      - id: wait-idle-after-second-reprompt
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [idle]
+            timeoutSecs: 180
+      - id: return-to-dashboard
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [F1]
+
+  - id: LQ-024
+    title: Completed appears only after process exit and not during idle-repromptable states
+    dsRefs: [DS-099]
+    notes:
+      comparisonScenario: interactive-vs-non-interactive
+    steps:
+      - id: interactive-baseline
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+      - id: capture-dashboard-for-comparison
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+
+  - id: LQ-025
+    title: Session viewer exposes frame scrollback for a live TUI agent pane
+    dsRefs: [DS-100]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq025-frame-scrollback
+      prompt: Reply with the numbers 1 through 40 on separate lines and wait for my next prompt.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: wait-agent-visible
+        run:
+          command: tui.capture
+          args:
+            target: active
+            format: plain
+      - id: page-up-viewer
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [PageUp]
+      - id: capture-after-page-up
+        run:
+          command: tui.capture
+          args:
+            target: active
+            format: plain
+
+  - id: LQ-026
+    title: Session viewer focus defaults to the terminal after opening a task
+    dsRefs: [DS-101]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq026-default-terminal-focus
+      prompt: Reply with "focus ready" and wait for my next prompt.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: immediate-page-up
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [PageUp]
+      - id: capture-after-immediate-page-up
+        run:
+          command: tui.capture
+          args:
+            target: active
+            format: plain
+
+  - id: LQ-027
+    title: Viewer scroll keys stay local and are not forwarded into the agent PTY
+    dsRefs: [DS-103]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq027-viewer-keys-local
+      prompt: Reply with "viewer key ready" and wait for my next prompt.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: send-page-up
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [PageUp]
+      - id: send-page-down
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [PageDown]
+      - id: capture-after-scroll-keys
+        run:
+          command: tui.capture
+          args:
+            target: active
+            format: plain
+
+  - id: LQ-028
+    title: Live Codex task settles to the expected idle cue after work completes
+    dsRefs: [DS-096]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq028-codex-idle-cue
+      prompt: Reply with "codex idle cue ready" and wait for my next prompt.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-idle
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [idle]
+            timeoutSecs: 180
+      - id: capture-idle-cue
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+
+  - id: LQ-029
+    title: Live Claude task settles to the expected idle cue after work completes
+    dsRefs: [DS-097]
+    profile: claude_live_simple
+    createTask:
+      branch: live-qa-lq029-claude-idle-cue
+      prompt: Reply with "claude idle cue ready" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-terminal-state
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [idle, completed]
+            timeoutSecs: 180
+      - id: capture-claude-state
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+
+  - id: LQ-030
+    title: Task card body click selects the intended card
+    dsRefs: [DS-005]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-031
+    title: Draft-only modal mouse actions are ignored when an existing task is focused
+    dsRefs: [DS-009]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-032
+    title: Draft-only modal mouse actions still work when the draft is focused
+    dsRefs: [DS-010]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-033
+    title: Running cards expose stop semantics before later transitioning to clear
+    dsRefs: [DS-018]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-034
+    title: Terminal event stream marks one-shot tasks completed
+    dsRefs: [DS-041]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-035
+    title: Interactive idle states do not prematurely collapse into completed
+    dsRefs: [DS-044]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-036
+    title: Completed status remains sticky after follow-up polling
+    dsRefs: [DS-045]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-037
+    title: Interrupted tasks do not regress back to running after settling
+    dsRefs: [DS-046]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-038
+    title: Stop button routes to the selected task and not a neighboring card
+    dsRefs: [DS-049]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-039
+    title: Clear removes a completed task card from the grid
+    dsRefs: [DS-052]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-040
+    title: Local stop remains interrupt-only and leaves the session repromptable
+    dsRefs: [DS-055]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-041
+    title: Local clear removes the session/card after the terminate path
+    dsRefs: [DS-056]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-042
+    title: Each launched task gets a dedicated tmux window
+    dsRefs: [DS-057]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-043
+    title: No shared task window is created across repeated single-task launches
+    dsRefs: [DS-058]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-044
+    title: Clearing one task removes only that task window while others remain
+    dsRefs: [DS-063]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-045
+    title: Clearing the last task removes all task windows while keeping the dashboard alive
+    dsRefs: [DS-064, DS-067]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-046
+    title: Successful one-shot answers follow the running-completed-clear flow
+    dsRefs: [DS-071]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-047
+    title: Repeated opens still return via the F1 fallback target
+    dsRefs: [DS-076]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-048
+    title: Repository selector accepts an arrow-key selected suggestion
+    dsRefs: [DS-157]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-049
+    title: Repository selector accepts a mouse-selected suggestion after typed filtering
+    dsRefs: [DS-158]
+    notes:
+      verificationMode: live-dashboard
+    steps: []

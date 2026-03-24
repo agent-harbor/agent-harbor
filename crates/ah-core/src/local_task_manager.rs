@@ -20,7 +20,8 @@ use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
 use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
-use ah_local_db::models::DraftRecord;
+use ah_local_db::TenantContext;
+use ah_local_db::models::{DraftRecord, SessionStore};
 use ah_mux_core::{
     CommandOptions, Multiplexer, SplitDirection, SplitMode, WindowId, WindowOptions,
 };
@@ -1543,6 +1544,54 @@ impl<M> GenericLocalTaskManager<M>
 where
     M: Multiplexer + Send + Sync + 'static,
 {
+    fn is_terminal_task_state(state: TaskState) -> bool {
+        matches!(
+            state,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
+        )
+    }
+
+    fn is_terminal_session_status(status: &str) -> bool {
+        matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "completed" | "failed" | "cancelled" | "merged" | "stopped"
+        )
+    }
+
+    async fn clear_task_without_recorder(&self, task_id: &str) -> Option<TaskStopResult> {
+        if let Some(watcher) = self.task_status_watcher(task_id) {
+            let status = *watcher.borrow();
+            if Self::is_terminal_task_state(status) {
+                tracing::info!(
+                    session_id = %task_id,
+                    status = ?status,
+                    "clear_task treating missing recorder as already-terminal session"
+                );
+                return Some(TaskStopResult::Success);
+            }
+        }
+
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(self.db_manager.database().pool(), &tenant);
+        match session_store.get(task_id).await {
+            Ok(Some(session)) if Self::is_terminal_session_status(&session.status) => {
+                tracing::info!(
+                    session_id = %task_id,
+                    status = %session.status,
+                    "clear_task treating missing recorder as already-terminal persisted session"
+                );
+                Some(TaskStopResult::Success)
+            }
+            Ok(Some(_)) | Ok(None) => None,
+            Err(error) => Some(TaskStopResult::Failure {
+                error: format!(
+                    "Failed to load session {} while clearing: {}",
+                    task_id, error
+                ),
+            }),
+        }
+    }
+
     /// Update the MCP config path for the agent executor
     pub fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
         self.agent_executor.set_mcp_config_path(mcp_config_path);
@@ -3693,6 +3742,9 @@ where
         };
 
         let Some(sender) = sender else {
+            if let Some(result) = self.clear_task_without_recorder(task_id).await {
+                return result;
+            }
             return TaskStopResult::Failure {
                 error: format!(
                     "No recorder connection available for task {}; cannot clear session",
@@ -6330,6 +6382,83 @@ mod tests {
             second,
             TaskManagerMessage::Signal(9),
             "clear should escalate to SIGKILL"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_task_succeeds_for_terminal_watcher_without_recorder() {
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux,
+            None,
+        )
+        .await
+        .expect("create local task manager");
+
+        let session_id = "clear-terminal-watcher-session".to_string();
+        let (watch_tx, _watch_rx) = tokio::sync::watch::channel(TaskState::Completed);
+        manager
+            .status_watchers
+            .lock()
+            .expect("status_watchers lock")
+            .insert(session_id.clone(), watch_tx);
+
+        let result = manager.clear_task(&session_id).await;
+        assert!(
+            matches!(result, crate::task_manager::TaskStopResult::Success),
+            "expected missing recorder to be treated as success for terminal watcher state"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_task_succeeds_for_terminal_persisted_session_without_recorder() {
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux,
+            None,
+        )
+        .await
+        .expect("create local task manager");
+
+        let session_id = "clear-terminal-db-session".to_string();
+        manager
+            .db_manager
+            .create_session(&ah_local_db::SessionRecord {
+                id: session_id.clone(),
+                task_id: None,
+                repo_id: None,
+                workspace_id: None,
+                agent_id: None,
+                runtime_id: None,
+                multiplexer_kind: Some("tmux".to_string()),
+                mux_session: None,
+                mux_window: None,
+                pane_left: None,
+                pane_right: None,
+                pid_agent: None,
+                status: "completed".to_string(),
+                log_path: None,
+                workspace_path: None,
+                started_at: chrono::Utc::now().to_rfc3339(),
+                ended_at: Some(chrono::Utc::now().to_rfc3339()),
+                agent_config: None,
+                runtime_config: None,
+            })
+            .await
+            .expect("persist session record");
+
+        let result = manager.clear_task(&session_id).await;
+        assert!(
+            matches!(result, crate::task_manager::TaskStopResult::Success),
+            "expected missing recorder to be treated as success for terminal persisted session"
         );
     }
 

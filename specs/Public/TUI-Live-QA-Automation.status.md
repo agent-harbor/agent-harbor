@@ -166,6 +166,140 @@ assert against plain dashboard/session captures in addition to structured JSON.
     References: `DS-027`, `DS-028`, `DS-029`, `DS-030`
     Outcome: open the agent selector, filter to a different live provider/model, click the option row, and confirm the draft agent label updates after the modal closes.
 
+## Focused Scenario Pack (Wave 2 Expansion)
+
+These scenarios extend the shortlist toward live session-viewer behavior,
+status-transition fidelity, and PTY key forwarding. They are selected from the
+master dashboard scenario list because they can be driven with the existing
+CLI/control-socket surface once the active-pane mouse path is fixed.
+
+20. `LQ-020` Dashboard keyboard scroll reaches overflow rows and returns to the draft card
+    References: `DS-085`
+    Outcome: create enough live tasks to overflow the visible grid, use keyboard navigation to scroll downward until the original top rows disappear, then scroll back upward and confirm the `New Task` card becomes visible again.
+
+21. `LQ-021` Tab in a live agent pane is forwarded to the PTY, not consumed by the dashboard
+    References: `DS-087`
+    Outcome: open a live task window, send `Tab` to the active pane, and confirm the dashboard focus/modal state stays unchanged while the agent pane reflects PTY-side handling of the key.
+
+22. `LQ-022` Running to Idle fires exactly once for a single prompt
+    References: `DS-092`
+    Outcome: launch a simple live task, poll card/session state through the full prompt lifecycle, and confirm the sequence is `running -> idle` with no duplicate oscillation before the next prompt.
+
+23. `LQ-023` Multiple reprompt cycles stay stable without spurious transitions
+    References: `DS-093`
+    Outcome: reprompt the same live agent multiple times and confirm each cycle returns cleanly to `idle` without accumulating extra `running`/`idle` flaps.
+
+24. `LQ-024` Completed appears only after process exit, not during idle-repromptable states
+    References: `DS-099`
+    Outcome: contrast an interactive idle task with a non-interactive one-shot task and confirm the interactive card remains `idle`/repromptable while `completed` appears only after real process exit.
+
+25. `LQ-025` Session viewer exposes frame scrollback for a live TUI agent pane
+    References: `DS-100`
+    Outcome: open a live agent pane, capture active content, scroll the session viewer upward, and confirm earlier frame content remains accessible instead of collapsing to only the current screen.
+
+26. `LQ-026` Session viewer focus defaults to the terminal after opening a task
+    References: `DS-101`
+    Outcome: open a live task window and immediately send a viewer scroll key without first re-focusing manually; confirm the scroll affects the session viewer, not the hidden task-entry overlay.
+
+27. `LQ-027` Viewer scroll keys are handled locally and are not forwarded into the agent PTY
+    References: `DS-103`
+    Outcome: with a live agent pane open, send viewer navigation keys such as `PageUp`/`PageDown`, confirm the viewer position changes, and confirm the agent PTY does not echo or act on those keys.
+
+28. `LQ-028` Live Codex task settles to the expected idle cue after work completes
+    References: `DS-096`
+    Outcome: run a simple live Codex task, wait for the first reply to finish, and confirm the card/session settle into the expected repromptable idle state instead of `completed` or a stuck `running` state.
+
+29. `LQ-029` Live Claude task settles to the expected idle cue after work completes
+    References: `DS-097`
+    Outcome: run a simple live Claude task, wait for the first reply to finish, and confirm the card/session settle into the expected repromptable idle state instead of `completed` or a stuck `running` state.
+
+## Focused Scenario Pack (Wave 3 Expansion)
+
+These scenarios extend the live shortlist toward card-level mouse actions,
+completion stickiness, interrupt/clear semantics, and tmux window cleanup.
+They come directly from the master list but are limited to behaviors we can
+prove against a manually started live dashboard without exiting it mid-run.
+
+30. `LQ-030` Task card body click selects the intended card
+    References: `DS-005`
+    Outcome: click a visible task card body and confirm dashboard focus moves to that task without triggering a card action.
+
+31. `LQ-031` Draft-only modal mouse actions are ignored when an existing task is focused
+    References: `DS-009`
+    Outcome: focus an existing task card, click a draft-only control area, and confirm no draft modal is opened by context leakage.
+
+32. `LQ-032` Draft-only modal mouse actions still work when the draft is focused
+    References: `DS-010`
+    Outcome: return focus to the draft and confirm the same control opens its expected modal.
+
+33. `LQ-033` Running cards expose stop semantics before later transitioning to clear
+    References: `DS-018`
+    Outcome: inspect a just-launched live task and confirm it first offers a stop/interrupt control before later becoming clearable on terminal completion.
+
+34. `LQ-034` Terminal status from the live event stream marks the task completed
+    References: `DS-041`
+    Outcome: run a one-shot task to normal exit and confirm the resulting card reaches a completed state through the live dashboard/event path.
+
+35. `LQ-035` Interactive idle states do not prematurely collapse into completed
+    References: `DS-044`
+    Outcome: run an interactive hold task and confirm the card remains idle/repromptable instead of jumping straight to completed.
+
+36. `LQ-036` Completed status remains sticky after follow-up polling
+    References: `DS-045`
+    Outcome: once a card reaches completed, repeatedly inspect it and confirm later non-final updates do not regress it back to running or idle.
+
+37. `LQ-037` Interrupted tasks do not regress back to running after the stop path settles
+    References: `DS-046`
+    Outcome: interrupt a live task, inspect it after settle, and confirm it does not bounce back into running.
+
+38. `LQ-038` Stop button routes to the selected task and not a neighboring card
+    References: `DS-049`
+    Outcome: stop one of several visible tasks and confirm only that selected card/session reflects the interrupt path.
+
+39. `LQ-039` Clear removes a completed task card from the grid
+    References: `DS-052`
+    Outcome: clear a completed task and confirm the card disappears from the dashboard layout.
+
+40. `LQ-040` Local stop remains interrupt-only and leaves the session repromptable
+    References: `DS-055`
+    Outcome: interrupt a live hold task, confirm the pane survives, and verify a follow-up prompt can still be sent.
+
+41. `LQ-041` Local clear removes the session/card after the terminate path
+    References: `DS-056`
+    Outcome: clear a terminal task and confirm both the dashboard card and its task window/session resources disappear.
+
+42. `LQ-042` Each launched task gets a dedicated tmux window
+    References: `DS-057`
+    Outcome: launch several tasks and confirm each task maps to its own `ah-task-*` tmux window rather than reusing split panes.
+
+43. `LQ-043` No shared task window is created across repeated single-task launches
+    References: `DS-058`
+    Outcome: inspect tmux after several launches and confirm there is no shared `ah-tasks` style aggregation window.
+
+44. `LQ-044` Clearing one task removes only that task window while others remain
+    References: `DS-063`
+    Outcome: clear a single task out of several live tasks and confirm the other task windows/cards remain intact.
+
+45. `LQ-045` Clearing the last task removes all AH task windows while keeping the dashboard alive
+    References: `DS-064`, `DS-067`
+    Outcome: at the end of the run, clear the last remaining task and confirm task windows are gone while the named dashboard session still exists.
+
+46. `LQ-046` Successful one-shot answers follow the running-completed-clear flow
+    References: `DS-071`
+    Outcome: verify a normal one-shot task reaches completed and exposes clear without requiring an auth/error edge case.
+
+47. `LQ-047` Repeated opens still return to the dashboard via the F1 fallback target
+    References: `DS-076`
+    Outcome: open a task window multiple times in the same dashboard session and confirm `F1` reliably returns to the dashboard each time.
+
+48. `LQ-048` Repository selector accepts an arrow-key selected suggestion
+    References: `DS-157`
+    Outcome: type a repository path prefix, use arrow keys to highlight a suggestion, press Enter, and confirm the draft repository updates to the highlighted suggestion.
+
+49. `LQ-049` Repository selector accepts a mouse-selected suggestion after typed filtering
+    References: `DS-158`
+    Outcome: type a repository path prefix, click a filtered suggestion row, and confirm the draft repository updates without fully typing the path.
+
 ## Latest Live Run
 
 - Date: 2026-03-24
@@ -222,7 +356,11 @@ Notes:
   - dashboard automation inspect now exposes draft text, modal input/options, inline modal messages, and stable modal option target ids for runner assertions
   - repository selector now renders visible inline hint/error text for typed path entry
   - repository and branch specialized modal key handling now refreshes the legacy filtered options used by the automation layer
-  - `ah tui click --target active` now falls back to a tmux pane-selection route instead of hard-failing when an agent pane is active
+  - `ah tui click --target active` now has a real attached-client mouse-injection path for coordinate-based clicks, with tmux pane-selection kept only as the no-coordinate fallback
+  - `clear_task()` now treats already-terminal sessions without a live recorder socket as clearable instead of surfacing a spurious `cannot clear session` runtime error
+- Pending live re-verification on the next rebuilt dashboard:
+  - `LQ-004` should now clear a completed task without leaving a recorder-connection error in the status bar
+  - `LQ-007` should now drive a real active-pane double-click through the attached tmux client TTY instead of the previous synthetic pane-selection placeholder
 - Deferred product bug:
   - `LQ-009` live repo/branch metadata propagation from real agent activity
 - Reclassified verification issues:
@@ -313,6 +451,7 @@ Tests and harness runs must print only compact summaries on success and artifact
 - **Verification**
 - [ ] The runner can execute all `LQ-001` through `LQ-009` in one pass.
 - [ ] The runner can execute `LQ-010` through `LQ-019` once plain-capture text assertions are wired into the scenario engine.
+- [ ] The runner can execute `LQ-020` through `LQ-029` once status-poll and session-viewer assertions are wired into the scenario engine.
   - [ ] The runner can rerun a single scenario without rewriting the command sequence.
   - [ ] At least one intentionally broken expectation produces a clean failing bug bundle.
 
