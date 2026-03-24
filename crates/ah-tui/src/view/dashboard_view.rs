@@ -129,6 +129,36 @@ fn render_header(
     render_agent_harbor_ascii_logo(frame, content_area, theme);
 }
 
+fn text_indicates_login_required(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "api error: 401",
+        "please run /login",
+        "oauth token has expired",
+        "login with",
+        "log in with",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn card_requires_login(card: &TaskExecutionViewModel) -> bool {
+    if card.recent_output.iter().any(|line| text_indicates_login_required(line)) {
+        return true;
+    }
+
+    match &card.card_type {
+        TaskCardType::Active {
+            activity_entries, ..
+        } => activity_entries.iter().any(|entry| match entry {
+            AgentActivityRow::AgentThought { thought } => text_indicates_login_required(thought),
+            AgentActivityRow::UserInput { content, .. } => text_indicates_login_required(content),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Main rendering function - transforms ViewModel to Ratatui widgets
 #[allow(clippy::needless_borrow)]
 pub fn render(
@@ -994,9 +1024,11 @@ fn render_compact_task_card(
     } else {
         "⏸".to_string()
     };
+    let paused_requires_login = state == TaskState::Paused && card_requires_login(card);
 
     let (state_icon, state_color, state_label) = match state {
         TaskState::Queued | TaskState::Provisioning => ("◌".to_string(), theme.warning, "Queued"),
+        TaskState::Paused if paused_requires_login => (idle_icon, theme.error, "Login Required"),
         TaskState::Paused => (idle_icon, theme.warning, "Idle"),
         TaskState::Running | TaskState::Pausing | TaskState::Resuming => {
             ("●".to_string(), theme.accent, "Running")
@@ -1770,5 +1802,83 @@ fn format_save_state(state: &DraftSaveState) -> String {
         DraftSaveState::Saving => "Saving...".to_string(),
         DraftSaveState::Saved => "Saved".to_string(),
         DraftSaveState::Error => "Error".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::task::TaskExecution;
+    use std::collections::VecDeque;
+
+    fn paused_task_card(lines: &[&str]) -> TaskExecutionViewModel {
+        TaskExecutionViewModel {
+            id: "task-1".to_string(),
+            task: TaskExecution {
+                id: "task-1".to_string(),
+                repository: "repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![],
+                state: TaskState::Paused,
+                timestamp: "2026-03-24T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+                working_dir: None,
+            },
+            title: "Task".to_string(),
+            metadata: crate::view_model::task_execution::TaskMetadataViewModel {
+                repository: "repo".to_string(),
+                branch: "main".to_string(),
+                models: vec![],
+                state: TaskState::Paused,
+                timestamp: "2026-03-24T00:00:00Z".to_string(),
+                delivery_indicators: String::new(),
+            },
+            info: crate::view_model::task_execution::TaskExecutionInfoViewModel::default(),
+            height: 1,
+            card_type: TaskCardType::Active {
+                activity_entries: vec![],
+                pause_delete_buttons: "Pause | Delete".to_string(),
+            },
+            recent_output: lines.iter().map(|line| (*line).to_string()).collect::<VecDeque<_>>(),
+            arena: None,
+            launch_command: None,
+            focus_element: TaskExecutionFocusState::None,
+            needs_redraw: false,
+            show_logs: false,
+            arena_originated: false,
+            battle_complete: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
+            collapsed_winner_session_id: None,
+            last_tool_use_event: None,
+            token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+        }
+    }
+
+    #[test]
+    fn paused_card_detects_login_required_from_recent_output() {
+        let card = paused_task_card(&[
+            "API Error: 401 Unauthorized",
+            "OAuth token has expired",
+            "Please run /login",
+        ]);
+        assert!(
+            card_requires_login(&card),
+            "paused cards with auth failures should surface login-required state"
+        );
+    }
+
+    #[test]
+    fn paused_card_keeps_normal_idle_state_without_auth_indicators() {
+        let card = paused_task_card(&["Waiting for your next instruction", "❯"]);
+        assert!(
+            !card_requires_login(&card),
+            "normal paused cards should not be marked as login-required"
+        );
     }
 }

@@ -293,6 +293,12 @@ pub enum FilteredOption {
     Separator { label: Option<String> },
 }
 
+enum AgentSelectionActivation {
+    None,
+    RedrawOnly,
+    Apply(Box<ModalType>),
+}
+
 /// Focus states specific to the dashboard interface
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DashboardFocusState {
@@ -756,6 +762,63 @@ impl ViewModel {
             }
 
             modal.filtered_options = filtered;
+        }
+    }
+
+    fn activate_agent_selection_row(
+        modal: &mut ModalViewModel,
+        row_index: usize,
+    ) -> AgentSelectionActivation {
+        let selected_filtered_option = modal.filtered_options.get(row_index).cloned();
+
+        match selected_filtered_option {
+            Some(FilteredOption::Separator { label }) => {
+                let Some(label) = label else {
+                    return AgentSelectionActivation::None;
+                };
+                let ModalType::AgentSelection { group_states, .. } = &mut modal.modal_type else {
+                    return AgentSelectionActivation::None;
+                };
+
+                let group_key = label.trim_start_matches('▾').trim_start_matches('▸').trim();
+                if group_key.is_empty() {
+                    return AgentSelectionActivation::None;
+                }
+
+                let entry = group_states.entry(group_key.to_string()).or_insert(true);
+                *entry = !*entry;
+                modal.selected_index =
+                    row_index.min(modal.filtered_options.len().saturating_sub(1));
+                Self::update_model_selection_filtered_options(modal);
+                AgentSelectionActivation::RedrawOnly
+            }
+            Some(FilteredOption::Option { original_index, .. }) => {
+                let ModalType::AgentSelection { options, .. } = &mut modal.modal_type else {
+                    return AgentSelectionActivation::None;
+                };
+
+                let Some(idx) = original_index else {
+                    return AgentSelectionActivation::None;
+                };
+                if idx >= options.len() {
+                    return AgentSelectionActivation::None;
+                }
+
+                modal.selected_index = row_index;
+                let selected_count = options[idx].count.max(1);
+                for (option_idx, option) in options.iter_mut().enumerate() {
+                    if option_idx == idx {
+                        option.count = selected_count;
+                        option.is_selected = true;
+                    } else {
+                        option.count = 0;
+                        option.is_selected = false;
+                    }
+                }
+
+                AgentSelectionActivation::Apply(Box::new(modal.modal_type.clone()))
+            }
+            None => AgentSelectionActivation::None,
         }
     }
 
@@ -1472,6 +1535,7 @@ impl ViewModel {
                     let key_event = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
                     self.autocomplete.notify_text_input();
                     card.description.input(key_event);
+                    sanitize_draft_card_description(card);
                     self.autocomplete
                         .after_textarea_change(&card.description, &mut self.needs_redraw);
                 }
@@ -1484,6 +1548,7 @@ impl ViewModel {
                         let key_event = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
                         self.autocomplete.notify_text_input();
                         card.description.input(key_event);
+                        sanitize_draft_card_description(card);
                         self.autocomplete
                             .after_textarea_change(&card.description, &mut self.needs_redraw);
                         self.mark_draft_dirty(idx);
@@ -1783,7 +1848,9 @@ impl ViewModel {
         // Get the specified draft card
         if let Some(card) = self.draft_cards.get(draft_card_index) {
             // Validate that description and models are provided
-            let description = card.description.lines().join("\n");
+            let description = crate::view_model::task_title::sanitize_terminal_artifacts(
+                &card.description.lines().join("\n"),
+            );
             if description.trim().is_empty() {
                 self.status_bar.error_message = Some("Task description is required".to_string());
                 return false; // Validation failed
@@ -2620,6 +2687,12 @@ impl ViewModel {
 
         // Suspend draft-only dashboard mouse actions before tmux focus attempts so wheel/double
         // click interactions are handed off to the task pane immediately.
+        self.dashboard_mouse_handoff_restore_focus = self
+            .task_cards
+            .iter()
+            .position(|card_arc| card_arc.lock().ok().is_some_and(|card| card.id == task_id))
+            .map(DashboardFocusState::ExistingTask)
+            .or(Some(self.focus_element));
         let dashboard_mouse_handoff = self.suspend_dashboard_mouse_input_for_tmux_focus();
 
         // Multi-session tasks (arena, multi-agent counts, etc.) should remain unzoomed so all
@@ -4084,7 +4157,7 @@ fn task_matches_query(card: &TaskExecutionViewModel, query: &str) -> bool {
 }
 
 /// UI-level messages that are handled by the ViewModel
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Msg {
     /// User keyboard input events (translated to domain messages by ViewModel)
     Key(KeyEvent),
@@ -4094,6 +4167,15 @@ pub enum Msg {
         column: u16,
         row: u16,
         bounds: ratatui::layout::Rect,
+    },
+    /// Control-socket mouse click that should acknowledge only after the
+    /// dashboard event loop has processed and redrawn the UI.
+    ControlMouseClick {
+        action: MouseAction,
+        column: u16,
+        row: u16,
+        bounds: ratatui::layout::Rect,
+        reply: crossbeam_channel::Sender<Result<(), String>>,
     },
     /// Mouse drag within a text area (for text selection)
     MouseDrag {
@@ -4138,10 +4220,199 @@ pub enum Msg {
     /// of individual key events. This allows efficient bulk text insertion and
     /// avoids paste-induced command execution in the textarea.
     Paste(String),
+    /// Replace the contents of a dashboard draft textarea.
+    SetDraftText { draft_index: usize, text: String },
+    /// Control-socket draft replacement that should acknowledge only after the
+    /// dashboard event loop has processed and redrawn the UI.
+    ControlSetDraftText {
+        draft_index: usize,
+        text: String,
+        reply: crossbeam_channel::Sender<Result<(), String>>,
+    },
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
     Quit,
+}
+
+impl PartialEq for Msg {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Key(left), Self::Key(right)) => left == right,
+            (
+                Self::MouseClick {
+                    action: left_action,
+                    column: left_column,
+                    row: left_row,
+                    bounds: left_bounds,
+                },
+                Self::MouseClick {
+                    action: right_action,
+                    column: right_column,
+                    row: right_row,
+                    bounds: right_bounds,
+                },
+            ) => {
+                left_action == right_action
+                    && left_column == right_column
+                    && left_row == right_row
+                    && left_bounds == right_bounds
+            }
+            (
+                Self::ControlMouseClick {
+                    action: left_action,
+                    column: left_column,
+                    row: left_row,
+                    bounds: left_bounds,
+                    ..
+                },
+                Self::ControlMouseClick {
+                    action: right_action,
+                    column: right_column,
+                    row: right_row,
+                    bounds: right_bounds,
+                    ..
+                },
+            ) => {
+                left_action == right_action
+                    && left_column == right_column
+                    && left_row == right_row
+                    && left_bounds == right_bounds
+            }
+            (
+                Self::MouseDrag {
+                    column: left_column,
+                    row: left_row,
+                    bounds: left_bounds,
+                },
+                Self::MouseDrag {
+                    column: right_column,
+                    row: right_row,
+                    bounds: right_bounds,
+                },
+            ) => {
+                left_column == right_column && left_row == right_row && left_bounds == right_bounds
+            }
+            (
+                Self::MouseUp {
+                    column: left_column,
+                    row: left_row,
+                },
+                Self::MouseUp {
+                    column: right_column,
+                    row: right_row,
+                },
+            ) => left_column == right_column && left_row == right_row,
+            (
+                Self::MouseScrollUp {
+                    column: left_column,
+                    row: left_row,
+                },
+                Self::MouseScrollUp {
+                    column: right_column,
+                    row: right_row,
+                },
+            )
+            | (
+                Self::MouseScrollDown {
+                    column: left_column,
+                    row: left_row,
+                },
+                Self::MouseScrollDown {
+                    column: right_column,
+                    row: right_row,
+                },
+            ) => left_column == right_column && left_row == right_row,
+            (
+                Self::DraftSaveCompleted {
+                    draft_id: left_draft_id,
+                    request_id: left_request_id,
+                    generation: left_generation,
+                    result: left_result,
+                },
+                Self::DraftSaveCompleted {
+                    draft_id: right_draft_id,
+                    request_id: right_request_id,
+                    generation: right_generation,
+                    result: right_result,
+                },
+            ) => {
+                left_draft_id == right_draft_id
+                    && left_request_id == right_request_id
+                    && left_generation == right_generation
+                    && left_result == right_result
+            }
+            (
+                Self::TaskSessionsUpdated {
+                    task_id: left_task_id,
+                    session_ids: left_session_ids,
+                },
+                Self::TaskSessionsUpdated {
+                    task_id: right_task_id,
+                    session_ids: right_session_ids,
+                },
+            ) => left_task_id == right_task_id && left_session_ids == right_session_ids,
+            (
+                Self::TaskStopFailed {
+                    task_id: left_task_id,
+                    session_id: left_session_id,
+                    error: left_error,
+                },
+                Self::TaskStopFailed {
+                    task_id: right_task_id,
+                    session_id: right_session_id,
+                    error: right_error,
+                },
+            ) => {
+                left_task_id == right_task_id
+                    && left_session_id == right_session_id
+                    && left_error == right_error
+            }
+            (
+                Self::TaskKillSucceeded {
+                    task_id: left_task_id,
+                },
+                Self::TaskKillSucceeded {
+                    task_id: right_task_id,
+                },
+            ) => left_task_id == right_task_id,
+            (
+                Self::ArenaLoserClearedUp {
+                    task_id: left_task_id,
+                    loser_session_id: left_loser_session_id,
+                },
+                Self::ArenaLoserClearedUp {
+                    task_id: right_task_id,
+                    loser_session_id: right_loser_session_id,
+                },
+            ) => left_task_id == right_task_id && left_loser_session_id == right_loser_session_id,
+            (Self::Paste(left), Self::Paste(right)) => left == right,
+            (
+                Self::SetDraftText {
+                    draft_index: left_draft_index,
+                    text: left_text,
+                },
+                Self::SetDraftText {
+                    draft_index: right_draft_index,
+                    text: right_text,
+                },
+            ) => left_draft_index == right_draft_index && left_text == right_text,
+            (
+                Self::ControlSetDraftText {
+                    draft_index: left_draft_index,
+                    text: left_text,
+                    ..
+                },
+                Self::ControlSetDraftText {
+                    draft_index: right_draft_index,
+                    text: right_text,
+                    ..
+                },
+            ) => left_draft_index == right_draft_index && left_text == right_text,
+            (Self::Tick, Self::Tick) | (Self::Quit, Self::Quit) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Information about a task card for fast lookups
@@ -4556,6 +4827,7 @@ pub struct ViewModel {
     )>,
     dashboard_mouse_handoff_suspended: bool, // Temporary draft-action suspension after handing control to tmux task panes
     dashboard_mouse_handoff_suspended_at: Option<std::time::Instant>,
+    dashboard_mouse_handoff_restore_focus: Option<DashboardFocusState>,
 
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
@@ -4896,6 +5168,7 @@ impl ViewModel {
             last_arena_output_areas: Vec::new(),
             dashboard_mouse_handoff_suspended: false,
             dashboard_mouse_handoff_suspended_at: None,
+            dashboard_mouse_handoff_restore_focus: None,
             active_modal: active_modal.clone(),
             repository_selector: None,
             branch_selector: None,
@@ -5015,14 +5288,19 @@ impl ViewModel {
             // tick/event, or immediately if called from the F2 handler.
             self.settings.mouse_enabled = Some(true);
 
-            // Restore focus to the draft card so draft-only actions are allowed.
-            // Without this, focus_element stays on ExistingTask (set when the
-            // agent pane was opened) and draft_mouse_actions_allowed() returns
-            // false, silently blocking clicks on Repo/Go/Settings/etc.
-            if !self.draft_cards.is_empty() {
-                self.change_focus(DashboardFocusState::DraftTask(0));
-            } else {
-                self.change_focus(DashboardFocusState::FilterBarLine);
+            let restore_focus = normalize_dashboard_mouse_handoff_restore_focus(
+                self.dashboard_mouse_handoff_restore_focus.take(),
+                self.draft_cards.len(),
+                self.task_cards.len(),
+            );
+            if let Some(selected_card) = selected_card_for_focus(restore_focus) {
+                self.selected_card = selected_card;
+            }
+            self.change_focus(restore_focus);
+            if let DashboardFocusState::DraftTask(idx) = restore_focus {
+                if let Some(card) = self.draft_cards.get_mut(idx) {
+                    card.focus_element = CardFocusElement::TaskDescription;
+                }
             }
 
             true
@@ -5038,6 +5316,7 @@ impl ViewModel {
             self.dashboard_mouse_handoff_suspended_at = Some(std::time::Instant::now());
         } else {
             self.dashboard_mouse_handoff_suspended_at = None;
+            self.dashboard_mouse_handoff_restore_focus = None;
         }
     }
 
@@ -5089,6 +5368,17 @@ impl ViewModel {
                 {
                     return Ok(());
                 }
+                if self.handle_mouse_click(action, column, row, &bounds) {
+                    self.needs_redraw = true;
+                }
+            }
+            Msg::ControlMouseClick {
+                action,
+                column,
+                row,
+                bounds,
+                reply: _,
+            } => {
                 if self.handle_mouse_click(action, column, row, &bounds) {
                     self.needs_redraw = true;
                 }
@@ -5206,10 +5496,31 @@ impl ViewModel {
                     if let Some(card) = self.draft_cards.get_mut(idx) {
                         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                         card.description.insert_str(&normalized);
-                        card.height = card.full_height();
-                        card.on_content_changed();
+                        if !sanitize_draft_card_description(card) {
+                            card.height = card.full_height();
+                            card.on_content_changed();
+                        }
                         self.needs_redraw = true;
                     }
+                }
+            }
+            Msg::SetDraftText { draft_index, text } => {
+                if let Err(error) = self.set_draft_text(draft_index, &text) {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(error);
+                    self.needs_redraw = true;
+                }
+            }
+            Msg::ControlSetDraftText {
+                draft_index,
+                text,
+                reply: _,
+            } => {
+                if let Err(error) = self.set_draft_text(draft_index, &text) {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(error.clone());
+                    self.needs_redraw = true;
+                    return Err(error);
                 }
             }
             Msg::Tick => {
@@ -6072,89 +6383,19 @@ impl ViewModel {
                             false
                         }
                         ModalType::AgentSelection {
-                            options,
-                            group_states,
+                            options: _,
+                            group_states: _,
                         } => {
-                            // Get the currently selected row in the tree (group header or model)
-                            let selected_filtered_option =
-                                modal.filtered_options.get(modal.selected_index);
-
-                            match selected_filtered_option {
-                                Some(FilteredOption::Separator { label }) => {
-                                    // Activate on a group header → toggle expand/collapse
-                                    if let Some(label) = label {
-                                        let group_key = label
-                                            .trim_start_matches('▾')
-                                            .trim_start_matches('▸')
-                                            .trim();
-                                        if !group_key.is_empty() {
-                                            let entry = group_states
-                                                .entry(group_key.to_string())
-                                                .or_insert(true);
-                                            // Toggle expanded/collapsed on activation
-                                            *entry = !*entry;
-                                            Self::update_model_selection_filtered_options(modal);
-                                            self.needs_redraw = true;
-                                            return true;
-                                        }
-                                    }
-                                    false
-                                }
-                                Some(FilteredOption::Option {
-                                    text,
-                                    original_index,
-                                    ..
-                                }) => {
-                                    // Check if any model across the entire selection has a
-                                    // non-zero count. When at least one model is selected,
-                                    // Enter confirms and closes with the current multi-selection.
-                                    // Only use the "quick-pick single model" shortcut when the
-                                    // total selection is empty (all counts are zero).
-                                    let any_selected = options.iter().any(|o| o.count > 0);
-
-                                    if any_selected {
-                                        // Confirm current multi-selection as-is
-                                        for option in options.iter_mut() {
-                                            option.is_selected = option.count > 0;
-                                        }
-                                    } else if let Some(idx) = original_index {
-                                        // Nothing selected at all — quick-pick the
-                                        // highlighted row so the user isn't left with an
-                                        // empty agent list.
-                                        for (i, option) in options.iter_mut().enumerate() {
-                                            if i == *idx {
-                                                option.count = 1;
-                                                option.is_selected = true;
-                                            } else {
-                                                option.count = 0;
-                                                option.is_selected = false;
-                                            }
-                                        }
-                                    } else {
-                                        // Fallback to name parsing if index is missing
-                                        // and nothing is selected — quick-pick by name.
-                                        if let Some(selected_model_name) =
-                                            text.split(" (x").next().map(|s| s.trim())
-                                        {
-                                            for option in options.iter_mut() {
-                                                if option.name == selected_model_name {
-                                                    option.count = 1;
-                                                    option.is_selected = true;
-                                                } else {
-                                                    option.count = 0;
-                                                    option.is_selected = false;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Apply all current selections and close modal
-                                    let modal_type = modal.modal_type.clone();
-                                    self.apply_modal_selection(modal_type, String::new());
-                                    // Focus returns to task description (handled by apply_modal_selection)
+                            match Self::activate_agent_selection_row(modal, modal.selected_index) {
+                                AgentSelectionActivation::Apply(modal_type) => {
+                                    self.apply_modal_selection(*modal_type, String::new());
                                     true
                                 }
-                                _ => false,
+                                AgentSelectionActivation::RedrawOnly => {
+                                    self.needs_redraw = true;
+                                    true
+                                }
+                                AgentSelectionActivation::None => false,
                             }
                         }
                         #[allow(unreachable_patterns)]
@@ -10046,33 +10287,32 @@ impl ViewModel {
                 }
             }
             MouseAction::ModalSelectOption(index) => {
-                if let Some(modal) = &self.active_modal {
+                let mut selection_to_apply: Option<(ModalType, String)> = None;
+                if let Some(modal) = &mut self.active_modal {
                     match &modal.modal_type {
-                        ModalType::AgentSelection { options, .. } => {
-                            // For ModelSelection modals, get the option name from the options array
-                            // using the filtered index map
-                            if let Some(FilteredOption::Option {
-                                original_index: Some(orig_idx),
-                                ..
-                            }) = modal.filtered_options.get(index)
-                            {
-                                if let Some(option) = options.get(*orig_idx) {
-                                    self.apply_modal_selection(
-                                        modal.modal_type.clone(),
-                                        option.name.clone(),
-                                    );
+                        ModalType::AgentSelection { .. } => {
+                            match Self::activate_agent_selection_row(modal, index) {
+                                AgentSelectionActivation::Apply(modal_type) => {
+                                    selection_to_apply = Some((*modal_type, String::new()));
                                 }
+                                AgentSelectionActivation::RedrawOnly => {
+                                    self.needs_redraw = true;
+                                }
+                                AgentSelectionActivation::None => {}
                             }
                         }
                         _ => {
                             // For other modal types, use filtered_options
                             if let Some(FilteredOption::Option { text, .. }) =
-                                modal.filtered_options.get(index)
+                                modal.filtered_options.get(index).cloned()
                             {
-                                self.apply_modal_selection(modal.modal_type.clone(), text.clone());
+                                selection_to_apply = Some((modal.modal_type.clone(), text));
                             }
                         }
                     }
+                }
+                if let Some((modal_type, selected_option)) = selection_to_apply {
+                    self.apply_modal_selection(modal_type, selected_option);
                 }
             }
             MouseAction::ModalApplyChanges => {
@@ -11358,16 +11598,55 @@ impl ViewModel {
 
     /// Update draft text
     pub fn update_draft_text(&mut self, text: &str, draft_id: &str) {
-        if let Some(card) = self.draft_cards.iter_mut().find(|c| c.id == draft_id) {
-            // Update textarea content by clearing and inserting new text
-            // Note: ratatui_textarea doesn't have select_all, so we recreate the textarea
-            card.description = tui_textarea::TextArea::new(
-                text.lines().map(|s| s.to_string()).collect::<Vec<String>>(),
-            );
-            card.description.set_word_wrap(true);
-            card.description.set_cursor_line_style(ratatui::style::Style::default());
-            card.description.disable_cursor_rendering();
+        if let Some(idx) = self.draft_cards.iter().position(|c| c.id == draft_id) {
+            let _ = self.set_draft_text(idx, text);
         }
+    }
+
+    fn focus_draft_textarea(&mut self, draft_index: usize) -> Result<(), String> {
+        if draft_index >= self.draft_cards.len() {
+            return Err(format!("Draft index {} is out of range", draft_index));
+        }
+
+        let new_focus = DashboardFocusState::DraftTask(draft_index);
+        self.close_autocomplete_if_leaving_textarea(new_focus);
+        self.change_focus(new_focus);
+        if let Some(card) = self.draft_cards.get_mut(draft_index) {
+            card.focus_element = CardFocusElement::TaskDescription;
+        }
+        self.sync_cursor_style_for_focused_textarea();
+        Ok(())
+    }
+
+    fn set_draft_text(&mut self, draft_index: usize, text: &str) -> Result<(), String> {
+        self.focus_draft_textarea(draft_index)?;
+
+        let changed = {
+            let card = self
+                .draft_cards
+                .get_mut(draft_index)
+                .ok_or_else(|| format!("Draft index {} is out of range", draft_index))?;
+            let changed = set_draft_card_description(card, text);
+            card.autocomplete
+                .after_textarea_change(&card.description, &mut self.needs_redraw);
+            changed
+        };
+
+        if let Some(card) = self.draft_cards.get(draft_index) {
+            self.autocomplete
+                .after_textarea_change(&card.description, &mut self.needs_redraw);
+        }
+
+        if changed {
+            self.mark_draft_dirty(draft_index);
+        } else {
+            self.needs_redraw = true;
+            self.update_footer();
+        }
+
+        self.status_bar.error_message = None;
+        self.status_bar.status_message = Some(format!("Updated draft {}", draft_index + 1));
+        Ok(())
     }
 
     /// Set draft repository
@@ -11719,6 +11998,84 @@ impl ViewModel {
 // View Model Creation Functions (moved from model.rs)
 
 /// Create a properly configured TextArea for draft card descriptions
+fn clamp_draft_textarea_cursor(text: &str, row: usize, col: usize) -> (u16, u16) {
+    let lines = if text.is_empty() {
+        vec![""]
+    } else {
+        text.split('\n').collect::<Vec<_>>()
+    };
+    let clamped_row = row.min(lines.len().saturating_sub(1));
+    let clamped_col = col.min(lines[clamped_row].chars().count());
+    (clamped_row as u16, clamped_col as u16)
+}
+
+fn sanitize_draft_card_description(card: &mut TaskEntryViewModel) -> bool {
+    let current = card.description.lines().join("\n");
+    let sanitized = crate::view_model::task_title::sanitize_terminal_artifacts(&current);
+    if sanitized == current {
+        return false;
+    }
+
+    let (cursor_row, cursor_col) = card.description.cursor();
+    let mut textarea = create_draft_card_textarea(&sanitized);
+    let (target_row, target_col) = clamp_draft_textarea_cursor(&sanitized, cursor_row, cursor_col);
+    textarea.move_cursor(tui_textarea::CursorMove::Jump(target_row, target_col));
+    card.description = textarea;
+    card.height = card.full_height();
+    card.on_content_changed();
+    true
+}
+
+fn set_draft_card_description(card: &mut TaskEntryViewModel, text: &str) -> bool {
+    let sanitized = crate::view_model::task_title::sanitize_terminal_artifacts(text);
+    let current = card.description.lines().join("\n");
+    if sanitized == current {
+        return false;
+    }
+
+    let mut textarea = create_draft_card_textarea(&sanitized);
+    let target_row = sanitized.lines().count().saturating_sub(1) as u16;
+    let target_col =
+        sanitized.lines().last().map(|line| line.chars().count()).unwrap_or_default() as u16;
+    textarea.move_cursor(tui_textarea::CursorMove::Jump(target_row, target_col));
+    card.description = textarea;
+    card.height = card.full_height();
+    true
+}
+
+fn normalize_dashboard_mouse_handoff_restore_focus(
+    requested: Option<DashboardFocusState>,
+    draft_count: usize,
+    task_count: usize,
+) -> DashboardFocusState {
+    match requested {
+        Some(DashboardFocusState::DraftTask(idx)) if idx < draft_count => {
+            DashboardFocusState::DraftTask(idx)
+        }
+        Some(DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx))
+            if idx < task_count =>
+        {
+            DashboardFocusState::ExistingTask(idx)
+        }
+        Some(DashboardFocusState::FilterBarLine)
+        | Some(DashboardFocusState::FilterBarSeparator)
+        | Some(DashboardFocusState::Filter(_)) => DashboardFocusState::FilterBarLine,
+        _ if draft_count > 0 => DashboardFocusState::DraftTask(0),
+        _ if task_count > 0 => DashboardFocusState::ExistingTask(0),
+        _ => DashboardFocusState::FilterBarLine,
+    }
+}
+
+fn selected_card_for_focus(focus: DashboardFocusState) -> Option<usize> {
+    match focus {
+        DashboardFocusState::DraftTask(idx) => Some(idx),
+        DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => {
+            Some(idx + 1)
+        }
+        _ => None,
+    }
+}
+
 fn create_draft_card_textarea(text: &str) -> tui_textarea::TextArea<'static> {
     let mut textarea =
         tui_textarea::TextArea::new(text.lines().map(|s| s.to_string()).collect::<Vec<String>>());
@@ -13237,6 +13594,7 @@ fn create_status_bar_view_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_core::{DefaultWorkspaceTermsEnumerator, EmptyWorkspaceFilesEnumerator};
 
     /// Regression test for DS-160: tests must never operate on the production
     /// tmux server.
@@ -13428,5 +13786,202 @@ mod tests {
             textarea.word_wrap(),
             "Draft card textarea should enable word wrap"
         );
+    }
+
+    #[test]
+    fn agent_selection_click_quick_picks_highlighted_model_when_none_selected() {
+        let mut modal = ModalViewModel {
+            title: "Agent Selection".to_string(),
+            input_value: String::new(),
+            filtered_options: vec![
+                FilteredOption::Separator {
+                    label: Some("▾ Claude".to_string()),
+                },
+                FilteredOption::Option {
+                    text: "  Claude Opus 4.6".to_string(),
+                    selected: true,
+                    original_index: Some(0),
+                },
+            ],
+            selected_index: 1,
+            modal_type: ModalType::AgentSelection {
+                options: vec![AgentSelectionViewModel {
+                    name: "Claude Opus 4.6".to_string(),
+                    group_label: "Claude".to_string(),
+                    count: 0,
+                    is_selected: false,
+                    original_index: 0,
+                }],
+                group_states: std::collections::HashMap::from([("Claude".to_string(), true)]),
+            },
+        };
+
+        let activation = ViewModel::activate_agent_selection_row(&mut modal, 1);
+        match activation {
+            AgentSelectionActivation::Apply(_) => {}
+            AgentSelectionActivation::None | AgentSelectionActivation::RedrawOnly => {
+                panic!("expected agent row click to apply the current selection")
+            }
+        }
+
+        let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+            panic!("agent selection modal type expected");
+        };
+        assert_eq!(options[0].count, 1, "clicked row should become selected");
+        assert!(
+            options[0].is_selected,
+            "clicked row should be marked selected for apply"
+        );
+    }
+
+    #[test]
+    fn agent_selection_click_on_group_header_toggles_expansion() {
+        let mut modal = ModalViewModel {
+            title: "Agent Selection".to_string(),
+            input_value: String::new(),
+            filtered_options: vec![FilteredOption::Separator {
+                label: Some("▾ Claude".to_string()),
+            }],
+            selected_index: 0,
+            modal_type: ModalType::AgentSelection {
+                options: vec![AgentSelectionViewModel {
+                    name: "Claude Opus 4.6".to_string(),
+                    group_label: "Claude".to_string(),
+                    count: 1,
+                    is_selected: true,
+                    original_index: 0,
+                }],
+                group_states: std::collections::HashMap::from([("Claude".to_string(), true)]),
+            },
+        };
+
+        let activation = ViewModel::activate_agent_selection_row(&mut modal, 0);
+        match activation {
+            AgentSelectionActivation::RedrawOnly => {}
+            AgentSelectionActivation::None | AgentSelectionActivation::Apply(_) => {
+                panic!("expected group-header click to toggle expansion only")
+            }
+        }
+
+        let ModalType::AgentSelection { group_states, .. } = &modal.modal_type else {
+            panic!("agent selection modal type expected");
+        };
+        assert_eq!(
+            group_states.get("Claude").copied(),
+            Some(false),
+            "clicked header should collapse the group"
+        );
+    }
+
+    #[test]
+    fn agent_selection_click_replaces_existing_selection_with_clicked_row() {
+        let mut modal = ModalViewModel {
+            title: "Agent Selection".to_string(),
+            input_value: String::new(),
+            filtered_options: vec![
+                FilteredOption::Separator {
+                    label: Some("▾ Claude".to_string()),
+                },
+                FilteredOption::Option {
+                    text: "  Claude Opus 4.6".to_string(),
+                    selected: false,
+                    original_index: Some(0),
+                },
+                FilteredOption::Option {
+                    text: "  Claude Sonnet 4.6".to_string(),
+                    selected: true,
+                    original_index: Some(1),
+                },
+            ],
+            selected_index: 2,
+            modal_type: ModalType::AgentSelection {
+                options: vec![
+                    AgentSelectionViewModel {
+                        name: "Claude Opus 4.6".to_string(),
+                        group_label: "Claude".to_string(),
+                        count: 0,
+                        is_selected: false,
+                        original_index: 0,
+                    },
+                    AgentSelectionViewModel {
+                        name: "Claude Sonnet 4.6".to_string(),
+                        group_label: "Claude".to_string(),
+                        count: 1,
+                        is_selected: true,
+                        original_index: 1,
+                    },
+                ],
+                group_states: std::collections::HashMap::from([("Claude".to_string(), true)]),
+            },
+        };
+
+        let activation = ViewModel::activate_agent_selection_row(&mut modal, 1);
+        match activation {
+            AgentSelectionActivation::Apply(_) => {}
+            AgentSelectionActivation::None | AgentSelectionActivation::RedrawOnly => {
+                panic!("expected clicked agent row to apply immediately")
+            }
+        }
+
+        let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+            panic!("agent selection modal type expected");
+        };
+        assert_eq!(options[0].count, 1, "clicked row should become selected");
+        assert!(
+            options[0].is_selected,
+            "clicked row should be marked selected"
+        );
+        assert_eq!(options[1].count, 0, "previous selection should be cleared");
+        assert!(
+            !options[1].is_selected,
+            "previous selection should no longer be marked selected"
+        );
+    }
+
+    #[test]
+    fn set_draft_card_description_replaces_entire_prompt() {
+        let task = DraftTask {
+            id: "draft-1".to_string(),
+            description: "old prompt".to_string(),
+            repository: "/tmp/repo".to_string(),
+            branch: "main".to_string(),
+            selected_agents: vec![],
+            created_at: "2026-03-24 00:00:00".to_string(),
+            repository_id: None,
+        };
+        let mut card = create_draft_card_from_task(
+            task,
+            CardFocusElement::TaskDescription,
+            None,
+            None,
+            Arc::new(EmptyWorkspaceFilesEnumerator),
+            Arc::new(ah_workflows::WorkflowProcessor::new(
+                ah_workflows::WorkflowConfig::default(),
+            )),
+            Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::new(
+                EmptyWorkspaceFilesEnumerator,
+            ))),
+        );
+
+        assert!(set_draft_card_description(
+            &mut card,
+            "new prompt line 1\nnew prompt line 2"
+        ));
+        assert_eq!(
+            card.description.lines().join("\n"),
+            "new prompt line 1\nnew prompt line 2"
+        );
+        assert_eq!(card.description.cursor(), (1, 17));
+    }
+
+    #[test]
+    fn normalize_dashboard_mouse_handoff_restore_focus_prefers_last_task_focus() {
+        let focus = normalize_dashboard_mouse_handoff_restore_focus(
+            Some(DashboardFocusState::ExistingTask(2)),
+            1,
+            3,
+        );
+        assert_eq!(focus, DashboardFocusState::ExistingTask(2));
+        assert_eq!(selected_card_for_focus(focus), Some(3));
     }
 }

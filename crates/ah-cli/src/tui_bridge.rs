@@ -20,6 +20,11 @@ pub async fn try_connect() -> Option<ControlClient> {
     ControlClient::connect().await.ok()
 }
 
+/// Attempt to connect to a named TUI dashboard's control socket.
+pub async fn try_connect_named(name: Option<&str>) -> Option<ControlClient> {
+    ControlClient::connect_named(name).await.ok()
+}
+
 /// Send a request through the control socket and return the response.
 ///
 /// Convenience wrapper that handles connection, request, and response in one call.
@@ -29,9 +34,24 @@ pub async fn call(method: &str, params: serde_json::Value) -> Option<ControlResp
     client.call(method, params).await.ok()
 }
 
+/// Send a request through a named dashboard control socket.
+pub async fn call_named(
+    name: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<ControlResponse> {
+    let mut client = try_connect_named(name).await?;
+    client.call(method, params).await.ok()
+}
+
 /// Check if a TUI dashboard is running (control socket is connectable).
 pub async fn is_tui_running() -> bool {
     ControlClient::is_available().await
+}
+
+/// Check if a named TUI dashboard is running.
+pub async fn is_tui_running_named(name: Option<&str>) -> bool {
+    ControlClient::is_available_named(name).await
 }
 
 /// Route a task.list request through the control socket if a TUI is running,
@@ -89,6 +109,20 @@ pub async fn session_inject_input(session_id: &str, input: &str) -> Option<Contr
     .await
 }
 
+/// Inject input into a session's PTY through a named control socket.
+pub async fn session_inject_input_named(
+    name: Option<&str>,
+    session_id: &str,
+    input: &str,
+) -> Option<ControlResponse> {
+    call_named(
+        name,
+        "session.inject_input",
+        serde_json::json!({"session_id": session_id, "input": input}),
+    )
+    .await
+}
+
 /// Route a task.create request through the control socket.
 ///
 /// Creates and launches a task through the TUI's TaskManager, ensuring the
@@ -114,4 +148,35 @@ pub async fn task_create(
 /// Force a TUI dashboard refresh through the control socket.
 pub async fn refresh_tui() -> Option<ControlResponse> {
     call("tui.refresh", serde_json::json!({})).await
+}
+
+/// Inspect the live dashboard through a named control socket.
+pub async fn inspect_tui_named(name: Option<&str>, scope: &str) -> Option<serde_json::Value> {
+    let resp = call_named(name, "tui.inspect", serde_json::json!({ "scope": scope })).await?;
+    resp.result
+}
+
+/// Dispatch a dashboard click through a named control socket.
+pub async fn click_tui_named(
+    name: Option<&str>,
+    params: serde_json::Value,
+) -> Option<ControlResponse> {
+    call_named(name, "tui.click", params).await
+}
+
+/// Replace the contents of a live dashboard draft textarea.
+pub async fn set_tui_draft_text_named(
+    name: Option<&str>,
+    draft_index: usize,
+    text: &str,
+) -> Option<ControlResponse> {
+    call_named(
+        name,
+        "tui.draft.set_text",
+        serde_json::json!({
+            "draft_index": draft_index,
+            "text": text,
+        }),
+    )
+    .await
 }

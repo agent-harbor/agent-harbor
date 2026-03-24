@@ -40,7 +40,17 @@ use tracing::{debug, error, info, warn};
 /// with a dedicated filename so the control socket can coexist alongside the
 /// recorder IPC socket.
 pub fn control_socket_path() -> PathBuf {
-    crate::task_manager_wire::socket_dir().join("tui-control.sock")
+    let instance_name = std::env::var("AH_INSTANCE_NAME").ok();
+    control_socket_path_for_name(instance_name.as_deref())
+}
+
+/// Returns the control socket path for an explicit dashboard instance name.
+pub fn control_socket_path_for_name(name: Option<&str>) -> PathBuf {
+    let filename = match name {
+        Some(name) if !name.is_empty() => format!("tui-control-{name}.sock"),
+        _ => "tui-control.sock".to_string(),
+    };
+    crate::task_manager_wire::socket_dir().join(filename)
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +156,20 @@ pub async fn read_message<R: AsyncReadExt + Unpin, T: serde::de::DeserializeOwne
 // Server
 // ---------------------------------------------------------------------------
 
+/// Hooks that let a running TUI expose richer live-dashboard automation.
+type DashboardBridgeFn =
+    dyn Fn(&serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync;
+
+#[derive(Clone)]
+pub struct DashboardControlBridge {
+    /// Produce an inspect snapshot for the current dashboard state.
+    pub inspect: Arc<DashboardBridgeFn>,
+    /// Resolve a click target and dispatch the click into the live dashboard UI.
+    pub click: Arc<DashboardBridgeFn>,
+    /// Replace the contents of a live dashboard draft textarea.
+    pub draft_set_text: Arc<DashboardBridgeFn>,
+}
+
 /// Configuration for the control socket server.
 pub struct ControlServerConfig {
     /// The task manager instance (same one driving the TUI ViewModel).
@@ -153,6 +177,8 @@ pub struct ControlServerConfig {
     /// Sender for notifying the TUI event loop that something changed.
     /// The server sends `()` on mutation to trigger a redraw.
     pub refresh_tx: Option<crossbeam_channel::Sender<()>>,
+    /// Optional bridge for richer live-dashboard automation like inspect/click.
+    pub dashboard_bridge: Option<DashboardControlBridge>,
 }
 
 /// Spawn the control socket server as a background tokio task.
@@ -196,14 +222,16 @@ async fn run_server(path: &Path, config: ControlServerConfig) -> std::io::Result
 
     let task_manager = config.task_manager;
     let refresh_tx = config.refresh_tx;
+    let dashboard_bridge = config.dashboard_bridge;
 
     loop {
         match listener.accept().await {
             Ok(stream) => {
                 let tm = task_manager.clone();
                 let rtx = refresh_tx.clone();
+                let bridge = dashboard_bridge.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, tm, rtx).await {
+                    if let Err(e) = handle_connection(stream, tm, rtx, bridge).await {
                         debug!("Control socket connection error: {}", e);
                     }
                 });
@@ -222,6 +250,7 @@ async fn handle_connection(
     mut stream: ah_ipc::BoxedIpcStream,
     task_manager: Arc<dyn TaskManager>,
     refresh_tx: Option<crossbeam_channel::Sender<()>>,
+    dashboard_bridge: Option<DashboardControlBridge>,
 ) -> std::io::Result<()> {
     loop {
         let req: ControlRequest = match read_message(&mut stream).await {
@@ -233,7 +262,7 @@ async fn handle_connection(
             Err(e) => return Err(e),
         };
 
-        let response = dispatch_request(&req, &task_manager, &refresh_tx).await;
+        let response = dispatch_request(&req, &task_manager, &refresh_tx, &dashboard_bridge).await;
         write_message(&mut stream, &response).await?;
     }
 }
@@ -243,6 +272,7 @@ async fn dispatch_request(
     req: &ControlRequest,
     task_manager: &Arc<dyn TaskManager>,
     refresh_tx: &Option<crossbeam_channel::Sender<()>>,
+    dashboard_bridge: &Option<DashboardControlBridge>,
 ) -> ControlResponse {
     match req.method.as_str() {
         "task.list" => handle_task_list(req).await,
@@ -259,6 +289,9 @@ async fn dispatch_request(
         "session.list" => handle_session_list(req).await,
         "session.status" => handle_session_status(req).await,
         "session.inject_input" => handle_session_inject_input(req, task_manager).await,
+        "tui.inspect" => handle_tui_inspect(req, dashboard_bridge),
+        "tui.click" => handle_tui_click(req, dashboard_bridge),
+        "tui.draft.set_text" => handle_tui_draft_set_text(req, dashboard_bridge),
         "tui.refresh" => {
             notify_refresh(refresh_tx);
             ControlResponse::ok(req.id, serde_json::json!({"refreshed": true}))
@@ -560,26 +593,60 @@ async fn handle_session_inject_input(
             .map_err(|e| format!("Query error: {}", e))?
             .ok_or_else(|| format!("Session '{}' not found", session_id))?;
 
-        // Try tmux send-keys as primary mechanism
-        if let (Some(ref mux_session), Some(mux_window)) =
-            (&session.mux_session, session.mux_window)
-        {
-            let target = format!("{}:{}", mux_session, mux_window);
-            let output = std::process::Command::new("tmux")
-                .args([
-                    "-L",
-                    "agent-harbor",
-                    "send-keys",
-                    "-t",
-                    &target,
-                    "-l",
-                    input,
-                ])
+        let mut pane_target = None;
+        let pane_output = ah_mux::tmux::tmux_command()
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}\t#{pane_dead}\t#{@ah_session_id}",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to enumerate tmux panes: {}", e))?;
+
+        if pane_output.status.success() {
+            let mut dead_match = None;
+            for line in String::from_utf8_lossy(&pane_output.stdout).lines() {
+                let mut parts = line.splitn(3, '\t');
+                let pane_id = parts.next().unwrap_or("").trim();
+                let pane_dead = parts.next().unwrap_or("").trim() == "1";
+                let tagged_session_id = parts.next().unwrap_or("").trim();
+                if pane_id.is_empty() || tagged_session_id != session_id {
+                    continue;
+                }
+                if !pane_dead {
+                    pane_target = Some(pane_id.to_string());
+                    break;
+                }
+                if dead_match.is_none() {
+                    dead_match = Some(pane_id.to_string());
+                }
+            }
+            if pane_target.is_none() {
+                pane_target = dead_match;
+            }
+        }
+
+        if pane_target.is_none() {
+            if let (Some(ref mux_session), Some(mux_window)) =
+                (&session.mux_session, session.mux_window)
+            {
+                pane_target = Some(format!("{}:{}", mux_session, mux_window));
+            }
+        }
+
+        if let Some(target) = pane_target {
+            let output = ah_mux::tmux::tmux_command()
+                .args(["send-keys", "-t", &target, "-l", input])
                 .output()
                 .map_err(|e| format!("Failed to run tmux: {}", e))?;
 
             if output.status.success() {
-                return Ok(serde_json::json!({"injected": true, "session_id": session_id}));
+                return Ok(serde_json::json!({
+                    "injected": true,
+                    "session_id": session_id,
+                    "target": target,
+                }));
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("tmux send-keys failed: {}", stderr));
@@ -602,6 +669,48 @@ async fn handle_session_inject_input(
     }
 }
 
+fn handle_tui_inspect(
+    req: &ControlRequest,
+    dashboard_bridge: &Option<DashboardControlBridge>,
+) -> ControlResponse {
+    let Some(bridge) = dashboard_bridge else {
+        return ControlResponse::err(req.id, -32601, "Dashboard inspect is not available");
+    };
+
+    match (bridge.inspect)(&req.params) {
+        Ok(value) => ControlResponse::ok(req.id, value),
+        Err(message) => ControlResponse::err(req.id, -32000, message),
+    }
+}
+
+fn handle_tui_click(
+    req: &ControlRequest,
+    dashboard_bridge: &Option<DashboardControlBridge>,
+) -> ControlResponse {
+    let Some(bridge) = dashboard_bridge else {
+        return ControlResponse::err(req.id, -32601, "Dashboard click is not available");
+    };
+
+    match (bridge.click)(&req.params) {
+        Ok(value) => ControlResponse::ok(req.id, value),
+        Err(message) => ControlResponse::err(req.id, -32000, message),
+    }
+}
+
+fn handle_tui_draft_set_text(
+    req: &ControlRequest,
+    dashboard_bridge: &Option<DashboardControlBridge>,
+) -> ControlResponse {
+    let Some(bridge) = dashboard_bridge else {
+        return ControlResponse::err(req.id, -32601, "Dashboard draft control is not available");
+    };
+
+    match (bridge.draft_set_text)(&req.params) {
+        Ok(value) => ControlResponse::ok(req.id, value),
+        Err(message) => ControlResponse::err(req.id, -32000, message),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Client (for CLI usage)
 // ---------------------------------------------------------------------------
@@ -620,6 +729,13 @@ impl ControlClient {
         Ok(Self { stream, next_id: 1 })
     }
 
+    /// Connect to a named dashboard instance's control socket.
+    pub async fn connect_named(name: Option<&str>) -> std::io::Result<Self> {
+        let path = control_socket_path_for_name(name);
+        let stream = ah_ipc::connect(&path).await?;
+        Ok(Self { stream, next_id: 1 })
+    }
+
     /// Connect to a control socket at a specific path.
     pub async fn connect_to(path: &Path) -> std::io::Result<Self> {
         let stream = ah_ipc::connect(path).await?;
@@ -629,6 +745,11 @@ impl ControlClient {
     /// Check if a control socket exists and is connectable.
     pub async fn is_available() -> bool {
         Self::connect().await.is_ok()
+    }
+
+    /// Check if a named control socket exists and is connectable.
+    pub async fn is_available_named(name: Option<&str>) -> bool {
+        Self::connect_named(name).await.is_ok()
     }
 
     /// Send a request and wait for the response.
@@ -680,6 +801,14 @@ mod tests {
         let path2 = control_socket_path();
         assert_eq!(path1, path2);
         assert!(path1.to_str().unwrap().contains("tui-control.sock"));
+    }
+
+    #[test]
+    fn control_socket_path_with_name_is_deterministic() {
+        let path1 = control_socket_path_for_name(Some("qa"));
+        let path2 = control_socket_path_for_name(Some("qa"));
+        assert_eq!(path1, path2);
+        assert!(path1.to_str().unwrap().contains("tui-control-qa.sock"));
     }
 
     #[test]

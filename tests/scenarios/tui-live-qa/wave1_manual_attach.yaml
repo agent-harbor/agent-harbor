@@ -1,0 +1,786 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: tui_live_qa_wave1_manual_attach
+description: >
+  Focused live-dashboard QA pack for a manually started Agent Harbor TUI.
+  The operator starts `ah tui` manually. The runner then attaches through the
+  live CLI/control-socket surface and captures dashboard plus agent-pane state.
+kind: tui-live-qa
+schemaVersion: 1
+tags: [tui, live-qa, manual-attach, wave1]
+
+specRefs:
+  - specs/Public/TUI-Live-QA-Automation.status.md
+  - specs/Public/TUI-Live-QA-CLI.md
+  - specs/Public/TUI-Dashboard-Test-Scenarios.md
+
+requirements:
+  liveAuthenticatedAgents: true
+  inspectAgentWindows: true
+  simplePromptsOnly: true
+
+attach:
+  mode: manual
+  dashboardInstance: default
+  require:
+    controlSocket: true
+    dashboardVisible: true
+  terminal:
+    width: 200
+    height: 50
+
+defaults:
+  cliBinary: ah
+  json: true
+  settleMs: 500
+  pollMs: 250
+  timeouts:
+    attachSecs: 15
+    taskSecs: 45
+    idleSecs: 600
+  capture:
+    formats: [plain, ansi]
+    dashboardEveryStep: true
+    sessionOnAssert: true
+  artifacts:
+    rootPattern: logs/tui-live-qa-{timestamp}
+    bugBundles: true
+
+profiles:
+  codex_live_simple:
+    createVia:
+      command: task.create
+      args:
+        agent: codex
+        model: gpt-5.3-codex
+        createTaskFiles: no
+        createMetadataCommits: no
+  codex_live_hold:
+    createVia:
+      command: task.create
+      args:
+        agent: codex
+        model: gpt-5.3-codex
+        createTaskFiles: no
+        createMetadataCommits: no
+  claude_live_simple:
+    createVia:
+      command: task.create
+      args:
+        agent: claude
+        model: sonnet
+        createTaskFiles: no
+        createMetadataCommits: no
+
+stepTemplates:
+  verify-attach:
+    run:
+      command: tui.inspect
+      args:
+        scope: all
+    expect:
+      jsonEquals:
+        - path: '$.attached'
+          value: true
+
+beforeEach:
+  - verify-attach
+
+scenarios:
+  - id: LQ-001
+    title: Open task window and return with F1
+    dsRefs: [DS-105]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq001-open-focus
+      prompt: Reply with "live qa ready" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-open-target
+        run:
+          command: tui.inspect
+          args:
+            scope: targets
+        expect:
+          targetsContain:
+            - 'task-action:${taskId}:open'
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: wait-session-visible
+        run:
+          command: session.wait
+          args:
+            sessionId: '${primarySessionId}'
+            forStatus: [running, idle, completed]
+            timeoutSecs: 45
+      - id: return-to-dashboard
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [F1]
+      - id: assert-dashboard-focus
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.focus.task_id'
+              value: '${taskId}'
+
+  - id: LQ-002
+    title: Normal completion lifecycle reaches clearable state
+    dsRefs: [DS-041, DS-071]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq002-normal-complete
+      prompt: Print "hello from live qa" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-terminal-state
+        run:
+          command: task.wait
+          args:
+            taskId: '${taskId}'
+            forStatus: [idle, completed]
+            timeoutSecs: 45
+      - id: assert-clear-visible
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          targetsContain:
+            - 'task-action:${taskId}:clear'
+
+  - id: LQ-003
+    title: Interrupt path uses stop semantics, not clear semantics
+    dsRefs: [DS-106, DS-055]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq003-interrupt
+      prompt: Reply with "ready" and wait for my next instruction.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-running
+        run:
+          command: task.wait
+          args:
+            taskId: '${taskId}'
+            forStatus: [running]
+            timeoutSecs: 45
+      - id: click-stop
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:stop'
+      - id: assert-no-clear-before-terminal
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonPathAbsent:
+            - '$.dashboard.targets[?(@.id=="task-action:${taskId}:clear" && @.visible_before_terminal==true)]'
+
+  - id: LQ-004
+    title: Clear removes completed work and cleans mapped resources
+    dsRefs: [DS-052, DS-054]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq004-clear
+      prompt: Reply with "done" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-clear-visible
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          targetsContain:
+            - 'task-action:${taskId}:clear'
+      - id: clear-task
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:clear'
+      - id: assert-card-removed
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          targetsAbsent:
+            - 'task-card:${taskId}'
+
+  - id: LQ-005
+    title: Login or reprompt prompt becomes actionable recovery state
+    dsRefs: [DS-070]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq005-login-prompt
+      prompt: Trigger the configured login-required or reprompt fixture and stop at the first prompt.
+    notes:
+      - This scenario may be backed by a provider-specific fixture instead of a natural login expiration.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-actionable-state
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          targetsContain:
+            - 'task-action:${taskId}:clear'
+
+  - id: LQ-006
+    title: Up-arrow history works through the live TUI path
+    dsRefs: [DS-088]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq006-history
+      prompt: Reply with "ready for follow-up" and wait for my next instruction.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: send-follow-up
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            literal: explain the previous answer in one line
+      - id: send-enter
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [Enter]
+      - id: request-history
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [Up]
+      - id: capture-history-state
+        run:
+          command: tui.capture
+          args:
+            target: active
+            format: plain
+
+  - id: LQ-007
+    title: Double-click inside agent pane does not spawn dashboard modal
+    dsRefs: [DS-090]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq007-double-click
+      prompt: Reply with "pane open" and wait.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: double-click-agent-body
+        run:
+          command: tui.click
+          args:
+            target: active
+            col: 20
+            row: 10
+            count: 2
+      - id: assert-no-dashboard-modal
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal'
+              value: null
+
+  - id: LQ-008
+    title: Repository selector accepts clicked suggestion
+    dsRefs: [DS-158]
+    steps:
+      - id: open-repository-selector
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'draft-action:repository'
+      - id: assert-repository-modal
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal.kind'
+              value: repository_selector
+      - id: click-first-suggestion
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'modal-option:repository_selector:0'
+      - id: capture-post-selection
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+
+  - id: LQ-009
+    title: Repo and branch metadata update from live agent activity
+    dsRefs: [DS-245, DS-246]
+    profile: codex_live_hold
+    createTask:
+      branch: live-qa-lq009-metadata
+      prompt: >
+        Run `git checkout -b live-qa-lq009-runtime`, print the current branch,
+        and wait for my next instruction.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+          primarySessionId: $.session_ids[0]
+      - id: wait-metadata-update
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonPathExists:
+            - '$.dashboard.visible_tasks[?(@.task_id=="${taskId}" && @.branch!="live-qa-lq009-metadata")]'
+            - '$.dashboard.visible_tasks[?(@.task_id=="${taskId}" && @.repository!=null)]'
+
+  - id: LQ-010
+    title: Ctrl+J inserts a draft newline without launching
+    dsRefs: [DS-011, DS-012]
+    steps:
+      - id: replace-draft
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            literal: first line
+            replace: true
+            draftIndex: 0
+      - id: insert-newline
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            keys: [C-j]
+      - id: append-second-line
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            literal: second line
+      - id: assert-draft-still-focused
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.focus.kind'
+              value: draft_task
+      - id: capture-multiline-draft
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - first line
+            - second line
+
+  - id: LQ-011
+    title: Repository selector accepts an existing typed directory path
+    dsRefs: [DS-031]
+    notes:
+      - '`${workspaceRoot}` should resolve to the attached dashboard checkout path.'
+    steps:
+      - id: open-repository-selector
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'draft-action:repository'
+      - id: type-existing-path
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            literal: '${workspaceRoot}'
+      - id: accept-existing-path
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            keys: [Enter]
+      - id: assert-repository-modal-closed
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal'
+              value: null
+      - id: capture-repository-after-accept
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+
+  - id: LQ-012
+    title: Repository selector rejects a missing path and stays actionable
+    dsRefs: [DS-032, DS-033]
+    notes:
+      - '`${missingWorkspacePath}` should be a definitely nonexistent path under the attached checkout root.'
+    steps:
+      - id: open-repository-selector
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'draft-action:repository'
+      - id: type-missing-path
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            literal: '${missingWorkspacePath}'
+      - id: reject-missing-path
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            keys: [Enter]
+      - id: assert-repository-modal-still-open
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal.kind'
+              value: repository_selector
+      - id: capture-missing-path-state
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - Tip:
+            - directory path
+
+  - id: LQ-013
+    title: Branch selector accepts a typed branch name
+    dsRefs: [DS-038, DS-039, DS-040]
+    notes:
+      - 'Use a branch name known to exist in the selected repository. `main` is the default expectation for this repo.'
+    steps:
+      - id: open-branch-selector
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'draft-action:branch'
+      - id: type-branch-name
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            literal: main
+      - id: accept-branch
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            keys: [Enter]
+      - id: assert-branch-modal-closed
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal'
+              value: null
+      - id: capture-branch-after-accept
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - main
+
+  - id: LQ-014
+    title: First click after F1 return is honored
+    dsRefs: [DS-110, DS-111]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq014-first-click
+      prompt: Reply with "first click ready" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: open-task-window
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:open'
+      - id: return-to-dashboard
+        run:
+          command: tui.send-keys
+          args:
+            target: active
+            keys: [F1]
+      - id: click-info-immediately
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:info'
+      - id: assert-task-info-opened
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal.kind'
+              value: task_info
+
+  - id: LQ-015
+    title: Task Info modal exposes live task metadata
+    dsRefs: [DS-006]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq015-task-info
+      prompt: Reply with "task info ready" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: click-info
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'task-action:${taskId}:info'
+      - id: assert-task-info-modal
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal.kind'
+              value: task_info
+      - id: capture-task-info
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - Working Dir
+
+  - id: LQ-016
+    title: Completed card shows done cue and clear action
+    dsRefs: [DS-014, DS-016, DS-017]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq016-done-cue
+      prompt: Reply with "done cue ok" and then stop.
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: wait-completed
+        run:
+          command: task.wait
+          args:
+            taskId: '${taskId}'
+            forStatus: [completed]
+            timeoutSecs: 45
+      - id: assert-clear-target-visible
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          targetsContain:
+            - 'task-action:${taskId}:clear'
+      - id: capture-completed-card
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - '[DONE]'
+            - Clear
+
+  - id: LQ-017
+    title: Title summary removes generic opener and markdown prefix noise
+    dsRefs: [DS-020, DS-021, DS-080, DS-081]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq017-title-normalize
+      prompt: |
+        Please help me with the following task:
+        - say normalized title ok then stop
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: assert-normalized-title
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonPathExists:
+            - '$.dashboard.visible_tasks[?(@.task_id=="${taskId}" && @.title=="say normalized title ok then stop")]'
+
+  - id: LQ-018
+    title: Long task titles truncate at a sane word boundary
+    dsRefs: [DS-243]
+    profile: codex_live_simple
+    createTask:
+      branch: live-qa-lq018-title-truncate
+      prompt: >
+        say alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu
+        nu xi omicron then stop
+    steps:
+      - id: create-task
+        run:
+          command: task.create
+        save:
+          taskId: $.task_id
+      - id: assert-truncated-title
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonPathExists:
+            - '$.dashboard.visible_tasks[?(@.task_id=="${taskId}" && @.title=="say alpha beta gamma delta epsilon zeta eta theta iota…")]'
+
+  - id: LQ-019
+    title: Agent selector click applies the clicked live model
+    dsRefs: [DS-027, DS-028, DS-029, DS-030]
+    steps:
+      - id: open-agent-selector
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'draft-action:agent'
+      - id: assert-agent-selector-open
+        run:
+          command: tui.inspect
+          args:
+            scope: all
+        expect:
+          jsonEquals:
+            - path: '$.dashboard.active_modal.kind'
+              value: agent_selector
+      - id: filter-to-codex
+        run:
+          command: tui.send-keys
+          args:
+            target: dashboard
+            literal: codex
+      - id: click-filtered-agent-row
+        run:
+          command: tui.click
+          args:
+            target: dashboard
+            targetId: 'modal-option:agent_selector:1'
+      - id: capture-post-agent-selection
+        run:
+          command: tui.capture
+          args:
+            target: dashboard
+            format: plain
+        expect:
+          textContains:
+            - Codex

@@ -10,6 +10,11 @@ use ah_domain_types::task::TaskExecution;
 
 const MAX_TITLE_CHARS: usize = 60;
 
+pub(crate) fn sanitize_terminal_artifacts(text: &str) -> String {
+    let cleaned = strip_terminal_control_sequences(text);
+    strip_terminal_response_prefixes(&cleaned)
+}
+
 fn trim_title_length(title: &str) -> String {
     let char_count = title.chars().count();
     if char_count <= MAX_TITLE_CHARS {
@@ -32,8 +37,131 @@ fn trim_title_length(title: &str) -> String {
     format!("{}…", trimmed)
 }
 
+fn strip_terminal_control_sequences(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(&next_ch) = chars.peek() {
+                        if next_ch.is_ascii_alphabetic() || next_ch == '@' {
+                            chars.next();
+                            break;
+                        } else if next_ch.is_ascii_control() && next_ch != '\n' && next_ch != '\t' {
+                            break;
+                        } else {
+                            chars.next();
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next_ch) = chars.next() {
+                        if next_ch == '\x07' {
+                            break;
+                        }
+                        if next_ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(') | Some(')') => {
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\n' | '\t' => result.push(ch),
+            ch if ch.is_ascii_control() => {}
+            _ => result.push(ch),
+        }
+    }
+
+    result
+}
+
+fn strip_terminal_response_prefixes(text: &str) -> String {
+    text.lines()
+        .map(strip_terminal_response_prefixes_from_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_terminal_response_prefixes_from_line(line: &str) -> String {
+    let leading_ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (leading_ws, mut remainder) = line.split_at(leading_ws_len);
+
+    loop {
+        let stripped = if let Some(rest) = strip_device_attributes_response_prefix(remainder) {
+            Some(rest.trim_start())
+        } else {
+            strip_terminal_version_response_prefix(remainder).map(|rest| rest.trim_start())
+        };
+
+        match stripped {
+            Some(rest) => remainder = rest,
+            None => break,
+        }
+    }
+
+    format!("{leading_ws}{remainder}")
+}
+
+fn strip_device_attributes_response_prefix(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let mut idx = 0usize;
+    let starts_with_marker = matches!(bytes.first(), Some(b'?') | Some(b'>'));
+    if starts_with_marker {
+        idx += 1;
+    }
+
+    let mut saw_digit = false;
+    let mut saw_separator = false;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'0'..=b'9' => {
+                saw_digit = true;
+                idx += 1;
+            }
+            b';' => {
+                if !saw_digit {
+                    return None;
+                }
+                saw_separator = true;
+                idx += 1;
+            }
+            b'c' if saw_digit && (saw_separator || starts_with_marker) => {
+                return Some(&text[idx + 1..]);
+            }
+            _ => return None,
+        }
+    }
+
+    None
+}
+
+fn strip_terminal_version_response_prefix(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("P>|")?;
+    match rest.find('\\') {
+        Some(idx) => Some(&rest[idx + 1..]),
+        None => Some(""),
+    }
+}
+
 fn normalize_title_line(raw: &str) -> Option<String> {
-    let mut line = raw.trim();
+    let sanitized = sanitize_terminal_artifacts(raw);
+    let mut line = sanitized.trim();
     if line.is_empty() {
         return None;
     }
@@ -230,9 +358,10 @@ fn title_line_score(line: &str) -> i32 {
 }
 
 pub(crate) fn summarize_description(description: &str) -> Option<String> {
+    let sanitized = sanitize_terminal_artifacts(description);
     let mut best_line: Option<String> = None;
     let mut best_score = i32::MIN;
-    for line in description.lines() {
+    for line in sanitized.lines() {
         for candidate in sentence_candidates(line) {
             let stripped = strip_leading_request_phrases(&candidate);
             let Some(normalized) = normalize_title_line(&stripped) else {
@@ -574,5 +703,39 @@ mod tests {
         let short = "Fix login bug";
         let result = trim_title_length(short);
         assert_eq!(result, short, "short titles must not be truncated");
+    }
+
+    #[test]
+    fn test_sanitize_terminal_artifacts_strips_terminal_query_responses() {
+        let (mut log, log_path) = create_test_log("sanitize_terminal_artifacts_terminal_queries");
+
+        let sanitized = sanitize_terminal_artifacts("1;10;0cP>|ghostty 1.2.3\\smoke live qa draft");
+        let _ = writeln!(log, "sanitized={sanitized:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            sanitized, "smoke live qa draft",
+            "expected terminal query responses to be removed (log: {})",
+            log_hint
+        );
+    }
+
+    #[test]
+    fn test_summarize_description_strips_terminal_query_noise_before_title_scoring() {
+        let (mut log, log_path) =
+            create_test_log("summarize_description_strips_terminal_query_noise");
+
+        let summary = summarize_description(
+            "1;10;0cP>|ghostty 1.2.3\\Investigate active-pane routing regression",
+        );
+        let _ = writeln!(log, "summary={summary:?}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert_eq!(
+            summary.as_deref(),
+            Some("Investigate active-pane routing regression"),
+            "expected summary extraction to ignore terminal query noise (log: {})",
+            log_hint
+        );
     }
 }

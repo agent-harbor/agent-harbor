@@ -13,6 +13,7 @@ use crate::table_utils::GridTable;
 use ah_local_db::{Database, EventStore, SessionStore, TenantContext};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
+use tokio::time::{Duration, Instant, sleep};
 
 /// Top-level session command group
 #[derive(Args)]
@@ -28,6 +29,8 @@ pub enum SessionCommands {
     List(SessionListArgs),
     /// Show detailed status of a specific session
     Status(SessionStatusArgs),
+    /// Wait for a session to reach one of the requested states
+    Wait(SessionWaitArgs),
     /// Stream or display session logs
     Logs(SessionLogsArgs),
     /// Display session events from the database
@@ -40,6 +43,7 @@ impl SessionArgs {
         match self.subcommand {
             SessionCommands::List(args) => args.run(json).await,
             SessionCommands::Status(args) => args.run(json).await,
+            SessionCommands::Wait(args) => args.run(json).await,
             SessionCommands::Logs(args) => args.run(json).await,
             SessionCommands::Events(args) => args.run(json).await,
         }
@@ -194,6 +198,29 @@ pub struct SessionStatusArgs {
     pub session_id: String,
 }
 
+/// Arguments for waiting on a session state transition.
+#[derive(Args)]
+pub struct SessionWaitArgs {
+    /// Session ID to observe
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
+
+    /// Desired session status; may be specified multiple times.
+    ///
+    /// Defaults to terminal states (`stopped`, `completed`, `failed`,
+    /// `cancelled`) when omitted.
+    #[arg(long = "for-status", value_name = "STATUS")]
+    pub for_status: Vec<String>,
+
+    /// Maximum time to wait before failing
+    #[arg(long, default_value = "300")]
+    pub timeout_secs: u64,
+
+    /// Poll interval in milliseconds
+    #[arg(long, default_value = "500")]
+    pub poll_ms: u64,
+}
+
 impl SessionStatusArgs {
     /// Show detailed status of a specific session.
     ///
@@ -304,6 +331,78 @@ impl SessionStatusArgs {
         }
 
         Ok(())
+    }
+}
+
+impl SessionWaitArgs {
+    /// Wait for a session to reach one of the desired statuses.
+    #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
+    pub async fn run(self, json: bool) -> Result<()> {
+        let using_default_statuses = self.for_status.is_empty();
+        let desired_statuses = if using_default_statuses {
+            vec![
+                "stopped".to_string(),
+                "completed".to_string(),
+                "failed".to_string(),
+                "cancelled".to_string(),
+            ]
+        } else {
+            self.for_status
+        };
+
+        let db = Database::open_default().await?;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+        let poll_interval = Duration::from_millis(self.poll_ms.max(50));
+
+        loop {
+            if let Some(session) = session_store.get(&self.session_id).await? {
+                let status_match = desired_statuses.iter().any(|status| status == &session.status);
+                let terminal_match = using_default_statuses && session.ended_at.is_some();
+                if status_match || terminal_match {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "matched": true,
+                                "session": {
+                                    "id": session.id,
+                                    "task_id": session.task_id,
+                                    "status": session.status,
+                                    "agent_id": session.agent_id,
+                                    "runtime_id": session.runtime_id,
+                                    "workspace_path": session.workspace_path,
+                                    "log_path": session.log_path,
+                                    "pid_agent": session.pid_agent,
+                                    "multiplexer_kind": session.multiplexer_kind,
+                                    "mux_session": session.mux_session,
+                                    "mux_window": session.mux_window,
+                                    "pane_left": session.pane_left,
+                                    "pane_right": session.pane_right,
+                                    "started_at": session.started_at,
+                                    "ended_at": session.ended_at,
+                                },
+                                "for_status": desired_statuses,
+                            }))?
+                        );
+                    } else {
+                        println!("Session {} reached status {}", session.id, session.status);
+                    }
+                    return Ok(());
+                }
+            }
+
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Timed out waiting for session '{}' to reach one of: {}",
+                    self.session_id,
+                    desired_statuses.join(", ")
+                );
+            }
+
+            sleep(poll_interval).await;
+        }
     }
 }
 
@@ -558,6 +657,56 @@ mod tests {
                     assert_eq!(status_args.session_id, "sess-xyz");
                 }
                 _ => panic!("Expected Status subcommand, got different variant"),
+            },
+            _ => panic!("Expected Session command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah session wait <session_id>` defaults.
+    #[test]
+    fn test_session_wait_cli_parsing_defaults() {
+        let cli = crate::Cli::try_parse_from(["ah", "session", "wait", "sess-xyz"]).unwrap();
+        match cli.command {
+            crate::Commands::Session(args) => match args.subcommand {
+                super::SessionCommands::Wait(wait_args) => {
+                    assert_eq!(wait_args.session_id, "sess-xyz");
+                    assert!(wait_args.for_status.is_empty());
+                    assert_eq!(wait_args.timeout_secs, 300);
+                    assert_eq!(wait_args.poll_ms, 500);
+                }
+                _ => panic!("Expected Wait subcommand, got different variant"),
+            },
+            _ => panic!("Expected Session command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah session wait <id> --for-status ...`.
+    #[test]
+    fn test_session_wait_cli_parsing_with_filters() {
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "session",
+            "wait",
+            "sess-xyz",
+            "--for-status",
+            "running",
+            "--for-status",
+            "paused",
+            "--timeout-secs",
+            "42",
+            "--poll-ms",
+            "250",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Session(args) => match args.subcommand {
+                super::SessionCommands::Wait(wait_args) => {
+                    assert_eq!(wait_args.session_id, "sess-xyz");
+                    assert_eq!(wait_args.for_status, vec!["running", "paused"]);
+                    assert_eq!(wait_args.timeout_secs, 42);
+                    assert_eq!(wait_args.poll_ms, 250);
+                }
+                _ => panic!("Expected Wait subcommand, got different variant"),
             },
             _ => panic!("Expected Session command, got different variant"),
         }

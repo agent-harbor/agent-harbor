@@ -34,7 +34,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -327,21 +327,111 @@ pub enum TuiSubcommands {
     /// This enables external agents to interact with running agent sessions.
     #[command(name = "send-keys")]
     SendKeys(SendKeysArgs),
+    /// Inspect the current live dashboard state.
+    Inspect(InspectArgs),
+    /// Send a click to the live dashboard.
+    Click(ClickArgs),
+    /// Capture the dashboard pane, active pane, or a session pane.
+    Capture(CaptureArgs),
 }
 
-/// Arguments for sending keystrokes to an agent session's PTY.
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum InspectScope {
+    Summary,
+    Targets,
+    Capture,
+    All,
+}
+
+impl InspectScope {
+    fn as_str(&self) -> &'static str {
+        match self {
+            InspectScope::Summary => "summary",
+            InspectScope::Targets => "targets",
+            InspectScope::Capture => "capture",
+            InspectScope::All => "all",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LiveTarget {
+    Dashboard,
+    Active,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CaptureTarget {
+    Dashboard,
+    Active,
+    Session,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CaptureFormat {
+    Plain,
+    Ansi,
+    Json,
+}
+
+impl CaptureFormat {
+    fn as_str(&self) -> &'static str {
+        match self {
+            CaptureFormat::Plain => "plain",
+            CaptureFormat::Ansi => "ansi",
+            CaptureFormat::Json => "json",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum MouseButtonArg {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButtonArg {
+    fn as_str(&self) -> &'static str {
+        match self {
+            MouseButtonArg::Left => "left",
+            MouseButtonArg::Right => "right",
+            MouseButtonArg::Middle => "middle",
+        }
+    }
+}
+
+/// Arguments for sending keystrokes to a live dashboard or agent session.
 #[derive(Args)]
 pub struct SendKeysArgs {
     /// Session ID to send keys to
     #[arg(long, value_name = "SESSION_ID")]
-    pub session_id: String,
+    pub session_id: Option<String>,
+
+    /// Send keys to the dashboard pane or the active pane in the dashboard session.
+    #[arg(long, value_enum)]
+    pub target: Option<LiveTarget>,
+
+    /// Send literal text instead of symbolic key tokens.
+    #[arg(long, value_name = "TEXT")]
+    pub literal: Option<String>,
+
+    /// Replace the contents of the dashboard draft textarea instead of sending tmux keystrokes.
+    ///
+    /// Requires `--target dashboard --literal ...` and routes through the live
+    /// control socket for deterministic automation.
+    #[arg(long)]
+    pub replace: bool,
+
+    /// Draft index to update when using `--replace`.
+    #[arg(long, default_value_t = 0)]
+    pub draft_index: usize,
 
     /// Key sequence(s) to send (e.g. "Hello" or "C-c" or "Enter").
     ///
-    /// Multiple keys are concatenated and sent as a single input string.
-    /// tmux-style key names (C-c, Enter, Escape, etc.) are only interpreted
-    /// by the tmux fallback path; the control socket path sends raw text.
-    #[arg(value_name = "KEYS", required = true, num_args = 1..)]
+    /// tmux-style key names (C-c, Enter, Escape, etc.) are interpreted by the
+    /// tmux routing path.
+    #[arg(value_name = "KEYS", num_args = 0..)]
     pub keys: Vec<String>,
 
     /// Emit JSON output instead of human-readable text
@@ -350,116 +440,452 @@ pub struct SendKeysArgs {
 }
 
 impl SendKeysArgs {
-    /// Send keystrokes to an agent session.
-    ///
-    /// Routing strategy:
-    /// 1. Try the TUI control socket (ensures the dashboard sees state changes).
-    /// 2. Fall back to `tmux -L agent-harbor send-keys` (direct PTY injection).
+    /// Send keystrokes to a live dashboard target or agent session.
     #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
-    pub async fn run(self) -> anyhow::Result<()> {
-        let input = self.keys.join(" ");
+    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+        let session_id = self.session_id.clone();
+        let live_target = self.target.clone();
+        let literal = self.literal.clone();
+        let json = self.json;
+        let keys = self.keys.clone();
 
-        // Attempt control socket route first
-        if let Some(resp) = crate::tui_bridge::session_inject_input(&self.session_id, &input).await
-        {
-            if resp.error.is_some() {
-                let err_msg =
-                    resp.error.as_ref().map(|e| e.message.as_str()).unwrap_or("unknown error");
-                if self.json {
-                    crate::exit_json_error(
-                        crate::CliExitCode::RuntimeError,
-                        &format!("Control socket error: {}", err_msg),
-                    );
-                }
-                anyhow::bail!("Control socket error: {}", err_msg);
-            }
-
-            if self.json {
-                let obj = serde_json::json!({
-                    "session_id": self.session_id,
-                    "keys_sent": input,
-                    "route": "control_socket",
-                    "success": true,
-                });
-                println!("{}", serde_json::to_string_pretty(&obj)?);
-            } else {
-                println!(
-                    "Sent keys to session '{}' via control socket",
-                    self.session_id
+        let selector_count = usize::from(session_id.is_some()) + usize::from(live_target.is_some());
+        if selector_count != 1 {
+            if json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "Exactly one of --session-id or --target must be provided",
                 );
             }
+            anyhow::bail!("Exactly one of --session-id or --target must be provided");
+        }
+
+        if literal.is_some() && !keys.is_empty() {
+            if json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "--literal cannot be combined with symbolic key arguments",
+                );
+            }
+            anyhow::bail!("--literal cannot be combined with symbolic key arguments");
+        }
+        if literal.is_none() && keys.is_empty() {
+            if json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "Provide either --literal <TEXT> or at least one KEY token",
+                );
+            }
+            anyhow::bail!("Provide either --literal <TEXT> or at least one KEY token");
+        }
+
+        if self.replace
+            && !matches!(live_target, Some(LiveTarget::Dashboard))
+            && session_id.is_none()
+        {
+            if json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "--replace is only supported with --target dashboard",
+                );
+            }
+            anyhow::bail!("--replace is only supported with --target dashboard");
+        }
+        if self.replace && literal.is_none() {
+            if json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "--replace requires --literal <TEXT>",
+                );
+            }
+            anyhow::bail!("--replace requires --literal <TEXT>");
+        }
+        if self.replace && session_id.is_some() {
+            if json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "--replace cannot be used with --session-id",
+                );
+            }
+            anyhow::bail!("--replace cannot be used with --session-id");
+        }
+
+        let socket = tmux_socket_name_for_instance(name);
+
+        if let Some(session_id) = session_id {
+            if let Some(literal) = literal {
+                if let Some(resp) =
+                    crate::tui_bridge::session_inject_input_named(name, &session_id, &literal).await
+                {
+                    if let Some(ref err) = resp.error {
+                        if json {
+                            crate::exit_json_error(
+                                crate::CliExitCode::RuntimeError,
+                                &format!("Control socket error: {}", err.message),
+                            );
+                        }
+                        anyhow::bail!("Control socket error: {}", err.message);
+                    }
+
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "sent": true,
+                                "route": "control_socket",
+                                "target": "session",
+                                "session_id": session_id,
+                                "literal": literal,
+                            }))?
+                        );
+                    } else {
+                        println!("Sent literal input to session '{}'", session_id);
+                    }
+                    return Ok(());
+                }
+            }
+
+            let target = resolve_session_pane_target(&socket, &session_id).await?;
+            send_tmux_keys(&socket, &target, self.literal.as_deref(), &self.keys)?;
+            emit_send_keys_result(
+                json,
+                serde_json::json!({
+                    "sent": true,
+                    "route": "tmux",
+                    "target": "session",
+                    "session_id": session_id,
+                    "tmux_target": target,
+                    "keys": self.keys,
+                    "literal": self.literal,
+                }),
+                "Sent keys to session target",
+            )?;
             return Ok(());
         }
 
-        // Fallback: try tmux send-keys using Agent Harbor's socket convention.
-        //
-        // The tmux target is the session ID itself — Agent Harbor names tmux
-        // panes using `ah-task-{session_id}` as the pane title, but the most
-        // reliable addressing is via the mux_session:mux_window stored in the
-        // database. For the fallback we look up the session record first.
-        let target = self.resolve_tmux_target().await?;
-        let mut cmd_args = vec!["-L", "agent-harbor", "send-keys", "-t", &target];
-        // Append each key as a separate tmux argument so tmux can interpret
-        // special names (C-c, Enter, etc.) correctly.
-        let key_refs: Vec<&str> = self.keys.iter().map(|s| s.as_str()).collect();
-        cmd_args.extend(key_refs.iter());
+        let live_target = live_target.expect("validated target");
+        if self.replace {
+            let literal = literal.expect("validated literal for replace");
+            let response =
+                crate::tui_bridge::set_tui_draft_text_named(name, self.draft_index, &literal)
+                    .await
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Dashboard draft replacement requires a live dashboard control socket"
+                        )
+                    })?;
 
-        let output = std::process::Command::new("tmux")
-            .args(&cmd_args)
-            .output()
-            .map_err(|e| anyhow::anyhow!("Failed to run tmux send-keys: {}", e))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if self.json {
-                crate::exit_json_error(
-                    crate::CliExitCode::RuntimeError,
-                    &format!("tmux send-keys failed: {}", stderr),
-                );
+            if let Some(err) = response.error {
+                if json {
+                    crate::exit_json_error(
+                        crate::CliExitCode::RuntimeError,
+                        &format!("Control socket error: {}", err.message),
+                    );
+                }
+                anyhow::bail!("Control socket error: {}", err.message);
             }
-            anyhow::bail!("tmux send-keys failed: {}", stderr);
+
+            emit_send_keys_result(
+                json,
+                serde_json::json!({
+                    "sent": true,
+                    "route": "control_socket",
+                    "target": "dashboard_draft",
+                    "draft_index": self.draft_index,
+                    "replace": true,
+                    "literal": self.literal,
+                }),
+                "Updated dashboard draft text",
+            )?;
+            return Ok(());
         }
 
-        if self.json {
-            let obj = serde_json::json!({
-                "session_id": self.session_id,
-                "keys_sent": self.keys,
-                "route": "tmux_fallback",
+        let target = match live_target {
+            LiveTarget::Dashboard => {
+                let snapshot = load_dashboard_snapshot(name).await?;
+                resolve_dashboard_pane_target(&snapshot)?
+            }
+            LiveTarget::Active => {
+                let snapshot = load_dashboard_snapshot(name).await?;
+                let session_name = dashboard_session_name(&snapshot)?;
+                resolve_active_pane_target(&socket, &session_name)?
+            }
+        };
+
+        send_tmux_keys(&socket, &target, self.literal.as_deref(), &self.keys)?;
+        emit_send_keys_result(
+            json,
+            serde_json::json!({
+                "sent": true,
+                "route": "tmux",
+                "target": match live_target {
+                    LiveTarget::Dashboard => "dashboard",
+                    LiveTarget::Active => "active",
+                },
                 "tmux_target": target,
-                "success": true,
-            });
-            println!("{}", serde_json::to_string_pretty(&obj)?);
-        } else {
-            println!(
-                "Sent keys to session '{}' via tmux (target: {})",
-                self.session_id, target
-            );
-        }
+                "keys": self.keys,
+                "literal": self.literal,
+            }),
+            "Sent keys to live target",
+        )?;
 
         Ok(())
     }
+}
 
-    /// Look up the tmux target from the session's database record.
-    ///
-    /// Returns `mux_session:mux_window` when available, or falls back to
-    /// `ah-task-{session_id}` as a best-effort pane title match.
-    async fn resolve_tmux_target(&self) -> anyhow::Result<String> {
-        use ah_local_db::{Database, SessionStore, TenantContext};
+#[derive(Args)]
+pub struct InspectArgs {
+    /// Output detail level
+    #[arg(long, value_enum, default_value = "summary")]
+    pub scope: InspectScope,
 
-        let db = Database::open_default().await?;
-        let tenant_ctx = TenantContext::default();
-        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+    /// Emit JSON output instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+}
 
-        if let Some(session) = session_store.get(&self.session_id).await? {
-            if let (Some(mux_session), Some(mux_window)) =
-                (&session.mux_session, session.mux_window)
-            {
-                return Ok(format!("{}:{}", mux_session, mux_window));
+impl InspectArgs {
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+        let result = load_dashboard_snapshot_with_scope(name, self.scope.as_str()).await?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            let instance =
+                result.get("instance").and_then(|value| value.as_str()).unwrap_or("default");
+            let focus = result
+                .pointer("/dashboard/focus/kind")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown");
+            let modal = result
+                .pointer("/dashboard/active_modal/kind")
+                .and_then(|value| value.as_str())
+                .unwrap_or("none");
+            let target_count = result
+                .pointer("/dashboard/targets")
+                .and_then(|value| value.as_array())
+                .map(|targets| targets.len())
+                .unwrap_or_default();
+            println!("Instance: {instance}");
+            println!("Focus:    {focus}");
+            println!("Modal:    {modal}");
+            println!("Targets:  {target_count}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+pub struct ClickArgs {
+    /// Click target
+    #[arg(long, value_enum, default_value = "dashboard")]
+    pub target: LiveTarget,
+
+    /// Resolve coordinates from a stable target ID exposed by `ah tui inspect --json`
+    #[arg(long, value_name = "TARGET_ID")]
+    pub target_id: Option<String>,
+
+    /// Explicit terminal column
+    #[arg(long)]
+    pub col: Option<u16>,
+
+    /// Explicit terminal row
+    #[arg(long)]
+    pub row: Option<u16>,
+
+    /// Mouse button
+    #[arg(long, value_enum, default_value = "left")]
+    pub button: MouseButtonArg,
+
+    /// Click count
+    #[arg(long, default_value = "1")]
+    pub count: u8,
+
+    /// Emit JSON output instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl ClickArgs {
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+        if self.target_id.is_none() && (self.col.is_none() || self.row.is_none()) {
+            if self.json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "Click requires --target-id or both --col and --row",
+                );
+            }
+            anyhow::bail!("Click requires --target-id or both --col and --row");
+        }
+
+        if self.target == LiveTarget::Active {
+            let snapshot = load_dashboard_snapshot(name).await?;
+            let socket = tmux_socket_name_for_instance(name);
+            let session_name = dashboard_session_name(&snapshot)?;
+            let active_pane = resolve_active_pane_target(&socket, &session_name)?;
+            let dashboard_pane = resolve_dashboard_pane_target(&snapshot)?;
+            if active_pane != dashboard_pane {
+                if self.json {
+                    crate::exit_json_error(
+                        crate::CliExitCode::ValidationError,
+                        "Active-pane clicks are currently supported only when the dashboard pane is active",
+                    );
+                }
+                anyhow::bail!(
+                    "Active-pane clicks are currently supported only when the dashboard pane is active"
+                );
             }
         }
 
-        // Best-effort: use the pane title convention
-        Ok(format!("ah-task-{}", self.session_id))
+        let mut params = serde_json::Map::new();
+        if let Some(target_id) = &self.target_id {
+            params.insert(
+                "target_id".into(),
+                serde_json::Value::String(target_id.clone()),
+            );
+        }
+        if let Some(col) = self.col {
+            params.insert("col".into(), serde_json::json!(col));
+        }
+        if let Some(row) = self.row {
+            params.insert("row".into(), serde_json::json!(row));
+        }
+        params.insert(
+            "button".into(),
+            serde_json::Value::String(self.button.as_str().to_string()),
+        );
+        params.insert("count".into(), serde_json::json!(self.count));
+
+        let response = crate::tui_bridge::click_tui_named(name, serde_json::Value::Object(params))
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
+
+        if let Some(error) = response.error {
+            if self.json {
+                crate::exit_json_error(crate::CliExitCode::RuntimeError, &error.message);
+            }
+            anyhow::bail!("{}", error.message);
+        }
+
+        let result = response
+            .result
+            .ok_or_else(|| anyhow::anyhow!("Dashboard click returned no result"))?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            println!("Dashboard click dispatched");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+pub struct CaptureArgs {
+    /// Capture target
+    #[arg(long, value_enum, default_value = "dashboard")]
+    pub target: CaptureTarget,
+
+    /// Session ID to capture when `--target session`
+    #[arg(long, value_name = "SESSION_ID")]
+    pub session_id: Option<String>,
+
+    /// Capture format
+    #[arg(long, value_enum, default_value = "plain")]
+    pub format: CaptureFormat,
+
+    /// Optional file path to write the capture body to
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Emit JSON metadata instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl CaptureArgs {
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+        if self.target == CaptureTarget::Session && self.session_id.is_none() {
+            if self.json {
+                crate::exit_json_error(
+                    crate::CliExitCode::ValidationError,
+                    "--session-id is required when --target session",
+                );
+            }
+            anyhow::bail!("--session-id is required when --target session");
+        }
+
+        let socket = tmux_socket_name_for_instance(name);
+        let snapshot = if matches!(
+            self.target,
+            CaptureTarget::Dashboard | CaptureTarget::Active
+        ) {
+            Some(load_dashboard_snapshot(name).await?)
+        } else {
+            None
+        };
+
+        let tmux_target = match self.target {
+            CaptureTarget::Dashboard => {
+                resolve_dashboard_pane_target(snapshot.as_ref().expect("snapshot for dashboard"))?
+            }
+            CaptureTarget::Active => {
+                let session_name =
+                    dashboard_session_name(snapshot.as_ref().expect("snapshot for active"))?;
+                resolve_active_pane_target(&socket, &session_name)?
+            }
+            CaptureTarget::Session => {
+                resolve_session_pane_target(&socket, self.session_id.as_deref().unwrap()).await?
+            }
+        };
+
+        let capture = capture_tmux_pane(&socket, &tmux_target, &self.format)?;
+
+        if let Some(output) = &self.output {
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            std::fs::write(output, &capture.body)
+                .with_context(|| format!("Failed to write capture to {}", output.display()))?;
+        }
+
+        let target_name = match self.target {
+            CaptureTarget::Dashboard => "dashboard",
+            CaptureTarget::Active => "active",
+            CaptureTarget::Session => "session",
+        };
+
+        if self.json {
+            let mut obj = serde_json::json!({
+                "captured": true,
+                "route": "tmux",
+                "target": target_name,
+                "format": self.format.as_str(),
+                "tmux_target": tmux_target,
+                "line_count": capture.line_count,
+            });
+            if let Some(session_id) = &self.session_id {
+                obj["session_id"] = serde_json::Value::String(session_id.clone());
+            }
+            if let Some(output) = &self.output {
+                obj["output_path"] = serde_json::Value::String(output.display().to_string());
+            } else {
+                obj["body"] = match self.format {
+                    CaptureFormat::Json => serde_json::from_str(&capture.body)
+                        .unwrap_or_else(|_| serde_json::Value::String(capture.body.clone())),
+                    _ => serde_json::Value::String(capture.body.clone()),
+                };
+            }
+            println!("{}", serde_json::to_string_pretty(&obj)?);
+        } else if self.output.is_none() {
+            println!("{}", capture.body);
+        } else if let Some(output) = &self.output {
+            println!("{}", output.display());
+        }
+
+        Ok(())
     }
 }
 
@@ -537,6 +963,11 @@ impl SubcommandOverrides for TuiArgs {
                 }
                 TuiSubcommands::SendKeys(_) => {
                     // send-keys doesn't override any config
+                }
+                TuiSubcommands::Inspect(_)
+                | TuiSubcommands::Click(_)
+                | TuiSubcommands::Capture(_) => {
+                    // automation helpers don't override any config
                 }
             }
         }
@@ -687,6 +1118,7 @@ impl TuiArgs {
 
         let tui_config = config.tui().clone();
         let repositories_config = config.repositories().cloned();
+        let instance_name = self.name.clone();
         match self.subcommand {
             Some(TuiSubcommands::Dashboard {
                 ref remote_server,
@@ -746,7 +1178,10 @@ impl TuiArgs {
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
-            Some(TuiSubcommands::SendKeys(args)) => args.run().await,
+            Some(TuiSubcommands::SendKeys(args)) => args.run(instance_name.as_deref()).await,
+            Some(TuiSubcommands::Inspect(args)) => args.run(instance_name.as_deref()).await,
+            Some(TuiSubcommands::Click(args)) => args.run(instance_name.as_deref()).await,
+            Some(TuiSubcommands::Capture(args)) => args.run(instance_name.as_deref()).await,
             None => {
                 // Main TUI command - handle multiplexer session management
                 self.run_with_multiplexer(
@@ -2824,6 +3259,289 @@ controlling TTY is available for tmux.",
     }
 }
 
+#[derive(Debug, Clone)]
+struct CapturedPane {
+    body: String,
+    line_count: usize,
+}
+
+fn tmux_socket_name_for_instance(name: Option<&str>) -> String {
+    derive_instance_socket(name)
+}
+
+fn tmux_command_for_socket(socket: &str) -> Command {
+    let mut command = Command::new("tmux");
+    command.args(["-L", socket]);
+    command
+}
+
+async fn load_dashboard_snapshot(name: Option<&str>) -> anyhow::Result<serde_json::Value> {
+    load_dashboard_snapshot_with_scope(name, "all").await
+}
+
+async fn load_dashboard_snapshot_with_scope(
+    name: Option<&str>,
+    scope: &str,
+) -> anyhow::Result<serde_json::Value> {
+    crate::tui_bridge::inspect_tui_named(name, scope).await.ok_or_else(|| {
+        anyhow::anyhow!(
+            "No live dashboard control socket is available for instance '{}'",
+            name.unwrap_or("default")
+        )
+    })
+}
+
+fn dashboard_session_name(snapshot: &serde_json::Value) -> anyhow::Result<String> {
+    snapshot
+        .pointer("/tmux/session_name")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("Dashboard inspect snapshot is missing tmux.session_name"))
+}
+
+fn resolve_dashboard_pane_target(snapshot: &serde_json::Value) -> anyhow::Result<String> {
+    if let Some(pane_id) = snapshot.pointer("/tmux/pane_id").and_then(|value| value.as_str()) {
+        if !pane_id.is_empty() {
+            return Ok(pane_id.to_string());
+        }
+    }
+
+    let session_name = dashboard_session_name(snapshot)?;
+    let window_index = snapshot
+        .pointer("/tmux/window_index")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Dashboard inspect snapshot is missing tmux.window_index")
+        })?;
+
+    Ok(format!("{session_name}:{window_index}"))
+}
+
+fn select_active_client_pane_target(output: &str) -> Option<String> {
+    let mut best: Option<(u64, usize, String)> = None;
+
+    for (line_idx, line) in output.lines().enumerate() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() < 3 {
+            continue;
+        }
+
+        let activity = fields[0].trim().parse::<u64>().unwrap_or(0);
+        let pane_id = fields[2].trim();
+        if pane_id.is_empty() {
+            continue;
+        }
+
+        let should_replace = match &best {
+            Some((best_activity, best_line_idx, _)) => {
+                activity > *best_activity
+                    || (activity == *best_activity && line_idx < *best_line_idx)
+            }
+            None => true,
+        };
+
+        if should_replace {
+            best = Some((activity, line_idx, pane_id.to_string()));
+        }
+    }
+
+    best.map(|(_, _, pane_id)| pane_id)
+}
+
+fn resolve_active_client_pane_target(socket: &str) -> anyhow::Result<Option<String>> {
+    let output = tmux_command_for_socket(socket)
+        .args([
+            "list-clients",
+            "-F",
+            "#{client_activity}\t#{session_name}\t#{pane_id}",
+        ])
+        .output()
+        .context("Failed to list tmux clients while resolving the active pane target")?;
+
+    ensure_tmux_success(&output, "list-clients for active pane target resolution")?;
+    Ok(select_active_client_pane_target(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+fn resolve_active_pane_target(socket: &str, session_name: &str) -> anyhow::Result<String> {
+    if let Some(pane_id) = resolve_active_client_pane_target(socket)? {
+        return Ok(pane_id);
+    }
+
+    let output = tmux_command_for_socket(socket)
+        .args([
+            "list-panes",
+            "-t",
+            session_name,
+            "-F",
+            "#{pane_active}\t#{pane_id}",
+        ])
+        .output()
+        .with_context(|| format!("Failed to list tmux panes for session '{session_name}'"))?;
+
+    ensure_tmux_success(
+        &output,
+        &format!("list-panes for tmux session '{session_name}'"),
+    )?;
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.splitn(2, '\t');
+        let pane_active = parts.next().unwrap_or_default().trim();
+        let pane_id = parts.next().unwrap_or_default().trim();
+        if pane_active == "1" && !pane_id.is_empty() {
+            return Ok(pane_id.to_string());
+        }
+    }
+
+    anyhow::bail!("No active pane was found in tmux session '{session_name}'");
+}
+
+async fn resolve_session_pane_target(socket: &str, session_id: &str) -> anyhow::Result<String> {
+    let output = tmux_command_for_socket(socket)
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{pane_dead}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
+        ])
+        .output()
+        .context("Failed to enumerate tmux panes while resolving session target")?;
+
+    ensure_tmux_success(&output, "list-panes for session target resolution")?;
+
+    let mut dead_match: Option<String> = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() < 6 {
+            continue;
+        }
+
+        let pane_id = fields[0].trim();
+        let pane_dead = fields[1].trim() == "1";
+        let tagged_session_id = fields[5].trim();
+        if pane_id.is_empty() || tagged_session_id != session_id {
+            continue;
+        }
+
+        if !pane_dead {
+            return Ok(pane_id.to_string());
+        }
+        if dead_match.is_none() {
+            dead_match = Some(pane_id.to_string());
+        }
+    }
+
+    if let Some(pane_id) = dead_match {
+        return Ok(pane_id);
+    }
+
+    let db = ah_local_db::Database::open_default().await?;
+    let tenant_ctx = ah_local_db::TenantContext::default();
+    let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
+    let session = session_store
+        .get(session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Session '{session_id}' was not found"))?;
+
+    if let Some(pane_id) = session
+        .pane_left
+        .clone()
+        .filter(|pane_id| !pane_id.is_empty())
+        .or_else(|| session.pane_right.clone().filter(|pane_id| !pane_id.is_empty()))
+    {
+        return Ok(pane_id);
+    }
+
+    if let (Some(mux_session), Some(mux_window)) = (session.mux_session, session.mux_window) {
+        return Ok(format!("{mux_session}:{mux_window}"));
+    }
+
+    anyhow::bail!("No tmux pane target could be resolved for session '{session_id}'");
+}
+
+fn send_tmux_keys(
+    socket: &str,
+    target: &str,
+    literal: Option<&str>,
+    keys: &[String],
+) -> anyhow::Result<()> {
+    let mut command = tmux_command_for_socket(socket);
+    command.args(["send-keys", "-t", target]);
+
+    if let Some(text) = literal {
+        command.arg("-l");
+        command.arg(text);
+    } else {
+        command.args(keys);
+    }
+
+    let output = command
+        .output()
+        .with_context(|| format!("Failed to send tmux keys to target '{target}'"))?;
+    ensure_tmux_success(&output, &format!("send-keys to tmux target '{target}'"))
+}
+
+fn capture_tmux_pane(
+    socket: &str,
+    target: &str,
+    format: &CaptureFormat,
+) -> anyhow::Result<CapturedPane> {
+    let mut command = tmux_command_for_socket(socket);
+    command.args(["capture-pane", "-t", target, "-p"]);
+    if matches!(format, CaptureFormat::Ansi) {
+        command.arg("-e");
+    }
+
+    let output = command
+        .output()
+        .with_context(|| format!("Failed to capture tmux pane '{target}'"))?;
+    ensure_tmux_success(&output, &format!("capture-pane for tmux target '{target}'"))?;
+
+    let captured_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let line_count = captured_text.lines().count();
+
+    let body = match format {
+        CaptureFormat::Plain | CaptureFormat::Ansi => captured_text,
+        CaptureFormat::Json => {
+            let lines = captured_text.lines().map(str::to_string).collect::<Vec<_>>();
+            serde_json::to_string_pretty(&serde_json::json!({
+                "text": captured_text,
+                "lines": lines,
+            }))?
+        }
+    };
+
+    Ok(CapturedPane { body, line_count })
+}
+
+#[allow(clippy::disallowed_methods)] // CLI helper prints to stdout
+fn emit_send_keys_result(
+    json: bool,
+    value: serde_json::Value,
+    message: &str,
+) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+fn ensure_tmux_success(output: &std::process::Output, action: &str) -> anyhow::Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.is_empty() {
+        anyhow::bail!("tmux {action} failed");
+    }
+    anyhow::bail!("tmux {action} failed: {stderr}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2851,7 +3569,9 @@ mod tests {
         match cli.command {
             crate::Commands::Tui(tui_args) => match tui_args.subcommand {
                 Some(TuiSubcommands::SendKeys(args)) => {
-                    assert_eq!(args.session_id, "sess-abc");
+                    assert_eq!(args.session_id.as_deref(), Some("sess-abc"));
+                    assert_eq!(args.target, None);
+                    assert_eq!(args.literal, None);
                     assert_eq!(args.keys, vec!["Hello", "Enter"]);
                     assert!(!args.json);
                 }
@@ -2878,11 +3598,184 @@ mod tests {
         match cli.command {
             crate::Commands::Tui(tui_args) => match tui_args.subcommand {
                 Some(TuiSubcommands::SendKeys(args)) => {
-                    assert_eq!(args.session_id, "sess-abc");
+                    assert_eq!(args.session_id.as_deref(), Some("sess-abc"));
+                    assert_eq!(args.target, None);
+                    assert_eq!(args.literal, None);
                     assert_eq!(args.keys, vec!["C-c"]);
                     assert!(args.json);
                 }
                 _ => panic!("Expected SendKeys subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah tui --name qa send-keys --target dashboard --literal`.
+    #[test]
+    fn test_send_keys_cli_parsing_dashboard_literal_target() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "--name",
+            "qa",
+            "send-keys",
+            "--target",
+            "dashboard",
+            "--literal",
+            "new task",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => {
+                assert_eq!(tui_args.name.as_deref(), Some("qa"));
+                match tui_args.subcommand {
+                    Some(TuiSubcommands::SendKeys(args)) => {
+                        assert_eq!(args.session_id, None);
+                        assert_eq!(args.target, Some(LiveTarget::Dashboard));
+                        assert_eq!(args.literal.as_deref(), Some("new task"));
+                        assert!(args.keys.is_empty());
+                    }
+                    _ => panic!("Expected SendKeys subcommand, got different variant"),
+                }
+            }
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
+    fn test_send_keys_cli_parsing_dashboard_replace_mode() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "send-keys",
+            "--target",
+            "dashboard",
+            "--literal",
+            "replace me",
+            "--replace",
+            "--draft-index",
+            "2",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::SendKeys(args)) => {
+                    assert_eq!(args.session_id, None);
+                    assert_eq!(args.target, Some(LiveTarget::Dashboard));
+                    assert_eq!(args.literal.as_deref(), Some("replace me"));
+                    assert!(args.replace);
+                    assert_eq!(args.draft_index, 2);
+                    assert!(args.keys.is_empty());
+                }
+                _ => panic!("Expected SendKeys subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
+    fn select_active_client_pane_target_prefers_most_recent_client() {
+        let output = "\
+12\tagent-harbor-qa\t%0\n\
+42\tah:1\t%2\n\
+18\tagent-harbor-qa\t%1\n";
+
+        assert_eq!(
+            select_active_client_pane_target(output).as_deref(),
+            Some("%2")
+        );
+    }
+
+    #[test]
+    fn select_active_client_pane_target_ignores_clients_without_panes() {
+        let output = "\
+99\tagent-harbor-qa\t\n\
+42\tah:1\t%3\n";
+
+        assert_eq!(
+            select_active_client_pane_target(output).as_deref(),
+            Some("%3")
+        );
+    }
+
+    /// Tests CLI parsing for `ah tui inspect --scope all --json`.
+    #[test]
+    fn test_inspect_cli_parsing() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(["ah", "tui", "inspect", "--scope", "all", "--json"])
+            .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::Inspect(args)) => {
+                    assert_eq!(args.scope, InspectScope::All);
+                    assert!(args.json);
+                }
+                _ => panic!("Expected Inspect subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah tui click --target dashboard --target-id ...`.
+    #[test]
+    fn test_click_cli_parsing() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "click",
+            "--target",
+            "dashboard",
+            "--target-id",
+            "draft-action:go",
+            "--count",
+            "2",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::Click(args)) => {
+                    assert_eq!(args.target, LiveTarget::Dashboard);
+                    assert_eq!(args.target_id.as_deref(), Some("draft-action:go"));
+                    assert_eq!(args.col, None);
+                    assert_eq!(args.row, None);
+                    assert_eq!(args.button, MouseButtonArg::Left);
+                    assert_eq!(args.count, 2);
+                }
+                _ => panic!("Expected Click subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah tui capture --target session --session-id ... --format ansi`.
+    #[test]
+    fn test_capture_cli_parsing() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "capture",
+            "--target",
+            "session",
+            "--session-id",
+            "sess-abc",
+            "--format",
+            "ansi",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::Capture(args)) => {
+                    assert_eq!(args.target, CaptureTarget::Session);
+                    assert_eq!(args.session_id.as_deref(), Some("sess-abc"));
+                    assert_eq!(args.format, CaptureFormat::Ansi);
+                    assert!(args.json);
+                }
+                _ => panic!("Expected Capture subcommand, got different variant"),
             },
             _ => panic!("Expected Tui command, got different variant"),
         }

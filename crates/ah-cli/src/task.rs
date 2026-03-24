@@ -17,7 +17,7 @@ use ah_core::{
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
-use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
+use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, TenantContext, connection::Database};
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
 use anyhow::{Context, Result};
@@ -28,6 +28,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use tokio::time::{Duration, Instant, sleep};
 #[cfg(test)]
 use tui_testing::TestedTerminalProgram;
 
@@ -242,6 +243,8 @@ pub enum TaskCommands {
     Get(TaskGetArgs),
     /// List tasks from the local database
     List(TaskListArgs),
+    /// Wait for a task to reach one of the requested states
+    Wait(TaskWaitArgs),
     /// Stop a running task
     Stop(TaskStopArgs),
 }
@@ -276,6 +279,29 @@ pub struct TaskStopArgs {
     /// Force-kill the task (SIGKILL instead of SIGTERM)
     #[arg(long)]
     pub force: bool,
+}
+
+/// Arguments for waiting on a task state transition.
+#[derive(Args)]
+pub struct TaskWaitArgs {
+    /// Task ID to observe
+    #[arg(value_name = "TASK_ID")]
+    pub task_id: String,
+
+    /// Desired task status; may be specified multiple times.
+    ///
+    /// Defaults to terminal states (`stopped`, `completed`, `failed`,
+    /// `cancelled`, `merged`) when omitted.
+    #[arg(long = "for-status", value_name = "STATUS")]
+    pub for_status: Vec<String>,
+
+    /// Maximum time to wait before failing
+    #[arg(long, default_value = "300")]
+    pub timeout_secs: u64,
+
+    /// Poll interval in milliseconds
+    #[arg(long, default_value = "500")]
+    pub poll_ms: u64,
 }
 
 /// Arguments for creating a new task
@@ -463,6 +489,7 @@ impl TaskCommands {
             }
             TaskCommands::Get(args) => args.run(global_config, json).await,
             TaskCommands::List(args) => args.run(global_config, json).await,
+            TaskCommands::Wait(args) => args.run(json).await,
             TaskCommands::Stop(args) => args.run(global_config, json).await,
         }
     }
@@ -1784,6 +1811,68 @@ impl TaskListArgs {
     }
 }
 
+impl TaskWaitArgs {
+    /// Wait for a task to reach one of the desired statuses.
+    #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
+    pub async fn run(self, json: bool) -> Result<()> {
+        let desired_statuses = if self.for_status.is_empty() {
+            vec![
+                "stopped".to_string(),
+                "completed".to_string(),
+                "failed".to_string(),
+                "cancelled".to_string(),
+                "merged".to_string(),
+            ]
+        } else {
+            self.for_status
+        };
+
+        let db = Database::open_default().await?;
+        let tenant_ctx = TenantContext::default();
+        let task_store = ah_local_db::TaskStore::new(db.pool(), &tenant_ctx);
+        let deadline = Instant::now() + Duration::from_secs(self.timeout_secs);
+        let poll_interval = Duration::from_millis(self.poll_ms.max(50));
+        let task_id = ah_local_db::TaskId(self.task_id.clone());
+
+        loop {
+            if let Some(task) = task_store.get(&task_id).await? {
+                if desired_statuses.iter().any(|status| status == &task.status) {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "matched": true,
+                                "task": {
+                                    "id": task.id.0,
+                                    "prompt": task.prompt,
+                                    "status": task.status,
+                                    "workspace_path": task.workspace_path,
+                                    "created_at": task.created_at,
+                                    "updated_at": task.updated_at,
+                                },
+                                "for_status": desired_statuses,
+                            }))?
+                        );
+                    } else {
+                        println!("Task {} reached status {}", task.id.0, task.status);
+                    }
+                    return Ok(());
+                }
+            }
+
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Timed out waiting for task '{}' to reach one of: {}",
+                    self.task_id,
+                    desired_statuses.join(", ")
+                );
+            }
+
+            sleep(poll_interval).await;
+        }
+    }
+}
+
 impl TaskStopArgs {
     /// Stop a running task.
     ///
@@ -2292,6 +2381,56 @@ mod tests {
                     assert!(args.force);
                 }
                 _ => panic!("Expected Stop subcommand, got different variant"),
+            },
+            _ => panic!("Expected Task command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah task wait <task_id>` defaults.
+    #[test]
+    fn test_task_wait_cli_parsing_defaults() {
+        let cli = crate::Cli::try_parse_from(["ah", "task", "wait", "abc-123"]).unwrap();
+        match cli.command {
+            crate::Commands::Task { subcommand } => match subcommand {
+                TaskCommands::Wait(args) => {
+                    assert_eq!(args.task_id, "abc-123");
+                    assert!(args.for_status.is_empty());
+                    assert_eq!(args.timeout_secs, 300);
+                    assert_eq!(args.poll_ms, 500);
+                }
+                _ => panic!("Expected Wait subcommand, got different variant"),
+            },
+            _ => panic!("Expected Task command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah task wait <task_id> --for-status ...`.
+    #[test]
+    fn test_task_wait_cli_parsing_with_status_filters() {
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "task",
+            "wait",
+            "abc-123",
+            "--for-status",
+            "running",
+            "--for-status",
+            "paused",
+            "--timeout-secs",
+            "42",
+            "--poll-ms",
+            "250",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Task { subcommand } => match subcommand {
+                TaskCommands::Wait(args) => {
+                    assert_eq!(args.task_id, "abc-123");
+                    assert_eq!(args.for_status, vec!["running", "paused"]);
+                    assert_eq!(args.timeout_secs, 42);
+                    assert_eq!(args.poll_ms, 250);
+                }
+                _ => panic!("Expected Wait subcommand, got different variant"),
             },
             _ => panic!("Expected Task command, got different variant"),
         }

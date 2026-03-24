@@ -13,8 +13,10 @@ use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::{
+    collections::HashSet,
     mem::ManuallyDrop,
     sync::Arc,
+    sync::Mutex,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
@@ -26,6 +28,36 @@ use crate::{
     view::{self, HitTestRegistry, TuiDependencies, header, modals},
     view_model::{MouseAction, Msg as ViewModelMsg, ViewModel, input::InputState},
 };
+
+#[derive(Clone)]
+struct AutomationTarget {
+    id: String,
+    rect: ratatui::layout::Rect,
+    action: MouseAction,
+}
+
+#[derive(Clone)]
+struct AutomationSnapshot {
+    inspect: serde_json::Value,
+    targets: Vec<AutomationTarget>,
+}
+
+impl Default for AutomationSnapshot {
+    fn default() -> Self {
+        Self {
+            inspect: serde_json::json!({
+                "attached": true,
+                "route": "control_socket",
+                "dashboard": {
+                    "targets": [],
+                },
+            }),
+            targets: Vec::new(),
+        }
+    }
+}
+
+const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the dashboard application with injected dependencies
 pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::error::Error>> {
@@ -52,6 +84,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Clone the task manager Arc before passing it to the ViewModel so we can
     // also hand it to the control socket server for CLI-to-TUI communication.
     let task_manager_for_control = deps.task_manager.clone();
+    let automation_snapshot = Arc::new(Mutex::new(AutomationSnapshot::default()));
+    let dashboard_bridge =
+        build_dashboard_control_bridge(automation_snapshot.clone(), tx_ui.clone());
 
     let tui_config = deps.tui_config.clone();
     let mut view_model = ViewModel::new_with_background_loading_and_current_repo(
@@ -80,6 +115,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         ah_core::control_socket::ControlServerConfig {
             task_manager: task_manager_for_control,
             refresh_tx: Some(refresh_tx),
+            dashboard_bridge: Some(dashboard_bridge),
         },
     );
     // Bridge: convert refresh notifications into ViewModelMsg::Tick so the
@@ -111,6 +147,15 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     ) {
         error!("Failed to apply initial mouse capture setting: {}", error);
     }
+
+    refresh_ui(
+        &mut view_model,
+        &mut terminal,
+        &mut view_cache,
+        &mut hit_registry,
+        &theme,
+        &automation_snapshot,
+    )?;
 
     // Clean up any orphaned tmux windows/sessions from previously crashed dashboard processes.
     // This is idempotent — if nothing is orphaned the calls are harmless no-ops.
@@ -153,7 +198,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     Err(_) => break,
                 };
 
-                if let Err(error) = view_model.update(msg) {
+                let control_reply = match &msg {
+                    ViewModelMsg::ControlMouseClick { reply, .. }
+                    | ViewModelMsg::ControlSetDraftText { reply, .. } => Some(reply.clone()),
+                    _ => None,
+                };
+
+                let update_result = view_model.update(msg);
+                if let Err(ref error) = update_result {
                     error!("Error handling UI message: {}", error);
                 }
                 if let Err(error) = sync_mouse_capture_setting(
@@ -167,7 +219,21 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     break;
                 }
 
-                refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                let refresh_result = refresh_ui(
+                    &mut view_model,
+                    &mut terminal,
+                    &mut view_cache,
+                    &mut hit_registry,
+                    &theme,
+                    &automation_snapshot,
+                );
+
+                if let Some(reply) = control_reply {
+                    let ack = update_result.and(refresh_result.as_ref().map(|_| ()).map_err(|err| err.to_string()));
+                    let _ = reply.send(ack);
+                }
+
+                refresh_result?;
             }
             recv(rx_ev) -> msg => {
                 let event = match msg {
@@ -230,6 +296,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                     &mut view_cache,
                                     &mut hit_registry,
                                     &theme,
+                                    &automation_snapshot,
                                 )?;
                                 continue;
                             }
@@ -254,6 +321,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 &mut view_cache,
                                 &mut hit_registry,
                                 &theme,
+                                &automation_snapshot,
                             )?;
                             continue;
                         }
@@ -272,7 +340,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                             break;
                         }
 
-                        refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                        refresh_ui(
+                            &mut view_model,
+                            &mut terminal,
+                            &mut view_cache,
+                            &mut hit_registry,
+                            &theme,
+                            &automation_snapshot,
+                        )?;
                     }
                     Event::Mouse(mouse_event) => {
                         // If we just returned from an agent pane, clear handoff immediately so
@@ -390,7 +465,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 break;
                             }
 
-                            refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                            refresh_ui(
+                                &mut view_model,
+                                &mut terminal,
+                                &mut view_cache,
+                                &mut hit_registry,
+                                &theme,
+                                &automation_snapshot,
+                            )?;
                         }
                     }
                     Event::Paste(text) => {
@@ -401,7 +483,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         if view_model.take_exit_request() {
                             break;
                         }
-                        refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                        refresh_ui(
+                            &mut view_model,
+                            &mut terminal,
+                            &mut view_cache,
+                            &mut hit_registry,
+                            &theme,
+                            &automation_snapshot,
+                        )?;
                     }
                     Event::Resize(_width, _height) => {
                         let _ = terminal.autoresize();
@@ -409,7 +498,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         // stale cells in regions no longer covered by any widget.
                         view_model.needs_full_clear = true;
                         view_model.needs_redraw = true;
-                        refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                        refresh_ui(
+                            &mut view_model,
+                            &mut terminal,
+                            &mut view_cache,
+                            &mut hit_registry,
+                            &theme,
+                            &automation_snapshot,
+                        )?;
                     }
                     _ => {}
                 }
@@ -436,6 +532,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         &mut view_cache,
                         &mut hit_registry,
                         &theme,
+                        &automation_snapshot,
                     )?;
                     continue;
                 }
@@ -454,7 +551,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     break;
                 }
 
-                refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
+                refresh_ui(
+                    &mut view_model,
+                    &mut terminal,
+                    &mut view_cache,
+                    &mut hit_registry,
+                    &theme,
+                    &automation_snapshot,
+                )?;
             }
         }
     }
@@ -501,6 +605,7 @@ fn refresh_ui(
     view_cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
     theme: &Theme,
+    automation_snapshot: &Arc<Mutex<AutomationSnapshot>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     view_model.process_pending_task_events();
     view_model.update_footer();
@@ -557,7 +662,495 @@ fn refresh_ui(
         view_model.needs_redraw = false;
     }
 
+    update_automation_snapshot(automation_snapshot, view_model, hit_registry);
+
     Ok(())
+}
+
+fn build_dashboard_control_bridge(
+    snapshot: Arc<Mutex<AutomationSnapshot>>,
+    tx_ui: chan::Sender<ViewModelMsg>,
+) -> ah_core::control_socket::DashboardControlBridge {
+    let inspect_snapshot = snapshot.clone();
+    let click_snapshot = snapshot;
+    let click_tx_ui = tx_ui;
+    let draft_set_tx_ui = click_tx_ui.clone();
+
+    ah_core::control_socket::DashboardControlBridge {
+        inspect: Arc::new(move |params| {
+            let scope = params.get("scope").and_then(|value| value.as_str());
+            let snapshot = inspect_snapshot
+                .lock()
+                .map_err(|_| "Automation snapshot lock poisoned".to_string())?
+                .clone();
+            Ok(snapshot_for_scope(&snapshot, scope))
+        }),
+        click: Arc::new(move |params| {
+            let target_id = params.get("target_id").and_then(|value| value.as_str());
+            let column = params
+                .get("col")
+                .or_else(|| params.get("column"))
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u16::try_from(value).ok());
+            let row = params
+                .get("row")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u16::try_from(value).ok());
+            let count = params
+                .get("count")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| u8::try_from(value).ok())
+                .unwrap_or(1);
+            let button = params.get("button").and_then(|value| value.as_str()).unwrap_or("left");
+
+            if button != "left" {
+                return Err(format!(
+                    "Unsupported dashboard button '{}': only left-click is currently supported",
+                    button
+                ));
+            }
+            if count == 0 || count > 2 {
+                return Err(format!(
+                    "Unsupported click count {}: only single and double click are supported",
+                    count
+                ));
+            }
+
+            let snapshot = click_snapshot
+                .lock()
+                .map_err(|_| "Automation snapshot lock poisoned".to_string())?
+                .clone();
+
+            let target = if let Some(target_id) = target_id {
+                snapshot
+                    .targets
+                    .iter()
+                    .find(|target| target.id == target_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown dashboard target_id '{}'", target_id))?
+            } else if let (Some(column), Some(row)) = (column, row) {
+                snapshot
+                    .targets
+                    .iter()
+                    .rev()
+                    .find(|target| rect_contains(target.rect, column, row))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "No clickable dashboard target registered at coordinates ({}, {})",
+                            column, row
+                        )
+                    })?
+            } else {
+                return Err(
+                    "Dashboard click requires either target_id or both col and row".to_string(),
+                );
+            };
+
+            let click_column = column.unwrap_or_else(|| target.rect.x + target.rect.width / 2);
+            let click_row = row.unwrap_or_else(|| target.rect.y + target.rect.height / 2);
+            let (reply_tx, reply_rx) = chan::bounded(1);
+
+            for _ in 0..count {
+                click_tx_ui
+                    .send(ViewModelMsg::ControlMouseClick {
+                        action: target.action.clone(),
+                        column: click_column,
+                        row: click_row,
+                        bounds: target.rect,
+                        reply: reply_tx.clone(),
+                    })
+                    .map_err(|error| format!("Failed to dispatch dashboard click: {}", error))?;
+
+                reply_rx
+                    .recv_timeout(CONTROL_ACTION_TIMEOUT)
+                    .map_err(|error| {
+                        format!("Timed out waiting for dashboard click to apply: {}", error)
+                    })?
+                    .map_err(|error| format!("Dashboard click failed: {}", error))?;
+            }
+
+            Ok(serde_json::json!({
+                "clicked": true,
+                "route": "control_socket",
+                "target": "dashboard",
+                "target_id": target.id,
+                "resolved": {
+                    "col": click_column,
+                    "row": click_row,
+                    "count": count,
+                    "button": button,
+                }
+            }))
+        }),
+        draft_set_text: Arc::new(move |params| {
+            let draft_index = params
+                .get("draft_index")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            let text = params.get("text").and_then(|value| value.as_str()).ok_or_else(|| {
+                "Dashboard draft update requires a string 'text' param".to_string()
+            })?;
+            let (reply_tx, reply_rx) = chan::bounded(1);
+
+            draft_set_tx_ui
+                .send(ViewModelMsg::ControlSetDraftText {
+                    draft_index,
+                    text: text.to_string(),
+                    reply: reply_tx,
+                })
+                .map_err(|error| format!("Failed to dispatch dashboard draft update: {}", error))?;
+
+            reply_rx
+                .recv_timeout(CONTROL_ACTION_TIMEOUT)
+                .map_err(|error| {
+                    format!("Timed out waiting for dashboard draft update: {}", error)
+                })?
+                .map_err(|error| format!("Dashboard draft update failed: {}", error))?;
+
+            Ok(serde_json::json!({
+                "updated": true,
+                "route": "control_socket",
+                "target": "dashboard_draft",
+                "draft_index": draft_index,
+                "text_length": text.chars().count(),
+            }))
+        }),
+    }
+}
+
+fn snapshot_for_scope(snapshot: &AutomationSnapshot, scope: Option<&str>) -> serde_json::Value {
+    match scope.unwrap_or("summary") {
+        "targets" => serde_json::json!({
+            "attached": snapshot.inspect.get("attached").cloned().unwrap_or(serde_json::Value::Bool(true)),
+            "instance": snapshot.inspect.get("instance").cloned().unwrap_or(serde_json::Value::String("default".to_string())),
+            "route": snapshot.inspect.get("route").cloned().unwrap_or(serde_json::Value::String("control_socket".to_string())),
+            "control_socket": snapshot.inspect.get("control_socket").cloned().unwrap_or(serde_json::Value::Null),
+            "tmux": snapshot.inspect.get("tmux").cloned().unwrap_or(serde_json::Value::Null),
+            "dashboard": {
+                "focus": snapshot.inspect.pointer("/dashboard/focus").cloned().unwrap_or(serde_json::Value::Null),
+                "active_modal": snapshot.inspect.pointer("/dashboard/active_modal").cloned().unwrap_or(serde_json::Value::Null),
+                "targets": snapshot.inspect.pointer("/dashboard/targets").cloned().unwrap_or(serde_json::json!([])),
+            }
+        }),
+        "all" | "capture" => snapshot.inspect.clone(),
+        _ => serde_json::json!({
+            "attached": snapshot.inspect.get("attached").cloned().unwrap_or(serde_json::Value::Bool(true)),
+            "instance": snapshot.inspect.get("instance").cloned().unwrap_or(serde_json::Value::String("default".to_string())),
+            "route": snapshot.inspect.get("route").cloned().unwrap_or(serde_json::Value::String("control_socket".to_string())),
+            "control_socket": snapshot.inspect.get("control_socket").cloned().unwrap_or(serde_json::Value::Null),
+            "tmux": snapshot.inspect.get("tmux").cloned().unwrap_or(serde_json::Value::Null),
+            "dashboard": {
+                "focus": snapshot.inspect.pointer("/dashboard/focus").cloned().unwrap_or(serde_json::Value::Null),
+                "active_modal": snapshot.inspect.pointer("/dashboard/active_modal").cloned().unwrap_or(serde_json::Value::Null),
+                "visible_tasks": snapshot.inspect.pointer("/dashboard/visible_tasks").cloned().unwrap_or(serde_json::json!([])),
+                "visible_sessions": snapshot.inspect.pointer("/dashboard/visible_sessions").cloned().unwrap_or(serde_json::json!([])),
+            }
+        }),
+    }
+}
+
+fn update_automation_snapshot(
+    automation_snapshot: &Arc<Mutex<AutomationSnapshot>>,
+    view_model: &ViewModel,
+    hit_registry: &HitTestRegistry<MouseAction>,
+) {
+    let inspect = build_automation_inspect_payload(view_model, hit_registry);
+    let targets = build_automation_targets(view_model, hit_registry);
+
+    if let Ok(mut snapshot) = automation_snapshot.lock() {
+        snapshot.inspect = inspect;
+        snapshot.targets = targets;
+    }
+}
+
+fn build_automation_inspect_payload(
+    view_model: &ViewModel,
+    hit_registry: &HitTestRegistry<MouseAction>,
+) -> serde_json::Value {
+    let instance = std::env::var("AH_INSTANCE_NAME").unwrap_or_else(|_| "default".to_string());
+    let tmux = current_tmux_metadata();
+
+    let visible_tasks = view_model
+        .filtered_task_indices()
+        .iter()
+        .filter_map(|task_index| {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(serde_json::json!({
+                "task_id": card.id,
+                "title": card.title,
+                "status": task_state_name(card.metadata.state),
+                "repository": card.metadata.repository,
+                "branch": card.metadata.branch,
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let targets = build_automation_targets(view_model, hit_registry)
+        .into_iter()
+        .map(|target| {
+            serde_json::json!({
+                "id": target.id,
+                "col": target.rect.x + target.rect.width / 2,
+                "row": target.rect.y + target.rect.height / 2,
+                "x": target.rect.x,
+                "y": target.rect.y,
+                "width": target.rect.width,
+                "height": target.rect.height,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    serde_json::json!({
+        "attached": true,
+        "instance": instance,
+        "route": "control_socket",
+        "control_socket": ah_core::control_socket::control_socket_path().display().to_string(),
+        "tmux": tmux,
+        "dashboard": {
+            "focus": describe_dashboard_focus(view_model),
+            "active_modal": describe_active_modal(view_model),
+            "visible_tasks": visible_tasks,
+            "visible_sessions": [],
+            "targets": targets,
+        }
+    })
+}
+
+fn build_automation_targets(
+    view_model: &ViewModel,
+    hit_registry: &HitTestRegistry<MouseAction>,
+) -> Vec<AutomationTarget> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+
+    for zone in hit_registry.zones() {
+        let Some(id) = target_id_for_action(view_model, &zone.action) else {
+            continue;
+        };
+        if seen.insert(id.clone()) {
+            targets.push(AutomationTarget {
+                id,
+                rect: zone.rect,
+                action: zone.action.clone(),
+            });
+        }
+    }
+
+    targets
+}
+
+fn target_id_for_action(view_model: &ViewModel, action: &MouseAction) -> Option<String> {
+    match action {
+        MouseAction::FocusDraftTextarea(_) => Some("draft-action:new-task".to_string()),
+        MouseAction::ActivateRepositoryModal => Some("draft-action:repository".to_string()),
+        MouseAction::ActivateBranchModal => Some("draft-action:branch".to_string()),
+        MouseAction::ActivateModelModal => Some("draft-action:agent".to_string()),
+        MouseAction::ActivateOpponentModelModal => Some("draft-action:opponent-agent".to_string()),
+        MouseAction::ActivateAdvancedOptionsModal => Some("draft-action:advanced".to_string()),
+        MouseAction::LaunchTask | MouseAction::ActivateGoButton => {
+            Some("draft-action:go".to_string())
+        }
+        MouseAction::SelectCard(index) if *index > 0 => {
+            let task_index = index.saturating_sub(1);
+            let card = view_model.task_cards.get(task_index)?.lock().ok()?;
+            Some(format!("task-card:{}", card.id))
+        }
+        MouseAction::OpenTaskWindow(task_index) => {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(format!("task-action:{}:open", card.id))
+        }
+        MouseAction::OpenTaskInfo(task_index) => {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(format!("task-action:{}:info", card.id))
+        }
+        MouseAction::StopTask(task_index) => {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(format!("task-action:{}:stop", card.id))
+        }
+        MouseAction::DeleteTask(task_index) => {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(format!("task-action:{}:clear", card.id))
+        }
+        MouseAction::ArenaKeepLeft(task_index) => {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(format!("task-action:{}:keep-left", card.id))
+        }
+        MouseAction::ArenaKeepRight(task_index) => {
+            let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            Some(format!("task-action:{}:keep-right", card.id))
+        }
+        MouseAction::ModalSelectOption(index) => {
+            let kind = active_modal_kind(view_model)?;
+            Some(format!("modal-option:{}:{}", kind, index))
+        }
+        MouseAction::ModalApplyChanges => {
+            let kind = active_modal_kind(view_model)?;
+            Some(format!("modal-button:{}:accept", kind))
+        }
+        MouseAction::ModalCancelChanges => {
+            let kind = active_modal_kind(view_model)?;
+            Some(format!("modal-button:{}:cancel", kind))
+        }
+        MouseAction::CreateNewBranch => Some("modal-button:branch_selector:create-new".to_string()),
+        _ => None,
+    }
+}
+
+fn active_modal_kind(view_model: &ViewModel) -> Option<&'static str> {
+    match view_model.modal_state {
+        crate::view_model::ModalState::None => None,
+        crate::view_model::ModalState::TaskSearch => Some("task_search"),
+        crate::view_model::ModalState::RepositorySearch => Some("repository_selector"),
+        crate::view_model::ModalState::BranchSearch => Some("branch_selector"),
+        crate::view_model::ModalState::BranchCreation => Some("branch_creation"),
+        crate::view_model::ModalState::ModelSearch => Some("agent_selector"),
+        crate::view_model::ModalState::Settings => Some("settings"),
+        crate::view_model::ModalState::LaunchOptions => Some("launch_options"),
+        crate::view_model::ModalState::TaskInfo => Some("task_info"),
+    }
+}
+
+fn describe_active_modal(view_model: &ViewModel) -> serde_json::Value {
+    let Some(kind) = active_modal_kind(view_model) else {
+        return serde_json::Value::Null;
+    };
+
+    let selected_index = view_model
+        .active_modal
+        .as_ref()
+        .map(|modal| modal.selected_index)
+        .unwrap_or_default();
+    let option_count = view_model
+        .active_modal
+        .as_ref()
+        .map(|modal| modal.filtered_options.len())
+        .unwrap_or_default();
+    let title = view_model
+        .active_modal
+        .as_ref()
+        .map(|modal| modal.title.clone())
+        .unwrap_or_default();
+
+    serde_json::json!({
+        "kind": kind,
+        "title": title,
+        "selected_index": selected_index,
+        "option_count": option_count,
+    })
+}
+
+fn describe_dashboard_focus(view_model: &ViewModel) -> serde_json::Value {
+    match view_model.focus_element {
+        crate::view_model::DashboardFocusState::DraftTask(index) => {
+            let element = view_model
+                .draft_cards
+                .get(index)
+                .map(|card| format!("{:?}", card.focus_element))
+                .unwrap_or_else(|| "Unknown".to_string());
+            serde_json::json!({
+                "kind": "draft_task",
+                "draft_index": index,
+                "element": element,
+            })
+        }
+        crate::view_model::DashboardFocusState::ExistingTask(index)
+        | crate::view_model::DashboardFocusState::TaskCard(index) => {
+            let task_id = view_model
+                .task_cards
+                .get(index)
+                .and_then(|card| card.lock().ok().map(|card| card.id.clone()));
+            serde_json::json!({
+                "kind": "task_card",
+                "task_index": index,
+                "task_id": task_id,
+            })
+        }
+        crate::view_model::DashboardFocusState::ModalElement => {
+            serde_json::json!({"kind": "modal"})
+        }
+        crate::view_model::DashboardFocusState::FilterBarSeparator => {
+            serde_json::json!({"kind": "filter_bar_separator"})
+        }
+        crate::view_model::DashboardFocusState::FilterBarLine => {
+            serde_json::json!({"kind": "filter_bar"})
+        }
+        crate::view_model::DashboardFocusState::RepositoryButton => {
+            serde_json::json!({"kind": "draft_action", "action": "repository"})
+        }
+        crate::view_model::DashboardFocusState::BranchButton => {
+            serde_json::json!({"kind": "draft_action", "action": "branch"})
+        }
+        crate::view_model::DashboardFocusState::ModelButton => {
+            serde_json::json!({"kind": "draft_action", "action": "agent"})
+        }
+        crate::view_model::DashboardFocusState::Filter(filter) => {
+            serde_json::json!({
+                "kind": "filter",
+                "filter": format!("{:?}", filter),
+            })
+        }
+    }
+}
+
+fn current_tmux_metadata() -> serde_json::Value {
+    let socket_name = std::env::var("AH_TMUX_SOCKET")
+        .unwrap_or_else(|_| ah_mux::tmux::DEFAULT_TMUX_SOCKET.to_string());
+    let pane_id = std::env::var("TMUX_PANE").ok();
+    let mut session_name = None;
+    let mut window_index = None;
+
+    if let Some(ref pane_id) = pane_id {
+        if let Ok(output) = ViewModel::tmux_command()
+            .args([
+                "display-message",
+                "-pt",
+                pane_id,
+                "#{session_name}\t#{window_index}",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let mut parts = line.splitn(2, '\t');
+                session_name = parts.next().map(str::to_string).filter(|value| !value.is_empty());
+                window_index = parts.next().and_then(|value| value.parse::<u16>().ok());
+            }
+        }
+    }
+
+    serde_json::json!({
+        "socket_name": socket_name,
+        "session_name": session_name,
+        "window_index": window_index,
+        "pane_id": pane_id,
+    })
+}
+
+fn task_state_name(state: ah_domain_types::TaskState) -> &'static str {
+    match state {
+        ah_domain_types::TaskState::Draft => "draft",
+        ah_domain_types::TaskState::Queued => "queued",
+        ah_domain_types::TaskState::Provisioning => "provisioning",
+        ah_domain_types::TaskState::Running => "running",
+        ah_domain_types::TaskState::Pausing => "pausing",
+        ah_domain_types::TaskState::Paused => "paused",
+        ah_domain_types::TaskState::Resuming => "resuming",
+        ah_domain_types::TaskState::Stopping => "stopping",
+        ah_domain_types::TaskState::Stopped => "stopped",
+        ah_domain_types::TaskState::Completed => "completed",
+        ah_domain_types::TaskState::Failed => "failed",
+        ah_domain_types::TaskState::Cancelled => "cancelled",
+        ah_domain_types::TaskState::Merged => "merged",
+    }
+}
+
+fn rect_contains(rect: ratatui::layout::Rect, column: u16, row: u16) -> bool {
+    column >= rect.x
+        && row >= rect.y
+        && column < rect.x.saturating_add(rect.width)
+        && row < rect.y.saturating_add(rect.height)
 }
 
 fn sync_mouse_capture_setting(
