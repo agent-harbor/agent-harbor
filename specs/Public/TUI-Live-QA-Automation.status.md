@@ -39,6 +39,20 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
+  agent-pane, arena, worktree, and help/search regressions all the way through
+  `DS-283`, but it exposed one remaining runner failure in `DS-277` and two
+  runner-only cleanup gaps in `DS-052` / `DS-063`.
+- `DS-277` was failing because the explicit-provider loop still tried to locate
+  `Info` by scraping rendered card text, while the healthy `DS-281` path was
+  already using stable inspect-driven task-action ids. The provider loop now
+  uses the same `task-action:*:info` path and inspects the Task Info modal
+  payload directly for provider metadata.
+- `DS-052` and `DS-063` were being marked `SKIP` even though inspect already
+  exposed valid `stop`, `clear`, and `info` actions on the visible task cards.
+  Those cleanup scenarios now wait for inspect-driven action targets instead of
+  scraping transient rendered button labels like `Kill`, `Interrupt`, or
+  `Clear`.
 - The fresh rebuilt run on `qa-dev-loop-31` cleared the late launch-option
   regressions, but it exposed a new runner-only issue in `DS-089` / `DS-161`:
   the agent-pane copy/highlight demo entered copy-mode against a Codex trust

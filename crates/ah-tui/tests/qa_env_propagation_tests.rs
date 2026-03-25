@@ -768,6 +768,75 @@ fn qa_script_ds277_counts_actionable_launch_start_failures() {
     .unwrap();
 }
 
+/// The attached runner should use inspect-driven task-action targets for the
+/// provider metadata path instead of scraping rendered "Info" text from the
+/// card body.
+#[test]
+fn qa_script_ds277_uses_info_action_targets_for_provider_metadata() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds277_uses_info_action_targets_for_provider_metadata");
+
+    let source = read_qa_script();
+    let section_fn = source
+        .split("for provider in zfs btrfs agentfs; do")
+        .nth(1)
+        .expect("DS-277 provider loop should exist");
+
+    assert!(
+        section_fn.contains("wait_for_visible_task_action_target info 12")
+            && section_fn.contains("control_click_target \"$info_target\"")
+            && section_fn.contains(".dashboard.active_modal.options[]?.text"),
+        "DS-277 should drive Task Info through stable task-action targets and inspect the modal payload for provider metadata"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-277 uses stable task-action targets for provider metadata"
+    )
+    .unwrap();
+}
+
+/// Cleanup-oriented attached scenarios should wait for inspect-driven clear/stop
+/// action targets rather than scraping rendered button labels from the card.
+#[test]
+fn qa_script_cleanup_scenarios_use_action_targets() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_cleanup_scenarios_use_action_targets");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_visible_task_action_target()"),
+        "QA script should define wait_for_visible_task_action_target()"
+    );
+
+    let ds052_block = source
+        .split("# DS-052: Clear completed task card")
+        .nth(1)
+        .expect("DS-052 block should exist");
+    assert!(
+        ds052_block.contains("wait_for_visible_task_action_target clear 12")
+            && ds052_block.contains("wait_for_visible_task_action_target stop 5"),
+        "DS-052 should wait for clear/stop action targets instead of scraping button labels"
+    );
+
+    let ds063_block = source
+        .split("# DS-063: Delete one task, verify others remain")
+        .nth(1)
+        .expect("DS-063 block should exist");
+    assert!(
+        ds063_block.contains("wait_for_visible_task_action_target clear 4")
+            && ds063_block.contains("wait_for_visible_task_action_target stop 5"),
+        "DS-063 should wait for inspect-driven clear/stop action targets"
+    );
+
+    writeln!(
+        log,
+        "PASS: cleanup scenarios use inspect-driven action targets"
+    )
+    .unwrap();
+}
+
 /// The live agent-pane copy/highlight demo must dismiss trust prompts and wait
 /// for a usable active pane before entering copy-mode, otherwise it ends up
 /// selecting an uninitialized startup prompt instead of visible agent text.

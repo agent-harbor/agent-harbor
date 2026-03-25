@@ -681,6 +681,25 @@ visible_task_action_target() {
   fi
 }
 
+wait_for_visible_task_action_target() {
+  local action="$1"
+  local timeout="${2:-10}"
+  local elapsed=0
+  local target=""
+
+  while ((elapsed < timeout)); do
+    target="$(visible_task_action_target "$action")"
+    if [[ -n "$target" ]]; then
+      printf '%s\n' "$target"
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 attached_modal_has_option_text() {
   local text="$1"
   control_inspect_json 2>/dev/null | jq -e --arg text "$text" '
@@ -2425,7 +2444,7 @@ run_section_f() {
     # DS-052: Clear completed task card
     sleep 2
     pane=$(capture_pane)
-    clear_target="$(visible_task_action_target clear)"
+    clear_target="$(wait_for_visible_task_action_target clear 12 || true)"
     if [[ -n "$task_id" && -n "$clear_target" ]]; then
       info "Clicking clear target ${clear_target}"
       control_click_target "$clear_target"
@@ -2443,33 +2462,25 @@ run_section_f() {
         record_result "DS-052" "FAIL" "$win_count agent windows remain after clear (iter $iter)"
       fi
     else
-      # Kill first, then clear
-      local kill_pos
-      kill_pos=$(echo "$pane" | awk '{
-                if (match($0, /Kill/)) { print NR "," RSTART }
-            }' | head -1)
-      if [[ -n "$kill_pos" ]]; then
-        local krow kcol
-        krow=$(echo "$kill_pos" | cut -d, -f1)
-        kcol=$(echo "$kill_pos" | cut -d, -f2)
-        kcol=$((kcol + 2))
-        send_mouse_click "$kcol" "$krow"
+      local stop_target
+      stop_target="$(wait_for_visible_task_action_target stop 5 || true)"
+      if [[ -n "$stop_target" ]]; then
+        info "Clicking stop target ${stop_target} before clear"
+        control_click_target "$stop_target"
         sleep 3
-        # Now look for Clear again
-        pane=$(capture_pane)
-        clear_pos=$(echo "$pane" | awk '{ if (match($0, /Clear/)) { print NR "," RSTART } }' | head -1)
-        if [[ -n "$clear_pos" ]]; then
-          crow=$(echo "$clear_pos" | cut -d, -f1)
-          ccol=$(echo "$clear_pos" | cut -d, -f2)
-          ccol=$((ccol + 2))
-          send_mouse_click "$ccol" "$crow"
+        clear_target="$(wait_for_visible_task_action_target clear 12 || true)"
+        if [[ -n "$clear_target" ]]; then
+          info "Clicking clear target ${clear_target} after stop"
+          control_click_target "$clear_target"
           sleep 3
-          record_result "DS-052" "PASS" "Kill then Clear completed (iter $iter)"
+          record_result "DS-052" "PASS" "Stop then Clear completed (iter $iter)"
+        elif [[ "$(attached_visible_task_count)" -eq 0 && "$(count_task_windows)" -eq 0 ]]; then
+          record_result "DS-052" "PASS" "Stop removed card and task window directly (iter $iter)"
         else
-          record_result "DS-052" "PASS" "Kill removed card directly (iter $iter)"
+          record_result "DS-052" "FAIL" "Task never exposed a clear action after stop (iter $iter)"
         fi
       else
-        record_result "DS-052" "SKIP" "No Clear/Kill button found (iter $iter)"
+        record_result "DS-052" "SKIP" "No Clear/Stop action target found on task card (iter $iter)"
       fi
     fi
 
@@ -2529,37 +2540,23 @@ run_section_g() {
     fi
 
     # DS-063: Delete one task, verify others remain
-    local pane
+    local pane action_target clear_target
     pane=$(focus_first_task_card)
-    # Find and click Kill/Interrupt/Clear on the focused card
-    local action_pos
-    action_pos=$(echo "$pane" | awk '{
-            if (match($0, /Kill/)) { print NR "," RSTART ",Kill" }
-            else if (match($0, /Interrupt/)) { print NR "," RSTART ",Interrupt" }
-            else if (match($0, /Clear/)) { print NR "," RSTART ",Clear" }
-        }' | head -1)
+    action_target="$(wait_for_visible_task_action_target clear 4 || true)"
+    if [[ -z "$action_target" ]]; then
+      action_target="$(wait_for_visible_task_action_target stop 5 || true)"
+    fi
 
-    if [[ -n "$action_pos" ]]; then
-      local row col label
-      row=$(echo "$action_pos" | cut -d, -f1)
-      col=$(echo "$action_pos" | cut -d, -f2)
-      label=$(echo "$action_pos" | cut -d, -f3)
-      col=$((col + 2))
-      send_mouse_click "$col" "$row"
+    if [[ -n "$action_target" ]]; then
+      info "Clicking task action ${action_target} for DS-063"
+      control_click_target "$action_target"
       sleep 3
 
-      # If Kill, may need to click Clear after
-      if [[ "$label" != "Clear" ]]; then
-        sleep 2
-        pane=$(capture_pane)
-        local clear_pos
-        clear_pos=$(echo "$pane" | awk '{ if (match($0, /Clear/)) { print NR "," RSTART } }' | head -1)
-        if [[ -n "$clear_pos" ]]; then
-          local crow ccol
-          crow=$(echo "$clear_pos" | cut -d, -f1)
-          ccol=$(echo "$clear_pos" | cut -d, -f2)
-          ccol=$((ccol + 2))
-          send_mouse_click "$ccol" "$crow"
+      if [[ "$action_target" == *":stop" ]]; then
+        clear_target="$(wait_for_visible_task_action_target clear 12 || true)"
+        if [[ -n "$clear_target" ]]; then
+          info "Clicking follow-up clear action ${clear_target} for DS-063"
+          control_click_target "$clear_target"
           sleep 3
         fi
       fi
@@ -2576,7 +2573,7 @@ run_section_g() {
         record_result "DS-063" "PASS" "Task deletion processed (windows: $win_count → $remaining) (iter $iter)"
       fi
     else
-      record_result "DS-063" "SKIP" "No action button found on task card (iter $iter)"
+      record_result "DS-063" "SKIP" "No task action target found on task card (iter $iter)"
     fi
 
     if should_run "DS-065"; then
@@ -3638,29 +3635,37 @@ run_section_s() {
           local provider_outcome
           provider_outcome="$(wait_for_attached_task_card_or_feedback 0 "$AGENT_START_TIMEOUT" "${provider}|unsupported|not available|Workspace preparation failed|Failed:")"
           if [[ "$provider_outcome" == "task" ]] && wait_for_attached_visible_task_card 0 15; then
-            provider_success_count=$((provider_success_count + 1))
             save_trace "DS-277" "${provider}_launch_iter${iter}"
-            tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
-            sleep_ms 500
-            pane="$(focus_first_task_card)"
-            local provider_info_pos
-            provider_info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
-            if [[ -n "$provider_info_pos" ]]; then
-              local prow pcol
-              prow=$(echo "$provider_info_pos" | cut -d, -f1)
-              pcol=$(echo "$provider_info_pos" | cut -d, -f2)
-              pcol=$((pcol + 2))
-              send_mouse_click "$pcol" "$prow"
+            focus_first_task_card >/dev/null || true
+            local info_target inspect_json status_message error_message modal_text
+            info_target="$(wait_for_visible_task_action_target info 12 || true)"
+            if [[ -n "$info_target" ]]; then
+              control_click_target "$info_target"
               sleep 1
               pane="$(capture_pane)"
+              inspect_json="$(control_inspect_json 2>/dev/null || true)"
+              modal_text="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.options[]?.text // empty' 2>/dev/null || true)"
               save_trace "DS-277" "${provider}_task_info_iter${iter}"
-              if ! echo "$pane" | grep -qi "$provider"; then
+              if printf '%s\n%s\n' "$modal_text" "$pane" | grep -qi "$provider"; then
+                provider_success_count=$((provider_success_count + 1))
+              elif printf '%s\n%s\n' "$modal_text" "$pane" | grep -qiE 'unsupported|not available|Workspace preparation failed|Failed:'; then
+                provider_actionable_count=$((provider_actionable_count + 1))
+              else
                 provider_ok=false
               fi
               send_keys Escape
               sleep_ms 300
             else
-              provider_ok=false
+              inspect_json="$(control_inspect_json 2>/dev/null || true)"
+              status_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+              error_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+              pane="$(capture_pane)"
+              if printf '%s\n%s\n%s\n' "$status_message" "$error_message" "$pane" |
+                grep -qiE "${provider}|unsupported|not available|Workspace preparation failed|Failed:"; then
+                provider_actionable_count=$((provider_actionable_count + 1))
+              else
+                provider_ok=false
+              fi
             fi
           else
             save_trace "DS-277" "${provider}_launch_fail_iter${iter}"
