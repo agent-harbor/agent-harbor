@@ -133,6 +133,15 @@ Build a "Playwright for the TUI" workflow that can:
   wait for that specific transient error and returns success if the requested
   selection appears during the post-error settle window, so startup recovery no
   longer logs a false attached failure.
+- The next fresh `qa-dev-loop-42` rerun showed the startup issue more clearly:
+  a brand-new dashboard often settles onto the correct current agent family on
+  its own, but not quickly enough for the baseline reset to insist on an exact
+  display-profile replacement without producing transient startup noise.
+- Attached baseline reset now first waits for the current draft to settle onto
+  the requested agent family (`Codex` or `Claude`) before forcing an exact
+  direct draft-agent replacement. That avoids needless startup writes and
+  removes the spurious `Unknown dashboard agent display name(s)` error on fresh
+  dashboards that are already converging to the right family.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two

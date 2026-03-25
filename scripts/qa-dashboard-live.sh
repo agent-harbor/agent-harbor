@@ -522,7 +522,8 @@ reset_attached_dashboard_drafts_to_baseline() {
   control_reset_drafts 1 true || control_send_replace "" || return 1
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
-  set_attached_dashboard_agents "$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")" || return 1
+  wait_for_attached_draft_primary_agent_family 10 ||
+    set_attached_dashboard_agents "$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")" || return 1
   restore_attached_primary_draft_launch_defaults || return 1
   clear_visible_tasks_in_attached_dashboard
   wait_for_attached_primary_draft_baseline 10 || return 1
@@ -614,6 +615,43 @@ selected_agent_label_for_target() {
     echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
     ;;
   esac
+}
+
+attached_draft_primary_agent_for_current_label() {
+  control_inspect_json 2>/dev/null | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
+}
+
+attached_draft_primary_agent_matches_current_label_family() {
+  local current
+  current="$(attached_draft_primary_agent_for_current_label)"
+  [[ -n "$current" ]] || return 1
+
+  case "$CURRENT_AGENT_LABEL" in
+  Codex)
+    [[ "$current" == *"Codex"* ]]
+    ;;
+  Claude)
+    [[ "$current" == *"Claude"* ]]
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+wait_for_attached_draft_primary_agent_family() {
+  local timeout="${1:-10}"
+  local attempts=0
+
+  while ((attempts < timeout * 4)); do
+    if attached_draft_primary_agent_matches_current_label_family; then
+      return 0
+    fi
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  return 1
 }
 
 selection_matches_candidate_text() {
