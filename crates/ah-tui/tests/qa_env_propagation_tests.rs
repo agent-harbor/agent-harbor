@@ -322,6 +322,35 @@ fn qa_script_uses_inspect_driven_task_action_targets() {
     writeln!(log, "PASS: inspect-driven task action targets are used").unwrap();
 }
 
+/// Attached task-action checks should select the visible task card first when
+/// the action row is only rendered for the selected card. This keeps the live
+/// runner aligned with the documented DS-018 behavior instead of treating an
+/// unselected-but-visible running card as a failure.
+#[test]
+fn qa_script_selects_visible_task_card_before_action_assertions() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_selects_visible_task_card_before_action_assertions");
+
+    let source = read_qa_script();
+
+    let helper_fn = source
+        .split("visible_task_action_target() {")
+        .nth(1)
+        .expect("visible_task_action_target() should exist");
+
+    assert!(
+        helper_fn.contains("visible_tasks[0].target_id")
+            && helper_fn.contains("control_click_target \"$task_target\""),
+        "visible_task_action_target() should select the first visible task card before it retries action lookup"
+    );
+
+    writeln!(
+        log,
+        "PASS: runner selects the visible task card before retrying action lookup"
+    )
+    .unwrap();
+}
+
 /// Attached agent selection should prefer exact visible option matches before it
 /// types into the modal filter box. Live dashboards already expose the option
 /// list and selected index, so filtering first can accidentally pin the modal to

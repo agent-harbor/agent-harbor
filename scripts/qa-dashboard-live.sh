@@ -618,9 +618,13 @@ visible_task_id() {
   control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true
 }
 
+visible_task_card_target() {
+  control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true
+}
+
 visible_task_action_target() {
   local action="$1"
-  local inspect_json task_id
+  local inspect_json task_id task_target
   inspect_json="$(control_inspect_json 2>/dev/null || true)"
   task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
   if [[ -z "$task_id" ]]; then
@@ -630,6 +634,20 @@ visible_task_action_target() {
     (.dashboard.visible_tasks[0].actions // []) | index($action) != null
   ' >/dev/null 2>&1; then
     printf 'task-action:%s:%s\n' "$task_id" "$action"
+    return 0
+  fi
+
+  task_target="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true)"
+  if [[ -n "$task_target" ]]; then
+    control_click_target "$task_target" >/dev/null 2>&1 || true
+    sleep_ms "$ACTION_SETTLE_MS"
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+    if [[ -n "$task_id" ]] && echo "$inspect_json" | jq -e --arg action "$action" '
+      (.dashboard.visible_tasks[0].actions // []) | index($action) != null
+    ' >/dev/null 2>&1; then
+      printf 'task-action:%s:%s\n' "$task_id" "$action"
+    fi
   fi
 }
 
