@@ -643,7 +643,43 @@ set_attached_dashboard_agents() {
 
   [[ "${#args[@]}" -gt 0 ]] || return 1
 
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" set-draft-agents --draft-index 0 "${args[@]}" >/dev/null
+  local expected_json
+  expected_json="$(printf '%s\n' "$@" | jq -R . | jq -s .)"
+  local attempts=0
+  local error_output=""
+
+  while ((attempts < 12)); do
+    if attached_draft_agents_match "$expected_json"; then
+      return 0
+    fi
+
+    if error_output="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" set-draft-agents --draft-index 0 "${args[@]}" 2>&1 >/dev/null)"; then
+      return 0
+    fi
+
+    if attached_draft_agents_match "$expected_json"; then
+      return 0
+    fi
+
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  if [[ -n "$error_output" ]]; then
+    printf '%s\n' "$error_output" >&2
+  fi
+  return 1
+}
+
+attached_draft_agents_match() {
+  local expected_json="$1"
+  local inspect_json
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  [[ -n "$inspect_json" ]] || return 1
+
+  echo "$inspect_json" | jq -e --argjson expected "$expected_json" '
+    (.dashboard.drafts[0].selected_agents // []) == $expected
+  ' >/dev/null 2>&1
 }
 
 visible_task_id() {

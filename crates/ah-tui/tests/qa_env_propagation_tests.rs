@@ -774,6 +774,36 @@ fn qa_script_refocuses_textarea_before_ds011_newline_demo() {
     .unwrap();
 }
 
+/// The direct attached draft-agent setter should tolerate the attached catalog
+/// loading slightly after the runner starts by short-circuiting when the
+/// desired selection is already present and retrying set-draft-agents while the
+/// catalog settles.
+#[test]
+fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready",
+    );
+
+    let source = read_qa_script();
+    let fn_body = source
+        .split("set_attached_dashboard_agents() {")
+        .nth(1)
+        .expect("set_attached_dashboard_agents() should exist");
+
+    assert!(
+        fn_body.contains("attached_draft_agents_match \"$expected_json\"")
+            && fn_body.contains("while ((attempts < 12))")
+            && fn_body.contains("sleep_ms 250"),
+        "direct attached draft-agent restore should check current selection first and retry while the catalog settles"
+    );
+
+    writeln!(
+        log,
+        "PASS: direct attached draft-agent restore retries until the attached catalog is ready"
+    )
+    .unwrap();
+}
+
 /// Late attached launch sections should wait for either a visible task card or
 /// actionable launch feedback instead of sampling the dashboard immediately
 /// after a successful launch toast.

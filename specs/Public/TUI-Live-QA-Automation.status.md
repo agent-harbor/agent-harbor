@@ -102,6 +102,17 @@ Build a "Playwright for the TUI" workflow that can:
   `crates/ah-tui/tests/qa_env_propagation_tests.rs` for both changes: modal
   option target ids must be treated as live click candidates, and Section A
   must refocus the draft textarea before the `DS-011` newline demo.
+- The first fresh `qa-dev-loop-39` rerun immediately exposed one more attached
+  startup race: direct `set-draft-agents` restoration could fire before the
+  live agent catalog had finished loading, which surfaced a spurious
+  `Unknown dashboard agent display name(s): GPT-5.2 Codex (medium)` error even
+  though the draft later settled onto the requested Codex profile.
+- `set_attached_dashboard_agents()` now short-circuits when the requested
+  selection is already present in inspect output and otherwise retries the
+  direct draft-agent replacement while the attached catalog settles, only
+  surfacing the last CLI error if the selection never stabilizes.
+- Added regression coverage for that startup race so attached baseline restore
+  remains direct, but no longer fails on transient catalog-load timing.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two
