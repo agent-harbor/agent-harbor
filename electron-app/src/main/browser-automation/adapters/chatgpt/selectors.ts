@@ -20,9 +20,13 @@ export const chatGptSelectors = {
    * Main prompt input textarea.
    * ChatGPT uses a data-testid for the primary input.
    */
-  input: selector('[data-testid="prompt-textarea"]')
+  input: selector('[role="textbox"][aria-label*="Chat with ChatGPT"]')
+    .withFallback('[data-testid="prompt-textarea"]')
     .withFallback('#prompt-textarea')
+    .withFallback('[role="textbox"][aria-label*="Ask"]')
+    .withFallback('textarea[placeholder*="Ask anything"]')
     .withFallback('textarea[placeholder*="Message"]')
+    .withFallback('[contenteditable="true"][role="textbox"]')
     .withDescription('Main prompt input textarea'),
 
   /**
@@ -31,7 +35,10 @@ export const chatGptSelectors = {
    */
   submit: selector('[data-testid="send-button"]')
     .withFallback('button[aria-label="Send"]')
+    .withFallback('button[aria-label*="Send"]')
     .withFallback('button[data-testid="send-button"]')
+    .withFallback('form button[type="submit"]')
+    .withFallback('button[type="submit"]')
     .withDescription('Send message button'),
 
   /**
@@ -90,9 +97,12 @@ export const chatGptAuthSelectors = {
    * Presence of any of these indicates authenticated state.
    */
   loggedIn: [
+    'nav[aria-label="Chat history"]',
+    'a[href="/deep-research"]',
     '[data-testid="profile-button"]',
     'img[alt*="User"]',
     'button[aria-label="Open profile menu"]',
+    'button[aria-label*="profile"]',
   ],
 
   /**
@@ -154,6 +164,12 @@ export const chatGptHistorySelectors = {
  */
 export const chatGptFeatureSelectors = {
   /**
+   * Composer plus button.
+   * Opens the Radix tools/features menu from the composer.
+   */
+  composerPlusButton: '[data-testid="composer-plus-btn"]',
+
+  /**
    * Model selector dropdown button.
    * Opens the model selection menu.
    */
@@ -172,10 +188,15 @@ export const chatGptFeatureSelectors = {
   searchToggle: 'button:has-text("Search")',
 
   /**
-   * Deep research mode toggle button.
-   * Enables comprehensive research mode.
+   * Deep research menu item in the composer tools menu.
+   * ChatGPT exposes this as a Radix menu item radio entry.
    */
-  researchToggle: 'button:has-text("Research")',
+  researchToggle: '[role="menuitemradio"]:has-text("Deep research")',
+
+  /**
+   * Sidebar entrypoint for the dedicated deep research page.
+   */
+  researchSidebarLink: 'a[href="/deep-research"]',
 
   /**
    * Agent mode toggle button.
