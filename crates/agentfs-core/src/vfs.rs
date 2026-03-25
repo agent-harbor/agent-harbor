@@ -6732,6 +6732,57 @@ impl FsCore {
         self.update_node_times_with_specs(pid, node_id, times)
     }
 
+    /// Truncate file by path (truncate syscall).
+    ///
+    /// Resolves the path to a node and truncates it to the given length.
+    /// This is the path-based variant of `ftruncate`, used by FSKit's
+    /// `setAttributes(.size)` which doesn't have an open file handle.
+    pub fn truncate(&self, pid: &PID, path: &Path, length: u64) -> FsResult<()> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length != stream.size {
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                } else if length > 0 {
+                    let content = vec![0u8; length as usize];
+                    let content_id = self.storage.allocate(&content)?;
+                    streams.insert("".to_string(), StreamState::new(content_id, length));
+                } else {
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        {
+            let event_path = path.to_string_lossy().to_string();
+            drop(nodes);
+            self.emit_event(EventKind::Modified { path: event_path });
+        }
+
+        Ok(())
+    }
+
     /// Truncate file (ftruncate) for an open file descriptor
     pub fn ftruncate(&self, _pid: &PID, handle_id: HandleId, length: u64) -> FsResult<()> {
         let handles = self.handles.lock().unwrap();
@@ -7858,6 +7909,62 @@ impl FsCore {
         self.emit_event(EventKind::Modified {
             path: path.to_string_lossy().to_string(),
         });
+
+        Ok(())
+    }
+
+    /// Truncate file by path in a specific branch.
+    ///
+    /// Used by the FSKit extension's `setAttributes(.size)` handler.
+    pub fn truncate_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        length: u64,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length != stream.size {
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                } else if length > 0 {
+                    let content = vec![0u8; length as usize];
+                    let content_id = self.storage.allocate(&content)?;
+                    streams.insert("".to_string(), StreamState::new(content_id, length));
+                } else {
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        {
+            let event_path = path.to_string_lossy().to_string();
+            drop(nodes);
+            self.emit_event(EventKind::Modified { path: event_path });
+        }
 
         Ok(())
     }

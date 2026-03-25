@@ -1457,6 +1457,44 @@ pub unsafe extern "C" fn af_set_mode(
     }
 }
 
+/// Truncate file by path to a given length.
+///
+/// Called by the FSKit extension when `setAttributes(.size)` is invoked
+/// (which is how macOS translates `ftruncate()` on FSKit volumes).
+#[no_mangle]
+pub unsafe extern "C" fn af_truncate(
+    fs: AfFs,
+    pid: u32,
+    path: *const c_char,
+    length: u64,
+) -> AfResult {
+    if path.is_null() {
+        return AfResult::AfErrInval;
+    }
+    let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+    let pid_ref = &agentfs_core::PID::new(pid);
+    match resolve_branch_path(path_str) {
+        ResolvedBranchPath::BranchPath(branch_id, subpath) => {
+            match core.truncate_in_branch(branch_id, pid_ref, Path::new(subpath), length) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        _ => match core.truncate(pid_ref, Path::new(path_str), length) {
+            Ok(()) => AfResult::AfOk,
+            Err(e) => fs_error_to_af_result(&e),
+        },
+    }
+}
+
 /// Set owner (chown-like)
 #[no_mangle]
 pub unsafe extern "C" fn af_set_owner(

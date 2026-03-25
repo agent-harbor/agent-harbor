@@ -52,6 +52,9 @@ func af_rmdir(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?) -> Int
 @_silgen_name("af_unlink")
 func af_unlink(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?) -> Int32
 
+@_silgen_name("af_truncate")
+func af_truncate(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?, _ length: UInt64) -> Int32
+
 @_silgen_name("af_set_times")
 func af_set_times(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?, _ atime: Int64, _ mtime: Int64, _ ctime: Int64, _ birthtime: Int64) -> Int32
 
@@ -567,6 +570,8 @@ extension AgentFsVolume: FSVolume.Operations {
         let size = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
         let fileTypeByte = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt8.self) }
         let mode = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
+        let uid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: UInt32.self) }
+        let gid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 17, as: UInt32.self) }
         let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
         let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
         let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
@@ -574,14 +579,24 @@ extension AgentFsVolume: FSVolume.Operations {
 
         let attrs = FSItem.Attributes()
         switch fileTypeByte {
-        case 0: attrs.type = .file
-        case 1: attrs.type = .directory
-        case 2: attrs.type = .symlink
-        default: attrs.type = .file
+        case 0:
+            attrs.type = .file
+            attrs.linkCount = 1
+        case 1:
+            attrs.type = .directory
+            attrs.linkCount = 2
+        case 2:
+            attrs.type = .symlink
+            attrs.linkCount = 1
+        default:
+            attrs.type = .file
+            attrs.linkCount = 1
         }
         attrs.size = size
         attrs.allocSize = size
         attrs.mode = mode
+        attrs.uid = uid
+        attrs.gid = gid
         attrs.parentID = agentItem.attributes.parentID
         attrs.accessTime = timespec(tv_sec: Int(atime), tv_nsec: 0)
         attrs.modifyTime = timespec(tv_sec: Int(mtime), tv_nsec: 0)
@@ -614,7 +629,17 @@ extension AgentFsVolume: FSVolume.Operations {
     ) async throws -> FSItem.Attributes {
         guard let agentItem = item as? AgentFsItem else { throw fs_errorForPOSIXError(POSIXError.EIO.rawValue) }
 
-        // Support mode and times; others unsupported for now
+        // Handle size change (truncate) — this is how macOS translates ftruncate() on FSKit volumes
+        if newAttributes.isValid(.size) {
+            let newSize = newAttributes.size
+            let rc = coreQueue.sync {
+                withNullTerminatedCStr(agentItem.pathBytes) { cPath in
+                    af_truncate(fsHandle, getCallingPid(), cPath, newSize)
+                }
+            }
+            if rc != 0, let err = afResultToFSKitError(rc) { throw err }
+        }
+
         if newAttributes.isValid(.mode) {
             let mode = newAttributes.mode
             let rc = coreQueue.sync {
@@ -750,21 +775,35 @@ extension AgentFsVolume: FSVolume.Operations {
             item.attributes.parentID = pid
         }
 
-        // Parse attributes from buffer: size(8) + type(1) + mode(4) + times(4x i64)
-        if buffer.count >= 48 {
+        // Parse attributes from buffer (little-endian binary format from af_getattr):
+        //   off 0:  size       u64
+        //   off 8:  file_type  u8   (0=file, 1=dir, 2=symlink)
+        //   off 9:  mode       u32  (POSIX mode)
+        //   off 13: uid        u32
+        //   off 17: gid        u32
+        //   off 21: atime      i64  (seconds)
+        //   off 29: mtime      i64
+        //   off 37: ctime      i64
+        //   off 45: birthtime  i64
+        //   total: 53 bytes minimum
+        if buffer.count >= 53 {
             let size = buffer.withUnsafeBytes { ptr in
                 ptr.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
             }
             let fileTypeByte = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt8.self) }
             let mode = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
-            let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: Int64.self) }
-            let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
-            let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
-            let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
+            let uid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: UInt32.self) }
+            let gid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 17, as: UInt32.self) }
+            let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
+            let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
+            let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
+            let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 45, as: Int64.self) }
 
             item.attributes.size = size
             item.attributes.allocSize = size
             item.attributes.mode = mode
+            item.attributes.uid = uid
+            item.attributes.gid = gid
             item.attributes.accessTime = timespec(tv_sec: Int(atime), tv_nsec: 0)
             item.attributes.modifyTime = timespec(tv_sec: Int(mtime), tv_nsec: 0)
             item.attributes.changeTime = timespec(tv_sec: Int(ctime), tv_nsec: 0)
@@ -774,18 +813,23 @@ extension AgentFsVolume: FSVolume.Operations {
             switch fileTypeByte {
             case 0: // regular file
                 item.attributes.type = .file
+                item.attributes.linkCount = 1
             case 1: // directory
                 item.attributes.type = .directory
+                item.attributes.linkCount = 2
             case 2: // symlink
                 item.attributes.type = .symlink
+                item.attributes.linkCount = 1
             default:
-                item.attributes.type = .file // default fallback
+                item.attributes.type = .file
+                item.attributes.linkCount = 1
             }
         } else {
             // Fallback if buffer is too small
             item.attributes.type = .file
             item.attributes.size = 0
             item.attributes.allocSize = 0
+            item.attributes.linkCount = 1
         }
 
         // Set the parent ID to link it to the directory (only as fallback
@@ -1230,7 +1274,7 @@ extension AgentFsVolume: FSVolume.Operations {
                 }
 
                 var entryType: FSItem.ItemType = .file
-                if statResult == 0 && statBuffer.count >= 48 {
+                if statResult == 0 && statBuffer.count >= 53 {
                     let fileTypeByte = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt8.self) }
                     switch fileTypeByte {
                     case 1: entryType = .directory
@@ -1240,18 +1284,23 @@ extension AgentFsVolume: FSVolume.Operations {
                 }
 
                 var entryAttributes: FSItem.Attributes? = nil
-                if attributes != nil && statResult == 0 {
+                if attributes != nil && statResult == 0 && statBuffer.count >= 53 {
                     let attrs = FSItem.Attributes()
                     let size = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt64.self) }
                     let mode = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
-                    let atime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: Int64.self) }
-                    let mtime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
-                    let ctime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
-                    let birthtime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
+                    let uid = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: UInt32.self) }
+                    let gid = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 17, as: UInt32.self) }
+                    let atime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
+                    let mtime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
+                    let ctime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
+                    let birthtime = statBuffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 45, as: Int64.self) }
                     attrs.type = entryType
                     attrs.size = size
                     attrs.allocSize = size
                     attrs.mode = mode
+                    attrs.uid = uid
+                    attrs.gid = gid
+                    attrs.linkCount = (entryType == .directory) ? 2 : 1
                     attrs.parentID = directory.attributes.fileID
                     attrs.accessTime = timespec(tv_sec: Int(atime), tv_nsec: 0)
                     attrs.modifyTime = timespec(tv_sec: Int(mtime), tv_nsec: 0)

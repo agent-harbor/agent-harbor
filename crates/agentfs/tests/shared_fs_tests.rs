@@ -632,10 +632,6 @@ async fn test_unlink_ops(#[case] transport: Transport) {
         ));
     }
 
-    if matches!(transport, Transport::FSKit) {
-        skip_void!("test_unlink_ops for FSKit: unlink doesn't invalidate directory cache");
-    }
-
     require_test_helper!();
 
     let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
@@ -655,9 +651,6 @@ async fn test_unlink_ops(#[case] transport: Transport) {
 }
 
 /// Test truncate operations (truncate to smaller size, truncate to 0).
-///
-/// FSKit is skipped: ftruncate doesn't update the file size in stat results
-/// (stat reports the original size after truncation).
 #[rstest]
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
@@ -671,10 +664,6 @@ async fn test_truncate_ops(#[case] transport: Transport) {
             "test_truncate_ops for {} transport: infrastructure not available",
             transport
         ));
-    }
-
-    if matches!(transport, Transport::FSKit) {
-        skip_void!("test_truncate_ops for FSKit: ftruncate doesn't update stat size");
     }
 
     require_test_helper!();
