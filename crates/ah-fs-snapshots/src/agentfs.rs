@@ -1242,13 +1242,14 @@ impl FsSnapshotProvider for AgentFsProvider {
                     // Create a new FSKit session for the branched workspace.
                     // Reuse the control client (same mount) but track the new branch.
                     let new_session = FSKitSession {
-                        fskit_mode: agentfs::FSKitMode::new(),
+                        fskit_mode: None,
                         control: control.clone(),
                         cleanup_token: cleanup_token.clone(),
                         mount_point: mount_point.clone(),
                         source_repo: mount_point.clone(),
                         branch_id: branch.id.clone(),
                         current_snapshot: Mutex::new(Some(snapshot_id)),
+                        owns_mount: false,
                     };
 
                     self._state
@@ -1577,35 +1578,61 @@ impl FsSnapshotProvider for AgentFsProvider {
                         }
                     }
                     MacOsSession::FSKit(fskit_session) => {
-                        // FSKit cleanup: tear down the in-process mount.
-                        // FSKitMode::teardown() is async, so we use a blocking runtime
-                        // to drive it from this synchronous cleanup method.
-                        tracing::debug!(
-                            mount_point = %fskit_session.mount_point.display(),
-                            "Tearing down FSKit mount during cleanup"
-                        );
-                        let rt = tokio::runtime::Handle::try_current()
-                            .map(|handle| {
-                                // We're already inside a tokio runtime; use block_in_place
-                                // to avoid nesting Runtime::block_on calls.
-                                handle.block_on(fskit_session.fskit_mode.teardown())
-                            })
-                            .unwrap_or_else(|_| {
-                                // No runtime available; create a temporary one for teardown.
-                                let rt = tokio::runtime::Runtime::new()
-                                    .expect("Failed to create tokio runtime for FSKit teardown");
-                                rt.block_on(fskit_session.fskit_mode.teardown())
-                            });
-                        if let Err(err) = rt {
-                            tracing::warn!(
-                                error = %err,
-                                "FSKit teardown failed during cleanup (non-fatal)"
-                            );
-                        } else {
+                        if fskit_session.owns_mount {
+                            // FSKit cleanup (owned mount): tear down the in-process mount.
+                            // FSKitMode::teardown() is async, so we use a blocking runtime
+                            // to drive it from this synchronous cleanup method.
                             tracing::debug!(
                                 mount_point = %fskit_session.mount_point.display(),
-                                "Successfully tore down FSKit mount during cleanup"
+                                "Tearing down FSKit mount during cleanup"
                             );
+                            if let Some(fskit_mode) = fskit_session.fskit_mode {
+                                let rt = tokio::runtime::Handle::try_current()
+                                    .map(|handle| {
+                                        // We're already inside a tokio runtime; use block_in_place
+                                        // to avoid nesting Runtime::block_on calls.
+                                        handle.block_on(fskit_mode.teardown())
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        // No runtime available; create a temporary one for teardown.
+                                        let rt = tokio::runtime::Runtime::new().expect(
+                                            "Failed to create tokio runtime for FSKit teardown",
+                                        );
+                                        rt.block_on(fskit_mode.teardown())
+                                    });
+                                if let Err(err) = rt {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "FSKit teardown failed during cleanup (non-fatal)"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        mount_point = %fskit_session.mount_point.display(),
+                                        "Successfully tore down FSKit mount during cleanup"
+                                    );
+                                }
+                            }
+                        } else {
+                            // Reused mount: only delete the branch, don't tear down the mount.
+                            tracing::debug!(
+                                branch_id = %fskit_session.branch_id,
+                                mount_point = %fskit_session.mount_point.display(),
+                                "Deleting FSKit branch during cleanup (reused mount)"
+                            );
+                            if let Err(err) =
+                                fskit_session.control.branch_delete(&fskit_session.branch_id)
+                            {
+                                tracing::debug!(
+                                    branch_id = %fskit_session.branch_id,
+                                    error = %err,
+                                    "Failed to delete FSKit branch during cleanup (non-fatal)"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    branch_id = %fskit_session.branch_id,
+                                    "Successfully deleted FSKit branch during cleanup"
+                                );
+                            }
                         }
                     }
                 }
@@ -1749,6 +1776,70 @@ impl AgentFsProvider {
         })
     }
 
+    /// Discover an existing FSKit mount that can be reused.
+    ///
+    /// Checks (in order):
+    /// 1. `AGENTFS_FSKIT_MOUNT_POINT` environment variable
+    /// 2. Well-known path: `~/.cache/agent-harbor/fskit_mount`
+    ///
+    /// Returns `Some(path)` if a functional mount is found (verified via a
+    /// `snapshot_list` liveness probe), `None` otherwise.
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    fn discover_existing_fskit_mount() -> Option<PathBuf> {
+        let candidates: Vec<PathBuf> = {
+            let mut v = Vec::new();
+            if let Ok(env_path) = std::env::var("AGENTFS_FSKIT_MOUNT_POINT") {
+                let p = PathBuf::from(env_path);
+                if !p.as_os_str().is_empty() {
+                    v.push(p);
+                }
+            }
+            if let Some(home) = dirs::home_dir() {
+                v.push(home.join(".cache/agent-harbor/fskit_mount"));
+            }
+            v
+        };
+
+        for candidate in candidates {
+            if !candidate.is_dir() {
+                tracing::debug!(
+                    path = %candidate.display(),
+                    "FSKit mount candidate is not a directory, skipping"
+                );
+                continue;
+            }
+
+            // Verify mount is live by creating a control client and probing it.
+            match fskit_control::FSKitControlClient::new(&candidate) {
+                Ok(control) => match control.snapshot_list() {
+                    Ok(_) => {
+                        tracing::info!(
+                            path = %candidate.display(),
+                            "Discovered existing FSKit mount"
+                        );
+                        return Some(candidate);
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            path = %candidate.display(),
+                            error = %e,
+                            "FSKit mount candidate failed liveness probe, skipping"
+                        );
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!(
+                        path = %candidate.display(),
+                        error = %e,
+                        "Failed to create FSKit control client for candidate, skipping"
+                    );
+                }
+            }
+        }
+
+        None
+    }
+
     /// Prepare a writable workspace using FSKit (macOS 15.4+).
     ///
     /// FSKit mode is fundamentally different from FUSE and Interpose because:
@@ -1759,6 +1850,11 @@ impl AgentFsProvider {
     /// The workspace provides a mounted filesystem where the agent can read/write
     /// files. Snapshot and branch operations are not yet supported through FSKit
     /// and will return errors if attempted.
+    ///
+    /// **Mount reuse**: Before creating a new mount, this function checks for an
+    /// existing FSKit mount via `discover_existing_fskit_mount()`. If found, it
+    /// reuses the mount (creating only a new branch), avoiding the overhead of
+    /// `hdiutil attach` + `mount -F` on every workspace preparation.
     #[cfg(all(feature = "agentfs", target_os = "macos"))]
     fn prepare_fskit_workspace(
         &self,
@@ -1781,36 +1877,47 @@ impl AgentFsProvider {
             ));
         }
 
-        // Step 2: Create and set up the FSKit mount.
-        // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
-        //
-        // When called from within a tokio runtime (e.g., from an async CLI handler),
-        // we use `block_in_place` to safely block the current thread without panicking.
-        // When no runtime is active, we create a new one.
-        let fskit_mode = agentfs::FSKitMode::new();
-        let config = agentfs::ModeConfig::default().with_base_dir(repo.to_path_buf());
+        // Step 2: Try to discover and reuse an existing FSKit mount.
+        // If found, we skip the expensive hdiutil + mount -F setup.
+        let (mount_point, fskit_mode, owns_mount) =
+            if let Some(existing_mount) = Self::discover_existing_fskit_mount() {
+                tracing::info!(
+                    mount_point = %existing_mount.display(),
+                    "Reusing existing FSKit mount"
+                );
+                (existing_mount, None, false)
+            } else {
+                // No existing mount found — create a new one.
+                // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
+                //
+                // When called from within a tokio runtime (e.g., from an async CLI handler),
+                // we use `block_in_place` to safely block the current thread without panicking.
+                // When no runtime is active, we create a new one.
+                let fskit_mode = agentfs::FSKitMode::new();
+                let config = agentfs::ModeConfig::default().with_base_dir(repo.to_path_buf());
 
-        let setup_result = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                // We're inside a tokio runtime. `handle.block_on()` would panic here,
-                // so we use `block_in_place` which moves this blocking call off the
-                // async worker thread pool, allowing the future to be polled safely.
-                tokio::task::block_in_place(|| handle.block_on(fskit_mode.setup(&config)))
-            }
-            Err(_) => {
-                // No active runtime - create a temporary one to drive the async setup.
-                let rt = tokio::runtime::Runtime::new().map_err(|e| {
-                    Error::provider(format!(
-                        "Failed to create tokio runtime for FSKit setup: {}",
-                        e
-                    ))
-                })?;
-                rt.block_on(fskit_mode.setup(&config))
-            }
-        }
-        .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
+                let setup_result = match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => {
+                        // We're inside a tokio runtime. `handle.block_on()` would panic here,
+                        // so we use `block_in_place` which moves this blocking call off the
+                        // async worker thread pool, allowing the future to be polled safely.
+                        tokio::task::block_in_place(|| handle.block_on(fskit_mode.setup(&config)))
+                    }
+                    Err(_) => {
+                        // No active runtime - create a temporary one to drive the async setup.
+                        let rt = tokio::runtime::Runtime::new().map_err(|e| {
+                            Error::provider(format!(
+                                "Failed to create tokio runtime for FSKit setup: {}",
+                                e
+                            ))
+                        })?;
+                        rt.block_on(fskit_mode.setup(&config))
+                    }
+                }
+                .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
 
-        let mount_point = setup_result.working_dir;
+                (setup_result.working_dir, Some(fskit_mode), true)
+            };
 
         // Step 3: Connect the control client to the FSKit extension's control file.
         let control = fskit_control::FSKitControlClient::new(&mount_point)?;
@@ -1833,6 +1940,7 @@ impl AgentFsProvider {
             source_repo: repo.to_path_buf(),
             branch_id: branch.id.clone(),
             current_snapshot: Mutex::new(Some(snapshot.id.clone())),
+            owns_mount,
         };
 
         self._state
@@ -2004,10 +2112,14 @@ enum MacOsSession {
 /// FSKit mounts are in-process (no daemon IPC). The session holds the
 /// `FSKitMode` instance whose async `teardown()` method must be called
 /// during cleanup to unmount the filesystem and detach the backing device.
+///
+/// When reusing an existing mount (`owns_mount == false`), the session does
+/// not own the `FSKitMode` lifecycle — cleanup only deletes the branch.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 struct FSKitSession {
     /// The FSKitMode instance managing the mount lifecycle.
-    fskit_mode: agentfs::FSKitMode,
+    /// `None` when reusing an existing mount (we don't own the mount).
+    fskit_mode: Option<agentfs::FSKitMode>,
     /// Control client for SSZ control plane operations (snapshots, branches).
     control: fskit_control::FSKitControlClient,
     /// Cleanup token for this session (used as the HashMap key;
@@ -2022,6 +2134,10 @@ struct FSKitSession {
     branch_id: String,
     /// Current snapshot tracked for this session.
     current_snapshot: Mutex<Option<String>>,
+    /// Whether this session created (and owns) the mount.
+    /// If `true`, teardown will unmount the filesystem.
+    /// If `false`, cleanup only deletes the branch.
+    owns_mount: bool,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
