@@ -10,10 +10,11 @@
 
 use crate::config::{ArchivalConfig, CompressionAlgorithm};
 use crate::error::{FsError, FsResult};
-use crate::types::BranchId;
-use crate::vfs::FsCore;
+use crate::types::{BranchId, SnapshotId};
+use crate::vfs::{Branch, FsCore};
 use crate::vfs::{NodeId, NodeKind};
-use std::io::Write;
+use crate::{OpenOptions, PID};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Metadata stored in the archive for reconstructing the branch.
@@ -282,6 +283,247 @@ fn days_to_date(days: u64) -> (u64, u64, u64) {
     (y, m, d)
 }
 
+/// Result of an archive import operation.
+#[derive(Debug)]
+pub struct ImportManifest {
+    pub files_imported: u64,
+    pub directories_imported: u64,
+    pub symlinks_imported: u64,
+    pub whiteouts_processed: u64,
+    pub total_bytes: u64,
+}
+
+/// Import a branch from a tar+zstd archive.
+///
+/// Creates a new branch (optionally from a parent snapshot) and populates it
+/// with the archived files, directories, and symlinks. Whiteout entries
+/// (`.wh.*` files) are processed as deletions.
+pub fn import_branch_archive<R: Read>(
+    core: &FsCore,
+    input: R,
+    parent_snapshot: Option<SnapshotId>,
+    config: &ArchivalConfig,
+) -> FsResult<(BranchId, ArchiveMetadata)> {
+    // Register a synthetic process for file operations
+    let pid = core.register_process(99999, 0, 0, 0);
+
+    let branch_id = match parent_snapshot {
+        Some(snap_id) => {
+            // Create a branch from the given parent snapshot
+            core.branch_create_from_snapshot(snap_id, None)?
+        }
+        None => {
+            // Create a branch with a fresh empty root directory
+            let root_id = core.create_directory_node()?;
+            let branch_id = BranchId::new();
+            let branch = Branch {
+                id: branch_id,
+                root_id,
+                parent_snapshot: None,
+                name: None,
+                materialization_mode: crate::config::MaterializationMode::default(),
+                sealed_from_lower: false,
+            };
+            core.branches.lock().unwrap().insert(branch_id, branch);
+            branch_id
+        }
+    };
+
+    // Bind our synthetic process to the new branch
+    core.bind_process_to_branch_for_interpose_with_pid(branch_id, pid.as_u32())?;
+
+    let mut manifest = ImportManifest {
+        files_imported: 0,
+        directories_imported: 0,
+        symlinks_imported: 0,
+        whiteouts_processed: 0,
+        total_bytes: 0,
+    };
+    let mut metadata: Option<ArchiveMetadata> = None;
+
+    match config.compression {
+        CompressionAlgorithm::Zstd => {
+            let decoder = zstd::Decoder::new(input).map_err(FsError::Io)?;
+            let mut archive = tar::Archive::new(decoder);
+            process_archive_entries(
+                core,
+                &mut archive,
+                branch_id,
+                &pid,
+                &mut manifest,
+                &mut metadata,
+            )?;
+        }
+        CompressionAlgorithm::Gzip | CompressionAlgorithm::None => {
+            let mut archive = tar::Archive::new(input);
+            process_archive_entries(
+                core,
+                &mut archive,
+                branch_id,
+                &pid,
+                &mut manifest,
+                &mut metadata,
+            )?;
+        }
+    }
+
+    // If we found metadata in the archive, rename the branch if it had a name
+    if let Some(ref meta) = metadata {
+        if let Some(ref name) = meta.branch_name {
+            let mut branches = core.branches.lock().unwrap();
+            if let Some(branch) = branches.get_mut(&branch_id) {
+                branch.name = Some(name.clone());
+            }
+        }
+    }
+
+    let metadata = metadata.unwrap_or(ArchiveMetadata {
+        branch_name: None,
+        parent_snapshot: None,
+        created_at: String::new(),
+    });
+
+    Ok((branch_id, metadata))
+}
+
+/// Process all entries from a tar archive into a branch.
+fn process_archive_entries<R: Read>(
+    core: &FsCore,
+    archive: &mut tar::Archive<R>,
+    branch_id: BranchId,
+    pid: &PID,
+    manifest: &mut ImportManifest,
+    metadata: &mut Option<ArchiveMetadata>,
+) -> FsResult<()> {
+    let entries = archive.entries().map_err(FsError::Io)?;
+
+    for entry_result in entries {
+        let mut entry = entry_result.map_err(FsError::Io)?;
+        let entry_path = entry.path().map_err(FsError::Io)?.into_owned();
+        let path_str = entry_path.to_string_lossy().to_string();
+
+        // Strip trailing slash from directory paths for processing
+        let clean_path = path_str.trim_end_matches('/');
+
+        // Skip empty paths (root directory)
+        if clean_path.is_empty() {
+            continue;
+        }
+
+        // Handle metadata entry
+        if clean_path == "__agentfs_metadata.json" {
+            let mut content = String::new();
+            entry.read_to_string(&mut content).map_err(FsError::Io)?;
+            let meta: ArchiveMetadata = serde_json::from_str(&content).map_err(|e| {
+                FsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e.to_string(),
+                ))
+            })?;
+            *metadata = Some(meta);
+            continue;
+        }
+
+        let vfs_path = PathBuf::from("/").join(clean_path);
+        let file_name = vfs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        // Check for whiteout entries (.wh.*)
+        if file_name.starts_with(".wh.") {
+            let deleted_name = &file_name[4..]; // strip ".wh." prefix
+            let deleted_path = vfs_path.parent().unwrap_or(Path::new("/")).join(deleted_name);
+            // Ignore errors — the file may not exist in the branch
+            let _ = core.unlink_in_branch(branch_id, pid, &deleted_path);
+            manifest.whiteouts_processed += 1;
+            continue;
+        }
+
+        let entry_type = entry.header().entry_type();
+
+        match entry_type {
+            tar::EntryType::Directory => {
+                // Ensure all parent directories exist, then create this one
+                ensure_parent_dirs(core, branch_id, pid, &vfs_path)?;
+                // Ignore AlreadyExists for directories
+                match core.mkdir_in_branch(branch_id, pid, &vfs_path, 0o755) {
+                    Ok(()) => {}
+                    Err(FsError::AlreadyExists) => {}
+                    Err(e) => return Err(e),
+                }
+                manifest.directories_imported += 1;
+            }
+            tar::EntryType::Regular | tar::EntryType::GNUSparse => {
+                ensure_parent_dirs(core, branch_id, pid, &vfs_path)?;
+
+                let handle = core.create_in_branch(
+                    branch_id,
+                    pid,
+                    &vfs_path,
+                    &OpenOptions {
+                        read: true,
+                        write: true,
+                        create: true,
+                        ..Default::default()
+                    },
+                )?;
+
+                // Read and write content in chunks
+                let mut buf = [0u8; 64 * 1024];
+                let mut offset = 0u64;
+                loop {
+                    let n = entry.read(&mut buf).map_err(FsError::Io)?;
+                    if n == 0 {
+                        break;
+                    }
+                    core.write(pid, handle, offset, &buf[..n])?;
+                    offset += n as u64;
+                    manifest.total_bytes += n as u64;
+                }
+
+                core.close(pid, handle)?;
+                manifest.files_imported += 1;
+            }
+            tar::EntryType::Symlink => {
+                let target =
+                    entry.link_name().map_err(FsError::Io)?.ok_or(FsError::InvalidArgument)?;
+                let target_str = target.to_string_lossy().to_string();
+
+                ensure_parent_dirs(core, branch_id, pid, &vfs_path)?;
+                core.symlink_in_branch(branch_id, pid, Path::new(&target_str), &vfs_path)?;
+                manifest.symlinks_imported += 1;
+            }
+            _ => {
+                // Skip other entry types (hard links, etc.)
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Ensure all parent directories for a path exist in the branch.
+fn ensure_parent_dirs(core: &FsCore, branch_id: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+    if let Some(parent) = path.parent() {
+        // Collect ancestor components, skip root
+        let mut dirs_to_create = Vec::new();
+        let mut current = parent.to_path_buf();
+        while current != Path::new("/") && current.parent().is_some() {
+            dirs_to_create.push(current.clone());
+            current = current.parent().unwrap().to_path_buf();
+        }
+
+        // Create from shallowest to deepest
+        dirs_to_create.reverse();
+        for dir in dirs_to_create {
+            match core.mkdir_in_branch(branch_id, pid, &dir, 0o755) {
+                Ok(()) => {}
+                Err(FsError::AlreadyExists) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +764,206 @@ mod tests {
 
         let result = export_branch_archive(&core, fake_branch, &mut buf, &config);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_import_branch_archive_roundtrip() {
+        let core = test_core();
+        let branch_id = setup_branch_with_files(&core);
+
+        // Export the branch
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::Zstd,
+            ..Default::default()
+        };
+        let _export_manifest = export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        // Import into the same core
+        let (imported_branch_id, metadata) =
+            import_branch_archive(&core, &buf[..], None, &config).unwrap();
+
+        assert_ne!(branch_id, imported_branch_id);
+        assert_eq!(metadata.branch_name.as_deref(), Some("test-branch"));
+
+        // Verify imported files by reading them
+        let pid = PID::new(50000);
+        core.register_process(50000, 0, 0, 0);
+        core.bind_process_to_branch_for_interpose_with_pid(imported_branch_id, 50000)
+            .unwrap();
+
+        // Read hello.txt
+        let handle = core
+            .open_in_branch(
+                imported_branch_id,
+                &pid,
+                Path::new("/hello.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut read_buf = vec![0u8; 1024];
+        let n = core.read(&pid, handle, 0, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], b"Hello, World!");
+        core.close(&pid, handle).unwrap();
+
+        // Read subdir/nested.txt
+        let handle = core
+            .open_in_branch(
+                imported_branch_id,
+                &pid,
+                Path::new("/subdir/nested.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let n = core.read(&pid, handle, 0, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], b"nested content");
+        core.close(&pid, handle).unwrap();
+    }
+
+    #[test]
+    fn test_import_branch_archive_preserves_directories() {
+        let core = test_core();
+        let pid = PID::new(1);
+
+        // Create a branch with nested directories
+        core.mkdir(&pid, Path::new("/a"), 0o755).unwrap();
+        core.mkdir(&pid, Path::new("/a/b"), 0o755).unwrap();
+        core.mkdir(&pid, Path::new("/a/b/c"), 0o755).unwrap();
+
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/a/b/c/deep.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"deep content").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/a/top.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"top content").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        // Snapshot and create a branch
+        let snap_id = core.snapshot_create_for_pid(&pid, Some("dirs")).unwrap();
+        let branch_id = core.branch_create_from_snapshot(snap_id, Some("nested-dirs")).unwrap();
+
+        // Export
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::Zstd,
+            ..Default::default()
+        };
+        export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        // Import into a fresh core
+        let core2 = test_core();
+        let (imported_branch_id, _metadata) =
+            import_branch_archive(&core2, &buf[..], None, &config).unwrap();
+
+        // Verify deep file
+        let pid2 = PID::new(50001);
+        core2.register_process(50001, 0, 0, 0);
+        core2
+            .bind_process_to_branch_for_interpose_with_pid(imported_branch_id, 50001)
+            .unwrap();
+
+        let handle = core2
+            .open_in_branch(
+                imported_branch_id,
+                &pid2,
+                Path::new("/a/b/c/deep.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut read_buf = vec![0u8; 1024];
+        let n = core2.read(&pid2, handle, 0, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], b"deep content");
+        core2.close(&pid2, handle).unwrap();
+
+        // Verify top-level file
+        let handle = core2
+            .open_in_branch(
+                imported_branch_id,
+                &pid2,
+                Path::new("/a/top.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let n = core2.read(&pid2, handle, 0, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], b"top content");
+        core2.close(&pid2, handle).unwrap();
+    }
+
+    #[test]
+    fn test_import_branch_archive_no_compression() {
+        let core = test_core();
+        let branch_id = setup_branch_with_files(&core);
+
+        // Export without compression
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::None,
+            ..Default::default()
+        };
+        export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        // Import without compression
+        let core2 = test_core();
+        let (imported_branch_id, metadata) =
+            import_branch_archive(&core2, &buf[..], None, &config).unwrap();
+
+        assert_eq!(metadata.branch_name.as_deref(), Some("test-branch"));
+
+        // Verify hello.txt
+        let pid = PID::new(50002);
+        core2.register_process(50002, 0, 0, 0);
+        core2
+            .bind_process_to_branch_for_interpose_with_pid(imported_branch_id, 50002)
+            .unwrap();
+
+        let handle = core2
+            .open_in_branch(
+                imported_branch_id,
+                &pid,
+                Path::new("/hello.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut read_buf = vec![0u8; 1024];
+        let n = core2.read(&pid, handle, 0, &mut read_buf).unwrap();
+        assert_eq!(&read_buf[..n], b"Hello, World!");
+        core2.close(&pid, handle).unwrap();
     }
 }

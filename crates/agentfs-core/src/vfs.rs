@@ -1450,7 +1450,7 @@ impl FsCore {
     }
 
     /// Create a new directory node
-    fn create_directory_node(&self) -> FsResult<NodeId> {
+    pub(crate) fn create_directory_node(&self) -> FsResult<NodeId> {
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
 
