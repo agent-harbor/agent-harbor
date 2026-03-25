@@ -252,6 +252,17 @@ pub struct TuiArgs {
     )]
     pub(crate) name: Option<String>,
 
+    /// Explicit live dashboard control socket path.
+    ///
+    /// For live-QA automation, this takes precedence over `--name` and the
+    /// default instance when resolving the dashboard control socket.
+    #[arg(
+        long = "dashboard-socket",
+        value_name = "PATH",
+        help = "Explicit live dashboard control socket path (takes precedence over --name)"
+    )]
+    pub(crate) dashboard_socket: Option<PathBuf>,
+
     #[command(subcommand)]
     pub subcommand: Option<TuiSubcommands>,
 }
@@ -445,7 +456,11 @@ pub struct SendKeysArgs {
 impl SendKeysArgs {
     /// Send keystrokes to a live dashboard target or agent session.
     #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
-    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+    pub async fn run(
+        self,
+        name: Option<&str>,
+        dashboard_socket: Option<&Path>,
+    ) -> anyhow::Result<()> {
         let session_id = self.session_id.clone();
         let live_target = self.target.clone();
         let literal = self.literal.clone();
@@ -517,9 +532,17 @@ impl SendKeysArgs {
 
         if let Some(session_id) = session_id {
             if let Some(literal) = literal {
-                if let Some(resp) =
+                let response = if let Some(path) = dashboard_socket {
+                    crate::tui_bridge::call_path(
+                        path,
+                        "session.inject_input",
+                        serde_json::json!({"session_id": session_id, "input": literal}),
+                    )
+                    .await
+                } else {
                     crate::tui_bridge::session_inject_input_named(name, &session_id, &literal).await
-                {
+                };
+                if let Some(resp) = response {
                     if let Some(ref err) = resp.error {
                         if json {
                             crate::exit_json_error(
@@ -569,14 +592,16 @@ impl SendKeysArgs {
         let live_target = live_target.expect("validated target");
         if self.replace {
             let literal = literal.expect("validated literal for replace");
-            let response =
-                crate::tui_bridge::set_tui_draft_text_named(name, self.draft_index, &literal)
-                    .await
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Dashboard draft replacement requires a live dashboard control socket"
-                        )
-                    })?;
+            let response = if let Some(path) = dashboard_socket {
+                crate::tui_bridge::set_tui_draft_text_path(path, self.draft_index, &literal).await
+            } else {
+                crate::tui_bridge::set_tui_draft_text_named(name, self.draft_index, &literal).await
+            }
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Dashboard draft replacement requires a live dashboard control socket"
+                )
+            })?;
 
             if let Some(err) = response.error {
                 if json {
@@ -603,7 +628,7 @@ impl SendKeysArgs {
             return Ok(());
         }
 
-        let snapshot = load_dashboard_snapshot(name).await?;
+        let snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
         let dashboard_target = resolve_dashboard_pane_target(&snapshot)?;
         let session_name = dashboard_session_name(&snapshot)?;
         let active_client = if matches!(live_target, LiveTarget::Active) {
@@ -657,9 +682,12 @@ impl SendKeysArgs {
             || active_target.as_deref() == Some(dashboard_target.as_str());
 
         if use_dashboard_control_socket {
-            if let Some(response) =
+            let response = if let Some(path) = dashboard_socket {
+                crate::tui_bridge::send_tui_keys_path(path, literal.as_deref(), &keys).await
+            } else {
                 crate::tui_bridge::send_tui_keys_named(name, literal.as_deref(), &keys).await
-            {
+            };
+            if let Some(response) = response {
                 if let Some(err) = response.error {
                     if json {
                         crate::exit_json_error(
@@ -731,12 +759,19 @@ pub struct ResetDraftsArgs {
 
 impl ResetDraftsArgs {
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
-        let response = crate::tui_bridge::reset_tui_drafts_named(name, self.keep, self.clear)
-            .await
-            .ok_or_else(|| {
-                anyhow::anyhow!("Dashboard draft reset requires a live dashboard control socket")
-            })?;
+    pub async fn run(
+        self,
+        name: Option<&str>,
+        dashboard_socket: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let response = if let Some(path) = dashboard_socket {
+            crate::tui_bridge::reset_tui_drafts_path(path, self.keep, self.clear).await
+        } else {
+            crate::tui_bridge::reset_tui_drafts_named(name, self.keep, self.clear).await
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!("Dashboard draft reset requires a live dashboard control socket")
+        })?;
 
         if let Some(err) = response.error {
             if self.json {
@@ -783,8 +818,13 @@ pub struct InspectArgs {
 
 impl InspectArgs {
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
-        let result = load_dashboard_snapshot_with_scope(name, self.scope.as_str()).await?;
+    pub async fn run(
+        self,
+        name: Option<&str>,
+        dashboard_socket: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let result =
+            load_dashboard_snapshot_with_scope(name, dashboard_socket, self.scope.as_str()).await?;
         if self.json {
             println!("{}", serde_json::to_string_pretty(&result)?);
         } else {
@@ -845,7 +885,11 @@ pub struct ClickArgs {
 
 impl ClickArgs {
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+    pub async fn run(
+        self,
+        name: Option<&str>,
+        dashboard_socket: Option<&Path>,
+    ) -> anyhow::Result<()> {
         if self.target_id.is_none() && (self.col.is_none() || self.row.is_none()) {
             if self.json {
                 crate::exit_json_error(
@@ -857,7 +901,7 @@ impl ClickArgs {
         }
 
         if self.target == LiveTarget::Active {
-            let snapshot = load_dashboard_snapshot(name).await?;
+            let snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
             let socket = tmux_socket_name_for_instance(name);
             let session_name = dashboard_session_name(&snapshot)?;
             let active_client = resolve_active_client_target(&socket, &session_name)?;
@@ -947,9 +991,12 @@ impl ClickArgs {
         );
         params.insert("count".into(), serde_json::json!(self.count));
 
-        let response = crate::tui_bridge::click_tui_named(name, serde_json::Value::Object(params))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
+        let response = if let Some(path) = dashboard_socket {
+            crate::tui_bridge::click_tui_path(path, serde_json::Value::Object(params)).await
+        } else {
+            crate::tui_bridge::click_tui_named(name, serde_json::Value::Object(params)).await
+        }
+        .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
 
         if let Some(error) = response.error {
             if self.json {
@@ -995,7 +1042,11 @@ pub struct CaptureArgs {
 
 impl CaptureArgs {
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+    pub async fn run(
+        self,
+        name: Option<&str>,
+        dashboard_socket: Option<&Path>,
+    ) -> anyhow::Result<()> {
         if self.target == CaptureTarget::Session && self.session_id.is_none() {
             if self.json {
                 crate::exit_json_error(
@@ -1011,7 +1062,7 @@ impl CaptureArgs {
             self.target,
             CaptureTarget::Dashboard | CaptureTarget::Active
         ) {
-            Some(load_dashboard_snapshot(name).await?)
+            Some(load_dashboard_snapshot(name, dashboard_socket).await?)
         } else {
             None
         };
@@ -1369,11 +1420,21 @@ impl TuiArgs {
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
-            Some(TuiSubcommands::SendKeys(args)) => args.run(instance_name.as_deref()).await,
-            Some(TuiSubcommands::ResetDrafts(args)) => args.run(instance_name.as_deref()).await,
-            Some(TuiSubcommands::Inspect(args)) => args.run(instance_name.as_deref()).await,
-            Some(TuiSubcommands::Click(args)) => args.run(instance_name.as_deref()).await,
-            Some(TuiSubcommands::Capture(args)) => args.run(instance_name.as_deref()).await,
+            Some(TuiSubcommands::SendKeys(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
+            Some(TuiSubcommands::ResetDrafts(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
+            Some(TuiSubcommands::Inspect(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
+            Some(TuiSubcommands::Click(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
+            Some(TuiSubcommands::Capture(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
             None => {
                 // Main TUI command - handle multiplexer session management
                 self.run_with_multiplexer(
@@ -3500,18 +3561,33 @@ fn tmux_command_for_socket(socket: &str) -> Command {
     command
 }
 
-async fn load_dashboard_snapshot(name: Option<&str>) -> anyhow::Result<serde_json::Value> {
-    load_dashboard_snapshot_with_scope(name, "all").await
+fn dashboard_socket_label(name: Option<&str>, dashboard_socket: Option<&Path>) -> String {
+    dashboard_socket
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| name.unwrap_or("default").to_string())
+}
+
+async fn load_dashboard_snapshot(
+    name: Option<&str>,
+    dashboard_socket: Option<&Path>,
+) -> anyhow::Result<serde_json::Value> {
+    load_dashboard_snapshot_with_scope(name, dashboard_socket, "all").await
 }
 
 async fn load_dashboard_snapshot_with_scope(
     name: Option<&str>,
+    dashboard_socket: Option<&Path>,
     scope: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    crate::tui_bridge::inspect_tui_named(name, scope).await.ok_or_else(|| {
+    let snapshot = if let Some(path) = dashboard_socket {
+        crate::tui_bridge::inspect_tui_path(path, scope).await
+    } else {
+        crate::tui_bridge::inspect_tui_named(name, scope).await
+    };
+    snapshot.ok_or_else(|| {
         anyhow::anyhow!(
-            "No live dashboard control socket is available for instance '{}'",
-            name.unwrap_or("default")
+            "No live dashboard control socket is available for '{}'",
+            dashboard_socket_label(name, dashboard_socket)
         )
     })
 }
@@ -4166,6 +4242,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_inspect_cli_parsing_with_dashboard_socket() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "--dashboard-socket",
+            "/tmp/ah.sock",
+            "--name",
+            "wrong",
+            "inspect",
+            "--scope",
+            "all",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => {
+                assert_eq!(
+                    tui_args.dashboard_socket.as_deref(),
+                    Some(std::path::Path::new("/tmp/ah.sock"))
+                );
+                assert_eq!(tui_args.name.as_deref(), Some("wrong"));
+                match tui_args.subcommand {
+                    Some(TuiSubcommands::Inspect(args)) => {
+                        assert_eq!(args.scope, InspectScope::All);
+                        assert!(args.json);
+                    }
+                    _ => panic!("Expected Inspect subcommand, got different variant"),
+                }
+            }
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
     /// Tests CLI parsing for `ah tui click --target dashboard --target-id ...`.
     #[test]
     fn test_click_cli_parsing() {
@@ -4743,6 +4854,7 @@ exit 0
             bearer_token: bearer_token.map(|s| s.to_string()),
             multiplexer,
             name: None,
+            dashboard_socket: None,
             subcommand: None,
         }
     }
@@ -4755,6 +4867,7 @@ exit 0
             bearer_token: None,
             multiplexer: None,
             name: name.map(|s| s.to_string()),
+            dashboard_socket: None,
             subcommand: None,
         }
     }

@@ -279,6 +279,42 @@ fn task_search_ctrl_f_opens_modal() {
 }
 
 #[test]
+fn slash_opens_task_search_from_empty_draft_when_tasks_exist() {
+    let (mut log, log_path) =
+        common::create_test_log("task_search_opens_from_empty_draft_with_visible_tasks");
+    let mut vm = common::build_view_model();
+    vm.task_cards = vec![make_task_card(
+        0,
+        "Alpha",
+        "agent-harbor",
+        "GPT-5.2",
+        TaskState::Running,
+    )];
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+
+    press_key(&mut vm, KeyCode::Char('/'));
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(
+        log,
+        "modal_state={:?} query={} drafts={}",
+        vm.modal_state,
+        vm.task_search_query,
+        vm.draft_cards.len()
+    )
+    .expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::TaskSearch,
+        "Slash should open task search from an empty focused draft when tasks exist (log: {log_hint})"
+    );
+    assert!(
+        vm.draft_cards[0].description.lines().iter().all(|line| line.trim().is_empty()),
+        "Opening search must not inject a literal slash into the draft textarea (log: {log_hint})"
+    );
+}
+
+#[test]
 fn slash_does_not_open_task_search_when_modal_active() {
     let (mut log, log_path) = common::create_test_log("task_search_blocked_by_modal");
     let mut vm = common::build_view_model();

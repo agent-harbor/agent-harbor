@@ -6925,7 +6925,8 @@ impl ViewModel {
         if key.modifiers.is_empty()
             && matches!(key.code, KeyCode::Char('/'))
             && self.modal_state == ModalState::None
-            && !self.is_draft_textarea_focused()
+            && (!self.is_draft_textarea_focused()
+                || (!self.task_cards.is_empty() && self.focused_draft_textarea_is_empty()))
         {
             self.open_modal(ModalState::TaskSearch);
             return true;
@@ -10838,6 +10839,14 @@ impl ViewModel {
                 .is_some_and(|card| card.focus_element == CardFocusElement::TaskDescription);
         }
         false
+    }
+
+    fn focused_draft_textarea_is_empty(&self) -> bool {
+        self.focused_textarea_index().is_some_and(|idx| {
+            self.draft_cards.get(idx).is_some_and(|card| {
+                card.description.lines().iter().all(|line| line.trim().is_empty())
+            })
+        })
     }
 
     /// Change the current focus state and update dependent UI elements

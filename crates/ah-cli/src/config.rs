@@ -1197,6 +1197,7 @@ editor = "vim"
             bearer_token: None,
             multiplexer: Some(TerminalMultiplexer::Tmux),
             name: None,
+            dashboard_socket: None,
             subcommand: None,
         };
 
@@ -1281,6 +1282,7 @@ editor = "vim"
             bearer_token: None,
             multiplexer: None,
             name: None,
+            dashboard_socket: None,
             subcommand: None,
         };
 

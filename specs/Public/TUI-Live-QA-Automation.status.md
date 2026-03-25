@@ -22,6 +22,7 @@ Build a "Playwright for the TUI" workflow that can:
 - attach to a live dashboard that is already running
 - drive dashboard interactions and agent-pane interactions deterministically
 - capture dashboard and agent-pane screen state at each important step
+- emit at least one per-scenario screenshot/capture artifact for every recorded scenario result, including `SKIP`
 - compare observed behavior against scenario expectations
 - emit a bug bundle when a scenario fails
 - rerun the same scenarios after rebuilding the dashboard and confirm fixes
@@ -342,14 +343,90 @@ Notes:
 
 The next full live verification cycle should still skip the previously agreed exclusions:
 
+- `DS-041`
+- `DS-042`
+- `DS-043`
+- `DS-044`
+- `DS-045`
+- `DS-046`
+- `DS-047`
+- `DS-048`
 - `DS-065`
 - `DS-092`
+- `DS-093`
+- `DS-094`
+- `DS-095`
+- `DS-096`
+- `DS-097`
+- `DS-098`
+- `DS-099`
 - `DS-109`
 - `DS-140`
 - `DS-147`
 - `DS-148`
 - `DS-149`
+- `DS-245`
+- `DS-246`
 - `DS-247`
+
+Notes:
+
+- `DS-041` through `DS-048` and `DS-245` through `DS-246` are the user-requested Section `E` exclusion for the attached no-exit OBS run.
+- `DS-092` through `DS-099` are the user-requested Section `L` exclusion for the attached no-exit OBS run, including the classifier-oriented items that are not directly driven by the current shell runner.
+- The attached `qa-dashboard-live.sh` campaign must emit at least one final per-scenario capture bundle for every scenario it records, with dashboard capture plus current-window or task-window capture when one exists.
+- The attached OBS run should visibly exercise real agent-pane behaviors, not just infer them from dashboard state. At minimum the runner should show agent-pane focus, copy-mode scrolling, multi-line selection/highlighting, copy/paste back to the dashboard, and an attempted multi-line prompt edit in a live pane.
+- `DS-277` should be treated as a real provider-honoring launch scenario in the attached run. The runner must attempt explicit `zfs`, `btrfs`, and `agentfs` launches and verify either live task metadata for the selected provider or actionable unsupported-provider feedback on the current host.
+
+## Latest Attached Run Triage (`qa-dev-loop-18`)
+
+Observed recorded failures from the attached no-exit run:
+
+- `DS-014`
+- `DS-071`
+- `DS-089`
+- `DS-161`
+- `DS-257`
+- `DS-260`
+- `DS-268`
+- `DS-271`
+- `DS-278`
+- `DS-284`
+
+Current classification after direct repro and trace review:
+
+- Product/runtime issue candidates:
+  - `DS-089`
+  - `DS-161`
+  - `DS-014`
+  - `DS-071`
+- Runner/assertion issues fixed in the harness:
+  - `DS-257`
+    - Direct control-socket repro showed cancel/apply correctly restores focus to `TaskDescription` and persists the selected working-copy mode; the previous failure was a too-early snapshot race in the runner.
+  - `DS-260`
+  - `DS-278`
+    - The runner was only waiting 4 seconds before classifying unsupported-provider launch feedback. It now waits through the real workspace-preparation failure path and inspects the pane/status text before deciding.
+  - `DS-268`
+    - The runner previously assumed task-action target ids were always present without first focusing a task card, and the inspect payload only exposed raw targets. The payload now also includes task-level `target_id` plus grouped semantic `actions`.
+  - `DS-271`
+    - The contract check now distinguishes real active-target routing failures from runs where no tmux client is attached, and it records a `SKIP` instead of a false `FAIL` in that no-client case.
+  - `DS-284`
+    - The earlier step used `/` directly from an attached state where the dashboard did not always satisfy the empty-draft + visible-task preconditions. The runner now guarantees visible task cards first and uses the documented `Ctrl+F` task-search path for the integrity round-trip.
+
+Latest fix status for the attached runner:
+
+- Fixed in code:
+  - per-scenario traces can now capture the active task window directly instead of only the dashboard pane
+  - agent-pane visual scenarios now save focus/scroll/highlight/multiline traces from the real agent window
+  - task-search integrity setup now guarantees visible tasks before opening the search modal
+  - launch-options cancel/apply verification now waits for redraw/focus restoration before asserting
+  - unsupported-provider launch checks now wait for real failure feedback instead of timing out too early
+  - inspect payload now exposes per-task semantic action lists in addition to raw stable target ids
+  - quick Codex lifecycle checks now use a longer attached-run timeout budget to avoid false timeouts on healthy but slower prompt completions
+- Pending live re-verification on the next rebuilt dashboard:
+  - `DS-014`
+  - `DS-071`
+  - `DS-089`
+  - `DS-161`
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
@@ -413,6 +490,10 @@ Every live QA run should produce a timestamped run directory containing:
   - per-step plain-text pane capture
   - per-step ANSI-preserved pane capture
   - tmux window/session metadata snapshots
+- `scenarios/<scenario_id>/` or deterministic per-scenario trace files
+  - at least one screenshot/capture artifact for every recorded scenario result, including `SKIP`
+  - dashboard capture for the final asserted state
+  - current attached window capture, and mapped task-window capture when one exists
 - `sessions/<session_id>/`
   - per-step pane captures for each mapped agent session
   - session status snapshots from `ah session status --json`
@@ -464,6 +545,7 @@ Tests and harness runs must print only compact summaries on success and artifact
 - Plain-capture assertion helpers for `textContains` / `textNotContains` style checks so draft text, modal copy, and card titles can be verified without pixel diffs.
 - **Verification**
   - [ ] Every scenario step that asserts UI state stores both dashboard and relevant agent-pane artifacts.
+  - [ ] Every recorded scenario result produces at least one final screenshot/capture artifact bundle, even when the scenario is skipped.
   - [ ] Capture commands can target dashboard and session panes independently.
   - [ ] Artifact names are deterministic within a run and grouped by scenario and step.
   - [ ] On failure, the console output prints only the scenario ID, failing step, and artifact paths.

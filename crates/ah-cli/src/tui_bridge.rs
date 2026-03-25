@@ -10,6 +10,7 @@
 //! standalone (direct DB) mode when no dashboard is running.
 
 use ah_core::control_socket::{ControlClient, ControlResponse};
+use std::path::Path;
 
 /// Attempt to connect to a running TUI dashboard's control socket.
 ///
@@ -23,6 +24,11 @@ pub async fn try_connect() -> Option<ControlClient> {
 /// Attempt to connect to a named TUI dashboard's control socket.
 pub async fn try_connect_named(name: Option<&str>) -> Option<ControlClient> {
     ControlClient::connect_named(name).await.ok()
+}
+
+/// Attempt to connect to a TUI dashboard control socket at an explicit path.
+pub async fn try_connect_path(path: &Path) -> Option<ControlClient> {
+    ControlClient::connect_to(path).await.ok()
 }
 
 /// Send a request through the control socket and return the response.
@@ -41,6 +47,16 @@ pub async fn call_named(
     params: serde_json::Value,
 ) -> Option<ControlResponse> {
     let mut client = try_connect_named(name).await?;
+    client.call(method, params).await.ok()
+}
+
+/// Send a request through an explicit dashboard control socket path.
+pub async fn call_path(
+    path: &Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Option<ControlResponse> {
+    let mut client = try_connect_path(path).await?;
     client.call(method, params).await.ok()
 }
 
@@ -156,12 +172,23 @@ pub async fn inspect_tui_named(name: Option<&str>, scope: &str) -> Option<serde_
     resp.result
 }
 
+/// Inspect the live dashboard through an explicit control socket path.
+pub async fn inspect_tui_path(path: &Path, scope: &str) -> Option<serde_json::Value> {
+    let resp = call_path(path, "tui.inspect", serde_json::json!({ "scope": scope })).await?;
+    resp.result
+}
+
 /// Dispatch a dashboard click through a named control socket.
 pub async fn click_tui_named(
     name: Option<&str>,
     params: serde_json::Value,
 ) -> Option<ControlResponse> {
     call_named(name, "tui.click", params).await
+}
+
+/// Dispatch a dashboard click through an explicit control socket path.
+pub async fn click_tui_path(path: &Path, params: serde_json::Value) -> Option<ControlResponse> {
+    call_path(path, "tui.click", params).await
 }
 
 /// Dispatch normalized keyboard input through a named control socket.
@@ -172,6 +199,23 @@ pub async fn send_tui_keys_named(
 ) -> Option<ControlResponse> {
     call_named(
         name,
+        "tui.key_input",
+        serde_json::json!({
+            "literal": literal,
+            "keys": keys,
+        }),
+    )
+    .await
+}
+
+/// Dispatch normalized keyboard input through an explicit control socket path.
+pub async fn send_tui_keys_path(
+    path: &Path,
+    literal: Option<&str>,
+    keys: &[String],
+) -> Option<ControlResponse> {
+    call_path(
+        path,
         "tui.key_input",
         serde_json::json!({
             "literal": literal,
@@ -198,6 +242,23 @@ pub async fn set_tui_draft_text_named(
     .await
 }
 
+/// Replace the contents of a live dashboard draft textarea via an explicit socket path.
+pub async fn set_tui_draft_text_path(
+    path: &Path,
+    draft_index: usize,
+    text: &str,
+) -> Option<ControlResponse> {
+    call_path(
+        path,
+        "tui.draft.set_text",
+        serde_json::json!({
+            "draft_index": draft_index,
+            "text": text,
+        }),
+    )
+    .await
+}
+
 /// Normalize the set of live dashboard drafts.
 pub async fn reset_tui_drafts_named(
     name: Option<&str>,
@@ -206,6 +267,23 @@ pub async fn reset_tui_drafts_named(
 ) -> Option<ControlResponse> {
     call_named(
         name,
+        "tui.draft.reset",
+        serde_json::json!({
+            "keep": keep,
+            "clear_text": clear_text,
+        }),
+    )
+    .await
+}
+
+/// Normalize the set of live dashboard drafts via an explicit socket path.
+pub async fn reset_tui_drafts_path(
+    path: &Path,
+    keep: usize,
+    clear_text: bool,
+) -> Option<ControlResponse> {
+    call_path(
+        path,
         "tui.draft.reset",
         serde_json::json!({
             "keep": keep,

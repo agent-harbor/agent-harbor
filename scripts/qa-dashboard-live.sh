@@ -51,6 +51,8 @@ CURRENT_AGENT_LABEL="Codex"
 ATTACH_NAME=""
 ATTACH_MODE=false
 SKIP_SCENARIOS=()
+ATTACHED_BASE_REPOSITORY="$REPO_ROOT"
+ATTACHED_BASE_BRANCH=""
 
 # Timeouts (seconds)
 DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-15}"
@@ -127,6 +129,11 @@ codex | claude | both) ;;
   exit 1
   ;;
 esac
+
+ATTACHED_BASE_BRANCH="$(git -C "$REPO_ROOT" branch --show-current 2>/dev/null || true)"
+if [[ -z "$ATTACHED_BASE_BRANCH" ]]; then
+  ATTACHED_BASE_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+fi
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -344,6 +351,17 @@ section_profile_for_iteration() {
   echo "${profiles[$(((iter - 1) % ${#profiles[@]}))]}"
 }
 
+quick_task_timeout_for_current_agent() {
+  case "$CURRENT_AGENT_LABEL" in
+  Codex)
+    echo $((QUICK_TASK_TIMEOUT * 2))
+    ;;
+  *)
+    echo "${QUICK_TASK_TIMEOUT}"
+    ;;
+  esac
+}
+
 resolve_agent_display_candidates() {
   local label
   label="$(normalize_text "$1")"
@@ -471,8 +489,19 @@ control_reset_drafts() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
+reset_attached_dashboard_drafts_to_baseline() {
+  control_reset_drafts 1 true || control_send_replace ""
+  normalize_attached_primary_draft_state || true
+  restore_attached_primary_draft_baseline || true
+}
+
 control_inspect_json() {
   "${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json
+}
+
+attached_primary_draft_field() {
+  local key="$1"
+  control_inspect_json 2>/dev/null | jq -r --arg key "$key" '.dashboard.drafts[0][$key] // empty' 2>/dev/null || true
 }
 
 attached_modal_kind() {
@@ -556,6 +585,91 @@ capture_window_pane() {
   tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${window_index}.0" -p 2>/dev/null || true
 }
 
+capture_window_pane_raw() {
+  local window_index="$1"
+  tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${window_index}.0" -p -e 2>/dev/null || true
+}
+
+active_task_window_index() {
+  local current_window
+  current_window="$(capture_current_window_index)"
+  if [[ -n "$current_window" && "$current_window" != "0" ]]; then
+    printf '%s\n' "$current_window"
+    return 0
+  fi
+  first_task_window_index
+}
+
+send_keys_active() {
+  "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target active "$@" >/dev/null 2>&1
+  sleep_ms "$ACTION_SETTLE_MS"
+}
+
+send_literal_active() {
+  local text="$1"
+  "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target active --literal "$text" >/dev/null 2>&1
+  sleep_ms "$ACTION_SETTLE_MS"
+}
+
+exercise_active_agent_window_visuals() {
+  local scenario_id="$1" iter="$2"
+  local active_win copied_text="" sentinel="__qa_live_copy_sentinel__"
+  active_win="$(active_task_window_index)"
+  if [[ -z "$active_win" || "$active_win" == "0" ]]; then
+    return 1
+  fi
+
+  tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${active_win}" 2>/dev/null || true
+  sleep 1
+  save_trace_window "$scenario_id" "agent_focus_iter${iter}" "$active_win"
+
+  tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
+  sleep_ms 500
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-up 2>/dev/null || true
+  sleep_ms 500
+  save_trace_window "$scenario_id" "agent_scroll_up_iter${iter}" "$active_win"
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-down 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-down 2>/dev/null || true
+  sleep_ms 500
+  save_trace_window "$scenario_id" "agent_scroll_down_iter${iter}" "$active_win"
+
+  tmux -L "${TMUX_SOCKET}" set-buffer "${sentinel}" 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
+  sleep_ms 700
+  save_trace_window "$scenario_id" "agent_highlight_iter${iter}" "$active_win"
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
+  sleep_ms 500
+  copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
+  if [[ "$copied_text" == "$sentinel" ]]; then
+    copied_text=""
+  fi
+
+  # Attempt a cheap multiline prompt-edit showcase while the pane is live.
+  # We do not rely on this for pass/fail because newline handling varies across
+  # attached agent CLIs, but the trace makes the prompt-edit path visible in OBS.
+  send_literal_active "quick multiline demo line 1"
+  sleep 1
+  send_keys_active C-j || true
+  sleep 1
+  send_literal_active "line 2 stays cheap"
+  sleep 1
+  save_trace_window "$scenario_id" "agent_multiline_edit_iter${iter}" "$active_win"
+
+  tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
+  sleep_ms 500
+  if [[ -n "$copied_text" ]]; then
+    focus_draft_textarea
+    tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null || true
+    sleep_ms 500
+    save_trace "$scenario_id" "agent_copy_paste_iter${iter}"
+  fi
+}
+
 count_window_panes() {
   local window_index="$1"
   tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${window_index}" 2>/dev/null | wc -l | tr -d ' '
@@ -616,16 +730,24 @@ first_task_window_index() {
 # Save a timestamped trace snapshot to the traces directory.
 save_trace() {
   local scenario_id="$1" label="$2"
+  save_trace_window "$scenario_id" "$label" "0"
+}
+
+save_trace_window() {
+  local scenario_id="$1" label="$2" window_index="${3:-0}"
   local ts
   ts="$(date +%H%M%S)"
   local trace_file="${TRACE_DIR}/${scenario_id}_${label}_${ts}.txt"
   {
     echo "=== Trace: ${scenario_id} / ${label} at $(date) ==="
+    echo "--- Window ---"
+    echo "${window_index}"
+    echo ""
     echo "--- Plain pane ---"
-    capture_pane
+    capture_window_pane "$window_index"
     echo ""
     echo "--- Raw pane (escape sequences) ---"
-    capture_pane_raw
+    capture_window_pane_raw "$window_index"
     echo ""
     echo "--- Windows ---"
     list_windows
@@ -897,6 +1019,57 @@ normalize_attached_primary_draft_state() {
     send_keys Enter
     sleep 1
     close_visible_modal_if_any
+  fi
+
+  send_mouse_click 6 4
+  sleep_ms "$ACTION_SETTLE_MS"
+}
+
+restore_attached_primary_draft_baseline() {
+  local current_repo current_branch option_id
+
+  current_repo="$(attached_primary_draft_field repository)"
+  if [[ -n "$ATTACHED_BASE_REPOSITORY" && "$current_repo" != "$ATTACHED_BASE_REPOSITORY" ]]; then
+    open_repository_modal || return 1
+    clear_modal_text_input
+    send_literal_slow "${ATTACHED_BASE_REPOSITORY}"
+    sleep 1
+    option_id="$(attached_modal_option_id_by_text "${ATTACHED_BASE_REPOSITORY}")"
+    if [[ -n "$option_id" && "$option_id" != "null" ]]; then
+      control_click_target "$option_id" || return 1
+    else
+      send_keys Enter
+      sleep 1
+    fi
+    [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any
+  fi
+
+  current_repo="$(attached_primary_draft_field repository)"
+  if [[ -n "$ATTACHED_BASE_REPOSITORY" && "$current_repo" != "$ATTACHED_BASE_REPOSITORY" ]]; then
+    error "Draft repository baseline drifted to '${current_repo}'"
+    return 1
+  fi
+
+  current_branch="$(attached_primary_draft_field branch)"
+  if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" ]]; then
+    open_branch_modal || return 1
+    clear_modal_text_input
+    send_literal_slow "${ATTACHED_BASE_BRANCH}"
+    sleep 1
+    option_id="$(attached_modal_option_id_by_text "${ATTACHED_BASE_BRANCH}")"
+    if [[ -n "$option_id" && "$option_id" != "null" ]]; then
+      control_click_target "$option_id" || return 1
+    else
+      send_keys Enter
+      sleep 1
+    fi
+    [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any
+  fi
+
+  current_branch="$(attached_primary_draft_field branch)"
+  if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" ]]; then
+    error "Draft branch baseline drifted to '${current_branch}'"
+    return 1
   fi
 
   send_mouse_click 6 4
@@ -1203,6 +1376,15 @@ discover_attached_dashboard_agent_profiles() {
   sleep_ms 300
 }
 
+preferred_matrix_profiles() {
+  printf '%s\n' \
+    "Claude Opus 4.6" \
+    "Claude Sonnet 4.5" \
+    "GPT-5.4" \
+    "GPT-5.2 Codex (medium)" \
+    "GPT-5.2 Codex (xhigh thinking)"
+}
+
 prepare_attached_dashboard() {
   if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
     error "Attached dashboard session '${TMUX_SESSION}' is not running"
@@ -1219,8 +1401,7 @@ prepare_attached_dashboard() {
   clear_visible_tasks_in_attached_dashboard
   close_visible_modal_if_any
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
-  control_reset_drafts 1 true || control_send_replace ""
-  normalize_attached_primary_draft_state || true
+  reset_attached_dashboard_drafts_to_baseline
   send_mouse_click 6 4
   sleep_ms "$ACTION_SETTLE_MS"
 }
@@ -1505,7 +1686,7 @@ run_section_b() {
     # DS-019: Task title derives from prompt text
     # Launch a task and verify the title appears
     local prompt
-    prompt="$(scenario_prompt "DS-019" "medium" "$iter")"
+    prompt="DS-019 quick completion demo: reply with OK and stop"
     local agent_label="$CURRENT_AGENT_LABEL"
 
     if ! launch_task_for_current_agent "$prompt" "$iter"; then
@@ -1556,7 +1737,7 @@ run_section_b() {
     # Using the global 10-minute timeout here stalls the whole attached sweep
     # behind a single reprompt/state bug instead of continuing to collect the
     # rest of the scenario results.
-    if wait_for_status "Idle|Paused|Completed" "$QUICK_TASK_TIMEOUT"; then
+    if wait_for_status "Idle|Paused|Completed" "$(quick_task_timeout_for_current_agent)"; then
       pane=$(capture_pane)
       save_trace "DS-014" "completed_iter${iter}"
 
@@ -1699,8 +1880,7 @@ run_section_c() {
         save_trace "DS-028" "launch_profile_fail_iter${iter}"
       fi
       clear_visible_tasks_in_attached_dashboard
-      control_reset_drafts 1 true || control_send_replace ""
-      normalize_attached_primary_draft_state || true
+      reset_attached_dashboard_drafts_to_baseline
     else
       record_result "DS-028" "FAIL" "Launch from selected profile ${selected_profile} did not start (iter $iter)"
       save_trace "DS-028" "launch_start_fail_iter${iter}"
@@ -1746,8 +1926,26 @@ run_section_e() {
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section E iteration $iter/$ITERATIONS ---"
 
+    local run_ds041=false
+    local run_ds043=false
+    local run_ds045=false
+    should_run "DS-041" && run_ds041=true || true
+    should_run "DS-043" && run_ds043=true || true
+    should_run "DS-045" && run_ds045=true || true
+
+    if [[ "$run_ds041" != "true" && "$run_ds043" != "true" && "$run_ds045" != "true" ]]; then
+      record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
+      continue
+    fi
+
     start_dashboard || {
-      record_result "DS-041" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds041" == "true" ]]; then
+        record_result "DS-041" "FAIL" "Dashboard failed to start (iter $iter)"
+      else
+        record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       continue
     }
 
@@ -1758,7 +1956,11 @@ run_section_e() {
     launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
+      if [[ "$run_ds041" == "true" ]]; then
+        record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
+      else
+        record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       save_trace "DS-041" "no_agent_iter${iter}"
       stop_dashboard
       continue
@@ -1766,11 +1968,19 @@ run_section_e() {
 
     # DS-041: Running status appears (check status line specifically)
     if wait_for_status "Running|Idle|Paused" 30; then
-      record_result "DS-041" "PASS" "Task status visible (Running/Idle) (iter $iter)"
-      save_trace "DS-041" "running_iter${iter}"
+      if [[ "$run_ds041" == "true" ]]; then
+        record_result "DS-041" "PASS" "Task status visible (Running/Idle) (iter $iter)"
+        save_trace "DS-041" "running_iter${iter}"
+      else
+        record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
     else
-      record_result "DS-041" "FAIL" "No active status detected (iter $iter)"
-      save_trace "DS-041" "no_status_iter${iter}"
+      if [[ "$run_ds041" == "true" ]]; then
+        record_result "DS-041" "FAIL" "No active status detected (iter $iter)"
+        save_trace "DS-041" "no_status_iter${iter}"
+      else
+        record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
     fi
 
     # DS-043/DS-044: Wait for STABLE idle/completion on the status line.
@@ -1805,7 +2015,11 @@ run_section_e() {
 
     if $ds043_passed; then
       save_trace "DS-043" "completed_iter${iter}"
-      record_result "DS-043" "PASS" "Task reached stable idle/completed (iter $iter)"
+      if [[ "$run_ds043" == "true" ]]; then
+        record_result "DS-043" "PASS" "Task reached stable idle/completed (iter $iter)"
+      else
+        record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
 
       # DS-045: Verify status remains sticky for 5 more seconds
       local sticky=true
@@ -1828,14 +2042,26 @@ run_section_e() {
       done
 
       if $sticky; then
-        record_result "DS-045" "PASS" "Status remained stable for 5s after idle/completion (iter $iter)"
+        if [[ "$run_ds045" == "true" ]]; then
+          record_result "DS-045" "PASS" "Status remained stable for 5s after idle/completion (iter $iter)"
+        else
+          record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
+        fi
       else
-        record_result "DS-045" "FAIL" "Status regressed to Running after stable idle (iter $iter)"
-        save_trace "DS-045" "regression_iter${iter}"
+        if [[ "$run_ds045" == "true" ]]; then
+          record_result "DS-045" "FAIL" "Status regressed to Running after stable idle (iter $iter)"
+          save_trace "DS-045" "regression_iter${iter}"
+        else
+          record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
+        fi
       fi
     else
-      record_result "DS-043" "FAIL" "Task did not reach stable idle/completed within timeout (iter $iter)"
-      save_trace "DS-043" "timeout_iter${iter}"
+      if [[ "$run_ds043" == "true" ]]; then
+        record_result "DS-043" "FAIL" "Task did not reach stable idle/completed within timeout (iter $iter)"
+        save_trace "DS-043" "timeout_iter${iter}"
+      else
+        record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
     fi
 
     stop_dashboard
@@ -2176,15 +2402,7 @@ run_section_k() {
       fi
 
       if [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
-        tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
-        sleep_ms 300
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X begin-selection 2>/dev/null || true
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
-        sleep_ms 300
-        save_trace "DS-089" "agent_selection_iter${iter}"
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
-        sleep_ms 300
+        exercise_active_agent_window_visuals "DS-089" "$iter" || true
         local copied_text
         copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
         if [[ -n "$copied_text" ]]; then
@@ -2201,8 +2419,9 @@ run_section_k() {
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
       sleep_ms 500
       focus_draft_textarea
-      tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null || true
-      sleep_ms 300
+      if tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null; then
+        sleep_ms 300
+      fi
       save_trace "DS-161" "copied_text_pasted_iter${iter}"
 
       pane=$(capture_pane)
@@ -2241,6 +2460,10 @@ run_section_l() {
     if [[ "$run_ds092" != "true" && "$run_ds093" != "true" && "$run_ds098" != "true" && "$run_ds099" != "true" ]]; then
       record_result "DS-092" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-093" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-094" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-095" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-096" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-097" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-098" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-099" "SKIP" "Scenario skipped by request (iter $iter)"
       continue
@@ -2589,13 +2812,18 @@ run_section_h() {
       fi
     fi
 
-    # Wait for completion
-    if wait_for_status "Idle|Paused|Completed" "$IDLE_TIMEOUT"; then
+    # Wait for completion.
+    #
+    # This scenario uses the same quick lifecycle class as DS-014/DS-070. Using
+    # the global 10-minute idle timeout here stalls the entire attached OBS run
+    # behind one sticky Running-state regression instead of continuing to gather
+    # the remaining live failures.
+    if wait_for_status "Idle|Paused|Completed" "$(quick_task_timeout_for_current_agent)"; then
       save_trace "DS-071" "completed_iter${iter}"
       record_result "DS-071" "PASS" "Task lifecycle Running → Idle/Completed verified (iter $iter)"
     else
       save_trace "DS-071" "timeout_iter${iter}"
-      record_result "DS-071" "FAIL" "Task did not reach idle/completed (Codex slow) (iter $iter)"
+      record_result "DS-071" "FAIL" "Task did not reach idle/completed within timeout (iter $iter)"
     fi
 
     stop_dashboard
@@ -3025,11 +3253,12 @@ run_section_s() {
       continue
     }
 
-    local inspect_json before_focus_kind before_focus_element before_drafts pane
+    local inspect_json before_focus_kind before_focus_element before_drafts pane visible_tasks
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
     before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
     before_focus_element="$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
     before_drafts="$(attached_draft_count)"
+    visible_tasks="$(echo "$inspect_json" | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0)"
 
     send_keys '?'
     sleep 1
@@ -3058,7 +3287,12 @@ run_section_s() {
     send_keys Escape
     sleep_ms 300
 
-    send_keys /
+    if [[ "$visible_tasks" == "0" ]]; then
+      launch_task_for_current_agent "DS-284 search integrity demo: reply ONLY SEARCH-READY" "$iter" || true
+      sleep 2
+      focus_first_task_card >/dev/null || true
+    fi
+    send_keys C-f
     sleep 1
     if [[ "$(attached_modal_kind)" == "task_search" ]]; then
       send_literal_slow "ready"
@@ -3116,18 +3350,62 @@ run_section_s() {
       record_result "DS-276" "FAIL" "Could not select local/cow-overlay/auto launch contract (iter $iter)"
     fi
 
-    local provider provider_ok=true
+    local provider provider_ok=true provider_success_count=0 provider_actionable_count=0
     for provider in zfs btrfs agentfs; do
       if apply_attached_launch_options "local" "worktree" "$provider" "branch"; then
         save_trace "DS-277" "${provider}_selection_iter${iter}"
+        if launch_task_for_current_agent "DS-277 ${provider} provider honoring demo: reply ONLY ${provider^^}-OK" "$iter"; then
+          sleep 2
+          if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+            provider_success_count=$((provider_success_count + 1))
+            save_trace "DS-277" "${provider}_launch_iter${iter}"
+            tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
+            sleep_ms 500
+            pane="$(focus_first_task_card)"
+            local provider_info_pos
+            provider_info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
+            if [[ -n "$provider_info_pos" ]]; then
+              local prow pcol
+              prow=$(echo "$provider_info_pos" | cut -d, -f1)
+              pcol=$(echo "$provider_info_pos" | cut -d, -f2)
+              pcol=$((pcol + 2))
+              send_mouse_click "$pcol" "$prow"
+              sleep 1
+              pane="$(capture_pane)"
+              save_trace "DS-277" "${provider}_task_info_iter${iter}"
+              if ! echo "$pane" | grep -qi "$provider"; then
+                provider_ok=false
+              fi
+              send_keys Escape
+              sleep_ms 300
+            else
+              provider_ok=false
+            fi
+          else
+            save_trace "DS-277" "${provider}_launch_fail_iter${iter}"
+            pane="$(capture_pane)"
+            if echo "$pane" | grep -qiE "${provider}|unsupported|not available|Workspace preparation failed"; then
+              provider_actionable_count=$((provider_actionable_count + 1))
+            else
+              provider_ok=false
+            fi
+          fi
+        else
+          provider_ok=false
+          save_trace "DS-277" "${provider}_launch_start_fail_iter${iter}"
+        fi
+        clear_visible_tasks_in_attached_dashboard
+        reset_attached_dashboard_drafts_to_baseline
       else
         provider_ok=false
       fi
     done
-    if [[ "$provider_ok" == "true" ]]; then
-      record_result "DS-277" "PASS" "Explicit zfs/btrfs/agentfs selections were all reachable in launch options (iter $iter)"
+    if [[ "$provider_ok" == "true" && "$provider_success_count" -gt 0 ]]; then
+      record_result "DS-277" "PASS" "Explicit zfs/btrfs/agentfs launch paths produced live metadata or actionable unsupported feedback (iter $iter)"
+    elif [[ "$provider_success_count" -eq 0 && "$provider_actionable_count" -gt 0 ]]; then
+      record_result "DS-277" "SKIP" "Explicit provider launches produced only actionable unsupported feedback on this host (iter $iter)"
     else
-      record_result "DS-277" "FAIL" "At least one explicit snapshot provider selection was not reachable (iter $iter)"
+      record_result "DS-277" "FAIL" "Explicit provider launch path did not honor the requested provider or surface actionable feedback (iter $iter)"
     fi
 
     if apply_attached_launch_options "devcontainer" "worktree" "auto" "branch"; then
@@ -3170,8 +3448,7 @@ run_section_s() {
         record_result "DS-281" "FAIL" "Info button was not available after non-default launch (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
-      control_reset_drafts 1 true || control_send_replace ""
-      normalize_attached_primary_draft_state || true
+      reset_attached_dashboard_drafts_to_baseline
     else
       record_result "DS-281" "FAIL" "Could not launch task for Task Info metadata verification (iter $iter)"
     fi
@@ -3262,7 +3539,7 @@ run_section_ah() {
     fi
 
     if [[ "$(attached_modal_kind)" == "launch_options" ]]; then
-      local baseline_json baseline_working_copy desired_working_copy
+      local baseline_json baseline_working_copy desired_working_copy cancel_json apply_json
       baseline_json="$(control_inspect_json 2>/dev/null || true)"
       baseline_working_copy="$(echo "$baseline_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
       if [[ "$baseline_working_copy" == "worktree" ]]; then
@@ -3273,9 +3550,18 @@ run_section_ah() {
 
       launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
       control_click_target "modal-button:launch_options:cancel" || true
-      sleep 1
-      local cancel_json
-      cancel_json="$(control_inspect_json 2>/dev/null || true)"
+      for _ in $(seq 1 5); do
+        sleep 1
+        cancel_json="$(control_inspect_json 2>/dev/null || true)"
+        if echo "$cancel_json" | jq -e '
+          (.dashboard.active_modal.kind // "") == ""
+          and (.dashboard.focus.kind // "") == "draft_task"
+          and (.dashboard.focus.element // "") == "TaskDescription"
+        ' >/dev/null 2>&1; then
+          break
+        fi
+      done
+      cancel_json="${cancel_json:-$(control_inspect_json 2>/dev/null || true)}"
 
       local cancel_ok=false
       if echo "$cancel_json" | jq -e '
@@ -3294,9 +3580,18 @@ run_section_ah() {
       sleep_ms 300
       launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
       control_click_target "modal-button:launch_options:accept" || true
-      sleep 1
-      local apply_json
-      apply_json="$(control_inspect_json 2>/dev/null || true)"
+      for _ in $(seq 1 5); do
+        sleep 1
+        apply_json="$(control_inspect_json 2>/dev/null || true)"
+        if echo "$apply_json" | jq -e '
+          (.dashboard.active_modal.kind // "") == ""
+          and (.dashboard.focus.kind // "") == "draft_task"
+          and (.dashboard.focus.element // "") == "TaskDescription"
+        ' >/dev/null 2>&1; then
+          break
+        fi
+      done
+      apply_json="${apply_json:-$(control_inspect_json 2>/dev/null || true)}"
       save_trace "DS-257" "cancel_apply_iter${iter}"
       if [[ "$cancel_ok" == "true" ]] &&
         echo "$apply_json" | jq -e '
@@ -3347,8 +3642,7 @@ run_section_ah() {
         record_result "DS-259" "FAIL" "Info button was not available on the task card (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
-      control_reset_drafts 1 true || control_send_replace ""
-      normalize_attached_primary_draft_state || true
+      reset_attached_dashboard_drafts_to_baseline
     else
       record_result "DS-259" "FAIL" "Could not launch a task for Task Info verification (iter $iter)"
     fi
@@ -3356,18 +3650,33 @@ run_section_ah() {
     if apply_attached_launch_options "local" "worktree" "btrfs" "branch"; then
       control_send_replace "DS-260 launch failure demo: reply ONLY FAILURE-CHECK"
       send_keys Enter
-      sleep 4
-      local failure_json status_message error_message task_status
-      failure_json="$(control_inspect_json 2>/dev/null || true)"
-      status_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
-      error_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
-      task_status="$(echo "$failure_json" | jq -r '.dashboard.visible_tasks[0].status // ""' 2>/dev/null || true)"
+      local failure_json status_message error_message task_status failure_pane failure_ok provider_named
+      failure_ok=false
+      provider_named=false
+      for _ in $(seq 1 60); do
+        sleep 1
+        failure_json="$(control_inspect_json 2>/dev/null || true)"
+        failure_pane="$(capture_pane)"
+        status_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+        error_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+        task_status="$(echo "$failure_json" | jq -r '.dashboard.visible_tasks[0].status // ""' 2>/dev/null || true)"
+        if [[ "$status_message" == *"btrfs"* || "$error_message" == *"btrfs"* || "$failure_pane" == *"btrfs"* ]]; then
+          provider_named=true
+        fi
+        if [[ "$task_status" == "failed" || "$status_message" == *"Workspace preparation failed"* || "$error_message" == *"Workspace preparation failed"* || "$failure_pane" == *"Workspace preparation failed"* || "$failure_pane" == *"Failed:"* ]]; then
+          failure_ok=true
+          break
+        fi
+      done
       save_trace "DS-260" "launch_failure_iter${iter}"
-      if [[ "$error_message" == *"btrfs"* || "$status_message" == *"btrfs"* || "$task_status" == "failed" ]]; then
+      if [[ "$failure_ok" == "true" ]]; then
         record_result "DS-260" "PASS" "Launch failure surfaced actionable feedback while leaving the draft available for retry (iter $iter)"
-        record_result "DS-278" "PASS" "Unsupported explicit snapshot provider produced visible failure feedback instead of silent fallback (iter $iter)"
       else
         record_result "DS-260" "FAIL" "Expected actionable launch failure feedback for unsupported btrfs selection (iter $iter)"
+      fi
+      if [[ "$provider_named" == "true" ]]; then
+        record_result "DS-278" "PASS" "Unsupported explicit snapshot provider produced visible failure feedback instead of silent fallback (iter $iter)"
+      else
         record_result "DS-278" "FAIL" "Unsupported explicit snapshot provider did not surface visible failure guidance (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
@@ -3492,6 +3801,7 @@ run_section_aj() {
     send_keys Enter
     sleep 2
     focus_first_task_card >/dev/null
+    sleep_ms 300
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
     local has_draft_targets has_task_targets
     has_draft_targets=false
@@ -3505,6 +3815,19 @@ run_section_aj() {
       any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
     ' >/dev/null 2>&1; then
       has_task_targets=true
+    else
+      local current_task_id
+      current_task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+      if [[ -n "$current_task_id" ]]; then
+        control_click_target "task-card:${current_task_id}" || true
+        sleep 1
+        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        if echo "$inspect_json" | jq -e '
+          any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
+        ' >/dev/null 2>&1; then
+          has_task_targets=true
+        fi
+      fi
     fi
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
     if open_launch_options_modal; then
@@ -3547,7 +3870,8 @@ run_section_aj() {
 
     local ambiguous_rc=0
     "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --session-id fake-session --target dashboard Enter >/dev/null 2>&1 || ambiguous_rc=$?
-    local active_ok=false
+    local active_ok=false attached_clients=0
+    attached_clients="$(tmux -L "${TMUX_SOCKET}" list-clients -t "${TMUX_SESSION}" 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
     if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       local agent_win
       agent_win="$(first_task_window_index)"
@@ -3566,6 +3890,8 @@ run_section_aj() {
     save_trace "DS-271" "send_keys_contract_iter${iter}"
     if [[ "$ambiguous_rc" -ne 0 && "$active_ok" == "true" ]]; then
       record_result "DS-271" "PASS" "ah tui send-keys rejected ambiguous targeting and active-target capture followed the active client pane (iter $iter)"
+    elif [[ "$ambiguous_rc" -ne 0 && "${attached_clients}" == "0" ]]; then
+      record_result "DS-271" "SKIP" "No tmux clients were attached, so active-client routing could not be observed in this run (iter $iter)"
     else
       record_result "DS-271" "FAIL" "ah tui send-keys contract mismatch: ambiguous rejection or active-target routing failed (iter $iter)"
     fi
@@ -3729,16 +4055,17 @@ run_section_r() {
 
   local profiles=()
   if [[ "$ATTACH_MODE" == "true" ]]; then
-    mapfile -t profiles < <(discover_attached_dashboard_agent_profiles 5)
+    local discovered_profiles=()
+    mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)
+    while IFS= read -r preferred; do
+      [[ -n "$preferred" ]] || continue
+      if printf '%s\n' "${discovered_profiles[@]}" | grep -Fxq "$preferred"; then
+        profiles+=("$preferred")
+      fi
+    done < <(preferred_matrix_profiles)
   fi
   if [[ "${#profiles[@]}" -lt 5 ]]; then
-    profiles=(
-      "Claude Opus 4.6"
-      "Claude Sonnet 4.5"
-      "GPT-5.2 Codex (medium)"
-      "GPT-5.2 Codex (xhigh thinking)"
-      "Gemini 2.5"
-    )
+    mapfile -t profiles < <(preferred_matrix_profiles)
   fi
 
   for iter in $(seq "$ITERATIONS"); do
@@ -3781,8 +4108,7 @@ run_section_r() {
     fi
 
     clear_visible_tasks_in_attached_dashboard
-    control_reset_drafts 1 true || control_send_replace ""
-    normalize_attached_primary_draft_state || true
+    reset_attached_dashboard_drafts_to_baseline
 
     if ! apply_attached_launch_options "local" "worktree" "git" "branch"; then
       record_result "DS-283" "FAIL" "Could not apply worktree/git launch options (iter $iter)"

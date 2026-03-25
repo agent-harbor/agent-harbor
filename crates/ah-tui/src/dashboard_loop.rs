@@ -13,7 +13,7 @@ use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet},
     mem::ManuallyDrop,
     sync::Arc,
     sync::Mutex,
@@ -1183,18 +1183,26 @@ fn build_automation_inspect_payload(
 ) -> serde_json::Value {
     let instance = std::env::var("AH_INSTANCE_NAME").unwrap_or_else(|_| "default".to_string());
     let tmux = current_tmux_metadata();
+    let automation_targets = build_automation_targets(view_model, hit_registry);
+    let task_actions = automation_task_actions_by_id(&automation_targets);
 
     let visible_tasks = view_model
         .filtered_task_indices()
         .iter()
         .filter_map(|task_index| {
             let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            let actions = task_actions
+                .get(&card.id)
+                .map(|actions| actions.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
             Some(serde_json::json!({
                 "task_id": card.id,
                 "title": card.title,
                 "status": task_state_name(card.metadata.state),
                 "repository": card.metadata.repository,
                 "branch": card.metadata.branch,
+                "target_id": format!("task-card:{}", card.id),
+                "actions": actions,
             }))
         })
         .collect::<Vec<_>>();
@@ -1221,7 +1229,7 @@ fn build_automation_inspect_payload(
         })
         .collect::<Vec<_>>();
 
-    let targets = build_automation_targets(view_model, hit_registry)
+    let targets = automation_targets
         .into_iter()
         .map(|target| {
             serde_json::json!({
@@ -1255,6 +1263,28 @@ fn build_automation_inspect_payload(
             "targets": targets,
         }
     })
+}
+
+fn automation_task_actions_by_id(
+    targets: &[AutomationTarget],
+) -> HashMap<String, BTreeSet<String>> {
+    let mut grouped = HashMap::<String, BTreeSet<String>>::new();
+
+    for target in targets {
+        let Some(stripped) = target.id.strip_prefix("task-action:") else {
+            continue;
+        };
+        let mut parts = stripped.splitn(2, ':');
+        let Some(task_id) = parts.next().filter(|task_id| !task_id.is_empty()) else {
+            continue;
+        };
+        let Some(action) = parts.next().filter(|action| !action.is_empty()) else {
+            continue;
+        };
+        grouped.entry(task_id.to_string()).or_default().insert(action.to_string());
+    }
+
+    grouped
 }
 
 fn build_automation_targets(
@@ -1710,6 +1740,43 @@ mod tests {
         assert_eq!(
             settings_tab_target_id(2).as_deref(),
             Some("modal-tab:settings:2:agent-settings")
+        );
+    }
+
+    #[test]
+    fn automation_task_actions_group_by_task_id() {
+        let rect = ratatui::layout::Rect::new(0, 0, 1, 1);
+        let targets = vec![
+            AutomationTarget {
+                id: "task-card:task-a".to_string(),
+                rect,
+                action: MouseAction::SelectCard(1),
+            },
+            AutomationTarget {
+                id: "task-action:task-a:open".to_string(),
+                rect,
+                action: MouseAction::OpenTaskWindow(0),
+            },
+            AutomationTarget {
+                id: "task-action:task-a:info".to_string(),
+                rect,
+                action: MouseAction::OpenTaskInfo(0),
+            },
+            AutomationTarget {
+                id: "task-action:task-b:clear".to_string(),
+                rect,
+                action: MouseAction::DeleteTask(1),
+            },
+        ];
+
+        let grouped = automation_task_actions_by_id(&targets);
+        assert_eq!(
+            grouped.get("task-a").map(|actions| actions.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["info".to_string(), "open".to_string()])
+        );
+        assert_eq!(
+            grouped.get("task-b").map(|actions| actions.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["clear".to_string()])
         );
     }
 }
