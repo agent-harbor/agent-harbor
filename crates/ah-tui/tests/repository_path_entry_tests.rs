@@ -836,3 +836,212 @@ fn repository_modal_accepts_mouse_selected_directory_suggestion() {
         log_hint
     );
 }
+
+#[test]
+fn repository_selector_specialized_model_shows_directory_suggestions_for_path_prefix() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_selector_specialized_model_path_prefix");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let amber = root.path().join("amber");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&amber).expect("create amber");
+
+    let typed_prefix = format!("{}/a", root.path().display());
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+
+    for ch in typed_prefix.chars() {
+        vm.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    let repo_selector = vm.repository_selector.as_ref().expect("repository selector");
+    let visible_paths = repo_selector
+        .filtered_repositories
+        .iter()
+        .map(|item| item.full_path.clone())
+        .collect::<Vec<_>>();
+
+    writeln!(log, "typed_prefix={typed_prefix}").expect("write log");
+    writeln!(log, "visible_paths={visible_paths:?}").expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        visible_paths.contains(&alpha.to_string_lossy().to_string()),
+        "expected alpha path suggestion in specialized selector (log: {})",
+        log_hint
+    );
+    assert!(
+        visible_paths.contains(&amber.to_string_lossy().to_string()),
+        "expected amber path suggestion in specialized selector (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn repository_selector_specialized_enter_accepts_directory_suggestion() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_selector_specialized_enter_accepts_directory");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let amber = root.path().join("amber");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&amber).expect("create amber");
+
+    let typed_prefix = format!("{}/a", root.path().display());
+    let target = amber.to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+
+    for ch in typed_prefix.chars() {
+        vm.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    let moved = vm.handle_keyboard_operation(
+        KeyboardOperation::MoveToNextLine,
+        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    );
+    let handled = vm.handle_keyboard_operation(
+        KeyboardOperation::ActivateCurrentItem,
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+
+    writeln!(log, "typed_prefix={typed_prefix}").expect("write log");
+    writeln!(log, "moved={moved} handled={handled}").expect("write log");
+    writeln!(log, "selected_repo={}", vm.draft_cards[0].repository).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        moved,
+        "expected Down to move specialized selection (log: {})",
+        log_hint
+    );
+    assert!(handled, "expected Enter to be handled (log: {})", log_hint);
+    assert_eq!(
+        vm.draft_cards[0].repository, target,
+        "expected Enter to accept specialized directory suggestion (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "expected repository modal to close after specialized Enter (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn repository_selector_specialized_mouse_accepts_directory_suggestion() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_selector_specialized_mouse_accepts_directory");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let amber = root.path().join("amber");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&amber).expect("create amber");
+
+    let typed_prefix = format!("{}/a", root.path().display());
+    let target = amber.to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+
+    for ch in typed_prefix.chars() {
+        vm.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    let option_index = vm
+        .repository_selector
+        .as_ref()
+        .expect("repository selector")
+        .filtered_repositories
+        .iter()
+        .position(|item| item.full_path == target)
+        .expect("target path should be present");
+
+    vm.perform_mouse_action(MouseAction::ModalSelectOption(option_index));
+
+    writeln!(log, "typed_prefix={typed_prefix}").expect("write log");
+    writeln!(log, "option_index={option_index}").expect("write log");
+    writeln!(log, "selected_repo={}", vm.draft_cards[0].repository).expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        vm.draft_cards[0].repository, target,
+        "expected specialized modal click to accept directory suggestion (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "expected repository modal to close after specialized click (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn repository_selector_specialized_missing_path_shows_error() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_selector_specialized_missing_path_error");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let missing = root.path().join("definitely-missing");
+    let missing_path = missing.to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    let original_repo = vm.draft_cards[0].repository.clone();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+
+    for ch in missing_path.chars() {
+        vm.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+
+    let handled = vm.handle_keyboard_operation(
+        KeyboardOperation::ActivateCurrentItem,
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+
+    writeln!(log, "missing_path={missing_path}").expect("write log");
+    writeln!(log, "handled={handled}").expect("write log");
+    writeln!(log, "status_error={:?}", vm.status_bar.error_message).expect("write log");
+    writeln!(
+        log,
+        "selector_error={:?}",
+        vm.repository_selector
+            .as_ref()
+            .and_then(|selector| selector.error_message.clone())
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(handled, "expected Enter to be handled (log: {})", log_hint);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::RepositorySearch,
+        "expected modal to remain open on missing path (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.draft_cards[0].repository, original_repo,
+        "expected repository to remain unchanged on missing path (log: {})",
+        log_hint
+    );
+    assert!(
+        vm.status_bar
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Directory does not exist"),
+        "expected missing-path error message (log: {})",
+        log_hint
+    );
+}

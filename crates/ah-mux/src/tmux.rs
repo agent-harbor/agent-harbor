@@ -90,6 +90,38 @@ pub fn tmux_command() -> Command {
     cmd
 }
 
+fn resolve_current_tmux_session_name() -> Option<String> {
+    std::env::var_os("TMUX")?;
+
+    let socket = resolve_tmux_socket();
+    let mut cmd = Command::new("tmux");
+    cmd.args(["-L", &socket, "display-message"]);
+
+    if let Some(pane_id) = std::env::var("TMUX_PANE")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        cmd.args(["-pt", &pane_id]);
+    } else {
+        cmd.arg("-p");
+    }
+
+    cmd.arg("#{session_name}");
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let session_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if session_name.is_empty() {
+        None
+    } else {
+        Some(session_name)
+    }
+}
+
 /// Check whether a named tmux session on the given socket has at least one
 /// attached client.
 ///
@@ -358,7 +390,11 @@ pub struct TmuxMultiplexer {
 impl Default for TmuxMultiplexer {
     fn default() -> Self {
         let socket = resolve_tmux_socket();
-        let session_name = std::env::var("TMUX_TEST_SESSION").unwrap_or_else(|_| "ah".to_string());
+        let session_name = std::env::var("TMUX_TEST_SESSION")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(resolve_current_tmux_session_name)
+            .unwrap_or_else(|| "ah".to_string());
 
         Self {
             session_name,
@@ -1512,9 +1548,81 @@ mod tests {
     /// Verifies TmuxMultiplexer can be created with default session name.
     #[test]
     fn test_tmux_multiplexer_creation() {
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+        let _tmux_guard = EnvVarGuard::unset("TMUX");
+        let _pane_guard = EnvVarGuard::unset("TMUX_PANE");
+        let _tmux_test_session_guard = EnvVarGuard::unset("TMUX_TEST_SESSION");
         let tmux = TmuxMultiplexer::new().unwrap();
         assert_eq!(tmux.id(), "tmux");
         assert_eq!(tmux.session_name, "ah");
+    }
+
+    #[test]
+    fn test_tmux_multiplexer_default_prefers_current_tmux_session_name() {
+        let mut log = TestLog::new("tmux_multiplexer_default_prefers_current_tmux_session_name");
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+
+        let temp_root = tempfile::tempdir().expect("temp root");
+        let bin_dir = temp_root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+
+        let fake_tmux = bin_dir.join("tmux");
+        let fake_tmux_log = temp_root.path().join("fake-tmux.log");
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "${AH_TEST_TMUX_LOG}"
+args=("$@")
+if [[ "${#args[@]}" -ge 2 && "${args[0]}" == "-L" ]]; then
+  args=("${args[@]:2}")
+fi
+if [[ "${args[0]:-}" == "display-message" ]]; then
+  echo "agent-harbor-qa-dev-loop-13"
+  exit 0
+fi
+if [[ "${args[0]:-}" == "-V" ]]; then
+  echo "tmux 9.9"
+  exit 0
+fi
+exit 0
+"#;
+        std::fs::write(&fake_tmux, script).expect("write fake tmux");
+        let mut perms = std::fs::metadata(&fake_tmux).expect("fake tmux metadata").permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux");
+
+        let path_os = std::env::var_os("PATH").unwrap_or_default();
+        let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
+        path_entries.extend(std::env::split_paths(&path_os));
+        let merged_path = std::env::join_paths(path_entries).expect("join PATH");
+
+        let _path_guard = EnvVarGuard::set("PATH", &merged_path);
+        let _socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "agent-harbor-qa-dev-loop-13");
+        let _ah_socket_guard = EnvVarGuard::unset("AH_TMUX_SOCKET");
+        let _tmux_guard =
+            EnvVarGuard::set("TMUX", "/tmp/tmux-1000/agent-harbor-qa-dev-loop-13,12345,0");
+        let _pane_guard = EnvVarGuard::set("TMUX_PANE", "%42");
+        let _tmux_test_session_guard = EnvVarGuard::unset("TMUX_TEST_SESSION");
+        let _fake_log_guard = EnvVarGuard::set("AH_TEST_TMUX_LOG", &fake_tmux_log);
+
+        let tmux = TmuxMultiplexer::default();
+        let fake_log_contents =
+            std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let _ = writeln!(
+            log.file,
+            "session_name={} socket={} log=\n{}",
+            tmux.session_name, tmux.socket, fake_log_contents
+        );
+
+        assert_eq!(
+            tmux.session_name, "agent-harbor-qa-dev-loop-13",
+            "default tmux multiplexer should use the current tmux session name when available"
+        );
+        assert!(
+            fake_log_contents
+                .contains("-L agent-harbor-qa-dev-loop-13 display-message -pt %42 #{session_name}"),
+            "expected default session-name resolution to query tmux via the named socket"
+        );
     }
 
     /// Verifies TmuxMultiplexer can be created with custom session name.

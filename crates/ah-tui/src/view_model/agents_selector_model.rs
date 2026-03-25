@@ -664,7 +664,47 @@ impl ViewModel {
             selected_repository.as_deref(),
             selected_branch.as_deref(),
         );
+
+        if self.modal_state == ModalState::RepositorySearch {
+            self.sync_repository_selector_with_search_modal(selected_repository.as_deref());
+        }
         true
+    }
+
+    fn sync_repository_selector_with_search_modal(&mut self, selected_repository: Option<&str>) {
+        let Some(modal) = self.active_modal.as_ref() else {
+            return;
+        };
+        let Some(repo_selector) = self.repository_selector.as_mut() else {
+            return;
+        };
+
+        let filtered_repositories = modal
+            .filtered_options
+            .iter()
+            .filter_map(|option| match option {
+                FilteredOption::Option { text, .. } => {
+                    Some(repository_display_item_from_modal_option(
+                        text,
+                        selected_repository,
+                        &self.repository_display_to_info,
+                        &self.raw_repositories,
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        repo_selector.search_query = modal.input_value.clone();
+        repo_selector.filtered_repositories = filtered_repositories;
+        repo_selector.selected_index = if repo_selector.filtered_repositories.is_empty() {
+            0
+        } else {
+            modal
+                .selected_index
+                .min(repo_selector.filtered_repositories.len().saturating_sub(1))
+        };
+        repo_selector.scroll_offset = 0;
     }
 
     /// Update filtered options for model selection, preserving the current filter
@@ -10927,6 +10967,7 @@ impl ViewModel {
             self.word_wrap_enabled,
             self.show_autocomplete_border,
         );
+        let _ = self.refresh_active_search_modal_options();
         self.exit_confirmation_armed = false;
     }
 
@@ -12942,6 +12983,69 @@ fn normalize_search_modal_selection(filtered: &mut [FilteredOption], selected_in
         if let FilteredOption::Option { selected, .. } = option {
             *selected = idx == *selected_index;
         }
+    }
+}
+
+fn repository_display_item_from_modal_option(
+    text: &str,
+    selected_repository: Option<&str>,
+    repository_display_to_info: &std::collections::HashMap<String, (String, String)>,
+    raw_repositories: &[ah_domain_types::Repository],
+) -> crate::view_model::RepositoryDisplayItem {
+    let (id, full_path, icon, remote_url, branch) =
+        if let Some((path, repo_id)) = repository_display_to_info.get(text) {
+            let repository =
+                raw_repositories.iter().find(|repo| repo.id == *repo_id || repo.path == *path);
+            let icon = repository
+                .map(|repo| {
+                    if repo.url.is_empty() {
+                        crate::view_model::RepositoryIcon::Local
+                    } else {
+                        crate::view_model::RepositoryIcon::Remote
+                    }
+                })
+                .unwrap_or(crate::view_model::RepositoryIcon::Local);
+            let remote_url = repository.and_then(|repo| {
+                if repo.url.is_empty() {
+                    None
+                } else {
+                    Some(repo.url.clone())
+                }
+            });
+            let branch = repository.and_then(|repo| {
+                if repo.default_branch.is_empty() {
+                    None
+                } else {
+                    Some(repo.default_branch.clone())
+                }
+            });
+            (repo_id.clone(), path.clone(), icon, remote_url, branch)
+        } else {
+            let normalized = resolve_existing_directory_from_modal_input(text)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| text.to_string());
+            (
+                normalized.clone(),
+                normalized,
+                crate::view_model::RepositoryIcon::Local,
+                None,
+                None,
+            )
+        };
+
+    crate::view_model::RepositoryDisplayItem {
+        id,
+        name: text.to_string(),
+        path: full_path.clone(),
+        full_path: full_path.clone(),
+        branch,
+        remote_url,
+        icon,
+        is_selected: selected_repository == Some(full_path.as_str()),
+        match_ranges: Vec::new(),
+        last_accessed: std::time::SystemTime::UNIX_EPOCH,
+        is_pinned: false,
     }
 }
 

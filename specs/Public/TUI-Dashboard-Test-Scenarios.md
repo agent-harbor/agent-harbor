@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-02-19
+last_updated: 2026-03-25
 ---
 
 # TUI Dashboard Test Scenarios Master List
@@ -1257,6 +1257,137 @@ the best available agent, and showing appropriate placeholder labels.
   Test: `deselect_agent_enter_preserves_remaining_selection` (`crates/ah-tui/tests/prd_input_tests.rs`)
   Scenario: User selects Claude x1 + Codex x1 in the agent selector, then navigates to Codex row and decrements to x0. Pressing Enter previously quick-picked the highlighted row (Codex x1 only), wiping the user's Claude selection. After the fix (commit bbac7fd24), Enter now checks total selection count first: if > 0, it confirms all non-zero count models as-is. Quick-pick (selecting only the highlighted model with count 1) only fires when total selection is zero.
   Focus: `ActivateCurrentItem` handler in `agents_selector_model.rs`, `total_selection_count()` guard.
+
+## AG) Help, Draft Creation, and Persistence
+
+- `DS-249` Global help dialog opens in dashboard contexts, lists active shortcuts, and closes via `Esc` or `?`. `GAP`
+  Scenario: Press `?` when the dashboard is focused outside a text-editing component, or `Ctrl+?` from inside the draft textarea. A scrollable help overlay should appear above the dashboard and list currently active shortcuts grouped by category. Pressing `Esc` or `?` again should dismiss the overlay without mutating the underlying dashboard state.
+  Gap: No dedicated dashboard test currently records the global help overlay contract across dashboard/activity/session-viewer contexts.
+- `DS-250` Help dialog scrolling does not leak navigation into the underlying dashboard. `GAP`
+  Scenario: With the help overlay open, arrow keys and Page Up/Down should scroll the help contents only. The selected task card, draft focus element, and scroll position underneath the overlay must remain unchanged until the overlay is dismissed.
+  Gap: No dedicated test currently verifies scroll isolation for the help overlay.
+- `DS-251` `Ctrl+N` creates a new draft card, focuses it, and existing drafts retain independent state. `AUTO-PASS`
+  Test: `viewmodel_ctrl_n_creates_new_draft_task`, `advanced_options_preserved_when_new_draft_created_after_configuring` (`crates/ah-tui/tests/model_viewmodel_tests.rs`, `crates/ah-tui/tests/lifetime_persistence_tests.rs`)
+  Scenario: Press `Ctrl+N` from the dashboard. A fresh draft card should be appended, global focus should move to the new draft, the new card should start focused on `TaskDescription`, and existing draft content/options should remain unchanged.
+  Focus: `handle_new_draft_task()` in `dashboard_model.rs` / `agents_selector_model.rs`, draft-card state isolation.
+- `DS-252` Draft auto-save debounce/status lifecycle works and stale completions are ignored. `AUTO-PASS`
+  Test: `viewmodel_auto_save_timer_gets_set_on_text_input`, `viewmodel_auto_save_timer_expires_after_delay`, `auto_save_completion_updates_saved_state_for_matching_generation`, `auto_save_completion_is_ignored_when_request_id_mismatch`, `auto_save_completion_sets_error_state_on_failure`, `auto_save_completion_leaves_unsaved_when_generation_has_advanced` (`crates/ah-tui/tests/model_viewmodel_tests.rs`)
+  Scenario: Typing into a draft marks it `Unsaved`, starts a 500ms debounce timer, transitions to `Saving` when the timer fires, then to `Saved` or `Error` when the completion arrives. If a stale or mismatched completion arrives after newer edits, it must not incorrectly mark the draft as saved.
+  Focus: `auto_save_timer`, `dirty_generation`, `pending_save_request_id`, `DraftSaveState`.
+- `DS-253` Drafts restore across TUI restart from persisted local state. `GAP`
+  Scenario: Edit one or more draft cards, allow auto-save to complete, restart the TUI, and verify the drafts are restored with their descriptions, agent selections, and focus-neutral state intact.
+  Gap: The PRD and state-persistence specs require restart restoration, but the master list does not yet carry a dedicated restart-level dashboard scenario for it.
+- `DS-254` Last selected agent/repository/branch defaults restore on new drafts across sessions. `GAP`
+  Scenario: Select an agent, repository, and branch; close the TUI; reopen it; create a new draft. The new draft should seed from the persisted last-used selections (`tui.last_agents`, `tui.last_repository`, `tui.last_branch`) using the documented scopes.
+  Gap: The persistence contract is described in `TUI-PRD.md` and `State-Persistence.md`, but the master list does not yet have a dedicated restart/defaults scenario.
+- `DS-255` Theme preference persists across restart and rehydrates the dashboard theme. `GAP`
+  Scenario: Change the theme in Settings, save it, restart the TUI, and verify the selected theme is active immediately without requiring a second save or manual refresh.
+  Gap: `TUI-PRD.md` and `TUI.status.md` describe theme persistence, but the master list does not yet include a dedicated restart verification scenario.
+
+## AH) Advanced Launch Options and Task Info
+
+- `DS-256` `Ctrl+Enter` or the Options button opens the Advanced Launch Options modal from the draft card. `AUTO-PASS`
+  Test: `ctrl_enter_opens_advanced_launch_options_menu`, `test_launch_options_modal_opens_via_keyboard_enter`, `test_launch_options_modal_opens_via_mouse` (`crates/ah-tui/tests/prd_input_tests.rs`, `crates/ah-tui/tests/dashboard_selectors_tests.rs`)
+  Scenario: From the draft textarea, press `Ctrl+Enter`, or focus/click the Options button. The Advanced Launch Options modal should open as an overlay without launching the task.
+  Focus: `show-launch-options` keyboard op, draft-card Options button, `open_launch_options_modal()`.
+- `DS-257` Launch Options cancel/apply flows restore or persist values correctly and return focus to the textarea. `AUTO-PASS`
+  Test: `test_esc_key_discards_changes_and_restores_original`, `test_enter_key_saves_and_closes_like_a_key`, `test_focus_restoration_after_enter_key`, `launch_options_modal_returns_focus_to_task_description` (`crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`, `crates/ah-tui/tests/modal_focus_restoration_tests.rs`)
+  Scenario: Opening the Launch Options modal, editing fields, then pressing `Esc` should discard changes; pressing `Enter` or clicking Apply should persist them to the draft card. After either path, focus should return to `TaskDescription`.
+  Focus: launch-options modal state restoration, draft-card `advanced_options`, focus restoration.
+- `DS-258` Split launch shortcuts set TUI-lifetime split-mode memory without persisting to disk. `AUTO-PASS`
+  Test: `test_split_launch_shortcut_restores_focus_to_task_description`, `split_mode_preference_remembered_in_session`, `session_persistence_does_not_write_to_disk` (`crates/ah-tui/tests/launch_options_modal_interaction_tests.rs`, `crates/ah-tui/tests/lifetime_persistence_tests.rs`)
+  Scenario: Pressing `t/s/h/v/T/S/H/V` in the Launch Options modal should launch with the requested split/focus behavior, restore focus to the draft textarea, and update the session-only remembered split mode used by later plain launches. Restarting the TUI should reset that memory.
+  Focus: split shortcut handling, `default_split_mode`, TUI-lifetime-only persistence.
+- `DS-259` Task Info modal opens from a focused task and renders structured execution metadata fields. `AUTO-PASS`
+  Test: `task_info_modal_contains_expected_lines`, `keyboard_i_opens_task_info_for_focused_task` (`crates/ah-tui/tests/task_info_tests.rs`)
+  Scenario: With an existing task card focused, pressing `i` or clicking Info should open the Task Info modal. The modal should show the documented field groups, including working directory, repo, working branch, base branch, working copy mode, and FS snapshot mode.
+  Focus: `open_task_info_for_index()`, task info line generation, Info shortcut wiring.
+- `DS-260` Launch failures surface actionable status-bar errors and leave the draft ready for retry. `GAP`
+  Scenario: Trigger a task launch failure caused by launch-time validation or backend setup (for example missing agent, invalid branch, or workspace-prep failure). The dashboard should surface a concrete actionable message in the status bar, keep the draft contents/options intact, and allow an immediate retry after the user fixes the cause.
+  Gap: `TUI-Dashboard-MVP.md` R7 requires actionable launch failures and immediate retry support, but the master list does not yet isolate this contract as its own scenario.
+
+## AI) Settings and Branch Creation
+
+- `DS-261` Settings dialog tab navigation and Enter-to-save flow work with scoped persistence. `AUTO-PASS`
+  Test: `test_settings_dialog_keyboard_tab_navigation`, `test_keyboard_tab_and_enter_save_in_settings_modal`, `test_mouse_open_settings_from_launch_options` (`crates/ah-tui/tests/settings_dialog_integration_tests.rs`)
+  Scenario: Open Settings, switch tabs with keyboard navigation, edit a setting, and press `Enter` to save. The selected scope should be honored for persistence, the modal should close on success, and the updated setting should be applied immediately.
+  Focus: settings-dialog tab navigation, save integration, scoped `save_to_scope()`.
+- `DS-262` Settings keyboard shortcut capture supports add/replace, resolves conflicts, and persists to TOML. `AUTO-PASS`
+  Test: `test_keyboard_shortcut_capture_add_and_replace`, `test_keyboard_shortcut_conflict_moves_binding_to_new_operation`, `test_keyboard_shortcut_persistence_in_toml` (`crates/ah-tui/tests/settings_dialog_tests.rs`)
+  Scenario: In the Keyboard Shortcuts tab, capture a shortcut in add mode, then in replace mode, then assign the same binding to another operation. The binding should move to the new operation, and saving should persist the edited bindings in `[keyboard]` TOML.
+  Focus: keyboard shortcut editing state, conflict resolution, config persistence.
+- `DS-263` Branch creation dialog validates names and returns the documented creation parameters. `AUTO-PASS`
+  Test: `test_branch_name_validation_empty`, `test_branch_name_validation_invalid_space`, `test_branch_name_validation_already_exists`, `test_branch_name_validation_protected_pattern`, `test_base_branch_selection`, `test_checkout_toggle`, `test_creation_params` (`crates/ah-tui/src/view_model/branch_creation_model.rs`)
+  Scenario: In the Create Branch dialog, blank names are rejected, invalid characters are flagged, duplicate branch names are blocked, protected patterns warn without blocking, the base branch defaults correctly, checkout can be toggled, and confirmed parameters match the selected values.
+  Focus: `BranchCreationViewModel`, validation, base-branch selection, checkout toggle.
+- `DS-264` Branch selector `Ctrl+N` opens the Create Branch dialog without discarding branch search context. `GAP`
+  Scenario: Open the branch selector modal, type a branch-search query, then press `Ctrl+N`. The Create Branch dialog should open from that context, preserving enough branch-selection state to choose a base branch and return cleanly if canceled.
+  Gap: The PRD and UI hints document this activation path, but the master list does not yet include a dedicated scenario for it.
+
+## AJ) Live Dashboard Automation CLI Contract
+
+- `DS-265` `ah tui inspect --scope all --json` accepts the documented inspect contract. `AUTO-PASS`
+  Test: `test_inspect_cli_parsing` (`crates/ah-cli/src/tui.rs`)
+  Scenario: Running `ah tui inspect --scope all --json` should accept the documented flags and route to the inspect subcommand without ambiguity.
+  Focus: inspect CLI parsing contract.
+- `DS-266` `ah tui click --target-id` accepts stable dashboard target IDs and click counts. `AUTO-PASS`
+  Test: `test_click_cli_parsing` (`crates/ah-cli/src/tui.rs`)
+  Scenario: Running `ah tui click --target dashboard --target-id draft-action:go --count 2` should parse as a dashboard-target click with stable target ID resolution and explicit click count.
+  Focus: click CLI parsing contract, stable target-id entry point.
+- `DS-267` `ah task wait` and `ah session wait` accept default and filtered wait conditions for scripting. `AUTO-PASS`
+  Test: `test_task_wait_cli_parsing_defaults`, `test_task_wait_cli_parsing_with_status_filters`, `test_session_wait_cli_parsing_defaults`, `test_session_wait_cli_parsing_with_filters` (`crates/ah-cli/src/task.rs`, `crates/ah-cli/src/session.rs`)
+  Scenario: `ah task wait` / `ah session wait` should default to 300s timeout and 500ms polling, and accept repeated `--for-status` filters plus explicit timeout/poll overrides for scripting.
+  Focus: wait-command CLI contract.
+- `DS-268` `ah tui inspect --json` exposes stable target IDs for visible draft, task, and modal controls. `GAP`
+  Scenario: When draft actions, task actions, or modal controls are visible, `ah tui inspect --json` should expose stable IDs such as `draft-action:*`, `task-action:<task_id>:*`, and `modal-option:<kind>:<index>` so live runners do not have to hard-code coordinates.
+  Gap: The live-QA CLI spec defines this as a core automation contract, but the master list does not yet have a dedicated scenario for it.
+- `DS-269` Live-QA dashboard resolution precedence is `--dashboard-socket` > `--name` > default instance. `GAP`
+  Scenario: Automation commands given both named and unnamed environments should resolve the target dashboard using the documented precedence order. Named-instance and explicit-socket automation must never accidentally target the wrong dashboard.
+  Gap: The resolution-order contract is specified in `TUI-Live-QA-CLI.md` but not yet recorded as its own scenario.
+- `DS-270` `ah tui capture --output --json` writes the capture payload to disk while returning structured metadata. `GAP`
+  Scenario: Running `ah tui capture --output <path> --format json --json` should write the normalized capture body to the specified file and emit only metadata/path information on stdout, so automation remains JSON-clean.
+  Gap: The master list does not yet include a dedicated contract scenario for capture output behavior.
+- `DS-271` `ah tui send-keys` rejects ambiguous targeting and `--target active` follows the active client pane. `GAP`
+  Scenario: `ah tui send-keys` should require exactly one of `--session-id` or `--target`. When `--target active` is used, input should route to the active pane/window for the attached tmux client rather than a stale dashboard pane selection.
+  Gap: The automation spec defines this contract, but the master list does not yet isolate it as a scenario.
+
+## AK) Instance Launch and Color Integrity
+
+- `DS-272` Dashboard instance-name validation rejects empty, too-long, and invalid names. `AUTO-PASS`
+  Test: `validate_instance_name_accepts_valid_names`, `validate_instance_name_rejects_empty`, `validate_instance_name_rejects_too_long`, `validate_instance_name_rejects_special_chars` (`crates/ah-cli/src/tui.rs`)
+  Scenario: `ah tui --name <NAME>` should accept only non-empty ASCII alphanumeric, hyphen, and underscore names up to the documented maximum length. Invalid names should fail fast with a clear validation error instead of creating half-configured instances.
+  Focus: `validate_instance_name()`, multi-dashboard isolation rules.
+- `DS-273` Dashboard launch paths clear `NO_COLOR` so named and unnamed instances keep interactive theme colors. `AUTO-PASS`
+  Test: `test_build_dashboard_command_omits_multiplexer_flag`, `build_new_session_args_uses_launcher_script_when_no_color_is_set`, `fuzz_build_dashboard_command_with_random_names` (`crates/ah-cli/src/tui.rs`, `crates/ah-mux/src/tmux.rs`)
+  Scenario: If the parent shell exports `NO_COLOR`, both default and named dashboard launch paths should clear it before the interactive dashboard starts so attached sessions preserve the configured color theme rather than rendering monochrome.
+  Focus: dashboard command builder, tmux launcher-script env cleanup, detached-instance startup path.
+
+## AL) Launch Combination Matrix
+
+- `DS-274` Local sandbox + `in-place` working copy + `disable` snapshots honors the exact selected launch contract. `GAP`
+  Scenario: Launch a task with sandbox profile `local`, working copy mode `in-place`, and FS snapshots `disable`. The launch request should preserve the selected draft branch semantics for in-place execution, avoid creating an isolated snapshot-backed workspace, and surface `in-place` / `disable` consistently in launch metadata and Task Info.
+  Gap: We have spot coverage for `in-place` semantics and workspace-prepare behavior, but not a dedicated dashboard scenario that verifies the full launch contract end to end from the TUI.
+- `DS-275` Local sandbox + `worktree` working copy + `git` snapshots uses a branch-isolated worktree launch. `GAP`
+  Scenario: Launch a task with sandbox profile `local`, working copy mode `worktree`, and FS snapshots `git`. The task should prepare an isolated branch-backed worktree from the selected draft branch, launch successfully, and report worktree/git-backed execution metadata without silently collapsing to `in-place`.
+  Gap: The CLI and workspace-prepare layers have partial worktree coverage, but the master list lacks a dedicated dashboard scenario for this combination.
+- `DS-276` Local sandbox + `cow-overlay` working copy + `auto` snapshots preserves overlay isolation and selected provider choice. `GAP`
+  Scenario: Launch a task with sandbox profile `local`, working copy mode `cow-overlay`, and FS snapshots `auto`. The launch should use overlay-style isolation when available, choose a provider via the normal auto-selection rules, and surface actionable fallback or failure text if the environment cannot provide the requested isolation.
+  Gap: No dedicated dashboard scenario currently verifies overlay-mode launch behavior from the Launch Options modal through task creation.
+- `DS-277` Local sandbox + explicit `zfs`, `btrfs`, and `agentfs` snapshot selections are respected when the provider is available. `GAP`
+  Scenario: Launch identical tasks under local sandbox with the same working copy mode but explicit FS snapshot selections `zfs`, `btrfs`, and `agentfs`. When the requested provider is available on the host, the prepared workspace and Task Info metadata should reflect that provider rather than silently falling back to another backend.
+  Gap: Provider-specific coverage exists in lower-level tests, but the master list lacks a TUI-level scenario row for explicit provider honoring across `zfs` / `btrfs` / `agentfs`.
+- `DS-278` Local sandbox + unsupported explicit snapshot provider fails with actionable recovery guidance instead of silent fallback. `GAP`
+  Scenario: Request a provider that is unsupported on the current host or build (for example a macOS-only AgentFS variant on Linux). The dashboard should surface a concrete actionable error naming the unsupported provider and leave the draft retryable after the user changes the option.
+  Gap: Workspace-prepare tests cover some provider degradation paths, but the dashboard master list does not yet isolate the user-visible failure contract.
+- `DS-279` `devcontainer` sandbox + isolated working copy launches with the selected devcontainer reference and does not lose repo/branch intent. `GAP`
+  Scenario: Launch a task with sandbox profile `devcontainer`, a non-`in-place` working copy mode, and either `auto` or explicit snapshots. The launch should carry the selected devcontainer path/tag, preserve the chosen repository/branch starting point, and fail actionably if the devcontainer reference is invalid.
+  Gap: The Launch Options modal models this configuration, but the master list does not yet include a dedicated dashboard scenario for it.
+- `DS-280` `vm` sandbox + isolated working copy launches through VM settings or fails actionably when VM support is unavailable. `GAP`
+  Scenario: Launch a task with sandbox profile `vm` and an isolated working copy mode. On a host with VM support configured, the launch should proceed under VM sandboxing; on a host without support, the dashboard should return an actionable error rather than silently downgrading to another sandbox profile.
+  Gap: No dedicated dashboard scenario currently verifies the VM sandbox contract from Launch Options through launch outcome.
+- `DS-281` Task Info reflects the selected working copy mode and snapshot provider after non-default launch-option combinations. `GAP`
+  Scenario: After launching tasks with non-default combinations, opening Task Info should display the effective `Working Copy Mode` and `FS Snapshot Mode` that actually governed the launch. This should match the requested combination or the explicitly reported fallback, so the user can audit what really happened.
+  Gap: Task Info field rendering is covered, but there is no dedicated scenario that checks those fields against varied launch-option combinations.
 
 ---
 
