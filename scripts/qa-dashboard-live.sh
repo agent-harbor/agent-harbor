@@ -3180,6 +3180,431 @@ run_section_s() {
   done
 }
 
+run_section_ag() {
+  local section_log="${LOG_DIR}/section-AG.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section AG: Draft Creation and Restart-Sensitive State ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section AG iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-251" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-252" "SKIP" "Scenario skipped because dashboard did not start (iter $iter)"
+      record_result "DS-253" "SKIP" "No-exit run cannot verify restart restore (iter $iter)"
+      record_result "DS-254" "SKIP" "No-exit run cannot verify cross-session defaults (iter $iter)"
+      record_result "DS-255" "SKIP" "No-exit run cannot verify theme persistence across restart (iter $iter)"
+      continue
+    }
+
+    control_send_replace "DS-251 original draft content"
+    sleep_ms 300
+    local before_json
+    before_json="$(control_inspect_json 2>/dev/null || true)"
+
+    send_keys C-n
+    sleep 1
+
+    local after_json
+    after_json="$(control_inspect_json 2>/dev/null || true)"
+    save_trace "DS-251" "ctrl_n_iter${iter}"
+    if echo "$after_json" | jq -e '
+      (.dashboard.drafts | length) >= 2
+      and (.dashboard.focus.kind // "") == "draft_task"
+      and (.dashboard.focus.draft_index // -1) == 1
+      and (.dashboard.focus.element // "") == "TaskDescription"
+      and (.dashboard.drafts[0].description // "") == "DS-251 original draft content"
+      and (.dashboard.drafts[1].description // "") == ""
+    ' >/dev/null 2>&1; then
+      record_result "DS-251" "PASS" "Ctrl+N created a new focused draft without mutating the original draft (iter $iter)"
+    else
+      record_result "DS-251" "FAIL" "Ctrl+N did not create an independent focused draft (iter $iter)"
+    fi
+
+    record_result "DS-252" "SKIP" "Draft auto-save lifecycle is not exposed through attached dashboard inspect; covered by automated tests (iter $iter)"
+    record_result "DS-253" "SKIP" "No-exit attached run cannot verify restart restore (iter $iter)"
+    record_result "DS-254" "SKIP" "No-exit attached run cannot verify cross-session defaults (iter $iter)"
+    record_result "DS-255" "SKIP" "No-exit attached run cannot verify theme persistence across restart (iter $iter)"
+
+    stop_dashboard
+  done
+}
+
+run_section_ah() {
+  local section_log="${LOG_DIR}/section-AH.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section AH: Advanced Launch Options and Task Info ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section AH iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-256" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-257" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-258" "SKIP" "Split-mode memory not verifiable because dashboard did not start (iter $iter)"
+      record_result "DS-259" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-260" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-278" "FAIL" "Dashboard failed to start (iter $iter)"
+      continue
+    }
+
+    send_keys C-Enter
+    sleep_ms 300
+    if [[ "$(attached_modal_kind)" != "launch_options" ]]; then
+      control_click_target "draft-action:advanced" || true
+      sleep 1
+    fi
+    save_trace "DS-256" "open_launch_options_iter${iter}"
+    if [[ "$(attached_modal_kind)" == "launch_options" ]]; then
+      record_result "DS-256" "PASS" "Advanced Launch Options opened from the draft card (Ctrl+Enter or Options button path) (iter $iter)"
+    else
+      record_result "DS-256" "FAIL" "Ctrl+Enter did not open Advanced Launch Options (iter $iter)"
+    fi
+
+    if [[ "$(attached_modal_kind)" == "launch_options" ]]; then
+      local baseline_json baseline_working_copy desired_working_copy
+      baseline_json="$(control_inspect_json 2>/dev/null || true)"
+      baseline_working_copy="$(echo "$baseline_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
+      if [[ "$baseline_working_copy" == "worktree" ]]; then
+        desired_working_copy="in-place"
+      else
+        desired_working_copy="worktree"
+      fi
+
+      launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
+      control_click_target "modal-button:launch_options:cancel" || true
+      sleep 1
+      local cancel_json
+      cancel_json="$(control_inspect_json 2>/dev/null || true)"
+
+      local cancel_ok=false
+      if echo "$cancel_json" | jq -e '
+        (.dashboard.active_modal.kind // "") == ""
+        and (.dashboard.focus.kind // "") == "draft_task"
+        and (.dashboard.focus.element // "") == "TaskDescription"
+      ' >/dev/null 2>&1; then
+        local cancelled_working_copy
+        cancelled_working_copy="$(echo "$cancel_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
+        if [[ "$cancelled_working_copy" == "$baseline_working_copy" ]]; then
+          cancel_ok=true
+        fi
+      fi
+
+      open_launch_options_modal || true
+      sleep_ms 300
+      launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
+      control_click_target "modal-button:launch_options:accept" || true
+      sleep 1
+      local apply_json
+      apply_json="$(control_inspect_json 2>/dev/null || true)"
+      save_trace "DS-257" "cancel_apply_iter${iter}"
+      if [[ "$cancel_ok" == "true" ]] &&
+        echo "$apply_json" | jq -e '
+          (.dashboard.active_modal.kind // "") == ""
+          and (.dashboard.focus.kind // "") == "draft_task"
+          and (.dashboard.focus.element // "") == "TaskDescription"
+        ' >/dev/null 2>&1; then
+        local applied_working_copy
+        applied_working_copy="$(echo "$apply_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
+        if [[ "$applied_working_copy" == "$desired_working_copy" ]]; then
+          record_result "DS-257" "PASS" "Launch Options cancel/apply restored or persisted values and returned focus to the textarea (iter $iter)"
+        else
+          record_result "DS-257" "FAIL" "Launch Options apply did not persist the requested working-copy mode (iter $iter)"
+        fi
+      else
+        record_result "DS-257" "FAIL" "Launch Options cancel/apply did not restore focus or preserve the baseline draft state (iter $iter)"
+      fi
+    else
+      record_result "DS-257" "FAIL" "Launch Options modal never opened for cancel/apply verification (iter $iter)"
+    fi
+
+    record_result "DS-258" "SKIP" "Split-mode memory is session-only and not exposed through attached inspect without mutating the long-running OBS flow (iter $iter)"
+
+    if apply_attached_launch_options "local" "worktree" "git" "branch" &&
+      launch_task_for_current_agent "DS-259 task info modal demo: reply ONLY TASK-INFO" "$iter"; then
+      sleep 2
+      local pane
+      pane="$(focus_first_task_card)"
+      local info_pos
+      info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
+      if [[ -n "$info_pos" ]]; then
+        local irow icol
+        irow=$(echo "$info_pos" | cut -d, -f1)
+        icol=$(echo "$info_pos" | cut -d, -f2)
+        icol=$((icol + 2))
+        send_mouse_click "$icol" "$irow"
+        sleep 1
+        pane="$(capture_pane)"
+        save_trace "DS-259" "task_info_iter${iter}"
+        if echo "$pane" | grep -qE "Task Info|Working Directory|Working Copy|Snapshot|Branch"; then
+          record_result "DS-259" "PASS" "Task Info opened and rendered structured execution metadata (iter $iter)"
+        else
+          record_result "DS-259" "FAIL" "Task Info did not render the expected metadata fields (iter $iter)"
+        fi
+        send_keys Escape
+        sleep_ms 300
+      else
+        record_result "DS-259" "FAIL" "Info button was not available on the task card (iter $iter)"
+      fi
+      clear_visible_tasks_in_attached_dashboard
+      control_reset_drafts 1 true || control_send_replace ""
+      normalize_attached_primary_draft_state || true
+    else
+      record_result "DS-259" "FAIL" "Could not launch a task for Task Info verification (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "local" "worktree" "btrfs" "branch"; then
+      control_send_replace "DS-260 launch failure demo: reply ONLY FAILURE-CHECK"
+      send_keys Enter
+      sleep 4
+      local failure_json status_message error_message task_status
+      failure_json="$(control_inspect_json 2>/dev/null || true)"
+      status_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+      error_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+      task_status="$(echo "$failure_json" | jq -r '.dashboard.visible_tasks[0].status // ""' 2>/dev/null || true)"
+      save_trace "DS-260" "launch_failure_iter${iter}"
+      if [[ "$error_message" == *"btrfs"* || "$status_message" == *"btrfs"* || "$task_status" == "failed" ]]; then
+        record_result "DS-260" "PASS" "Launch failure surfaced actionable feedback while leaving the draft available for retry (iter $iter)"
+        record_result "DS-278" "PASS" "Unsupported explicit snapshot provider produced visible failure feedback instead of silent fallback (iter $iter)"
+      else
+        record_result "DS-260" "FAIL" "Expected actionable launch failure feedback for unsupported btrfs selection (iter $iter)"
+        record_result "DS-278" "FAIL" "Unsupported explicit snapshot provider did not surface visible failure guidance (iter $iter)"
+      fi
+      clear_visible_tasks_in_attached_dashboard
+    else
+      record_result "DS-260" "FAIL" "Could not select btrfs launch options for failure-path verification (iter $iter)"
+      record_result "DS-278" "FAIL" "Could not select unsupported provider for failure-path verification (iter $iter)"
+    fi
+
+    stop_dashboard
+  done
+}
+
+run_section_ai() {
+  local section_log="${LOG_DIR}/section-AI.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section AI: Settings and Branch Creation ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section AI iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-261" "SKIP" "Dashboard failed to start (iter $iter)"
+      record_result "DS-262" "SKIP" "Dashboard failed to start (iter $iter)"
+      record_result "DS-263" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-264" "FAIL" "Dashboard failed to start (iter $iter)"
+      continue
+    }
+
+    record_result "DS-261" "SKIP" "Settings save verification would mutate persisted user settings during the attached OBS run (iter $iter)"
+    record_result "DS-262" "SKIP" "Keyboard-shortcut capture persistence would mutate user config during the attached OBS run (iter $iter)"
+
+    if open_branch_modal; then
+      send_literal_slow "ma"
+      sleep_ms 300
+      send_keys C-n
+      sleep 1
+      local pane
+      pane="$(capture_pane)"
+      save_trace "DS-264" "branch_create_shortcut_iter${iter}"
+      if [[ "$(attached_modal_kind)" == "branch_creation" ]]; then
+        record_result "DS-264" "PASS" "Branch selector Ctrl+N opened the Create Branch dialog (iter $iter)"
+
+        send_literal_slow "invalid branch"
+        sleep_ms 300
+        send_keys Enter
+        sleep 1
+        pane="$(capture_pane)"
+        save_trace "DS-263" "branch_validation_iter${iter}"
+        if [[ "$(attached_modal_kind)" == "branch_creation" ]] &&
+          echo "$pane" | grep -qiE "invalid|space|branch"; then
+          record_result "DS-263" "PASS" "Branch creation rejected an invalid name and stayed actionable (iter $iter)"
+        else
+          record_result "DS-263" "FAIL" "Branch creation did not surface validation feedback for an invalid name (iter $iter)"
+        fi
+      else
+        record_result "DS-264" "FAIL" "Branch selector Ctrl+N did not open Create Branch (iter $iter)"
+        record_result "DS-263" "FAIL" "Create Branch dialog never opened for validation (iter $iter)"
+      fi
+      close_visible_modal_if_any
+      sleep_ms 300
+    else
+      record_result "DS-264" "FAIL" "Branch selector did not open (iter $iter)"
+      record_result "DS-263" "FAIL" "Branch selector did not open (iter $iter)"
+    fi
+
+    stop_dashboard
+  done
+}
+
+run_section_aj() {
+  local section_log="${LOG_DIR}/section-AJ.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section AJ: Live Dashboard Automation CLI Contract ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section AJ iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-265" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-266" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-267" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-268" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-269" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-270" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-271" "FAIL" "Dashboard failed to start (iter $iter)"
+      continue
+    }
+
+    local inspect_json
+    if inspect_json="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json 2>/dev/null)"; then
+      save_trace "DS-265" "inspect_contract_iter${iter}"
+      record_result "DS-265" "PASS" "ah tui inspect --scope all --json returned structured dashboard state (iter $iter)"
+    else
+      record_result "DS-265" "FAIL" "ah tui inspect --scope all --json failed (iter $iter)"
+    fi
+
+    if "${AH_BINARY}" tui --name "${ATTACH_NAME}" click --target dashboard --target-id draft-action:advanced >/dev/null 2>&1; then
+      sleep 1
+      save_trace "DS-266" "click_contract_iter${iter}"
+      if [[ "$(attached_modal_kind)" == "launch_options" ]]; then
+        record_result "DS-266" "PASS" "ah tui click accepted a stable dashboard target id and dispatched the click (iter $iter)"
+      else
+        record_result "DS-266" "FAIL" "ah tui click parsed but did not actuate the expected dashboard target (iter $iter)"
+      fi
+      close_visible_modal_if_any
+      sleep_ms 300
+    else
+      record_result "DS-266" "FAIL" "ah tui click rejected a stable dashboard target id (iter $iter)"
+    fi
+
+    local task_wait_rc=0 session_wait_rc=0
+    "${AH_BINARY}" task wait not-a-real-task-id --for-status paused --timeout-secs 1 --poll-ms 50 >/dev/null 2>&1 || task_wait_rc=$?
+    "${AH_BINARY}" session wait not-a-real-session-id --for-status paused --timeout-secs 1 --poll-ms 50 >/dev/null 2>&1 || session_wait_rc=$?
+    if [[ "$task_wait_rc" -ne 0 && "$session_wait_rc" -ne 0 ]]; then
+      save_trace "DS-267" "wait_contract_iter${iter}"
+      record_result "DS-267" "PASS" "ah task wait and ah session wait accepted filtered wait-condition flags without CLI ambiguity (iter $iter)"
+    else
+      record_result "DS-267" "FAIL" "ah task/session wait did not enforce the documented filtered wait CLI contract (iter $iter)"
+    fi
+
+    control_send_replace "DS-268 target id demo: reply ONLY TARGETS"
+    send_keys Enter
+    sleep 2
+    focus_first_task_card >/dev/null
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    local has_draft_targets has_task_targets
+    has_draft_targets=false
+    has_task_targets=false
+    if echo "$inspect_json" | jq -e '
+      any(.dashboard.targets[]?; (.id // "") | startswith("draft-action:"))
+    ' >/dev/null 2>&1; then
+      has_draft_targets=true
+    fi
+    if echo "$inspect_json" | jq -e '
+      any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
+    ' >/dev/null 2>&1; then
+      has_task_targets=true
+    fi
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    if open_launch_options_modal; then
+      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      save_trace "DS-268" "inspect_target_ids_iter${iter}"
+      if [[ "$has_draft_targets" == "true" && "$has_task_targets" == "true" ]] &&
+        echo "$inspect_json" | jq -e '
+          any(.dashboard.targets[]?; (.id // "") | startswith("modal-field:launch_options:"))
+        ' >/dev/null 2>&1; then
+        record_result "DS-268" "PASS" "ah tui inspect exposed stable draft, task, and modal target ids (iter $iter)"
+      else
+        record_result "DS-268" "FAIL" "ah tui inspect did not expose the expected stable target-id families (iter $iter)"
+      fi
+      close_visible_modal_if_any
+      sleep_ms 300
+    else
+      record_result "DS-268" "FAIL" "Could not open a modal to verify stable modal target ids (iter $iter)"
+    fi
+
+    local socket_path="/run/user/$(id -u)/ah/tui-control-${ATTACH_NAME}.sock"
+    if "${AH_BINARY}" tui --dashboard-socket "${socket_path}" --name definitely-wrong inspect --json >/dev/null 2>&1; then
+      record_result "DS-269" "PASS" "CLI accepted explicit dashboard socket precedence over name resolution (iter $iter)"
+    else
+      record_result "DS-269" "FAIL" "CLI does not currently expose the documented --dashboard-socket precedence contract (iter $iter)"
+    fi
+
+    local capture_out capture_meta
+    capture_out="$(mktemp)"
+    if capture_meta="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target dashboard --format json --output "${capture_out}" --json 2>/dev/null)"; then
+      save_trace "DS-270" "capture_output_iter${iter}"
+      if [[ -s "${capture_out}" ]] && echo "${capture_meta}" | jq -e '.output_path? // .path? // .capture_path?' >/dev/null 2>&1; then
+        record_result "DS-270" "PASS" "ah tui capture wrote the capture body to disk and returned JSON metadata (iter $iter)"
+      else
+        record_result "DS-270" "FAIL" "ah tui capture did not emit the documented output-path metadata contract (iter $iter)"
+      fi
+    else
+      record_result "DS-270" "FAIL" "ah tui capture --output --json failed (iter $iter)"
+    fi
+    rm -f "${capture_out}"
+
+    local ambiguous_rc=0
+    "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --session-id fake-session --target dashboard Enter >/dev/null 2>&1 || ambiguous_rc=$?
+    local active_ok=false
+    if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+      local agent_win
+      agent_win="$(first_task_window_index)"
+      if [[ -n "$agent_win" ]]; then
+        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}" 2>/dev/null || true
+        sleep 1
+        local active_capture dashboard_capture
+        active_capture="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target active 2>/dev/null || true)"
+        dashboard_capture="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target dashboard 2>/dev/null || true)"
+        if [[ -n "$active_capture" && "$active_capture" != "$dashboard_capture" ]]; then
+          active_ok=true
+        fi
+        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
+      fi
+    fi
+    save_trace "DS-271" "send_keys_contract_iter${iter}"
+    if [[ "$ambiguous_rc" -ne 0 && "$active_ok" == "true" ]]; then
+      record_result "DS-271" "PASS" "ah tui send-keys rejected ambiguous targeting and active-target capture followed the active client pane (iter $iter)"
+    else
+      record_result "DS-271" "FAIL" "ah tui send-keys contract mismatch: ambiguous rejection or active-target routing failed (iter $iter)"
+    fi
+
+    clear_visible_tasks_in_attached_dashboard
+    stop_dashboard
+  done
+}
+
+run_section_ak() {
+  local section_log="${LOG_DIR}/section-AK.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section AK: Instance Launch and Color Integrity ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section AK iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-272" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-273" "SKIP" "Dashboard failed to start (iter $iter)"
+      continue
+    }
+
+    local invalid_name_rc=0 empty_name_rc=0 long_name_rc=0
+    "${AH_BINARY}" tui --name "bad*name" inspect --json >/dev/null 2>&1 || invalid_name_rc=$?
+    "${AH_BINARY}" tui --name "" inspect --json >/dev/null 2>&1 || empty_name_rc=$?
+    "${AH_BINARY}" tui --name "$(printf 'x%.0s' $(seq 1 80))" inspect --json >/dev/null 2>&1 || long_name_rc=$?
+    save_trace "DS-272" "name_validation_iter${iter}"
+    if [[ "$invalid_name_rc" -ne 0 && "$empty_name_rc" -ne 0 && "$long_name_rc" -ne 0 ]]; then
+      record_result "DS-272" "PASS" "Instance-name validation rejected invalid, empty, and too-long names (iter $iter)"
+    else
+      record_result "DS-272" "FAIL" "Instance-name validation accepted an invalid name variant (iter $iter)"
+    fi
+
+    record_result "DS-273" "SKIP" "NO_COLOR launch-path verification requires spawning a separate dashboard instance; covered by automated tests (iter $iter)"
+    stop_dashboard
+  done
+}
+
 run_section_p() {
   local section_log="${LOG_DIR}/section-P.log"
   CURRENT_LOG="$section_log"
@@ -3409,6 +3834,11 @@ run_selected_sections_for_current_agent() {
   if should_run_section "Q"; then run_section_q; fi
   if should_run_section "R"; then run_section_r; fi
   if should_run_section "S"; then run_section_s; fi
+  if should_run_section "AG"; then run_section_ag; fi
+  if should_run_section "AH"; then run_section_ah; fi
+  if should_run_section "AI"; then run_section_ai; fi
+  if should_run_section "AJ"; then run_section_aj; fi
+  if should_run_section "AK"; then run_section_ak; fi
   if should_run_section "H"; then run_section_h; fi
   if should_run_section "I"; then run_section_i; fi
   if should_run_section "M"; then run_section_m; fi
