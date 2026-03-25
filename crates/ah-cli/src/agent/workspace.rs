@@ -17,6 +17,7 @@ use ah_domain_types::WorkspacePrepareOutput;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 use anyhow::Context;
 use clap::{Args, Subcommand};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -447,6 +448,10 @@ pub fn ensure_task_branch(
         anyhow::bail!("Not a git repository: {}", working_dir.display());
     }
 
+    if allow_dirty_worktree {
+        clear_inherited_git_index_lock(working_dir, task_id)?;
+    }
+
     // If a base branch is specified, verify it exists
     if let Some(base) = base_branch {
         let base_exists = Command::new("git")
@@ -556,6 +561,57 @@ pub fn ensure_task_branch(
     }
 
     Ok(())
+}
+
+fn clear_inherited_git_index_lock(working_dir: &Path, task_id: &str) -> anyhow::Result<()> {
+    let git_dir = resolve_git_dir(working_dir)?;
+    let lock_path = git_dir.join("index.lock");
+
+    if !lock_path.exists() {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        working_dir = %working_dir.display(),
+        git_dir = %git_dir.display(),
+        task_id = %task_id,
+        lock_path = %lock_path.display(),
+        "Prepared workspace inherited a git index lock; removing stale lock before branch creation"
+    );
+
+    fs::remove_file(&lock_path).with_context(|| {
+        format!(
+            "Failed to remove inherited git index lock at {}",
+            lock_path.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+fn resolve_git_dir(working_dir: &Path) -> anyhow::Result<PathBuf> {
+    let git_dir_output = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(working_dir)
+        .output()
+        .context("Failed to resolve git directory")?;
+
+    if !git_dir_output.status.success() {
+        let stderr = String::from_utf8_lossy(&git_dir_output.stderr);
+        anyhow::bail!(
+            "Failed to resolve git directory for {}: {}",
+            working_dir.display(),
+            stderr.trim()
+        );
+    }
+
+    let git_dir_text = String::from_utf8_lossy(&git_dir_output.stdout);
+    let git_dir = PathBuf::from(git_dir_text.trim());
+    if git_dir.is_absolute() {
+        Ok(git_dir)
+    } else {
+        Ok(working_dir.join(git_dir))
+    }
 }
 
 fn tracked_uncommitted_changes(working_dir: &Path) -> anyhow::Result<Vec<String>> {
@@ -720,6 +776,37 @@ mod tests {
         assert!(
             status_text.contains("README.md"),
             "dirty tracked change should remain present after branch creation"
+        );
+    }
+
+    #[test]
+    fn ensure_task_branch_removes_inherited_index_lock_in_prepared_workspace() {
+        let mut log =
+            TestLog::new("ensure_task_branch_removes_inherited_index_lock_in_prepared_workspace");
+        let repo = create_temp_git_repo();
+        let repo_path = repo.path();
+
+        std::fs::write(repo_path.join("README.md"), "# Dirty change\n").expect("modify README");
+        let lock_path = repo_path.join(".git").join("index.lock");
+        std::fs::write(&lock_path, "stale").expect("create inherited index lock");
+
+        ensure_task_branch(repo_path, "lock-cleared", None, true)
+            .expect("prepared workspace should ignore inherited index lock");
+
+        let status = run_git(repo_path, &["status", "--porcelain"]);
+        let status_text = String::from_utf8_lossy(&status.stdout).trim().to_string();
+        let _ = writeln!(log.file, "status: {status_text}");
+        let _ = writeln!(log.file, "branch: {}", current_branch(repo_path));
+        let _ = writeln!(log.file, "lock_path: {}", lock_path.display());
+
+        assert_eq!(
+            current_branch(repo_path),
+            "lock-cleared",
+            "prepared workspace branch should be created after stale lock cleanup"
+        );
+        assert!(
+            !lock_path.exists(),
+            "stale inherited git index lock should be removed before branch creation"
         );
     }
 

@@ -39,6 +39,23 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- The fresh rebuilt attached rerun on `qa-dev-loop-34` cleared the earlier
+  `DS-052` cleanup regression and progressed into Section R, but it exposed a
+  real product failure in `DS-282`: the first `cow-overlay + auto` launch could
+  fail before its tmux task window opened even though the other four profile
+  launches succeeded.
+- Direct log review showed `DS-282` was not failing because snapshots were off.
+  The prepared ZFS cow-overlay workspace was created successfully, but branch
+  creation in the cloned repository failed with an inherited
+  `.git/index.lock`, which prevented the Claude Opus task from reaching the
+  recorder/window-launch phase.
+- `ensure_task_branch()` in `ah agent workspace prepare` now resolves the real
+  git directory for prepared isolated workspaces and removes an inherited stale
+  `index.lock` before attempting task-branch creation. In-place worktrees keep
+  the existing stricter behavior.
+- Added regression coverage for the inherited-lock case so prepared dirty
+  workspaces can still create their task branch after a snapshot/clone carries
+  over a transient git lock file.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two
