@@ -698,10 +698,17 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
         "attached baseline reset should restore launch defaults and wait for the draft to settle"
     );
+    assert!(
+        !reset_fn.contains("normalize_attached_primary_draft_state || true")
+            && !reset_fn.contains("restore_attached_primary_draft_baseline || true")
+            && !reset_fn.contains("restore_attached_primary_draft_launch_defaults || true")
+            && !reset_fn.contains("wait_for_attached_primary_draft_baseline 10 || true"),
+        "attached baseline reset should not ignore baseline restore failures"
+    );
 
     writeln!(
         log,
-        "PASS: attached baseline reset restores launch defaults and waits for a clean draft"
+        "PASS: attached baseline reset restores launch defaults and fails fast when the draft is still dirty"
     )
     .unwrap();
 }

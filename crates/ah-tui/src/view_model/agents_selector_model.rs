@@ -11999,6 +11999,17 @@ impl ViewModel {
                 )
             });
 
+        let mut automation_options = AdvancedLaunchOptions::from_settings(&self.settings);
+        // Automation resets must re-materialize the launch baseline instead of
+        // leaving it implicit in Settings. Otherwise later live-QA sections can
+        // inherit a stale non-interactive arena preference or an old working
+        // copy/snapshot choice when they toggle arena mode or sample launch
+        // defaults after a reset.
+        automation_options.sandbox_profile = "local".to_string();
+        automation_options.working_copy_mode = "auto".to_string();
+        automation_options.fs_snapshots = "auto".to_string();
+        automation_options.arena_non_interactive = false;
+
         self.draft_cards = (0..keep)
             .map(|index| {
                 let description = if index == 0 && !clear_text {
@@ -12014,6 +12025,7 @@ impl ViewModel {
                     CardFocusElement::TaskDescription,
                 );
                 card.repository_id = repository_id.clone();
+                card.advanced_options = Some(automation_options.clone());
                 card
             })
             .collect();

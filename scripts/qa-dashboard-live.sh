@@ -505,11 +505,11 @@ control_reset_drafts() {
 }
 
 reset_attached_dashboard_drafts_to_baseline() {
-  control_reset_drafts 1 true || control_send_replace ""
-  normalize_attached_primary_draft_state || true
-  restore_attached_primary_draft_baseline || true
-  restore_attached_primary_draft_launch_defaults || true
-  wait_for_attached_primary_draft_baseline 10 || true
+  control_reset_drafts 1 true || control_send_replace "" || return 1
+  normalize_attached_primary_draft_state || return 1
+  restore_attached_primary_draft_baseline || return 1
+  restore_attached_primary_draft_launch_defaults || return 1
+  wait_for_attached_primary_draft_baseline 10 || return 1
 }
 
 control_inspect_json() {

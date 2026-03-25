@@ -147,11 +147,62 @@ fn reset_drafts_for_automation_clears_arena_and_selected_agents() {
         "expected selected agents to be cleared (log: {log_hint})"
     );
     assert!(
-        vm.draft_cards[0].advanced_options.is_none(),
-        "expected advanced options to be reset (log: {log_hint})"
+        vm.draft_cards[0].advanced_options.is_some(),
+        "expected automation reset to restore explicit advanced options (log: {log_hint})"
     );
     assert!(
         !vm.is_dashboard_mouse_handoff_suspended(),
         "expected mouse handoff suspension to be cleared (log: {log_hint})"
+    );
+}
+
+#[test]
+fn reset_drafts_for_automation_restores_interactive_launch_defaults() {
+    let (mut log, log_path) =
+        common::create_test_log("reset_drafts_for_automation_restores_interactive_launch_defaults");
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.settings.agent_arena_non_interactive = Some(true);
+    vm.settings.agent_working_copy_mode = Some("worktree".to_string());
+    vm.settings.agent_fs_snapshots_provider = Some("git".to_string());
+    vm.draft_cards[0].advanced_options = None;
+
+    vm.update(Msg::ResetDrafts {
+        keep: 1,
+        clear_text: true,
+    })
+    .expect("reset drafts");
+
+    let options = vm.draft_cards[0]
+        .advanced_options
+        .clone()
+        .expect("automation reset should materialize launch defaults");
+
+    writeln!(
+        log,
+        "sandbox={} working_copy={} fs_snapshots={} arena_non_interactive={}",
+        options.sandbox_profile,
+        options.working_copy_mode,
+        options.fs_snapshots,
+        options.arena_non_interactive
+    )
+    .expect("write log");
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_eq!(
+        options.sandbox_profile, "local",
+        "expected automation reset to restore local sandbox baseline (log: {log_hint})"
+    );
+    assert_eq!(
+        options.working_copy_mode, "auto",
+        "expected automation reset to restore auto working-copy baseline (log: {log_hint})"
+    );
+    assert_eq!(
+        options.fs_snapshots, "auto",
+        "expected automation reset to restore auto snapshot baseline (log: {log_hint})"
+    );
+    assert!(
+        !options.arena_non_interactive,
+        "expected automation reset to restore interactive arena baseline (log: {log_hint})"
     );
 }

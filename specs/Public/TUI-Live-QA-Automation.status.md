@@ -552,12 +552,18 @@ Latest fix status for the attached runner:
 - Fixed in code:
   - attached draft resets now restore launch defaults (`local/auto/auto`) and
     wait for a clean focused primary draft before late-section assertions start
+  - automation draft resets now materialize explicit advanced options with an
+    interactive arena baseline so later arena sections cannot inherit a stale
+    `agent_arena_non_interactive=true` setting from live dashboard state
+  - attached baseline reset no longer swallows restore/wait failures; it now
+    fails fast instead of surfacing misleading late-section arena regressions
   - late launch sections now wait for either a visible task card or actionable
     launch feedback before inspecting task metadata or failure text
   - `DS-271` now launches a real task before validating active-target routing
 - Pending live re-verification on the next rebuilt dashboard:
   - `DS-257`
   - `DS-259`
+  - `DS-210`
   - `DS-260`
   - `DS-268`
   - `DS-271`
