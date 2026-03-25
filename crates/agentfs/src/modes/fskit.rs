@@ -255,7 +255,7 @@ pub(crate) mod fskit_impl {
         let image_path = temp_dir.join("backing.dmg");
         crate::hdiutil::create_backing_image(&image_path, size_mb)
             .await
-            .map_err(|e| AgentFsError::MountFailed(e))?;
+            .map_err(AgentFsError::MountFailed)?;
         Ok(image_path)
     }
 
@@ -264,7 +264,7 @@ pub(crate) mod fskit_impl {
     async fn attach_device(image_path: &std::path::Path) -> Result<String, AgentFsError> {
         crate::hdiutil::attach_raw_device(image_path)
             .await
-            .map_err(|e| AgentFsError::MountFailed(e))
+            .map_err(AgentFsError::MountFailed)
     }
 
     /// Detach a device using the shared hdiutil utility.

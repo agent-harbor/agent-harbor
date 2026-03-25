@@ -2283,6 +2283,7 @@ struct FSKitSession {
     owns_mount: bool,
     /// If this session was acquired from the resource pool, the pool entry ID.
     /// Used during cleanup to release the device back to the pool.
+    #[allow(dead_code)]
     pool_entry_id: Option<String>,
 }
 

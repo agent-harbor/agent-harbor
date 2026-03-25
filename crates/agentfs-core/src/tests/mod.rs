@@ -1798,8 +1798,7 @@ fn test_branch_snapshot_roundtrip_file_visibility() {
         core.branch_create_from_snapshot(initial_snap, Some("workspace")).unwrap();
 
     // Verify workspace branch root exists and is empty (no files yet)
-    let root_nid = core.branch_root_node_id(workspace_branch).unwrap();
-    eprintln!("workspace branch={workspace_branch}, root_nid={root_nid}");
+    let _root_nid = core.branch_root_node_id(workspace_branch).unwrap();
 
     // Step 2: Create a file in the workspace branch (like FSKit createItem does)
     let h = core
@@ -1830,7 +1829,7 @@ fn test_branch_snapshot_roundtrip_file_visibility() {
         .unwrap();
     let mut found_marker = false;
     while let Ok(Some(entry)) = core.readdir(&pid, dir_handle) {
-        eprintln!("workspace branch entry: {}", entry.name);
+        // entry.name checked below
         if entry.name == "marker.txt" {
             found_marker = true;
         }
@@ -1844,11 +1843,9 @@ fn test_branch_snapshot_roundtrip_file_visibility() {
     let snap = core
         .snapshot_create_for_branch(workspace_branch, Some("matrix-snapshot"))
         .unwrap();
-    eprintln!("snapshot created: {snap}");
 
     // Step 4: Create a new branch from the snapshot
     let new_branch = core.branch_create_from_snapshot(snap, Some("new-branch")).unwrap();
-    eprintln!("new branch={new_branch}");
 
     // Step 5: Verify file exists in the new branch
     let new_resolve =
@@ -1863,7 +1860,7 @@ fn test_branch_snapshot_roundtrip_file_visibility() {
         core.opendir_in_branch(new_branch, &pid, std::path::Path::new("/")).unwrap();
     let mut found_in_new = false;
     while let Ok(Some(entry)) = core.readdir(&pid, new_dir_handle) {
-        eprintln!("new branch entry: {}", entry.name);
+        // entry.name checked below
         if entry.name == "marker.txt" {
             found_in_new = true;
         }

@@ -679,9 +679,7 @@ mod tests {
 
         // Snapshot and create a branch from it
         let snap_id = core.snapshot_create_for_pid(&pid, Some("base")).unwrap();
-        let branch_id = core.branch_create_from_snapshot(snap_id, Some("test-branch")).unwrap();
-
-        branch_id
+        core.branch_create_from_snapshot(snap_id, Some("test-branch")).unwrap()
     }
 
     #[test]
