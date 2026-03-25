@@ -483,8 +483,21 @@ send_mouse_click() {
 
 control_click_target() {
   local target_id="$1"
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" click --target dashboard --target-id "${target_id}" >/dev/null
-  sleep_ms "$ACTION_SETTLE_MS"
+  local attempts=0
+
+  while ((attempts < 10)); do
+    if control_inspect_json 2>/dev/null | jq -e --arg id "$target_id" '
+      .dashboard.targets[]? | select(.id == $id)
+    ' >/dev/null 2>&1; then
+      "${AH_BINARY}" tui --name "${ATTACH_NAME}" click --target dashboard --target-id "${target_id}" >/dev/null 2>/dev/null
+      sleep_ms "$ACTION_SETTLE_MS"
+      return 0
+    fi
+    sleep_ms 150
+    attempts=$((attempts + 1))
+  done
+
+  return 1
 }
 
 control_send_replace() {
@@ -508,6 +521,7 @@ reset_attached_dashboard_drafts_to_baseline() {
   control_reset_drafts 1 true || control_send_replace "" || return 1
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
+  select_attached_dashboard_agent || return 1
   restore_attached_primary_draft_launch_defaults || return 1
   clear_visible_tasks_in_attached_dashboard
   wait_for_attached_primary_draft_baseline 10 || return 1

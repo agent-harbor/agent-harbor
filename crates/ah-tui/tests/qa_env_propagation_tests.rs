@@ -695,13 +695,15 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     assert!(
         reset_fn.contains("restore_attached_primary_draft_launch_defaults")
+            && reset_fn.contains("select_attached_dashboard_agent")
             && reset_fn.contains("clear_visible_tasks_in_attached_dashboard")
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
-        "attached baseline reset should restore launch defaults, clear leftover task cards, and wait for the draft to settle"
+        "attached baseline reset should restore the current agent selection, restore launch defaults, clear leftover task cards, and wait for the draft to settle"
     );
     assert!(
         !reset_fn.contains("normalize_attached_primary_draft_state || true")
             && !reset_fn.contains("restore_attached_primary_draft_baseline || true")
+            && !reset_fn.contains("select_attached_dashboard_agent || true")
             && !reset_fn.contains("restore_attached_primary_draft_launch_defaults || true")
             && !reset_fn.contains("wait_for_attached_primary_draft_baseline 10 || true"),
         "attached baseline reset should not ignore baseline restore failures"
@@ -709,7 +711,35 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     writeln!(
         log,
-        "PASS: attached baseline reset restores launch defaults, clears leftover tasks, and fails fast when the draft is still dirty"
+        "PASS: attached baseline reset restores the current agent, launch defaults, clears leftover tasks, and fails fast when the draft is still dirty"
+    )
+    .unwrap();
+}
+
+/// Attached dashboard clicks should wait for inspect-driven target presence
+/// before issuing the click so modal-field ids do not fail during redraw races.
+#[test]
+fn qa_script_waits_for_dashboard_targets_before_clicking() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_waits_for_dashboard_targets_before_clicking");
+
+    let source = read_qa_script();
+    let click_fn = source
+        .split("control_click_target() {")
+        .nth(1)
+        .expect("control_click_target() should exist");
+
+    assert!(
+        click_fn.contains(".dashboard.targets[]? | select(.id == $id)")
+            && click_fn.contains("while ((attempts < 10))")
+            && click_fn.contains("sleep_ms 150")
+            && click_fn.contains("return 1"),
+        "control_click_target() should wait for inspect-driven target presence before clicking and fail cleanly when the target never appears"
+    );
+
+    writeln!(
+        log,
+        "PASS: control_click_target waits for target ids before issuing the click"
     )
     .unwrap();
 }

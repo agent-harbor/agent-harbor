@@ -39,6 +39,24 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- The `qa-dev-loop-37` attached rerun exposed two attached-runner regressions in
+  the shared draft-reset path. First, launch-options clicks could race a modal
+  redraw and hit stale `modal-field:*` target ids. Second, `reset-drafts`
+  intentionally cleared selected agents, but the attached baseline restore did
+  not reapply the current agent before reopening advanced options or later
+  launch flows.
+- `control_click_target()` in `scripts/qa-dashboard-live.sh` now waits for the
+  requested dashboard target id to appear in inspect output before issuing the
+  click, which hardens all attached modal and card interactions against redraw
+  races instead of only patching one scenario block.
+- `reset_attached_dashboard_drafts_to_baseline()` now explicitly restores the
+  current attached agent selection before restoring launch defaults, so later
+  sections no longer inherit an empty `selected_agents` set after draft reset.
+- Added structural regression coverage in
+  `crates/ah-tui/tests/qa_env_propagation_tests.rs` to lock both behaviors:
+  attached dashboard clicks must wait for inspect-driven targets, and attached
+  draft baseline reset must restore the current agent selection before launch
+  defaults.
 - A fresh rebuilt attached rerun is now active on `qa-dev-loop-37` with the
   current agreed skip list and mandatory per-scenario screenshot/capture
   artifacts, including `SKIP` results. The active artifact root is
