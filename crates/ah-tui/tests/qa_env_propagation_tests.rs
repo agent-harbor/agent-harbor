@@ -377,6 +377,33 @@ fn qa_script_marks_codex_idle_dependency_as_skip_for_ds014() {
     .unwrap();
 }
 
+/// Agent-pane copy/highlight verification should move the copy-mode cursor into
+/// the visible response body before selecting lines; otherwise the runner only
+/// selects the trailing prompt area and the tmux buffer never changes.
+#[test]
+fn qa_script_selects_response_body_before_copying_agent_text() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_selects_response_body_before_copying_agent_text");
+
+    let source = read_qa_script();
+
+    let helper_fn = source
+        .split("exercise_active_agent_window_visuals() {")
+        .nth(1)
+        .expect("exercise_active_agent_window_visuals() should exist");
+
+    assert!(
+        helper_fn.contains("-X cursor-up") && helper_fn.contains("-X select-line"),
+        "agent-pane copy helper should move into the response body and select lines before copying"
+    );
+
+    writeln!(
+        log,
+        "PASS: agent-pane copy helper navigates into response lines before copying"
+    )
+    .unwrap();
+}
+
 /// Attached agent selection should prefer exact visible option matches before it
 /// types into the modal filter box. Live dashboards already expose the option
 /// list and selected index, so filtering first can accidentally pin the modal to

@@ -741,16 +741,17 @@ exercise_active_agent_window_visuals() {
   sleep_ms 500
   save_trace_window "$scenario_id" "agent_scroll_up_iter${iter}" "$active_win"
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-down 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-down 2>/dev/null || true
   sleep_ms 500
   save_trace_window "$scenario_id" "agent_scroll_down_iter${iter}" "$active_win"
 
   tmux -L "${TMUX_SOCKET}" set-buffer "${sentinel}" 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X begin-selection 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
   sleep_ms 700
   save_trace_window "$scenario_id" "agent_highlight_iter${iter}" "$active_win"
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
@@ -759,8 +760,12 @@ exercise_active_agent_window_visuals() {
   if [[ "$copied_text" == "$sentinel" ]]; then
     tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
     sleep_ms 300
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-up 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
     sleep_ms 300
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
     sleep_ms 500
