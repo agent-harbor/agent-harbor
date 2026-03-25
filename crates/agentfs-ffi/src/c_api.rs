@@ -30,7 +30,7 @@ use std::sync::Mutex;
 
 // Global registry for filesystem instances
 lazy_static::lazy_static! {
-    static ref FS_INSTANCES: Mutex<HashMap<u64, FsCore>> = Mutex::new(HashMap::new());
+    pub(crate) static ref FS_INSTANCES: Mutex<HashMap<u64, FsCore>> = Mutex::new(HashMap::new());
     static ref NEXT_ID: Mutex<u64> = Mutex::new(1);
 }
 
@@ -532,6 +532,7 @@ fn handle_control_request(core: &FsCore, request: Request) -> Response {
             "Snapshot export release not supported via FFI control".into(),
             Some(95),
         ),
+        Request::BranchDelete((_, req)) => handle_branch_delete(core, req),
         Request::BranchBind((_, _)) => Response::error(
             "BranchBind not supported in FSKit mode. Use branch directories instead.".into(),
             Some(95),
@@ -640,6 +641,31 @@ fn handle_branch_create(core: &FsCore, req: agentfs_proto::BranchCreateRequest) 
         }
         Err(e) => {
             tracing::warn!(?e, "branch_create: ERROR");
+            Response::error(format!("{:?}", e), Some(map_fs_error(&e)))
+        }
+    }
+}
+
+fn handle_branch_delete(core: &FsCore, req: agentfs_proto::BranchDeleteRequest) -> Response {
+    let branch_str = String::from_utf8_lossy(&req.branch).to_string();
+    tracing::info!(?branch_str, force = req.force, "handle_branch_delete");
+    let branch_id: agentfs_core::BranchId = match branch_str.parse() {
+        Ok(id) => {
+            tracing::info!(%id, "branch_delete: parsed branch_id");
+            id
+        }
+        Err(_) => {
+            tracing::warn!(?branch_str, "branch_delete: FAILED to parse branch_id");
+            return Response::error("Invalid branch ID".into(), Some(22));
+        }
+    };
+    match core.branch_delete(branch_id, req.force) {
+        Ok(bytes_reclaimed) => {
+            tracing::info!(%branch_id, bytes_reclaimed, "branch_delete: SUCCESS");
+            Response::branch_delete(req.branch, bytes_reclaimed)
+        }
+        Err(e) => {
+            tracing::warn!(?e, "branch_delete: ERROR");
             Response::error(format!("{:?}", e), Some(map_fs_error(&e)))
         }
     }
