@@ -483,6 +483,10 @@ pub fn available_commands() -> Vec<&'static str> {
         "metadata-ops",
         // Special/namespace operations
         "namespace-ops",
+        "symlink-ops",
+        "rename-ops",
+        "unlink-ops",
+        "truncate-ops",
         // Dirfd resolution tests (T25 series)
         "--test-t25-1",
         "--test-t25-2",

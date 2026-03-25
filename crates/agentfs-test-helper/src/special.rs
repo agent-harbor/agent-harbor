@@ -184,6 +184,436 @@ pub fn test_namespace_operations(args: &[String]) {
     }
 }
 
+/// Test symlink operations (no hard links).
+///
+/// Creates a file, creates a relative symlink to it, reads via symlink,
+/// uses readlink to verify target, then removes symlink.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_symlink_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: symlink-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing symlink operations in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/symlink_target.txt", test_dir);
+        let symlink_path = format!("{}/symlink_link.txt", test_dir);
+
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+        let c_symlink = std::ffi::CString::new(symlink_path.as_str()).unwrap();
+
+        // Create target file
+        println!("Creating target file...");
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create target file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"symlink target content";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+
+        // Create relative symlink
+        println!("Creating relative symlink...");
+        let symlink_target = std::ffi::CString::new("symlink_target.txt").unwrap();
+        let result = libc::symlink(symlink_target.as_ptr(), c_symlink.as_ptr());
+        if result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("symlink failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("symlink succeeded");
+
+        // Read via symlink
+        println!("Reading file via symlink...");
+        let fd2 = libc::open(c_symlink.as_ptr(), libc::O_RDONLY, 0);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open via symlink: {}", err);
+            std::process::exit(1);
+        }
+        let mut buffer = [0u8; 64];
+        let bytes_read = libc::read(fd2, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+        if bytes_read < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to read via symlink: {}", err);
+            libc::close(fd2);
+            std::process::exit(1);
+        }
+        libc::close(fd2);
+
+        if &buffer[..bytes_read as usize] != content {
+            eprintln!(
+                "Symlink read content mismatch: expected {:?}, got {:?}",
+                content,
+                &buffer[..bytes_read as usize]
+            );
+            std::process::exit(1);
+        }
+        println!("Read via symlink verified successfully");
+
+        // Readlink to verify target
+        println!("Testing readlink...");
+        let mut link_buf = [0u8; 256];
+        let link_len = libc::readlink(
+            c_symlink.as_ptr(),
+            link_buf.as_mut_ptr() as *mut libc::c_char,
+            link_buf.len(),
+        );
+        if link_len < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("readlink failed: {}", err);
+            std::process::exit(1);
+        }
+        let link_target = std::str::from_utf8(&link_buf[..link_len as usize]).unwrap();
+        if link_target != "symlink_target.txt" {
+            eprintln!(
+                "readlink mismatch: expected 'symlink_target.txt', got '{}'",
+                link_target
+            );
+            std::process::exit(1);
+        }
+        println!("readlink verified: {}", link_target);
+
+        // Remove symlink
+        println!("Removing symlink...");
+        let unlink_result = libc::unlink(c_symlink.as_ptr());
+        if unlink_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to remove symlink: {}", err);
+            std::process::exit(1);
+        }
+        println!("symlink removed successfully");
+
+        // Clean up target file
+        libc::unlink(c_file.as_ptr());
+
+        println!("All symlink operations tests completed successfully!");
+    }
+}
+
+/// Test rename operations.
+///
+/// Creates a file, renames it, verifies content at new path,
+/// creates a directory, renames directory, verifies.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_rename_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: rename-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing rename operations in directory: {}", test_dir);
+
+    unsafe {
+        let original_path = format!("{}/rename_original.txt", test_dir);
+        let renamed_path = format!("{}/rename_moved.txt", test_dir);
+        let subdir_path = format!("{}/rename_subdir", test_dir);
+        let subdir_renamed_path = format!("{}/rename_subdir_moved", test_dir);
+
+        let c_original = std::ffi::CString::new(original_path.as_str()).unwrap();
+        let c_renamed = std::ffi::CString::new(renamed_path.as_str()).unwrap();
+        let c_subdir = std::ffi::CString::new(subdir_path.as_str()).unwrap();
+        let c_subdir_renamed = std::ffi::CString::new(subdir_renamed_path.as_str()).unwrap();
+
+        // Create file
+        println!("Creating file for rename...");
+        let fd = libc::open(
+            c_original.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"rename test content";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+
+        // Rename file
+        println!("Renaming file...");
+        let result = libc::rename(c_original.as_ptr(), c_renamed.as_ptr());
+        if result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rename file failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("file rename succeeded");
+
+        // Verify content at new path
+        println!("Verifying content at new path...");
+        let fd2 = libc::open(c_renamed.as_ptr(), libc::O_RDONLY, 0);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open renamed file: {}", err);
+            std::process::exit(1);
+        }
+        let mut buffer = [0u8; 64];
+        let bytes_read = libc::read(fd2, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+        if bytes_read < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to read renamed file: {}", err);
+            libc::close(fd2);
+            std::process::exit(1);
+        }
+        libc::close(fd2);
+
+        if &buffer[..bytes_read as usize] != content {
+            eprintln!(
+                "Renamed file content mismatch: expected {:?}, got {:?}",
+                content,
+                &buffer[..bytes_read as usize]
+            );
+            std::process::exit(1);
+        }
+        println!("Renamed file content verified");
+
+        // Create directory
+        println!("Creating directory for rename...");
+        let mkdir_result = libc::mkdir(c_subdir.as_ptr(), 0o755);
+        if mkdir_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Rename directory
+        println!("Renaming directory...");
+        let dir_rename_result = libc::rename(c_subdir.as_ptr(), c_subdir_renamed.as_ptr());
+        if dir_rename_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rename directory failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("directory rename succeeded");
+
+        // Verify renamed directory exists by stat
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        let stat_result = libc::stat(c_subdir_renamed.as_ptr(), &mut stat_buf);
+        if stat_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to stat renamed directory: {}", err);
+            std::process::exit(1);
+        }
+        if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            eprintln!("Renamed path is not a directory");
+            std::process::exit(1);
+        }
+        println!("Renamed directory verified");
+
+        // Clean up
+        libc::unlink(c_renamed.as_ptr());
+        libc::rmdir(c_subdir_renamed.as_ptr());
+
+        println!("All rename operations tests completed successfully!");
+    }
+}
+
+/// Test unlink operations.
+///
+/// Creates a file, unlinks it, verifies it's gone (stat returns ENOENT).
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_unlink_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: unlink-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing unlink operations in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/unlink_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Create file
+        println!("Creating file for unlink test...");
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"unlink test content";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+
+        // Verify file exists
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        let stat_result = libc::stat(c_file.as_ptr(), &mut stat_buf);
+        if stat_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("File doesn't exist after creation: {}", err);
+            std::process::exit(1);
+        }
+        println!("File exists, proceeding with unlink...");
+
+        // Unlink file
+        let unlink_result = libc::unlink(c_file.as_ptr());
+        if unlink_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("unlink failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("unlink succeeded");
+
+        // Verify file is gone (stat should return ENOENT)
+        let stat_result2 = libc::stat(c_file.as_ptr(), &mut stat_buf);
+        if stat_result2 == 0 {
+            eprintln!("File still exists after unlink!");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!("Expected ENOENT after unlink, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("Verified file is gone (ENOENT)");
+
+        println!("All unlink operations tests completed successfully!");
+    }
+}
+
+/// Test truncate operations.
+///
+/// Creates a file with content, truncates to smaller size, verifies,
+/// truncates to 0, verifies.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_truncate_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: truncate-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing truncate operations in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/truncate_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Create file with content
+        println!("Creating file with content...");
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"truncate test content with enough data";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+        println!("Created file with {} bytes", content.len());
+
+        // Truncate to smaller size
+        let truncate_size: libc::off_t = 10;
+        println!("Truncating to {} bytes...", truncate_size);
+        let result = libc::truncate(c_file.as_ptr(), truncate_size);
+        if result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("truncate to {} failed: {}", truncate_size, err);
+            std::process::exit(1);
+        }
+
+        // Verify size after truncate
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        let stat_result = libc::stat(c_file.as_ptr(), &mut stat_buf);
+        if stat_result < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat after truncate failed: {}", err);
+            std::process::exit(1);
+        }
+        if stat_buf.st_size != truncate_size {
+            eprintln!(
+                "Size after truncate: expected {}, got {}",
+                truncate_size, stat_buf.st_size
+            );
+            std::process::exit(1);
+        }
+        println!("Verified size is {} bytes", truncate_size);
+
+        // Verify content is preserved up to truncate point
+        let fd2 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open for read: {}", err);
+            std::process::exit(1);
+        }
+        let mut buffer = [0u8; 64];
+        let bytes_read = libc::read(fd2, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+        libc::close(fd2);
+        if bytes_read != truncate_size as isize {
+            eprintln!(
+                "Read after truncate: expected {} bytes, got {}",
+                truncate_size, bytes_read
+            );
+            std::process::exit(1);
+        }
+        if buffer[..bytes_read as usize] != content[..truncate_size as usize] {
+            eprintln!("Content mismatch after truncate");
+            std::process::exit(1);
+        }
+        println!("Content preserved correctly after truncate");
+
+        // Truncate to 0
+        println!("Truncating to 0 bytes...");
+        let result2 = libc::truncate(c_file.as_ptr(), 0);
+        if result2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("truncate to 0 failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Verify size is 0
+        let stat_result2 = libc::stat(c_file.as_ptr(), &mut stat_buf);
+        if stat_result2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat after truncate to 0 failed: {}", err);
+            std::process::exit(1);
+        }
+        if stat_buf.st_size != 0 {
+            eprintln!(
+                "Size after truncate to 0: expected 0, got {}",
+                stat_buf.st_size
+            );
+            std::process::exit(1);
+        }
+        println!("Verified size is 0 bytes");
+
+        // Clean up
+        libc::unlink(c_file.as_ptr());
+
+        println!("All truncate operations tests completed successfully!");
+    }
+}
+
 // =============================================================================
 // Platform-specific test stubs
 // =============================================================================

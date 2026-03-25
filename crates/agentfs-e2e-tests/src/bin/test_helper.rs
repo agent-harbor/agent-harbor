@@ -37,6 +37,10 @@ fn main() {
         "readlink-test" => attr_ops::test_readlink(test_args),
         "metadata-ops" => attr_ops::test_metadata_operations(test_args),
         "namespace-ops" => special::test_namespace_operations(test_args),
+        "symlink-ops" => special::test_symlink_ops(test_args),
+        "rename-ops" => special::test_rename_ops(test_args),
+        "unlink-ops" => special::test_unlink_ops(test_args),
+        "truncate-ops" => special::test_truncate_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -68,6 +72,10 @@ fn print_usage(program: &str) {
     eprintln!("  readlink-test   - Test symlink reading");
     eprintln!("  metadata-ops    - Test file metadata operations");
     eprintln!("  namespace-ops   - Test namespace operations (link, rename, etc.)");
+    eprintln!("  symlink-ops     - Test symlink operations (create, read, readlink, remove)");
+    eprintln!("  rename-ops      - Test rename operations (file and directory)");
+    eprintln!("  unlink-ops      - Test unlink operations (create, unlink, verify gone)");
+    eprintln!("  truncate-ops    - Test truncate operations (shrink, truncate to 0)");
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");

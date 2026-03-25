@@ -26,6 +26,7 @@
 use agentfs::config::{BackstoreSpec, ModeConfig};
 use agentfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 use agentfs::{AgentFsError, AgentFsMode};
+use ci_skip_tracker::skip_void;
 use rstest::rstest;
 use serial_test::serial;
 use std::path::PathBuf;
@@ -49,6 +50,13 @@ impl std::fmt::Display for Transport {
             Transport::WinFsp => write!(f, "winfsp"),
         }
     }
+}
+
+/// Backstore configuration for FSKit-specific tests.
+#[derive(Debug, Clone, Copy)]
+enum BackstoreConfig {
+    InMemory,
+    BumpAllocator,
 }
 
 /// Find the agentfs-e2e-test-helper binary path.
@@ -75,6 +83,16 @@ fn find_test_helper_path() -> Result<PathBuf, String> {
         "agentfs-e2e-test-helper binary not found at {}. Build with: cargo build -p agentfs-e2e-tests",
         helper_path.display()
     ))
+}
+
+/// Check that the test helper binary exists, skip if not.
+/// Must be called before expensive setup (mount creation).
+macro_rules! require_test_helper {
+    () => {
+        if find_test_helper_path().is_err() {
+            skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
+        }
+    };
 }
 
 /// Create an AgentFsMode instance for the given transport.
@@ -161,6 +179,14 @@ async fn run_test_command(
 ///
 /// This allows test commands to create files that are stored in the upper layer.
 async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
+    setup_mode_with_backstore(mode, BackstoreConfig::InMemory).await
+}
+
+/// Setup a mode with a specific backstore configuration and return the working directory.
+async fn setup_mode_with_backstore(
+    mode: &dyn AgentFsMode,
+    backstore: BackstoreConfig,
+) -> Result<PathBuf, AgentFsError> {
     // Create a temporary directory to use as the lower layer (base_dir).
     // This provides the initial filesystem state that the test commands see.
     let temp_dir = tempfile::Builder::new()
@@ -170,16 +196,28 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 
     let base_dir = temp_dir.path().to_path_buf();
 
-    let config = ModeConfig {
-        // Upper layer: InMemory backstore for test writes
-        backstore: BackstoreSpec::InMemory,
-        // Lower layer: the temp directory (overlay base)
-        base_dir: Some(base_dir),
-        // Use 30s timeout to ensure graceful skip before nextest's 60s timeout
-        timeout: Duration::from_secs(30),
-        label: Some("shared-fs-test".to_string()),
-        fuse_standalone: true,
-        ..Default::default()
+    let config = match backstore {
+        BackstoreConfig::InMemory => ModeConfig {
+            // Upper layer: InMemory backstore for test writes
+            backstore: BackstoreSpec::InMemory,
+            // Lower layer: the temp directory (overlay base)
+            base_dir: Some(base_dir),
+            // Use 30s timeout to ensure graceful skip before nextest's 60s timeout
+            timeout: Duration::from_secs(30),
+            label: Some("shared-fs-test".to_string()),
+            fuse_standalone: true,
+            ..Default::default()
+        },
+        BackstoreConfig::BumpAllocator => ModeConfig {
+            backstore: BackstoreSpec::InMemory,
+            base_dir: Some(base_dir),
+            timeout: Duration::from_secs(30),
+            label: Some("shared-fs-test-bump".to_string()),
+            fuse_standalone: true,
+            use_bump_allocator: true,
+            sparse_device_size_mb: 50,
+            ..Default::default()
+        },
     };
 
     let result = mode.setup(&config).await?;
@@ -212,22 +250,22 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 #[serial(agentfs_shared)]
 async fn test_basic_open(#[case] transport: Transport) {
     if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_basic_open for {} transport: infrastructure not available",
+        skip_void!(&format!(
+            "test_basic_open for {} transport: infrastructure not available",
             transport
-        );
-        return;
+        ));
     }
+
+    require_test_helper!();
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!(
-                "Skipping test_basic_open for {} transport: setup failed: {}",
+            skip_void!(&format!(
+                "test_basic_open for {} transport: setup failed: {}",
                 transport, e
-            );
-            return;
+            ));
         }
     };
 
@@ -267,22 +305,22 @@ async fn test_basic_open(#[case] transport: Transport) {
 #[serial(agentfs_shared)]
 async fn test_directory_ops(#[case] transport: Transport) {
     if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_directory_ops for {} transport: infrastructure not available",
+        skip_void!(&format!(
+            "test_directory_ops for {} transport: infrastructure not available",
             transport
-        );
-        return;
+        ));
     }
+
+    require_test_helper!();
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!(
-                "Skipping test_directory_ops for {} transport: setup failed: {}",
+            skip_void!(&format!(
+                "test_directory_ops for {} transport: setup failed: {}",
                 transport, e
-            );
-            return;
+            ));
         }
     };
 
@@ -318,28 +356,27 @@ async fn test_directory_ops(#[case] transport: Transport) {
 #[serial(agentfs_shared)]
 async fn test_metadata_ops(#[case] transport: Transport) {
     if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_metadata_ops for {} transport: infrastructure not available",
+        skip_void!(&format!(
+            "test_metadata_ops for {} transport: infrastructure not available",
             transport
-        );
-        return;
+        ));
     }
 
     // FSKit has known limitations with metadata operations (lstat size discrepancy)
     if matches!(transport, Transport::FSKit) {
-        eprintln!("Skipping test_metadata_ops for FSKit transport: known metadata limitations");
-        return;
+        skip_void!("test_metadata_ops for FSKit transport: known metadata limitations");
     }
+
+    require_test_helper!();
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!(
-                "Skipping test_metadata_ops for {} transport: setup failed: {}",
+            skip_void!(&format!(
+                "test_metadata_ops for {} transport: setup failed: {}",
                 transport, e
-            );
-            return;
+            ));
         }
     };
 
@@ -375,28 +412,27 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 #[serial(agentfs_shared)]
 async fn test_namespace_ops(#[case] transport: Transport) {
     if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_namespace_ops for {} transport: infrastructure not available",
+        skip_void!(&format!(
+            "test_namespace_ops for {} transport: infrastructure not available",
             transport
-        );
-        return;
+        ));
     }
 
     // FSKit doesn't support hard link operations (returns ENOTSUP/errno 45)
     if matches!(transport, Transport::FSKit) {
-        eprintln!("Skipping test_namespace_ops for FSKit transport: hard links not supported");
-        return;
+        skip_void!("test_namespace_ops for FSKit transport: hard links not supported");
     }
+
+    require_test_helper!();
 
     let mode = create_mode(transport);
     let working_dir = match setup_mode(mode.as_ref()).await {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!(
-                "Skipping test_namespace_ops for {} transport: setup failed: {}",
+            skip_void!(&format!(
+                "test_namespace_ops for {} transport: setup failed: {}",
                 transport, e
-            );
-            return;
+            ));
         }
     };
 
@@ -415,6 +451,280 @@ async fn test_namespace_ops(#[case] transport: Transport) {
         panic!(
             "namespace-ops test failed for {} transport: {}",
             transport, e
+        )
+    });
+}
+
+// =============================================================================
+// Decomposed operation tests (symlink, rename, unlink, truncate)
+// =============================================================================
+
+/// Test symlink operations (create, read via symlink, readlink, remove).
+/// Uses relative symlink targets as required by FsCore.
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_symlink_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_symlink_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let mode = create_mode(transport);
+    let working_dir = match setup_mode(mode.as_ref()).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_symlink_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        "symlink-ops",
+        &[working_dir.to_str().unwrap()],
+    )
+    .await;
+
+    let _ = mode.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("symlink-ops test failed for {} transport: {}", transport, e));
+}
+
+/// Test rename operations (file rename, directory rename, content verification).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_rename_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_rename_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let mode = create_mode(transport);
+    let working_dir = match setup_mode(mode.as_ref()).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_rename_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        "rename-ops",
+        &[working_dir.to_str().unwrap()],
+    )
+    .await;
+
+    let _ = mode.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("rename-ops test failed for {} transport: {}", transport, e));
+}
+
+/// Test unlink operations (create, unlink, verify ENOENT).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_unlink_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_unlink_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let mode = create_mode(transport);
+    let working_dir = match setup_mode(mode.as_ref()).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_unlink_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        "unlink-ops",
+        &[working_dir.to_str().unwrap()],
+    )
+    .await;
+
+    let _ = mode.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("unlink-ops test failed for {} transport: {}", transport, e));
+}
+
+/// Test truncate operations (truncate to smaller size, truncate to 0).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_truncate_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_truncate_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let mode = create_mode(transport);
+    let working_dir = match setup_mode(mode.as_ref()).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_truncate_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        "truncate-ops",
+        &[working_dir.to_str().unwrap()],
+    )
+    .await;
+
+    let _ = mode.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "truncate-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+// =============================================================================
+// FSKit-specific backstore tests
+// =============================================================================
+
+/// Test basic-open with different FSKit backstore configurations.
+#[rstest]
+#[case::fskit_inmemory(BackstoreConfig::InMemory)]
+#[case::fskit_bump(BackstoreConfig::BumpAllocator)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_fskit_basic_open_backstores(#[case] backstore: BackstoreConfig) {
+    if !transport_available(Transport::FSKit) {
+        skip_void!(&format!(
+            "test_fskit_basic_open_backstores ({:?}): FSKit infrastructure not available",
+            backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let mode = create_mode(Transport::FSKit);
+    let working_dir = match setup_mode_with_backstore(mode.as_ref(), backstore).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_fskit_basic_open_backstores ({:?}): setup failed: {}",
+                backstore, e
+            ));
+        }
+    };
+
+    let test_file = working_dir.join("basic_open_test.txt");
+
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        "basic-open",
+        &[test_file.to_str().unwrap()],
+    )
+    .await;
+
+    let _ = mode.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "basic-open test failed for FSKit ({:?}) backstore: {}",
+            backstore, e
+        )
+    });
+}
+
+/// Test directory-ops with different FSKit backstore configurations.
+#[rstest]
+#[case::fskit_inmemory(BackstoreConfig::InMemory)]
+#[case::fskit_bump(BackstoreConfig::BumpAllocator)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_fskit_directory_ops_backstores(#[case] backstore: BackstoreConfig) {
+    if !transport_available(Transport::FSKit) {
+        skip_void!(&format!(
+            "test_fskit_directory_ops_backstores ({:?}): FSKit infrastructure not available",
+            backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let mode = create_mode(Transport::FSKit);
+    let working_dir = match setup_mode_with_backstore(mode.as_ref(), backstore).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_fskit_directory_ops_backstores ({:?}): setup failed: {}",
+                backstore, e
+            ));
+        }
+    };
+
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        "directory-ops",
+        &[working_dir.to_str().unwrap()],
+    )
+    .await;
+
+    let _ = mode.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "directory-ops test failed for FSKit ({:?}) backstore: {}",
+            backstore, e
         )
     });
 }
