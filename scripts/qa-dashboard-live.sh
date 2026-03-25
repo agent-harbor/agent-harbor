@@ -738,6 +738,28 @@ send_literal_active() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
+wait_for_active_agent_window_visual_ready() {
+  local active_win="${1:-}"
+  local timeout="${2:-20}"
+  local elapsed=0 pane
+
+  [[ -n "$active_win" && "$active_win" != "0" ]] || return 1
+
+  while ((elapsed < timeout)); do
+    dismiss_task_trust_prompts
+    pane="$(capture_window_pane "$active_win")"
+    if [[ -n "$pane" ]] &&
+      ! echo "$pane" | grep -q "Do you trust the contents of this directory" &&
+      echo "$pane" | grep -qE "^› |OpenAI Codex|Claude Code"; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 exercise_active_agent_window_visuals() {
   local scenario_id="$1" iter="$2"
   local active_win copied_text="" sentinel="__qa_live_copy_sentinel__"
@@ -749,7 +771,19 @@ exercise_active_agent_window_visuals() {
 
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${active_win}" 2>/dev/null || true
   sleep 1
+  wait_for_active_agent_window_visual_ready "$active_win" 20 || true
   save_trace_window "$scenario_id" "agent_focus_iter${iter}" "$active_win"
+
+  # Generate cheap visible multiline input in the live pane first. This makes
+  # the later highlight/copy path deterministic even when the agent has not yet
+  # produced long response text of its own.
+  send_literal_active "quick multiline demo line 1"
+  sleep 1
+  send_keys_active C-j || true
+  sleep 1
+  send_literal_active "line 2 stays cheap"
+  sleep 1
+  save_trace_window "$scenario_id" "agent_multiline_edit_iter${iter}" "$active_win"
 
   tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
   sleep_ms 500
@@ -758,17 +792,17 @@ exercise_active_agent_window_visuals() {
   sleep_ms 500
   save_trace_window "$scenario_id" "agent_scroll_up_iter${iter}" "$active_win"
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-down 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X history-bottom 2>/dev/null || true
   sleep_ms 500
   save_trace_window "$scenario_id" "agent_scroll_down_iter${iter}" "$active_win"
 
   tmux -L "${TMUX_SOCKET}" set-buffer "${sentinel}" 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X history-bottom 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
   sleep_ms 700
   save_trace_window "$scenario_id" "agent_highlight_iter${iter}" "$active_win"
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
@@ -777,12 +811,12 @@ exercise_active_agent_window_visuals() {
   if [[ "$copied_text" == "$sentinel" ]]; then
     tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
     sleep_ms 300
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-up 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X history-bottom 2>/dev/null || true
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
     sleep_ms 300
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
     sleep_ms 500
@@ -792,17 +826,6 @@ exercise_active_agent_window_visuals() {
     fi
   fi
   LAST_AGENT_COPY_TEXT="$copied_text"
-
-  # Attempt a cheap multiline prompt-edit showcase while the pane is live.
-  # We do not rely on this for pass/fail because newline handling varies across
-  # attached agent CLIs, but the trace makes the prompt-edit path visible in OBS.
-  send_literal_active "quick multiline demo line 1"
-  sleep 1
-  send_keys_active C-j || true
-  sleep 1
-  send_literal_active "line 2 stays cheap"
-  sleep 1
-  save_trace_window "$scenario_id" "agent_multiline_edit_iter${iter}" "$active_win"
 
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
   sleep_ms 500

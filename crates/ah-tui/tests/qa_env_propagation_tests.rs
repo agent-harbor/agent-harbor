@@ -768,6 +768,34 @@ fn qa_script_ds277_counts_actionable_launch_start_failures() {
     .unwrap();
 }
 
+/// The live agent-pane copy/highlight demo must dismiss trust prompts and wait
+/// for a usable active pane before entering copy-mode, otherwise it ends up
+/// selecting an uninitialized startup prompt instead of visible agent text.
+#[test]
+fn qa_script_agent_visuals_wait_for_ready_pane_before_copy_mode() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_agent_visuals_wait_for_ready_pane_before_copy_mode");
+
+    let source = read_qa_script();
+    let visuals_fn = source
+        .split("exercise_active_agent_window_visuals() {")
+        .nth(1)
+        .expect("exercise_active_agent_window_visuals() should exist");
+
+    assert!(
+        visuals_fn.contains("wait_for_active_agent_window_visual_ready")
+            && visuals_fn.contains("agent_multiline_edit_iter")
+            && visuals_fn.contains("copy-mode"),
+        "agent visuals flow should wait for a ready pane, create visible multiline content, and only then enter copy-mode"
+    );
+
+    writeln!(
+        log,
+        "PASS: agent visuals flow waits for a ready pane before copy-mode"
+    )
+    .unwrap();
+}
+
 /// The DS-271 active-target routing contract only makes sense after the runner
 /// has launched a real task in the attached dashboard.
 #[test]

@@ -39,6 +39,15 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- The fresh rebuilt run on `qa-dev-loop-31` cleared the late launch-option
+  regressions, but it exposed a new runner-only issue in `DS-089` / `DS-161`:
+  the agent-pane copy/highlight demo entered copy-mode against a Codex trust
+  prompt before the pane was actually ready, so the tmux buffer never received
+  copied text.
+- The agent-pane visual exercise now dismisses trust prompts, waits for a live
+  interactive pane, generates cheap multiline input intentionally, and only
+  then enters tmux copy-mode to highlight/copy visible text for the OBS-facing
+  demo.
 - The attached live runner uncovered a shared late-section failure family on
   `qa-dev-loop-30`: non-default launches could create a live tmux task window
   while the dashboard still exposed zero `visible_tasks`, which broke
