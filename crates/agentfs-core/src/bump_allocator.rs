@@ -156,6 +156,14 @@ impl BumpAllocatorBackend {
 }
 
 impl StorageBackend for BumpAllocatorBackend {
+    fn get_physical_extent(&self, id: ContentId) -> Option<(u64, u64)> {
+        self.allocations
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|extent| (extent.offset, extent.length))
+    }
+
     fn allocate(&self, initial: &[u8]) -> FsResult<ContentId> {
         let id = self.get_next_id();
 

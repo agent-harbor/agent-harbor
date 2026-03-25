@@ -51,6 +51,13 @@ pub trait StorageBackend: Send + Sync {
     /// Mark content immutable so further writes are prevented.
     fn seal(&self, id: ContentId) -> FsResult<()>; // for snapshot immutability
 
+    /// Get the physical extent for a content ID on the backing device.
+    /// Returns None if the backend doesn't support physical extent mapping
+    /// (e.g., in-memory backends).
+    fn get_physical_extent(&self, _id: ContentId) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Get the filesystem path for a content ID (if the backend stores content as files).
     /// Default returns None. Backends with file-based storage override this.
     fn get_content_path(&self, _id: ContentId) -> Option<std::path::PathBuf> {

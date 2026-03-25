@@ -1976,6 +1976,77 @@ pub unsafe extern "C" fn af_readlink(
     }
 }
 
+/// Physical extent on the backing device.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AfBlockExtent {
+    /// Byte offset from the start of the device.
+    pub device_offset: u64,
+    /// Length in bytes.
+    pub length: u64,
+}
+
+/// Get the physical extents for a file's content on the backing device.
+/// This is used by FSKit's blockmapFile() to enable kernel-direct I/O.
+///
+/// Returns AfOk on success, error code on failure.
+/// `out_count` is set to the number of extents written to `out_extents`.
+/// If the backend doesn't support physical extent mapping, returns AfOk with out_count=0.
+#[no_mangle]
+pub unsafe extern "C" fn af_get_file_extents(
+    fs: AfFs,
+    branch_id_ptr: *const c_char,
+    path_ptr: *const c_char,
+    offset: u64,
+    length: u64,
+    out_extents: *mut AfBlockExtent,
+    max_extents: u32,
+    out_count: *mut u32,
+) -> AfResult {
+    if branch_id_ptr.is_null() || path_ptr.is_null() || out_extents.is_null() || out_count.is_null()
+    {
+        return AfResult::AfErrInval;
+    }
+
+    let branch_str = match unsafe { CStr::from_ptr(branch_id_ptr) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let branch_id: agentfs_core::BranchId = match branch_str.parse() {
+        Ok(id) => id,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let path_str = match unsafe { CStr::from_ptr(path_ptr) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    match core.get_file_physical_extent(branch_id, Path::new(path_str), offset, length) {
+        Ok(extents) => {
+            let count = extents.len().min(max_extents as usize);
+            for (i, &(dev_offset, len)) in extents.iter().take(count).enumerate() {
+                unsafe {
+                    *out_extents.add(i) = AfBlockExtent {
+                        device_offset: dev_offset,
+                        length: len,
+                    };
+                }
+            }
+            unsafe { *out_count = count as u32 };
+            AfResult::AfOk
+        }
+        Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2137,5 +2208,154 @@ mod tests {
             }
             other => panic!("Expected Error, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_af_get_file_extents_with_bump_allocator() {
+        use tempfile::NamedTempFile;
+
+        // Create a backing file for the BumpAllocator
+        let tmp = NamedTempFile::new().unwrap();
+        let backing_path = tmp.path().to_path_buf();
+        // Pre-size the file so BumpAllocatorBackend::new can mmap it
+        std::fs::File::create(&backing_path).unwrap().set_len(1 << 20).unwrap();
+
+        let fs_config = agentfs_core::FsConfig {
+            case_sensitivity: agentfs_core::CaseSensitivity::InsensitivePreserving,
+            memory: agentfs_core::MemoryPolicy {
+                max_bytes_in_memory: Some(1 << 20),
+                spill_directory: None,
+            },
+            limits: agentfs_core::FsLimits {
+                max_open_handles: 128,
+                max_branches: 8,
+                max_snapshots: 8,
+            },
+            cache: agentfs_core::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: agentfs_core::config::SecurityPolicy::default(),
+            backstore: agentfs_core::config::BackstoreMode::BumpAllocator {
+                device_path: backing_path,
+                block_size: 4096,
+            },
+            overlay: agentfs_core::config::OverlayConfig::default(),
+            interpose: agentfs_core::config::InterposeConfig::default(),
+        };
+
+        let fs_core = agentfs_core::FsCore::new(fs_config).unwrap();
+
+        // Register in FS_INSTANCES
+        let fs_id = {
+            let mut instances = FS_INSTANCES.lock().unwrap();
+            let mut next_id = NEXT_ID.lock().unwrap();
+            let id = *next_id;
+            *next_id += 1;
+            instances.insert(id, fs_core);
+            id
+        };
+
+        // Get the default branch ID
+        let branch_hex = {
+            let instances = FS_INSTANCES.lock().unwrap();
+            let core = instances.get(&fs_id).unwrap();
+            let branches = core.branch_list();
+            assert!(!branches.is_empty(), "should have at least one branch");
+            format!("{}", branches[0].id)
+        };
+
+        // Create a file via FFI
+        let file_path_str = format!("/branches/{}/testfile.txt", branch_hex);
+        let file_path_c = CString::new(file_path_str).unwrap();
+        let opts =
+            CString::new(r#"{"read":true,"write":true,"create":true,"truncate":true}"#).unwrap();
+        let mut h: u64 = 0;
+        let rc = unsafe { af_open(fs_id, 0, file_path_c.as_ptr(), opts.as_ptr(), &mut h) } as i32;
+        assert_eq!(rc, 0, "af_open should succeed");
+
+        // Write data
+        let data = b"hello bump allocator world!";
+        let mut written: u32 = 0;
+        let rc = unsafe {
+            af_write(
+                fs_id,
+                0,
+                h,
+                0,
+                data.as_ptr(),
+                data.len() as u32,
+                &mut written,
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_write should succeed");
+        assert_eq!(written, data.len() as u32);
+        unsafe { af_close(fs_id, 0, h) };
+
+        // Call af_get_file_extents
+        let branch_c = CString::new(branch_hex.clone()).unwrap();
+        let path_in_branch = CString::new("/testfile.txt").unwrap();
+        let mut extents = [AfBlockExtent {
+            device_offset: 0,
+            length: 0,
+        }; 4];
+        let mut count: u32 = 0;
+
+        let rc = unsafe {
+            af_get_file_extents(
+                fs_id,
+                branch_c.as_ptr(),
+                path_in_branch.as_ptr(),
+                0,
+                0, // 0 means entire file
+                extents.as_mut_ptr(),
+                4,
+                &mut count,
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_get_file_extents should succeed");
+        assert_eq!(count, 1, "should return exactly one extent");
+        assert_eq!(
+            extents[0].length,
+            data.len() as u64,
+            "extent length should match written data length"
+        );
+        // device_offset should be valid (non-negative, within the backing file)
+        assert!(
+            extents[0].device_offset < (1 << 20),
+            "device_offset should be within backing file capacity"
+        );
+
+        // Test with offset
+        let mut count2: u32 = 0;
+        let rc = unsafe {
+            af_get_file_extents(
+                fs_id,
+                branch_c.as_ptr(),
+                path_in_branch.as_ptr(),
+                5,
+                10,
+                extents.as_mut_ptr(),
+                4,
+                &mut count2,
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_get_file_extents with offset should succeed");
+        assert_eq!(count2, 1);
+        assert_eq!(extents[0].length, 10);
+        assert_eq!(
+            extents[0].device_offset,
+            5, // offset 5 from the start of the content's physical extent
+            "device_offset should account for requested offset"
+        );
+
+        unsafe { af_fs_destroy(fs_id) };
     }
 }

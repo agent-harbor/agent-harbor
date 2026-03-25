@@ -6244,6 +6244,54 @@ impl FsCore {
         Ok((node_id.0, parent_id))
     }
 
+    /// Get the content ID and physical extent for a file in a branch.
+    /// Used by kernel-assisted I/O to report file locations on the backing device.
+    ///
+    /// Returns a vector of (device_offset, length) pairs representing the physical
+    /// extents that cover the requested byte range. Returns an empty vector if the
+    /// backend does not support physical extent mapping.
+    pub fn get_file_physical_extent(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> FsResult<Vec<(u64, u64)>> {
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        let content_id = match &node.kind {
+            NodeKind::File { streams } => {
+                let stream = streams.get("").ok_or(FsError::NotFound)?;
+                stream.content_id
+            }
+            _ => return Err(FsError::InvalidArgument),
+        };
+        drop(nodes);
+
+        let extent = match self.storage.get_physical_extent(content_id) {
+            Some(ext) => ext,
+            None => return Ok(vec![]),
+        };
+
+        let (dev_offset, dev_length) = extent;
+
+        // Clamp the requested range to the file's actual data
+        if offset >= dev_length {
+            return Ok(vec![]);
+        }
+        let available = dev_length - offset;
+        let clamped_length = if length == 0 {
+            available
+        } else {
+            std::cmp::min(length, available)
+        };
+
+        Ok(vec![(dev_offset + offset, clamped_length)])
+    }
+
     /// Configure overlay root after FsCore creation (for FSKit extension).
     /// This enables overlay mode with the given lower filesystem root path,
     /// allowing the VFS to serve files from the host filesystem.
