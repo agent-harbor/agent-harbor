@@ -75,8 +75,9 @@ pub mod token_usage;
 pub use agent_session_model::{AgentSessionMsg, AgentSessionViewModel};
 pub use agents_selector_model::{
     AgentSelectionViewModel, DashboardFocusState, FooterAction, ModalType, ModalViewModel,
-    MouseAction, Msg, SettingsFieldType, SettingsFieldViewModel, StatusBarViewModel, TaskCardInfo,
-    TaskCardTypeEnum, TaskItem, ViewModel, create_draft_card_from_task,
+    MouseAction, Msg, SettingsFieldType, SettingsFieldViewModel, ShortcutHelpEntry,
+    StatusBarViewModel, TaskCardInfo, TaskCardTypeEnum, TaskItem, ViewModel,
+    create_draft_card_from_task,
 };
 pub use autocomplete::{AutocompleteKeyResult, InlineAutocomplete, Item, MenuContext, Trigger};
 pub use branch_creation_model::{
@@ -117,6 +118,7 @@ pub enum ModalState {
     BranchCreation,
     ModelSearch,
     TaskSearch,
+    ShortcutHelp,
     Settings,
     LaunchOptions,
     /// Read-only task execution info modal

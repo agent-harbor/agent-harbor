@@ -13,7 +13,7 @@ use ah_domain_types::{Branch, Repository};
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::view_model::agents_selector_model::{FilteredOption, LaunchOptionsColumn, MouseAction};
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
+use ah_tui::view_model::{BranchSelectorViewModel, DashboardFocusState, ModalState, ModalType};
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -539,6 +539,85 @@ async fn test_branch_modal_populates_after_background_load() {
         option_texts.contains(&"feature-x"),
         "expected feature-x branch option present (log: {})",
         log_hint
+    );
+}
+
+#[test]
+fn test_branch_creation_uses_loaded_branch_selector_items_when_available_branches_are_empty() {
+    let (mut log, log_path) =
+        common::create_test_log("branch_creation_uses_branch_selector_fallback_items");
+
+    let mut vm = common::build_view_model();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.repository = "/tmp/example-repo".to_string();
+        card.repository_id = Some("repo-1".to_string());
+        card.branch = "feature-x".to_string();
+    }
+
+    vm.available_branches.clear();
+    vm.branch_selector = Some(BranchSelectorViewModel::from_domain_branches(
+        vec![
+            Branch {
+                name: "main".to_string(),
+                is_default: true,
+                is_current: false,
+                is_protected: false,
+                state: "active".to_string(),
+                ahead_count: None,
+                behind_count: None,
+                tip_commit_time: None,
+                tip_commit_message: None,
+                last_commit: None,
+            },
+            Branch {
+                name: "feature-x".to_string(),
+                is_default: false,
+                is_current: true,
+                is_protected: false,
+                state: "active".to_string(),
+                ahead_count: None,
+                behind_count: None,
+                tip_commit_time: None,
+                tip_commit_message: None,
+                last_commit: None,
+            },
+        ],
+        Some("repo-1"),
+        Some("example-repo"),
+    ));
+
+    vm.open_modal(ModalState::BranchCreation);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    writeln!(log, "branch_creation={:?}", vm.branch_creation).expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchCreation,
+        "expected create-branch modal to open (log: {log_hint})"
+    );
+
+    let branch_creation = vm
+        .branch_creation
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected create-branch dialog state (log: {log_hint})"));
+    let branch_names = branch_creation
+        .available_branches
+        .iter()
+        .map(|branch| branch.name.as_str())
+        .collect::<Vec<_>>();
+
+    assert!(
+        branch_names.contains(&"main") && branch_names.contains(&"feature-x"),
+        "expected branch-creation dialog to reuse loaded selector branches, got {:?} (log: {log_hint})",
+        branch_names
+    );
+    assert_eq!(
+        branch_creation.selected_base_branch(),
+        Some("feature-x"),
+        "expected the current draft branch to stay selected as the base branch (log: {log_hint})"
     );
 }
 

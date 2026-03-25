@@ -301,3 +301,86 @@ fn slash_does_not_open_task_search_when_modal_active() {
         "Slash should not override active modal (log: {log_hint})"
     );
 }
+
+#[test]
+fn question_mark_opens_shortcut_help_instead_of_task_search() {
+    let (mut log, log_path) = common::create_test_log("shortcut_help_opens_from_question_mark");
+    let mut vm = common::build_view_model();
+    vm.task_cards = vec![make_task_card(
+        0,
+        "Alpha",
+        "agent-harbor",
+        "GPT-5.2",
+        TaskState::Running,
+    )];
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+    let key = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    vm.handle_key_event(key);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::ShortcutHelp,
+        "Question mark should open shortcut help (log: {log_hint})"
+    );
+
+    let title = vm.active_modal.as_ref().map(|modal| modal.title.clone());
+    assert_eq!(
+        title.as_deref(),
+        Some("Keyboard Shortcuts"),
+        "Shortcut help should use the documented title (log: {log_hint})"
+    );
+
+    let key = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    vm.handle_key_event(key);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Pressing question mark again should close shortcut help (log: {log_hint})"
+    );
+}
+
+#[test]
+fn shift_slash_opens_shortcut_help_instead_of_task_search() {
+    let (mut log, log_path) = common::create_test_log("shortcut_help_opens_from_shift_slash");
+    let mut vm = common::build_view_model();
+    vm.task_cards = vec![make_task_card(
+        0,
+        "Alpha",
+        "agent-harbor",
+        "GPT-5.2",
+        TaskState::Running,
+    )];
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+    let key = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::SHIFT);
+    vm.handle_key_event(key);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::ShortcutHelp,
+        "Shift+/ should open shortcut help instead of task search (log: {log_hint})"
+    );
+}
+
+#[test]
+fn ctrl_slash_opens_shortcut_help_from_textarea_focus() {
+    let (mut log, log_path) = common::create_test_log("shortcut_help_opens_from_ctrl_slash");
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+
+    let key = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
+    vm.handle_key_event(key);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(log, "modal_state={:?}", vm.modal_state).expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::ShortcutHelp,
+        "Ctrl+/ should open shortcut help even from the draft textarea (log: {log_hint})"
+    );
+}

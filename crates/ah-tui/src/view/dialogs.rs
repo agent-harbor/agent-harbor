@@ -9,6 +9,7 @@
 use ratatui::{prelude::*, widgets::*};
 
 use super::Theme;
+use crate::view_model::agents_selector_model::ShortcutHelpEntry;
 use crate::view_model::settings_dialog::{
     ConfigurationScope, SaveConfirmationSelection, SaveConfirmationState, SettingsDialogState,
     SettingsTab, ShortcutEditingState,
@@ -1553,7 +1554,8 @@ pub fn render_find_replace_modal(
 /// Render shortcut help modal
 pub fn render_shortcut_help_modal(
     frame: &mut Frame,
-    _modal: &ShortcutHelpModal,
+    entries: &[ShortcutHelpEntry],
+    scroll: usize,
     area: Rect,
     theme: &Theme,
 ) {
@@ -1597,10 +1599,60 @@ pub fn render_shortcut_help_modal(
     let inner_area = modal_block.inner(modal_area);
     frame.render_widget(modal_block, modal_area);
 
-    // Content placeholder - would show keyboard shortcuts
-    let content = Paragraph::new("Keyboard shortcuts would be listed here...")
-        .style(Style::default().fg(theme.text));
+    let viewport_height = inner_area.height.saturating_sub(2) as usize;
+    let max_scroll = entries.len().saturating_sub(viewport_height.max(1));
+    let clamped_scroll = scroll.min(max_scroll);
+
+    let mut content_lines = Vec::new();
+    let mut last_category = "";
+    for entry in entries.iter().skip(clamped_scroll).take(viewport_height.max(1)) {
+        if entry.category != last_category {
+            if !content_lines.is_empty() {
+                content_lines.push(Line::from(""));
+            }
+            content_lines.push(Line::from(vec![Span::styled(
+                &entry.category,
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            )]));
+            last_category = &entry.category;
+        }
+
+        content_lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<20}", entry.key),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(&entry.description, Style::default().fg(theme.text)),
+        ]));
+    }
+
+    let content = Paragraph::new(content_lines)
+        .style(Style::default().fg(theme.text))
+        .wrap(Wrap { trim: true });
     frame.render_widget(content, inner_area);
+
+    let footer = Line::from(vec![
+        Span::styled(
+            "↑ ↓",
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Scroll  ", Style::default().fg(theme.text)),
+        Span::styled(
+            "Esc / ?",
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Close", Style::default().fg(theme.text)),
+    ]);
+    let footer_area = Rect {
+        x: inner_area.x,
+        y: inner_area.y + inner_area.height.saturating_sub(1),
+        width: inner_area.width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(footer).alignment(Alignment::Right),
+        footer_area,
+    );
 }
 
 /// Render modal input line helper.

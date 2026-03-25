@@ -16,7 +16,7 @@ use super::Theme;
 use super::branch_selector::render_branch_selector;
 use super::dialogs::{
     FuzzySearchModal, render_fuzzy_modal, render_model_selection_modal_with_hit_regions,
-    render_settings_dialog,
+    render_settings_dialog, render_shortcut_help_modal,
 };
 use super::repository_selector::render_repository_selector;
 use crate::view_model::agents_selector_model::FilteredOption;
@@ -55,6 +55,13 @@ pub fn render_modals(
         }
         ModalState::TaskSearch => {
             render_task_search_modal(frame, view_model, area, theme);
+        }
+        ModalState::ShortcutHelp => {
+            if let Some(modal) = &view_model.active_modal {
+                if let crate::view_model::ModalType::ShortcutHelp { entries } = &modal.modal_type {
+                    render_shortcut_help_modal(frame, entries, modal.selected_index, area, theme);
+                }
+            }
         }
         ModalState::RepositorySearch => {
             // Render repository selector using the specialized view that matches the spec design

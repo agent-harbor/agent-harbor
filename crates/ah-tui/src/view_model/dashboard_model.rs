@@ -7791,6 +7791,10 @@ fn create_modal_view_model(
                 placeholder: "type to filter tasks (title, repo, model, status)".to_string(),
             },
         }),
+        // Keyboard shortcut help is implemented in the primary agents selector
+        // view model path. Keep the legacy dashboard model path compiling
+        // without adding a second divergent implementation here.
+        ModalState::ShortcutHelp => None,
         ModalState::Settings => {
             let mut fields = vec![
                 SettingsFieldViewModel {

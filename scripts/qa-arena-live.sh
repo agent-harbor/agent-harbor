@@ -198,6 +198,119 @@ list_panes_in_window() {
   tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${win_idx}" -F "#{pane_index}:#{pane_title}" 2>/dev/null || true
 }
 
+# Arena tasks currently open a non-dashboard tmux window whose name matches the
+# task title/prompt. Older QA logic expected an "ah-task" window name, which is
+# no longer stable.
+task_windows() {
+  list_windows | awk -F: '$2 != "ah-dashboard" && NF >= 2 { print $0 }'
+}
+
+task_window_count() {
+  local windows
+  windows=$(task_windows)
+  if [[ -z "$windows" ]]; then
+    echo 0
+  else
+    echo "$windows" | wc -l | tr -d ' '
+  fi
+}
+
+wait_for_task_window() {
+  local timeout="${1:-$AGENT_START_TIMEOUT}" interval="${2:-1}"
+  local elapsed=0
+  while ((elapsed < timeout)); do
+    if [[ "$(task_window_count)" -ge 1 ]]; then
+      return 0
+    fi
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+  return 1
+}
+
+capture_task_pane() {
+  local win_idx="$1" pane_idx="$2"
+  tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${win_idx}.${pane_idx}" -p 2>/dev/null || true
+}
+
+short_arena_prompt() {
+  echo "${QA_ARENA_SHORT_PROMPT:-Reply with exactly one word: DONE}"
+}
+
+ok_smoke_prompt() {
+  echo "${QA_ARENA_OK_PROMPT:-Reply with exactly one word: OK. Do not use tools.}"
+}
+
+verify_arena_provider_pair() {
+  local pane
+  pane=$(capture_pane)
+
+  if echo "$pane" | grep -q "Claude" && echo "$pane" | grep -qE "GPT|Codex"; then
+    info "Arena UI shows both provider families (Claude + GPT/Codex)"
+    return 0
+  fi
+
+  local keep_count
+  keep_count=$(echo "$pane" | grep -c "Keep" || true)
+  if [[ "$keep_count" -ge 2 ]]; then
+    info "Arena UI shows both side cards via Keep buttons"
+    return 0
+  fi
+
+  error "Arena UI does not show both provider families or both side cards"
+  echo "$pane" >>"${CURRENT_LOG}"
+  return 1
+}
+
+dismiss_task_prompts() {
+  local handled_prompt=0
+  local saw_prompt=0
+  local window_line window_index pane_line pane_index pane
+
+  for _ in $(seq 1 8); do
+    saw_prompt=0
+    while IFS= read -r window_line; do
+      [[ -n "$window_line" ]] || continue
+      window_index="${window_line%%:*}"
+
+      while IFS= read -r pane_line; do
+        [[ -n "$pane_line" ]] || continue
+        pane_index="${pane_line%%:*}"
+        pane=$(capture_task_pane "$window_index" "$pane_index")
+
+        if echo "$pane" | grep -q "Do you trust the contents of this directory" &&
+          echo "$pane" | grep -q "Press enter to continue"; then
+          info "Dismissing trust prompt in window $window_index pane $pane_index"
+          tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" Enter
+          saw_prompt=1
+          handled_prompt=1
+        elif echo "$pane" | grep -q "Introducing GPT-5.4" &&
+          echo "$pane" | grep -q "Use existing model"; then
+          info "Dismissing GPT-5.4 intro prompt in window $window_index pane $pane_index"
+          tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" Down
+          sleep_ms 100
+          tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" Enter
+          saw_prompt=1
+          handled_prompt=1
+        fi
+      done < <(list_panes_in_window "$window_index")
+    done < <(task_windows)
+
+    if ((saw_prompt)); then
+      sleep 2
+      tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
+      sleep_ms "$ACTION_SETTLE_MS"
+      continue
+    fi
+
+    if ((handled_prompt)); then
+      break
+    fi
+
+    sleep 1
+  done
+}
+
 # Wait for a pattern to appear in the dashboard pane.
 # Returns 0 if found, 1 if timeout.
 wait_for_pattern() {
@@ -386,7 +499,7 @@ full_arena_launch() {
   # Wait for arena opponent to be auto-selected (background model loading).
   # The opponent appears as 🆚 in the draft card footer.
   local arena_ready=false
-  for i in $(seq 10); do
+  for i in $(seq 30); do
     sleep 1
     local pane_content
     pane_content=$(capture_pane)
@@ -396,16 +509,21 @@ full_arena_launch() {
       break
     fi
     if echo "$pane_content" | grep -qi "⚔"; then
-      info "Arena toggle visible, waiting for opponent selection ($i/10)..."
+      info "Arena toggle visible, waiting for opponent selection ($i/30)..."
     fi
   done
 
   if ! $arena_ready; then
-    warn "Arena opponent not auto-selected after 10s (proceeding anyway)"
+    warn "Arena opponent not auto-selected after 30s (proceeding anyway)"
   fi
 
-  nav_to_go_button "true"
+  if $arena_ready; then
+    nav_to_go_button "true"
+  else
+    nav_to_go_button "false"
+  fi
   launch_task
+  dismiss_task_prompts
 }
 
 # ─── Arena Verification Helpers ────────────────────────────────────────────────
@@ -422,19 +540,22 @@ verify_both_agents_started() {
   while ((elapsed < timeout)); do
     # Check for at least 1 agent window
     local win_count
-    win_count=$(list_windows | grep -c "ah-task" || true)
+    win_count=$(task_window_count)
     if ((win_count >= 1)); then
+      dismiss_task_prompts
       # Arena is running — verify via dashboard that both sides are present.
       # The arena card shows both agent names (e.g. "GPT-5.2 Codex" and "Claude Opus 4.6").
       local pane
       pane=$(capture_pane)
-      if echo "$pane" | grep -q "Keep"; then
-        info "Both arena agents started ($win_count window(s), both 'Keep' buttons visible)"
+      local keep_count
+      keep_count=$(echo "$pane" | grep -c "Keep" || true)
+      if [[ "$keep_count" -ge 2 ]]; then
+        info "Both arena agents started ($win_count window(s), two 'Keep' buttons visible)"
         return 0
       fi
-      # Also accept if the arena card title shows "vs" (arena title format).
-      if echo "$pane" | grep -q " vs "; then
-        info "Both arena agents started ($win_count window(s), arena 'vs' title visible)"
+      # Also accept if the dashboard shows both provider families.
+      if echo "$pane" | grep -q "Claude" && echo "$pane" | grep -qE "GPT|Codex"; then
+        info "Both arena agents started ($win_count window(s), both provider families visible)"
         return 0
       fi
     fi
@@ -443,7 +564,7 @@ verify_both_agents_started() {
   done
 
   local actual_count
-  actual_count=$(list_windows | grep -c "ah-task" || true)
+  actual_count=$(task_window_count)
   error "Expected agent window with arena card, found $actual_count windows"
   list_windows >>"${CURRENT_LOG}"
   capture_pane >>"${CURRENT_LOG}"
@@ -515,6 +636,44 @@ verify_no_oscillation() {
   return 1
 }
 
+verify_both_panes_answer_ok() {
+  local timeout="${1:-$AGENT_START_TIMEOUT}" interval="${2:-1}"
+  local win_idx
+  win_idx=$(get_arena_window)
+  if [[ -z "$win_idx" ]]; then
+    error "No arena task window available for OK verification"
+    list_windows >>"${CURRENT_LOG}"
+    return 1
+  fi
+
+  local elapsed=0 left="" right=""
+  while ((elapsed < timeout)); do
+    dismiss_task_prompts
+    left=$(capture_task_pane "$win_idx" 0)
+    right=$(capture_task_pane "$win_idx" 1)
+
+    if echo "$left" | tail -n 40 | grep -Eq '^[[:space:]]*[●•]?[[:space:]]*OK[[:space:]]*$' &&
+      echo "$right" | tail -n 40 | grep -Eq '^[[:space:]]*[●•]?[[:space:]]*OK[[:space:]]*$'; then
+      echo "=== LEFT PANE ===" >>"${CURRENT_LOG}"
+      echo "$left" >>"${CURRENT_LOG}"
+      echo "=== RIGHT PANE ===" >>"${CURRENT_LOG}"
+      echo "$right" >>"${CURRENT_LOG}"
+      info "Both arena panes answered with OK"
+      return 0
+    fi
+
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+
+  echo "=== LEFT PANE ===" >>"${CURRENT_LOG}"
+  echo "$left" >>"${CURRENT_LOG}"
+  echo "=== RIGHT PANE ===" >>"${CURRENT_LOG}"
+  echo "$right" >>"${CURRENT_LOG}"
+  error "Did not find OK in the last 40 lines of both panes within ${timeout}s"
+  return 1
+}
+
 # ─── Reprompt Helper ──────────────────────────────────────────────────────────
 
 # Reprompt an agent in a specific tmux window.
@@ -540,9 +699,9 @@ reprompt_agent_in_window() {
   sleep_ms 500
 }
 
-# Get the arena agent window index (first ah-task window).
+# Get the arena agent window index (first non-dashboard task window).
 get_arena_window() {
-  list_windows | grep "ah-task" | head -1 | cut -d: -f1
+  task_windows | head -1 | cut -d: -f1
 }
 
 # Reprompt left arena agent (pane 0 in the arena window).
@@ -672,14 +831,7 @@ run_ds117() {
   # Verify the arena card shows two different providers (the "vs" format)
   local pane
   pane=$(capture_pane)
-  if echo "$pane" | grep -qE "Codex.*vs.*Claude|Claude.*vs.*Codex"; then
-    info "Arena card shows two different providers (Codex vs Claude)"
-  elif echo "$pane" | grep -q " vs "; then
-    info "Arena card shows 'vs' title (providers may differ from expected)"
-  else
-    error "Arena card does not show expected 'vs' format"
-    ok=false
-  fi
+  if ! verify_arena_provider_pair; then ok=false; fi
 
   # Snapshot dashboard
   echo "$pane" >>"$log_file"
@@ -733,7 +885,7 @@ run_ds119() {
     record_result "DS-119" "FAIL" "Dashboard failed to start"
     return
   }
-  full_arena_launch "Reply with exactly one word: DONE"
+  full_arena_launch "$(short_arena_prompt)"
 
   local ok=true
   if ! verify_both_agents_started; then ok=false; fi
@@ -765,7 +917,7 @@ run_ds120() {
     record_result "DS-120" "FAIL" "Dashboard failed to start"
     return
   }
-  full_arena_launch "Reply with exactly one word: DONE"
+  full_arena_launch "$(short_arena_prompt)"
 
   local ok=true
   if ! verify_both_agents_started; then ok=false; fi
@@ -807,7 +959,7 @@ run_ds121() {
     record_result "DS-121" "FAIL" "Dashboard failed to start"
     return
   }
-  full_arena_launch "Reply with exactly one word: DONE"
+  full_arena_launch "$(short_arena_prompt)"
 
   local ok=true
   if ! verify_both_agents_started; then ok=false; fi
@@ -842,7 +994,7 @@ run_ds122() {
     record_result "DS-122" "FAIL" "Dashboard failed to start"
     return
   }
-  full_arena_launch "Reply with exactly one word: DONE"
+  full_arena_launch "$(short_arena_prompt)"
 
   local ok=true
   if ! verify_both_agents_started; then ok=false; fi
@@ -911,7 +1063,7 @@ run_ds123() {
   # Check that loser agent window was cleaned up (should go from 2 to 1 or fewer)
   sleep 3
   local win_count
-  win_count=$(list_windows | grep -c "ah-task" || true)
+  win_count=$(task_window_count)
   info "Agent windows remaining after Keep Left: $win_count"
   echo "Windows after keep: $(list_windows)" >>"$log_file"
 
@@ -935,7 +1087,7 @@ run_ds124() {
     record_result "DS-124" "FAIL" "Dashboard failed to start"
     return
   }
-  full_arena_launch "Reply with exactly one word: DONE"
+  full_arena_launch "$(short_arena_prompt)"
 
   local ok=true
   if ! verify_both_agents_started; then ok=false; fi
@@ -1095,7 +1247,7 @@ run_ds126() {
 
   # Verify agent windows are cleaned up
   local remaining_windows
-  remaining_windows=$(list_windows | grep -c "ah-task" || true)
+  remaining_windows=$(task_window_count)
   info "Agent windows remaining after kill+clear: $remaining_windows"
 
   echo "After kill+clear:" >>"$log_file"
@@ -1136,11 +1288,7 @@ run_ds127() {
   if ! verify_running_or_active_status; then ok=false; fi
   if ! verify_idle_status "$IDLE_TIMEOUT"; then ok=false; fi
 
-  # Verify arena card title shows "vs" (both agents present)
-  if ! capture_pane | grep -q " vs "; then
-    error "Arena 'vs' title not found"
-    ok=false
-  fi
+  if ! verify_arena_provider_pair; then ok=false; fi
 
   capture_pane >>"$log_file"
   stop_dashboard
@@ -1218,7 +1366,7 @@ run_ds130() {
     record_result "DS-130" "FAIL" "Dashboard failed to start"
     return
   }
-  full_arena_launch "Reply with exactly one word: DONE"
+  full_arena_launch "$(short_arena_prompt)"
 
   local ok=true
   if ! verify_both_agents_started; then ok=false; fi
@@ -1346,7 +1494,7 @@ run_ds131() {
 
     # Verify cleanup
     local win_count
-    win_count=$(list_windows | grep -c "ah-task" || true)
+    win_count=$(task_window_count)
     if ((win_count > 0)); then
       warn "Cycle $cycle: $win_count agent windows still remain after clear"
     else
@@ -1398,7 +1546,7 @@ run_ds132() {
   local ok=true
 
   # Wait for agent window to appear
-  if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+  if ! wait_for_task_window "$AGENT_START_TIMEOUT"; then
     record_result "DS-132" "FAIL" "No agent window appeared within ${AGENT_START_TIMEOUT}s"
     stop_dashboard
     return
@@ -1411,7 +1559,7 @@ run_ds132() {
 
   # Switch to agent window
   local win_idx
-  win_idx=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+  win_idx=$(get_arena_window)
   if [[ -z "$win_idx" ]]; then
     record_result "DS-132" "FAIL" "Could not find agent window index"
     stop_dashboard
@@ -1478,6 +1626,35 @@ run_ds132() {
   fi
 }
 
+# DS-133: Arena smoke — both panes answer with standalone OK
+run_ds133() {
+  local log_file="${LOG_DIR}/DS-133.log"
+  CURRENT_LOG="$log_file"
+  info "=== DS-133: Arena smoke — both answer with OK ==="
+
+  start_dashboard || {
+    record_result "DS-133" "FAIL" "Dashboard failed to start"
+    return
+  }
+
+  full_arena_launch "$(ok_smoke_prompt)"
+
+  local ok=true
+  if ! verify_both_agents_started; then ok=false; fi
+  if ! verify_running_or_active_status; then ok=false; fi
+  if ! verify_both_panes_answer_ok 90; then ok=false; fi
+
+  capture_pane >>"$log_file"
+  list_windows >>"$log_file"
+  stop_dashboard
+
+  if $ok; then
+    record_result "DS-133" "PASS" "Both arena panes answered with standalone OK"
+  else
+    record_result "DS-133" "FAIL" "Arena OK smoke failed (see $log_file)"
+  fi
+}
+
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
 main() {
@@ -1541,6 +1718,7 @@ main() {
   should_run "DS-130" && run_ds130
   should_run "DS-131" && run_ds131
   should_run "DS-132" && run_ds132
+  should_run "DS-133" && run_ds133
 
   # Print summary
   echo ""

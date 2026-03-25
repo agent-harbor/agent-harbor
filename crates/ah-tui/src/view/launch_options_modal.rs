@@ -98,7 +98,7 @@ pub fn render_advanced_launch_options_modal(
     // But we need to be careful not to overwrite content or mess up padding.
     // Let's try rendering a vertical line widget if available, or just use border on right pane.
 
-    let _options_height = render_options_column(frame, model, left_area, theme);
+    let _options_height = render_options_column(frame, model, left_area, theme, hit_registry);
 
     // Draw separator line
     let separator_x = left_area.x + left_area.width;
@@ -481,6 +481,7 @@ fn render_options_column(
     model: &LaunchOptionsViewModel,
     area: Rect,
     theme: &Theme,
+    hit_registry: &mut HitTestRegistry<MouseAction>,
 ) -> u16 {
     let options = get_renderable_options(&model.config);
 
@@ -537,6 +538,7 @@ fn render_options_column(
             processed_count += 2;
             headers_rendered += 1;
         } else {
+            hit_registry.register(row_area, MouseAction::LaunchOptionsSelectField(i));
             let (bg, fg) = if is_selected {
                 (theme.primary, theme.surface)
             } else {

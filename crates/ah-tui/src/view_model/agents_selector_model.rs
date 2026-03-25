@@ -1133,6 +1133,22 @@ impl ViewModel {
                 self.needs_redraw = true;
                 true
             }
+            ModalType::ShortcutHelp { entries } => {
+                if entries.is_empty() {
+                    return false;
+                }
+                let last_index = entries.len().saturating_sub(1);
+                match direction {
+                    NavigationDirection::Next => {
+                        modal.selected_index = (modal.selected_index + 1).min(last_index);
+                    }
+                    NavigationDirection::Previous => {
+                        modal.selected_index = modal.selected_index.saturating_sub(1);
+                    }
+                }
+                self.needs_redraw = true;
+                true
+            }
             ModalType::EnumSelection {
                 options,
                 selected_index,
@@ -1342,6 +1358,10 @@ impl ViewModel {
                 // Settings don't have filtered options based on input
                 modal.filtered_options = Vec::new();
             }
+            ModalType::ShortcutHelp { .. } => {
+                // Shortcut help is read-only and uses selected_index as scroll position.
+                modal.filtered_options = Vec::new();
+            }
             ModalType::LaunchOptions { .. } => {
                 // Launch options don't have filtered options based on input
                 // The options are static
@@ -1485,6 +1505,10 @@ impl ViewModel {
                 ModalType::Settings { .. } => {
                     // Settings modals may have text input fields - for now, ignore character input
                     // as settings are handled via navigation and selection
+                    return false;
+                }
+                ModalType::ShortcutHelp { .. } => {
+                    // Shortcut help is read-only; character input should not edit it.
                     return false;
                 }
                 ModalType::EnumSelection { .. } => {
@@ -1697,6 +1721,10 @@ impl ViewModel {
                     // Settings modals don't handle backspace
                     return false;
                 }
+                ModalType::ShortcutHelp { .. } => {
+                    // Shortcut help is read-only; backspace has no effect.
+                    return false;
+                }
                 ModalType::TaskInfo => {
                     // Task info modals are read-only; backspace has no effect
                     return false;
@@ -1769,6 +1797,10 @@ impl ViewModel {
                 }
                 ModalType::Settings { .. } => {
                     // Settings modals don't handle delete
+                    return false;
+                }
+                ModalType::ShortcutHelp { .. } => {
+                    // Shortcut help is read-only; delete has no effect.
                     return false;
                 }
                 ModalType::TaskInfo => {
@@ -4119,6 +4151,7 @@ pub enum MouseAction {
     ToggleAgentGroup(usize),
     ModalApplyChanges,
     ModalCancelChanges,
+    LaunchOptionsSelectField(usize),
     LaunchOptionsSelectAction(usize),
     /// Open the branch creation dialog from the branch selector modal
     CreateNewBranch,
@@ -4664,6 +4697,9 @@ pub enum ModalType {
     Search {
         placeholder: String,
     },
+    ShortcutHelp {
+        entries: Vec<ShortcutHelpEntry>,
+    },
     AgentSelection {
         options: Vec<AgentSelectionViewModel>,
         /// Per-group expansion state for the tree-style agent selector.
@@ -4684,6 +4720,13 @@ pub enum ModalType {
     },
     /// Read-only task info modal backed by precomputed lines.
     TaskInfo,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShortcutHelpEntry {
+    pub key: String,
+    pub description: String,
+    pub category: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6731,6 +6774,22 @@ impl ViewModel {
         // NOTE: Ctrl+J → Shift+Enter normalization is handled centrally by
         // InputState::preprocess_key_event() in the dashboard event loop,
         // so `key` already has the correct code/modifiers by the time it arrives here.
+
+        if is_shortcut_help_key(&key) {
+            match self.modal_state {
+                ModalState::None => {
+                    self.open_modal(ModalState::ShortcutHelp);
+                    self.needs_redraw = true;
+                    return true;
+                }
+                ModalState::ShortcutHelp => {
+                    self.close_modal(false);
+                    self.needs_redraw = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
 
         // Autocomplete dropdown "standard" UI behavior:
         // - Up/Down navigates the dropdown selection (does not wrap).
@@ -10492,6 +10551,15 @@ impl ViewModel {
                 }
                 // For other action indices (0-9), do nothing - they should only be triggered via keyboard
             }
+            MouseAction::LaunchOptionsSelectField(option_index) => {
+                if let Some(modal) = &mut self.active_modal {
+                    if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
+                        view_model.active_column = LaunchOptionsColumn::Options;
+                        view_model.selected_option_index = option_index;
+                        self.needs_redraw = true;
+                    }
+                }
+            }
             MouseAction::SettingsSelectTab(tab_index) => {
                 if let Some(settings_dialog) = &mut self.settings_dialog {
                     // Convert tab_index to SettingsTab and set it
@@ -10824,6 +10892,18 @@ impl ViewModel {
             }
         });
 
+        let branch_creation_fallback_items = self
+            .branch_selector
+            .as_ref()
+            .map(|selector| {
+                if selector.filtered_branches.is_empty() {
+                    selector.all_branches.clone()
+                } else {
+                    selector.filtered_branches.clone()
+                }
+            })
+            .unwrap_or_default();
+
         // Initialize repository selector if opening RepositorySearch modal
         if matches!(modal_state, ModalState::RepositorySearch) {
             // Get current repository ID from the focused draft card (if any)
@@ -10931,15 +11011,21 @@ impl ViewModel {
                 .filter(|b| !b.is_empty() && b != "-");
 
             // Convert available branches to display items for the creation dialog
-            let branch_display_items: Vec<crate::view_model::BranchDisplayItem> = self
+            let branch_display_items: Vec<crate::view_model::BranchDisplayItem> = if self
                 .available_branches
-                .iter()
-                .map(|b| {
-                    crate::view_model::BranchSelectorViewModel::domain_branch_to_display_item_public(
-                        b,
-                    )
-                })
-                .collect();
+                .is_empty()
+            {
+                branch_creation_fallback_items
+            } else {
+                self.available_branches
+                        .iter()
+                        .map(|b| {
+                            crate::view_model::BranchSelectorViewModel::domain_branch_to_display_item_public(
+                                b,
+                            )
+                        })
+                        .collect()
+            };
 
             self.branch_creation = Some(crate::view_model::BranchCreationViewModel::new(
                 branch_display_items,
@@ -12721,6 +12807,15 @@ fn create_modal_view_model(
 ) -> Option<ModalViewModel> {
     match modal_state {
         ModalState::None => None,
+        ModalState::ShortcutHelp => Some(ModalViewModel {
+            title: "Keyboard Shortcuts".to_string(),
+            input_value: String::new(),
+            filtered_options: Vec::new(),
+            selected_index: 0,
+            modal_type: ModalType::ShortcutHelp {
+                entries: default_shortcut_help_entries(),
+            },
+        }),
         ModalState::RepositorySearch => {
             let selected_repo = current_draft.as_ref().map(|draft| draft.repository.as_str());
             let (options, selected_index) =
@@ -12900,6 +12995,77 @@ fn create_modal_view_model(
         // ModalViewModel pattern, so we return None here.
         ModalState::BranchCreation => None,
     }
+}
+
+fn default_shortcut_help_entries() -> Vec<ShortcutHelpEntry> {
+    vec![
+        ShortcutHelpEntry {
+            category: "Global".to_string(),
+            key: "?".to_string(),
+            description: "Show or close this help".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Global".to_string(),
+            key: "Esc".to_string(),
+            description: "Close the active dialog or quit the dashboard".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Draft".to_string(),
+            key: "Ctrl+N".to_string(),
+            description: "Create a new draft task".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Draft".to_string(),
+            key: "Ctrl+Enter".to_string(),
+            description: "Open Advanced Launch Options".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Draft".to_string(),
+            key: "Shift+Enter / Ctrl+J".to_string(),
+            description: "Insert a newline without launching".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Dashboard".to_string(),
+            key: "Tab / Shift+Tab".to_string(),
+            description: "Move focus between draft controls".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Dashboard".to_string(),
+            key: "Ctrl+F".to_string(),
+            description: "Search tasks".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Dashboard".to_string(),
+            key: "Enter".to_string(),
+            description: "Launch or activate the focused action".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Task".to_string(),
+            key: "F1".to_string(),
+            description: "Return from the active task window to the dashboard".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Task".to_string(),
+            key: "Ctrl+C".to_string(),
+            description: "Interrupt the focused task without clearing it".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Task".to_string(),
+            key: "Up / Down".to_string(),
+            description: "Navigate task cards, selectors, or session output".to_string(),
+        },
+        ShortcutHelpEntry {
+            category: "Modal".to_string(),
+            key: "Esc".to_string(),
+            description: "Dismiss the active modal dialog".to_string(),
+        },
+    ]
+}
+
+fn is_shortcut_help_key(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char('?'))
+        || (matches!(key.code, KeyCode::Char('/')) && key.modifiers.contains(KeyModifiers::SHIFT))
+        || (matches!(key.code, KeyCode::Char('/')) && key.modifiers.contains(KeyModifiers::CONTROL))
 }
 
 fn build_modal_options(

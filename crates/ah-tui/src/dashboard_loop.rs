@@ -1014,6 +1014,60 @@ fn modal_group_descriptor(view_model: &ViewModel, kind: &str, index: usize) -> O
     }
 }
 
+fn launch_options_field_target_id(index: usize) -> String {
+    let descriptor = match index {
+        1 => "sandbox-profile",
+        2 => "working-copy-mode",
+        3 => "fs-snapshots",
+        4 => "devcontainer-path-tag",
+        5 => "allow-egress",
+        6 => "allow-containers",
+        7 => "allow-vms",
+        8 => "allow-web-search",
+        10 => "interactive-mode",
+        11 => "output-format",
+        12 => "agent-ui-style",
+        13 => "task-executor",
+        14 => "nodejs-interpreter",
+        15 => "record-session",
+        16 => "arena-mode",
+        17 => "timeout",
+        18 => "llm-provider",
+        19 => "environment-variables",
+        21 => "delivery-method",
+        22 => "target-branch",
+        23 => "create-task-files",
+        24 => "create-metadata-commits",
+        25 => "notifications",
+        26 => "labels",
+        27 => "fleet",
+        _ => "",
+    };
+
+    if descriptor.is_empty() {
+        format!("modal-field:launch_options:{index}")
+    } else {
+        format!("modal-field:launch_options:{index}:{descriptor}")
+    }
+}
+
+fn settings_tab_target_id(index: usize) -> Option<String> {
+    let tabs = crate::view_model::settings_dialog::SettingsTab::all();
+    let tab = tabs.get(index)?;
+    Some(format!(
+        "modal-tab:settings:{index}:{}",
+        automation_slug(tab.display_name())
+    ))
+}
+
+fn settings_field_target_id(view_model: &ViewModel, index: usize) -> Option<String> {
+    let settings_dialog = view_model.settings_dialog.as_ref()?;
+    Some(format!(
+        "modal-field:settings:{}:{index}",
+        automation_slug(settings_dialog.active_tab.display_name())
+    ))
+}
+
 fn modal_option_descriptor(view_model: &ViewModel, kind: &str, index: usize) -> Option<String> {
     match kind {
         "repository_selector" => view_model
@@ -1243,7 +1297,15 @@ fn target_id_for_action(view_model: &ViewModel, action: &MouseAction) -> Option<
             let kind = active_modal_kind(view_model)?;
             Some(format!("modal-button:{}:cancel", kind))
         }
+        MouseAction::LaunchOptionsSelectField(index) => {
+            Some(launch_options_field_target_id(*index))
+        }
+        MouseAction::LaunchOptionsSelectAction(10) => {
+            Some("modal-button:launch_options:settings".to_string())
+        }
         MouseAction::CreateNewBranch => Some("modal-button:branch_selector:create-new".to_string()),
+        MouseAction::SettingsSelectTab(index) => settings_tab_target_id(*index),
+        MouseAction::SettingsSelectField(index) => settings_field_target_id(view_model, *index),
         _ => None,
     }
 }
@@ -1252,6 +1314,7 @@ fn active_modal_kind(view_model: &ViewModel) -> Option<&'static str> {
     match view_model.modal_state {
         crate::view_model::ModalState::None => None,
         crate::view_model::ModalState::TaskSearch => Some("task_search"),
+        crate::view_model::ModalState::ShortcutHelp => Some("shortcut_help"),
         crate::view_model::ModalState::RepositorySearch => Some("repository_selector"),
         crate::view_model::ModalState::BranchSearch => Some("branch_selector"),
         crate::view_model::ModalState::BranchCreation => Some("branch_creation"),
@@ -1322,6 +1385,16 @@ fn describe_active_modal(view_model: &ViewModel) -> serde_json::Value {
 
 fn active_modal_selected_index(view_model: &ViewModel, kind: &str) -> usize {
     match kind {
+        "launch_options" => view_model
+            .active_modal
+            .as_ref()
+            .and_then(|modal| match &modal.modal_type {
+                crate::view_model::ModalType::LaunchOptions { view_model } => {
+                    Some(view_model.selected_option_index)
+                }
+                _ => None,
+            })
+            .unwrap_or_default(),
         "repository_selector" => view_model
             .repository_selector
             .as_ref()
@@ -1569,6 +1642,34 @@ mod tests {
         assert_eq!(
             automation_slug("  GPT-5.2 Codex (medium thinking)  "),
             "gpt-5-2-codex-medium-thinking"
+        );
+    }
+
+    #[test]
+    fn launch_options_field_target_ids_are_stable_and_descriptive() {
+        assert_eq!(
+            launch_options_field_target_id(1),
+            "modal-field:launch_options:1:sandbox-profile"
+        );
+        assert_eq!(
+            launch_options_field_target_id(3),
+            "modal-field:launch_options:3:fs-snapshots"
+        );
+        assert_eq!(
+            launch_options_field_target_id(27),
+            "modal-field:launch_options:27:fleet"
+        );
+    }
+
+    #[test]
+    fn settings_tab_target_ids_use_tab_names() {
+        assert_eq!(
+            settings_tab_target_id(0).as_deref(),
+            Some("modal-tab:settings:0:general")
+        );
+        assert_eq!(
+            settings_tab_target_id(2).as_deref(),
+            Some("modal-tab:settings:2:agent-settings")
         );
     }
 }
