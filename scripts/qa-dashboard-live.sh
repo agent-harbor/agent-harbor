@@ -665,6 +665,17 @@ set_attached_dashboard_agents() {
     attempts=$((attempts + 1))
   done
 
+  if [[ "$error_output" == *"Unknown dashboard agent display name"* ]]; then
+    attempts=0
+    while ((attempts < 40)); do
+      if attached_draft_agents_match "$expected_json"; then
+        return 0
+      fi
+      sleep_ms 250
+      attempts=$((attempts + 1))
+    done
+  fi
+
   if [[ -n "$error_output" ]]; then
     printf '%s\n' "$error_output" >&2
   fi

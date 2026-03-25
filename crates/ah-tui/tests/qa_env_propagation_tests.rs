@@ -793,13 +793,15 @@ fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
     assert!(
         fn_body.contains("attached_draft_agents_match \"$expected_json\"")
             && fn_body.contains("while ((attempts < 12))")
+            && fn_body.contains("if [[ \"$error_output\" == *\"Unknown dashboard agent display name\"* ]]")
+            && fn_body.contains("while ((attempts < 40))")
             && fn_body.contains("sleep_ms 250"),
-        "direct attached draft-agent restore should check current selection first and retry while the catalog settles"
+        "direct attached draft-agent restore should check current selection first, retry while the catalog settles, and suppress transient unknown-display-name startup errors once the desired selection appears"
     );
 
     writeln!(
         log,
-        "PASS: direct attached draft-agent restore retries until the attached catalog is ready"
+        "PASS: direct attached draft-agent restore retries until the attached catalog is ready and tolerates transient unknown-display-name startup races"
     )
     .unwrap();
 }

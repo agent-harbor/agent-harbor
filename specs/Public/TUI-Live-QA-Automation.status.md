@@ -124,6 +124,15 @@ Build a "Playwright for the TUI" workflow that can:
   startup prompt.
 - Added regression coverage for that status-wait integration so trust-prompt
   dismissal remains part of the attached cheap-completion path.
+- The first fresh `qa-dev-loop-41` rerun confirmed that the direct agent
+  restore now eventually settled onto the requested Codex profile, but it could
+  still print a transient `Unknown dashboard agent display name(s)` error
+  before the selection stabilized, which polluted the run log even though the
+  startup recovered.
+- `set_attached_dashboard_agents()` now performs a final inspect-driven settle
+  wait for that specific transient error and returns success if the requested
+  selection appears during the post-error settle window, so startup recovery no
+  longer logs a false attached failure.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two
