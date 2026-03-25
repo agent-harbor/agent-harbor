@@ -1559,7 +1559,9 @@ select_attached_dashboard_agent_from_target() {
 
     if [[ -n "$option_id" ]]; then
       control_click_target "$option_id" || true
-    else
+    fi
+
+    if [[ -z "$option_id" ]] || [[ -n "$option_index" ]]; then
       local selected_index
       selected_index="$(attached_modal_selected_index)"
       [[ -n "$selected_index" ]] || selected_index=0
@@ -1577,6 +1579,7 @@ select_attached_dashboard_agent_from_target() {
 
       send_keys Enter
     fi
+
     for verify_attempt in $(seq 1 10); do
       sleep_ms 200
       current_selection="$(selected_agent_label_for_target "$target_id")"

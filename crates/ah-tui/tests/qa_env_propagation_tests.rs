@@ -607,6 +607,40 @@ fn qa_script_requires_applied_selection_before_ds028_launch_check() {
     .unwrap();
 }
 
+/// When the exact modal option target is visible but its click path is a no-op,
+/// the attached selector should still drive the live modal with Up/Down/Enter
+/// using the visible selected index and option index before it gives up.
+#[test]
+fn qa_script_falls_back_to_keyboard_selection_after_click_noop() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_falls_back_to_keyboard_selection_after_click_noop");
+
+    let source = read_qa_script();
+
+    let selector_fn = source
+        .split("select_attached_dashboard_agent_from_target() {")
+        .nth(1)
+        .expect("select_attached_dashboard_agent_from_target() should exist");
+
+    assert!(
+        selector_fn.contains("if [[ -n \"$option_id\" ]]; then")
+            && selector_fn.contains("control_click_target \"$option_id\" || true"),
+        "selector should attempt the exact modal option click first"
+    );
+    assert!(
+        selector_fn.contains("if [[ -z \"$option_id\" ]] || [[ -n \"$option_index\" ]]; then")
+            && selector_fn.contains("selected_index=\"$(attached_modal_selected_index)\"")
+            && selector_fn.contains("send_keys Enter"),
+        "selector should fall back to keyboard navigation when a visible option index exists"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached selector falls back to keyboard navigation after click no-op"
+    )
+    .unwrap();
+}
+
 /// Attached baseline resets should explicitly restore launch defaults and wait
 /// for the draft to settle before late-section assertions start sampling state.
 #[test]

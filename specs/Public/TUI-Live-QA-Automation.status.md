@@ -610,6 +610,9 @@ Fix status:
     `GPT-5.2 Codex (medium)`) instead of a fuzzy alias like `codex medium`,
     which did not match the live modal option text after the prior `opus`
     filter scenario
+  - when the exact modal option is visible but click selection is a no-op, the
+    runner now still falls back to `selected_index -> option_index -> Enter`
+    keyboard navigation before it records `DS-028` as failed
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
