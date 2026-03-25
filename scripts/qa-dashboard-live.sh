@@ -752,6 +752,20 @@ codex_idle_prompt_visible_in_task_window() {
   echo "$pane" | grep -q "^› "
 }
 
+codex_connectivity_failure_prompt_visible_in_task_window() {
+  [[ "$CURRENT_AGENT_LABEL" == "Codex" ]] || return 1
+
+  local window_index pane
+  window_index="$(first_task_window_index)"
+  [[ -n "$window_index" ]] || return 1
+
+  pane="$(capture_window_pane "$window_index")"
+  [[ -n "$pane" ]] || return 1
+
+  echo "$pane" | grep -q "^› " &&
+    echo "$pane" | grep -qE "Stream disconnected before completion|Reconnecting\\.\\.\\."
+}
+
 visible_task_action_target() {
   local action="$1"
   local inspect_json task_id task_target
@@ -2166,6 +2180,9 @@ run_section_b() {
     elif codex_idle_prompt_visible_in_task_window; then
       record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
       save_trace "DS-014" "codex_idle_dependency_iter${iter}"
+    elif codex_connectivity_failure_prompt_visible_in_task_window; then
+      record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
+      save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
     else
       record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
       save_trace "DS-014" "timeout_iter${iter}"

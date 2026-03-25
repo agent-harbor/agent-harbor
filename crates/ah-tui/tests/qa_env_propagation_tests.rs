@@ -834,6 +834,31 @@ fn qa_script_wait_for_status_keeps_dismissing_task_trust_prompts() {
     .unwrap();
 }
 
+/// Cheap Codex completion checks should explicitly classify external provider
+/// connectivity failures once the pane has returned to a prompt, otherwise the
+/// attached live sweep stalls behind transient upstream issues instead of
+/// moving on to the remaining scenarios.
+#[test]
+fn qa_script_classifies_codex_connectivity_failures_as_external_dependency() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_classifies_codex_connectivity_failures_as_external_dependency",
+    );
+
+    let source = read_qa_script();
+    assert!(
+        source.contains("codex_connectivity_failure_prompt_visible_in_task_window()")
+            && source.contains("Stream disconnected before completion|Reconnecting\\\\.\\\\.\\\\.")
+            && source.contains("Codex provider connectivity failed before completion; external dependency prevented cheap completion"),
+        "the attached runner should classify prompt-visible Codex connectivity failures as an external dependency instead of a product failure"
+    );
+
+    writeln!(
+        log,
+        "PASS: the attached runner classifies prompt-visible Codex connectivity failures as an external dependency"
+    )
+    .unwrap();
+}
+
 /// Late attached launch sections should wait for either a visible task card or
 /// actionable launch feedback instead of sampling the dashboard immediately
 /// after a successful launch toast.

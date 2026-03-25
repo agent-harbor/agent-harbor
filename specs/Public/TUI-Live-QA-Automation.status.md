@@ -142,6 +142,15 @@ Build a "Playwright for the TUI" workflow that can:
   direct draft-agent replacement. That avoids needless startup writes and
   removes the spurious `Unknown dashboard agent display name(s)` error on fresh
   dashboards that are already converging to the right family.
+- The follow-up `qa-dev-loop-43` rerun removed that startup noise, but it
+  exposed a separate external dependency in Section B: live Codex could return
+  to a prompt with `Stream disconnected before completion` / `Reconnecting...`
+  before the cheap completion task finished, which would otherwise stall
+  `DS-014` behind upstream connectivity rather than a dashboard/product issue.
+- The attached runner now classifies that prompt-visible Codex connectivity
+  failure as an external dependency and records `DS-014` as `SKIP` with a
+  capture artifact instead of hanging the rest of the campaign behind one
+  provider outage.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two
