@@ -459,6 +459,16 @@ impl FsCore {
         })
     }
 
+    /// Get a reference to the storage backend (crate-internal).
+    pub(crate) fn storage(&self) -> Arc<dyn StorageBackend> {
+        Arc::clone(&self.storage)
+    }
+
+    /// Get a reference to the node table (crate-internal).
+    pub(crate) fn nodes(&self) -> &Mutex<HashMap<NodeId, Node>> {
+        &self.nodes
+    }
+
     /// Create a new FsCore instance with RamDisk backstore for testing
     ///
     /// This creates an APFS RAM disk and configures the FsCore to use it for backstore operations.

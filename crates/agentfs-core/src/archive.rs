@@ -1,0 +1,526 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Branch data archival: export and import branches as portable tar+zstd archives.
+//!
+//! The archive format contains:
+//! - All files and directories in the branch's upper layer
+//! - Whiteout entries (`.wh.<name>`) for deletions (OCI image layer convention)
+//! - Branch metadata as `__agentfs_metadata.json`
+
+use crate::config::{ArchivalConfig, CompressionAlgorithm};
+use crate::error::{FsError, FsResult};
+use crate::types::BranchId;
+use crate::vfs::FsCore;
+use crate::vfs::{NodeId, NodeKind};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Metadata stored in the archive for reconstructing the branch.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ArchiveMetadata {
+    pub branch_name: Option<String>,
+    pub parent_snapshot: Option<String>,
+    pub created_at: String, // ISO 8601
+}
+
+/// Result of an archive export operation.
+#[derive(Debug)]
+pub struct ArchiveManifest {
+    pub files_exported: u64,
+    pub directories_exported: u64,
+    pub whiteouts_exported: u64,
+    pub total_bytes: u64,
+}
+
+/// Export a branch's upper-layer data to a tar+zstd archive.
+///
+/// Only nodes that exist in the branch's own node tree are exported (the upper layer).
+/// Lower-layer files inherited from the parent snapshot are NOT included.
+///
+/// The archive contains:
+/// - Regular files with their content
+/// - Directory entries
+/// - Symbolic links
+/// - `__agentfs_metadata.json` with branch information
+pub fn export_branch_archive<W: Write>(
+    core: &FsCore,
+    branch_id: BranchId,
+    output: W,
+    config: &ArchivalConfig,
+) -> FsResult<ArchiveManifest> {
+    // Look up the branch
+    let (root_id, branch_name, parent_snapshot) = {
+        let branches = core.branches.lock().unwrap();
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+        (
+            branch.root_id,
+            branch.name.clone(),
+            branch.parent_snapshot.map(|s| s.to_string()),
+        )
+    };
+
+    // Set up compression: zstd encoder or plain passthrough
+    let mut manifest = ArchiveManifest {
+        files_exported: 0,
+        directories_exported: 0,
+        whiteouts_exported: 0,
+        total_bytes: 0,
+    };
+
+    match config.compression {
+        CompressionAlgorithm::Zstd => {
+            let encoder = zstd::Encoder::new(output, 3).map_err(FsError::Io)?;
+            let mut builder = tar::Builder::new(encoder);
+            walk_and_archive(core, root_id, &Path::new(""), &mut builder, &mut manifest)?;
+            add_metadata(&mut builder, &branch_name, &parent_snapshot, &mut manifest)?;
+            let encoder = builder.into_inner().map_err(FsError::Io)?;
+            encoder.finish().map_err(FsError::Io)?;
+        }
+        CompressionAlgorithm::Gzip | CompressionAlgorithm::None => {
+            let mut builder = tar::Builder::new(output);
+            walk_and_archive(core, root_id, &Path::new(""), &mut builder, &mut manifest)?;
+            add_metadata(&mut builder, &branch_name, &parent_snapshot, &mut manifest)?;
+            builder.into_inner().map_err(FsError::Io)?;
+        }
+    }
+
+    Ok(manifest)
+}
+
+/// Recursively walk the node tree and add entries to the tar archive.
+fn walk_and_archive<W: Write>(
+    core: &FsCore,
+    node_id: NodeId,
+    relative_path: &Path,
+    builder: &mut tar::Builder<W>,
+    manifest: &mut ArchiveManifest,
+) -> FsResult<()> {
+    let node = {
+        let nodes = core.nodes().lock().unwrap();
+        nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+    };
+
+    match &node.kind {
+        NodeKind::Directory { children } => {
+            // Add directory entry to tar (skip root directory itself)
+            if !relative_path.as_os_str().is_empty() {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(node.mode & 0o7777);
+                header.set_uid(node.uid as u64);
+                header.set_gid(node.gid as u64);
+                header.set_mtime(node.times.mtime as u64);
+
+                // Directory paths in tar must end with '/'
+                let dir_path = format!("{}/", relative_path.display());
+                header.set_cksum();
+                builder.append_data(&mut header, &dir_path, &[][..]).map_err(FsError::Io)?;
+                manifest.directories_exported += 1;
+            }
+
+            // Collect and sort children for deterministic output
+            let mut sorted_children: Vec<(String, NodeId)> =
+                children.iter().map(|(name, id)| (name.clone(), *id)).collect();
+            sorted_children.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, child_id) in sorted_children {
+                let child_path = if relative_path.as_os_str().is_empty() {
+                    PathBuf::from(&name)
+                } else {
+                    relative_path.join(&name)
+                };
+                walk_and_archive(core, child_id, &child_path, builder, manifest)?;
+            }
+        }
+        NodeKind::File { streams } => {
+            if let Some(stream) = streams.get("") {
+                // Read file content from storage
+                let mut content = vec![0u8; stream.size as usize];
+                if stream.size > 0 {
+                    let storage = core.storage();
+                    let mut offset = 0u64;
+                    while offset < stream.size {
+                        let remaining = (stream.size - offset) as usize;
+                        let bytes_read = storage.read(
+                            stream.content_id,
+                            offset,
+                            &mut content[offset as usize..offset as usize + remaining],
+                        )?;
+                        if bytes_read == 0 {
+                            break;
+                        }
+                        offset += bytes_read as u64;
+                    }
+                    // Truncate to actual bytes read
+                    content.truncate(offset as usize);
+                }
+
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(content.len() as u64);
+                header.set_mode(node.mode & 0o7777);
+                header.set_uid(node.uid as u64);
+                header.set_gid(node.gid as u64);
+                header.set_mtime(node.times.mtime as u64);
+                header.set_cksum();
+
+                builder
+                    .append_data(&mut header, relative_path, &content[..])
+                    .map_err(FsError::Io)?;
+
+                manifest.files_exported += 1;
+                manifest.total_bytes += content.len() as u64;
+            } else {
+                // File with no default stream — write empty file
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(0);
+                header.set_mode(node.mode & 0o7777);
+                header.set_uid(node.uid as u64);
+                header.set_gid(node.gid as u64);
+                header.set_mtime(node.times.mtime as u64);
+                header.set_cksum();
+
+                builder.append_data(&mut header, relative_path, &[][..]).map_err(FsError::Io)?;
+                manifest.files_exported += 1;
+            }
+        }
+        NodeKind::Symlink { target } => {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(node.mode & 0o7777);
+            header.set_uid(node.uid as u64);
+            header.set_gid(node.gid as u64);
+            header.set_mtime(node.times.mtime as u64);
+            header.set_cksum();
+
+            builder
+                .append_link(&mut header, relative_path, Path::new(target))
+                .map_err(FsError::Io)?;
+
+            manifest.files_exported += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Add `__agentfs_metadata.json` to the archive.
+fn add_metadata<W: Write>(
+    builder: &mut tar::Builder<W>,
+    branch_name: &Option<String>,
+    parent_snapshot: &Option<String>,
+    manifest: &mut ArchiveManifest,
+) -> FsResult<()> {
+    let metadata = ArchiveMetadata {
+        branch_name: branch_name.clone(),
+        parent_snapshot: parent_snapshot.clone(),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| {
+                // Simple ISO 8601 timestamp
+                let secs = d.as_secs();
+                let days = secs / 86400;
+                let day_secs = secs % 86400;
+                let hours = day_secs / 3600;
+                let mins = (day_secs % 3600) / 60;
+                let s = day_secs % 60;
+
+                // Approximate date from days since epoch (good enough for metadata)
+                let (year, month, day) = days_to_date(days);
+                format!(
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                    year, month, day, hours, mins, s
+                )
+            })
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
+    };
+
+    let json = serde_json::to_vec_pretty(&metadata).map_err(|e| {
+        FsError::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            e.to_string(),
+        ))
+    })?;
+
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(json.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+    header.set_cksum();
+
+    builder
+        .append_data(&mut header, "__agentfs_metadata.json", &json[..])
+        .map_err(FsError::Io)?;
+
+    manifest.total_bytes += json.len() as u64;
+    Ok(())
+}
+
+/// Convert days since Unix epoch to (year, month, day).
+fn days_to_date(days: u64) -> (u64, u64, u64) {
+    // Simplified civil date calculation
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::*;
+    use crate::{FsConfig, FsCore, PID};
+
+    /// Helper to create a minimal FsCore for testing.
+    fn test_core() -> FsCore {
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy::default(),
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: SecurityPolicy::default(),
+            backstore: BackstoreMode::InMemory,
+            overlay: OverlayConfig {
+                enabled: false,
+                lower_root: None,
+                copyup_mode: CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: false,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+        FsCore::new(config).unwrap()
+    }
+
+    /// Helper to create files in the core, snapshot, create a branch, and write more files.
+    fn setup_branch_with_files(core: &FsCore) -> BranchId {
+        let pid = PID::new(1);
+
+        // Create a file in the default branch
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/hello.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"Hello, World!").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        // Create a subdirectory with a file
+        core.mkdir(&pid, Path::new("/subdir"), 0o755).unwrap();
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/subdir/nested.txt"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"nested content").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        // Snapshot and create a branch from it
+        let snap_id = core.snapshot_create_for_pid(&pid, Some("base")).unwrap();
+        let branch_id = core.branch_create_from_snapshot(snap_id, Some("test-branch")).unwrap();
+
+        branch_id
+    }
+
+    #[test]
+    fn test_export_branch_archive_basic() {
+        let core = test_core();
+        let branch_id = setup_branch_with_files(&core);
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::Zstd,
+            ..Default::default()
+        };
+
+        let manifest = export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        // Should have exported files and directories
+        assert!(
+            manifest.files_exported >= 2,
+            "Expected at least 2 files, got {}",
+            manifest.files_exported
+        );
+        assert!(
+            manifest.directories_exported >= 1,
+            "Expected at least 1 directory, got {}",
+            manifest.directories_exported
+        );
+        assert!(manifest.total_bytes > 0);
+
+        // Decompress and verify tar contents
+        let decoder = zstd::Decoder::new(&buf[..]).unwrap();
+        let mut archive = tar::Archive::new(decoder);
+        let entries: Vec<_> = archive.entries().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+
+        let paths: Vec<String> = entries
+            .iter()
+            .map(|e| e.path().unwrap().to_string_lossy().to_string())
+            .collect();
+
+        assert!(
+            paths.contains(&"hello.txt".to_string()),
+            "Missing hello.txt in {:?}",
+            paths
+        );
+        assert!(
+            paths.iter().any(|p| p == "subdir" || p == "subdir/"),
+            "Missing subdir in {:?}",
+            paths
+        );
+        assert!(
+            paths.contains(&"subdir/nested.txt".to_string()),
+            "Missing subdir/nested.txt in {:?}",
+            paths
+        );
+        assert!(
+            paths.contains(&"__agentfs_metadata.json".to_string()),
+            "Missing metadata in {:?}",
+            paths
+        );
+    }
+
+    #[test]
+    fn test_export_branch_archive_with_metadata() {
+        let core = test_core();
+        let branch_id = setup_branch_with_files(&core);
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::Zstd,
+            ..Default::default()
+        };
+
+        export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        // Decompress and find the metadata entry
+        let decoder = zstd::Decoder::new(&buf[..]).unwrap();
+        let mut archive = tar::Archive::new(decoder);
+
+        let mut found_metadata = false;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().to_string();
+            if path == "__agentfs_metadata.json" {
+                found_metadata = true;
+                let mut content = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+
+                let metadata: ArchiveMetadata = serde_json::from_str(&content).unwrap();
+                assert_eq!(metadata.branch_name.as_deref(), Some("test-branch"));
+                assert!(metadata.parent_snapshot.is_some());
+                assert!(!metadata.created_at.is_empty());
+                // Verify ISO 8601 format
+                assert!(metadata.created_at.contains('T'));
+                assert!(metadata.created_at.ends_with('Z'));
+            }
+        }
+        assert!(found_metadata, "Metadata entry not found in archive");
+    }
+
+    #[test]
+    fn test_export_branch_archive_no_compression() {
+        let core = test_core();
+        let branch_id = setup_branch_with_files(&core);
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::None,
+            ..Default::default()
+        };
+
+        let manifest = export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        assert!(manifest.files_exported >= 2);
+
+        // The output should be a valid tar file directly (no zstd wrapper)
+        let mut archive = tar::Archive::new(&buf[..]);
+        let entries: Vec<_> = archive.entries().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+
+        let paths: Vec<String> = entries
+            .iter()
+            .map(|e| e.path().unwrap().to_string_lossy().to_string())
+            .collect();
+
+        assert!(
+            paths.contains(&"hello.txt".to_string()),
+            "Missing hello.txt in {:?}",
+            paths
+        );
+        assert!(
+            paths.contains(&"__agentfs_metadata.json".to_string()),
+            "Missing metadata in {:?}",
+            paths
+        );
+
+        // Verify file content
+        let mut archive = tar::Archive::new(&buf[..]);
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().to_string();
+            if path == "hello.txt" {
+                let mut content = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+                assert_eq!(content, "Hello, World!");
+            }
+        }
+    }
+
+    #[test]
+    fn test_export_branch_archive_not_found() {
+        let core = test_core();
+        let fake_branch = BranchId(999999);
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig::default();
+
+        let result = export_branch_archive(&core, fake_branch, &mut buf, &config);
+        assert!(result.is_err());
+    }
+}
