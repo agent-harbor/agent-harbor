@@ -138,6 +138,14 @@ pub enum BackstoreMode {
         /// Size of RAM disk in megabytes
         size_mb: u32,
     },
+    /// Bump-pointer allocator on a memory-mapped file or block device.
+    /// Enables kernel-assisted I/O via physical extent reporting.
+    BumpAllocator {
+        /// Path to the backing file or block device.
+        device_path: PathBuf,
+        /// Block alignment size in bytes (typically 4096).
+        block_size: u64,
+    },
 }
 
 /// Policy for paths outside the workspace

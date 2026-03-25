@@ -975,6 +975,20 @@ pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> 
             root.clone(),
             *prefer_native_snapshots,
         )?)),
+        BackstoreMode::BumpAllocator {
+            device_path,
+            block_size,
+        } => {
+            // BumpAllocator is a StorageBackend, not a Backstore.
+            // It cannot be used as a Backstore directly. Return an error
+            // directing the caller to use BumpAllocatorBackend via the
+            // storage backend API instead.
+            let _ = (device_path, block_size);
+            Err(FsError::Io(std::io::Error::other(
+                "BumpAllocator is a StorageBackend, not a Backstore; \
+                 use BumpAllocatorBackend::new() or ::from_size() directly",
+            )))
+        }
         BackstoreMode::RamDisk { size_mb } => {
             // RamDisk backstore requires platform-specific provisioning that cannot
             // be performed inside agentfs-core:

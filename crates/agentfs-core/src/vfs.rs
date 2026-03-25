@@ -301,6 +301,13 @@ impl FsCore {
                 // RamDisk creates an APFS volume for backstore, but uses in-memory for core storage
                 Arc::new(crate::storage::InMemoryBackend::new())
             }
+            crate::config::BackstoreMode::BumpAllocator {
+                device_path,
+                block_size,
+            } => Arc::new(crate::bump_allocator::BumpAllocatorBackend::new(
+                device_path.clone(),
+                *block_size,
+            )?),
         };
 
         // Initialize backstore for overlay operations or standalone backstore modes
