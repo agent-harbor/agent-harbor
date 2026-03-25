@@ -11976,6 +11976,10 @@ impl ViewModel {
         if self.modal_state != ModalState::None {
             self.close_modal(false);
         }
+        // Automation resets must clear any persistent task-search filter.
+        // Otherwise later launch checks can succeed underneath a stale search
+        // query and still report zero visible task cards.
+        self.clear_task_search_query();
         let _ = self.clear_dashboard_mouse_handoff_suspension();
         self.autocomplete.close(&mut self.needs_redraw);
 

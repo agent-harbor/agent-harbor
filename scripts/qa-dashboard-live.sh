@@ -509,6 +509,7 @@ reset_attached_dashboard_drafts_to_baseline() {
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
   restore_attached_primary_draft_launch_defaults || return 1
+  clear_visible_tasks_in_attached_dashboard
   wait_for_attached_primary_draft_baseline 10 || return 1
 }
 
@@ -1321,6 +1322,7 @@ wait_for_attached_primary_draft_baseline() {
       and (.dashboard.focus.kind // "") == "draft_task"
       and (.dashboard.focus.element // "") == "TaskDescription"
       and (.dashboard.drafts[0].description // "") == ""
+      and ((.dashboard.visible_tasks // []) | length) == 0
       and (($repo == "") or ((.dashboard.drafts[0].repository // "") == $repo))
       and (($branch == "") or ((.dashboard.drafts[0].branch // "") == $branch))
       and ((.dashboard.drafts[0].sandbox_profile // "local") == "local")
@@ -3647,8 +3649,17 @@ run_section_s() {
             fi
           fi
         else
-          provider_ok=false
           save_trace "DS-277" "${provider}_launch_start_fail_iter${iter}"
+          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          status_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+          error_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+          pane="$(capture_pane)"
+          if printf '%s\n%s\n%s\n' "$status_message" "$error_message" "$pane" |
+            grep -qiE "${provider}|unsupported|not available|Workspace preparation failed|Failed:"; then
+            provider_actionable_count=$((provider_actionable_count + 1))
+          else
+            provider_ok=false
+          fi
         fi
         clear_visible_tasks_in_attached_dashboard
         reset_attached_dashboard_drafts_to_baseline

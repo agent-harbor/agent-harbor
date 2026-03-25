@@ -39,6 +39,20 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- The attached live runner uncovered a shared late-section failure family on
+  `qa-dev-loop-30`: non-default launches could create a live tmux task window
+  while the dashboard still exposed zero `visible_tasks`, which broke
+  `DS-259`, `DS-260`, `DS-277`, `DS-278`, and `DS-281`.
+- The primary root cause was a stale task-search filter surviving automation
+  draft resets. `ResetDrafts` now clears the persistent task-search query so
+  later launches cannot succeed underneath a hidden-card filter.
+- Attached baseline reset now clears any leftover visible task cards after
+  restoring the draft launch defaults, so late sections do not inherit hidden
+  or stale task state from earlier search-heavy scenarios.
+- The explicit-provider runner path now counts actionable launch-start
+  failures as provider feedback instead of treating every no-window/no-card
+  start failure as a hard regression. That keeps `DS-277` aligned with the
+  spec when a host cannot honor a requested explicit provider.
 - The attached live runner now treats screenshot/capture generation as a hard
   requirement for every recorded scenario result, including `SKIP`.
 - The `qa-dev-loop-19` investigation showed that several attached live

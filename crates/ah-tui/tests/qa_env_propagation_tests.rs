@@ -695,8 +695,9 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     assert!(
         reset_fn.contains("restore_attached_primary_draft_launch_defaults")
+            && reset_fn.contains("clear_visible_tasks_in_attached_dashboard")
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
-        "attached baseline reset should restore launch defaults and wait for the draft to settle"
+        "attached baseline reset should restore launch defaults, clear leftover task cards, and wait for the draft to settle"
     );
     assert!(
         !reset_fn.contains("normalize_attached_primary_draft_state || true")
@@ -708,7 +709,7 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     writeln!(
         log,
-        "PASS: attached baseline reset restores launch defaults and fails fast when the draft is still dirty"
+        "PASS: attached baseline reset restores launch defaults, clears leftover tasks, and fails fast when the draft is still dirty"
     )
     .unwrap();
 }
@@ -737,6 +738,32 @@ fn qa_script_waits_for_task_cards_or_feedback_in_late_launch_sections() {
     writeln!(
         log,
         "PASS: late launch sections wait for task cards or actionable feedback"
+    )
+    .unwrap();
+}
+
+/// DS-277 should classify actionable provider feedback even when the launch
+/// never creates a new task card or task window.
+#[test]
+fn qa_script_ds277_counts_actionable_launch_start_failures() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds277_counts_actionable_launch_start_failures");
+
+    let source = read_qa_script();
+    let section_fn = source
+        .split("for provider in zfs btrfs agentfs; do")
+        .nth(1)
+        .expect("DS-277 provider loop should exist");
+
+    assert!(
+        section_fn.contains("provider_actionable_count=$((provider_actionable_count + 1))")
+            && section_fn.contains("launch_start_fail"),
+        "DS-277 should treat actionable launch-start failures as provider feedback, not immediate hard failures"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-277 provider loop counts actionable launch-start failures"
     )
     .unwrap();
 }
