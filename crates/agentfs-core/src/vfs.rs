@@ -26,7 +26,7 @@ use crate::{EventKind, EventSink, SubscriptionId};
 
 // Import proto types for interpose operations
 use agentfs_proto::messages::{StatData, StatfsData, TimespecData};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 // Directory file descriptor mapping for *at functions.
 // Uses i64 for cross-platform compatibility (holds Unix RawFd or Windows HANDLE).
@@ -1929,7 +1929,7 @@ impl FsCore {
             FsError::NotFound
         })?;
         let branch_root_id = branch.root_id;
-        debug!(
+        info!(
             %branch_id,
             ?branch_root_id,
             ?name,
@@ -1940,7 +1940,7 @@ impl FsCore {
             let nodes = self.nodes.lock().unwrap();
             if let Some(root_node) = nodes.get(&branch_root_id) {
                 if let NodeKind::Directory { children } = &root_node.kind {
-                    debug!(
+                    info!(
                         children_count = children.len(),
                         children_keys = ?children.keys().collect::<Vec<_>>(),
                         "snapshot_create_for_branch: branch root children"
@@ -2330,7 +2330,7 @@ impl FsCore {
             FsError::NotFound
         })?;
         let snapshot_root_id = snapshot.root_id;
-        debug!(
+        info!(
             %snapshot_id,
             ?snapshot_root_id,
             ?name,
@@ -2341,7 +2341,7 @@ impl FsCore {
             let nodes = self.nodes.lock().unwrap();
             if let Some(root_node) = nodes.get(&snapshot_root_id) {
                 if let NodeKind::Directory { children } = &root_node.kind {
-                    debug!(
+                    info!(
                         children_count = children.len(),
                         children_keys = ?children.keys().collect::<Vec<_>>(),
                         "branch_create_from_snapshot: snapshot root children"
@@ -2363,13 +2363,13 @@ impl FsCore {
         // Clone the snapshot's root directory for the branch (immediate CoW for directory structure)
         let branch_root_id = self.clone_node_cow(snapshot.root_id)?;
         drop(snapshots);
-        debug!(?branch_root_id, "branch_create_from_snapshot: cloned root");
+        info!(?branch_root_id, "branch_create_from_snapshot: cloned root");
         // Log new branch root children after cloning
         {
             let nodes = self.nodes.lock().unwrap();
             if let Some(root_node) = nodes.get(&branch_root_id) {
                 if let NodeKind::Directory { children } = &root_node.kind {
-                    debug!(
+                    info!(
                         children_count = children.len(),
                         children_keys = ?children.keys().collect::<Vec<_>>(),
                         "branch_create_from_snapshot: new branch root children"
@@ -2465,6 +2465,13 @@ impl FsCore {
 
         self.branches.lock().unwrap().insert(branch_id, new_branch);
         Ok(branch_id)
+    }
+
+    /// Return the root node ID of the given branch.
+    pub fn branch_root_node_id(&self, branch_id: BranchId) -> FsResult<u64> {
+        let branches = self.branches.lock().unwrap();
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+        Ok(branch.root_id.0)
     }
 
     pub fn branch_list(&self) -> Vec<BranchInfo> {

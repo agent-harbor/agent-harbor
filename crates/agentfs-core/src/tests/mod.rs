@@ -1781,3 +1781,95 @@ fn test_u17_copy_active_snapshot_fallback() {
 
     assert!(!snap.0.is_empty()); // Snapshot was created
 }
+
+/// Regression test: file created in a specific branch must survive
+/// snapshot → branch_create_from_snapshot round-trip.
+/// This mirrors the exact FSKit flow: prepare workspace branch,
+/// create file in branch, snapshot the branch, create new branch
+/// from snapshot, verify file exists in new branch.
+#[test]
+fn test_branch_snapshot_roundtrip_file_visibility() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Step 1: Create a workspace branch (like prepare_fskit_workspace does)
+    let initial_snap = core.snapshot_create(Some("initial")).unwrap();
+    let workspace_branch =
+        core.branch_create_from_snapshot(initial_snap, Some("workspace")).unwrap();
+
+    // Verify workspace branch root exists and is empty (no files yet)
+    let root_nid = core.branch_root_node_id(workspace_branch).unwrap();
+    eprintln!("workspace branch={workspace_branch}, root_nid={root_nid}");
+
+    // Step 2: Create a file in the workspace branch (like FSKit createItem does)
+    let h = core
+        .create_in_branch(
+            workspace_branch,
+            &pid,
+            std::path::Path::new("/marker.txt"),
+            &rw_create(),
+        )
+        .unwrap();
+    core.write(&pid, h, 0, b"marker content").unwrap();
+    core.close(&pid, h).unwrap();
+
+    // Verify file exists in workspace branch
+    let resolve_result = core.resolve_path_in_branch_public(
+        workspace_branch,
+        &pid,
+        std::path::Path::new("/marker.txt"),
+    );
+    assert!(
+        resolve_result.is_ok(),
+        "marker.txt should be resolvable in workspace branch"
+    );
+
+    // Verify via opendir
+    let dir_handle = core
+        .opendir_in_branch(workspace_branch, &pid, std::path::Path::new("/"))
+        .unwrap();
+    let mut found_marker = false;
+    while let Ok(Some(entry)) = core.readdir(&pid, dir_handle) {
+        eprintln!("workspace branch entry: {}", entry.name);
+        if entry.name == "marker.txt" {
+            found_marker = true;
+        }
+    }
+    assert!(
+        found_marker,
+        "marker.txt should appear in workspace branch readdir"
+    );
+
+    // Step 3: Snapshot the workspace branch
+    let snap = core
+        .snapshot_create_for_branch(workspace_branch, Some("matrix-snapshot"))
+        .unwrap();
+    eprintln!("snapshot created: {snap}");
+
+    // Step 4: Create a new branch from the snapshot
+    let new_branch = core.branch_create_from_snapshot(snap, Some("new-branch")).unwrap();
+    eprintln!("new branch={new_branch}");
+
+    // Step 5: Verify file exists in the new branch
+    let new_resolve =
+        core.resolve_path_in_branch_public(new_branch, &pid, std::path::Path::new("/marker.txt"));
+    assert!(
+        new_resolve.is_ok(),
+        "marker.txt should be resolvable in new branch created from snapshot"
+    );
+
+    // Also verify via opendir on new branch
+    let new_dir_handle =
+        core.opendir_in_branch(new_branch, &pid, std::path::Path::new("/")).unwrap();
+    let mut found_in_new = false;
+    while let Ok(Some(entry)) = core.readdir(&pid, new_dir_handle) {
+        eprintln!("new branch entry: {}", entry.name);
+        if entry.name == "marker.txt" {
+            found_in_new = true;
+        }
+    }
+    assert!(
+        found_in_new,
+        "marker.txt should appear in new branch readdir after snapshot roundtrip"
+    );
+}
