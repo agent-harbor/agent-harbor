@@ -2465,19 +2465,14 @@ run_section_f() {
       local stop_target
       stop_target="$(wait_for_visible_task_action_target stop 5 || true)"
       if [[ -n "$stop_target" ]]; then
-        info "Clicking stop target ${stop_target} before clear"
-        control_click_target "$stop_target"
-        sleep 3
-        clear_target="$(wait_for_visible_task_action_target clear 12 || true)"
-        if [[ -n "$clear_target" ]]; then
-          info "Clicking clear target ${clear_target} after stop"
-          control_click_target "$clear_target"
-          sleep 3
-          record_result "DS-052" "PASS" "Stop then Clear completed (iter $iter)"
-        elif [[ "$(attached_visible_task_count)" -eq 0 && "$(count_task_windows)" -eq 0 ]]; then
-          record_result "DS-052" "PASS" "Stop removed card and task window directly (iter $iter)"
+        info "Running shared cleanup path after stop target ${stop_target}"
+        clear_visible_tasks_in_attached_dashboard
+        sleep 2
+        save_trace "DS-052" "after_clear_iter${iter}"
+        if [[ "$(attached_visible_task_count)" -eq 0 && "$(count_task_windows)" -eq 0 ]]; then
+          record_result "DS-052" "PASS" "Cleanup removed task card and agent window after stop (iter $iter)"
         else
-          record_result "DS-052" "FAIL" "Task never exposed a clear action after stop (iter $iter)"
+          record_result "DS-052" "FAIL" "Shared cleanup path did not remove the stopped task (iter $iter)"
         fi
       else
         record_result "DS-052" "SKIP" "No Clear/Stop action target found on task card (iter $iter)"

@@ -819,6 +819,10 @@ fn qa_script_cleanup_scenarios_use_action_targets() {
             && ds052_block.contains("wait_for_visible_task_action_target stop 5"),
         "DS-052 should wait for clear/stop action targets instead of scraping button labels"
     );
+    assert!(
+        ds052_block.contains("clear_visible_tasks_in_attached_dashboard"),
+        "DS-052 should fall back to the shared attached cleanup path when paused cards keep the semantic stop action"
+    );
 
     let ds063_block = source
         .split("# DS-063: Delete one task, verify others remain")

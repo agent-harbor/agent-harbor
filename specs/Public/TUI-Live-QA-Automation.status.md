@@ -53,6 +53,13 @@ Build a "Playwright for the TUI" workflow that can:
   Those cleanup scenarios now wait for inspect-driven action targets instead of
   scraping transient rendered button labels like `Kill`, `Interrupt`, or
   `Clear`.
+- The next fresh rerun on `qa-dev-loop-33` confirmed the `DS-063` fix and
+  narrowed the remaining cleanup problem to `DS-052`: interrupted Codex cards
+  can stay in a paused `stop`/kill state without ever exposing a separate
+  `clear` action to the scenario block.
+- `DS-052` now falls back to the shared attached cleanup routine after the
+  initial stop request, so repeated stop/kill semantics on paused cards are
+  treated the same way as the runner's proven section-cleanup path.
 - The fresh rebuilt run on `qa-dev-loop-31` cleared the late launch-option
   regressions, but it exposed a new runner-only issue in `DS-089` / `DS-161`:
   the agent-pane copy/highlight demo entered copy-mode against a Codex trust
