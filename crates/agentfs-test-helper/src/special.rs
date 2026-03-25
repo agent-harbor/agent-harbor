@@ -743,3 +743,271 @@ macos_test_stub!(test_getattrlist_operations, "Test getattrlist operations.");
 pub fn test_unicode_cfstring_extraction() {
     println!("test_unicode_cfstring_extraction requires agentfs-e2e-tests crate (macOS only)");
 }
+
+// =============================================================================
+// Decomposed metadata operations
+// =============================================================================
+//
+// These are individual metadata test commands extracted from the monolithic
+// `metadata-ops` command. Each tests a specific subset of metadata operations
+// so that transports with partial metadata support (e.g., FSKit) can run
+// the operations they support.
+
+/// Test chmod and fchmod operations with verification via stat.
+///
+/// Creates a file, applies chmod(755), verifies via stat, then applies
+/// fchmod(600) and verifies via fstat.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_chmod_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: chmod-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing chmod operations in directory: {}", test_dir);
+
+    unsafe {
+        let test_file_path = format!("{}/chmod_test.txt", test_dir);
+        let c_test_file = std::ffi::CString::new(test_file_path.as_str()).unwrap();
+
+        // Create test file
+        let fd = libc::open(
+            c_test_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create test file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"chmod test";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+
+        // Test chmod
+        println!("Testing chmod to 755...");
+        if libc::chmod(c_test_file.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("chmod failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify via stat
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        libc::stat(c_test_file.as_ptr(), &mut stat_buf);
+        if (stat_buf.st_mode & 0o777) != 0o755 {
+            eprintln!(
+                "chmod verification failed: expected 755, got {:o}",
+                stat_buf.st_mode & 0o777
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("chmod to 755 verified");
+
+        // Test fchmod
+        println!("Testing fchmod to 600...");
+        if libc::fchmod(fd, 0o600) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("fchmod failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify via fstat
+        let mut fstat_buf: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &mut fstat_buf);
+        if (fstat_buf.st_mode & 0o777) != 0o600 {
+            eprintln!(
+                "fchmod verification failed: expected 600, got {:o}",
+                fstat_buf.st_mode & 0o777
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("fchmod to 600 verified");
+
+        libc::close(fd);
+        libc::unlink(c_test_file.as_ptr());
+
+        println!("All chmod operations tests completed successfully!");
+    }
+}
+
+/// Test utimes and futimes operations with verification via stat.
+///
+/// Creates a file, sets specific atime/mtime via utimes, verifies,
+/// then sets different times via futimes and verifies.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_time_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: time-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing time operations in directory: {}", test_dir);
+
+    unsafe {
+        let test_file_path = format!("{}/time_test.txt", test_dir);
+        let c_test_file = std::ffi::CString::new(test_file_path.as_str()).unwrap();
+
+        // Create test file
+        let fd = libc::open(
+            c_test_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create test file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"time test";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+
+        // Test utimes
+        println!("Testing utimes...");
+        let times = [
+            libc::timeval {
+                tv_sec: 1609459200,
+                tv_usec: 0,
+            }, // 2021-01-01
+            libc::timeval {
+                tv_sec: 1609545600,
+                tv_usec: 0,
+            }, // 2021-01-02
+        ];
+        if libc::utimes(c_test_file.as_ptr(), &times as *const libc::timeval) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("utimes failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify utimes
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        libc::stat(c_test_file.as_ptr(), &mut stat_buf);
+        if stat_buf.st_atime != 1609459200 || stat_buf.st_mtime != 1609545600 {
+            eprintln!(
+                "utimes verification failed: expected atime=1609459200,mtime=1609545600, got atime={},mtime={}",
+                stat_buf.st_atime, stat_buf.st_mtime
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("utimes verified");
+
+        // Test futimes
+        println!("Testing futimes...");
+        let new_times = [
+            libc::timeval {
+                tv_sec: 1609632000,
+                tv_usec: 0,
+            }, // 2021-01-03
+            libc::timeval {
+                tv_sec: 1609718400,
+                tv_usec: 0,
+            }, // 2021-01-04
+        ];
+        if libc::futimes(fd, &new_times as *const libc::timeval) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("futimes failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify futimes via fstat
+        let mut fstat_buf: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &mut fstat_buf);
+        if fstat_buf.st_atime != 1609632000 || fstat_buf.st_mtime != 1609718400 {
+            eprintln!(
+                "futimes verification failed: expected atime=1609632000,mtime=1609718400, got atime={},mtime={}",
+                fstat_buf.st_atime, fstat_buf.st_mtime
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("futimes verified");
+
+        libc::close(fd);
+        libc::unlink(c_test_file.as_ptr());
+
+        println!("All time operations tests completed successfully!");
+    }
+}
+
+/// Test statfs and fstatfs operations.
+///
+/// Creates a file, calls statfs and fstatfs, verifies they return
+/// valid filesystem statistics (non-zero block size).
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_statfs_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: statfs-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing statfs operations in directory: {}", test_dir);
+
+    unsafe {
+        let test_file_path = format!("{}/statfs_test.txt", test_dir);
+        let c_test_file = std::ffi::CString::new(test_file_path.as_str()).unwrap();
+
+        // Create test file
+        let fd = libc::open(
+            c_test_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create test file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"statfs test";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+
+        // Test statfs
+        println!("Testing statfs...");
+        let mut statfs_buf: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c_test_file.as_ptr(), &mut statfs_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("statfs failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!(
+            "statfs succeeded: bsize={}, blocks={}, bfree={}",
+            statfs_buf.f_bsize, statfs_buf.f_blocks, statfs_buf.f_bfree
+        );
+
+        // Test fstatfs
+        println!("Testing fstatfs...");
+        let mut fstatfs_buf: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(fd, &mut fstatfs_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("fstatfs failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!(
+            "fstatfs succeeded: bsize={}, blocks={}, bfree={}",
+            fstatfs_buf.f_bsize, fstatfs_buf.f_blocks, fstatfs_buf.f_bfree
+        );
+
+        libc::close(fd);
+        libc::unlink(c_test_file.as_ptr());
+
+        println!("All statfs operations tests completed successfully!");
+    }
+}

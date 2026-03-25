@@ -41,6 +41,9 @@ fn main() {
         "rename-ops" => special::test_rename_ops(test_args),
         "unlink-ops" => special::test_unlink_ops(test_args),
         "truncate-ops" => special::test_truncate_ops(test_args),
+        "chmod-ops" => special::test_chmod_ops(test_args),
+        "time-ops" => special::test_time_ops(test_args),
+        "statfs-ops" => special::test_statfs_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -76,6 +79,9 @@ fn print_usage(program: &str) {
     eprintln!("  rename-ops      - Test rename operations (file and directory)");
     eprintln!("  unlink-ops      - Test unlink operations (create, unlink, verify gone)");
     eprintln!("  truncate-ops    - Test truncate operations (shrink, truncate to 0)");
+    eprintln!("  chmod-ops       - Test chmod/fchmod operations");
+    eprintln!("  time-ops        - Test utimes/futimes operations");
+    eprintln!("  statfs-ops      - Test statfs/fstatfs operations");
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");
