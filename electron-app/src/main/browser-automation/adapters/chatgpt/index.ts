@@ -65,6 +65,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    */
   private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
     ChatFeature.WebSearch,
+    ChatFeature.DeepResearch,
     ChatFeature.FileUpload,
     ChatFeature.VoiceInput,
     ChatFeature.ModelSelection,
@@ -227,23 +228,52 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @returns The username if found, undefined otherwise
    */
   private async extractUsername(frame: Frame): Promise<string | undefined> {
-    try {
-      // Try to find username in profile button or nearby elements
-      // ChatGPT may show username in various places depending on UI version
-      const profileButton = await frame.$('[data-testid="profile-button"]');
-      if (profileButton) {
-        const text = await profileButton.textContent();
-        if (text && text.trim()) {
-          return text.trim();
-        }
-      }
+    const selectors = [
+      '[data-testid="profile-button"]',
+      'button[aria-label="Open profile menu"]',
+      'button[aria-label*="profile"]',
+      'nav[aria-label="Chat history"]',
+    ];
+    const ignoredLabels = new Set([
+      'chat history',
+      'new chat',
+      'search chats',
+      'images',
+      'apps',
+      'deep research',
+      'codex',
+      'projects',
+      'settings',
+      'upgrade plan',
+      'free',
+    ]);
 
-      // Try aria-label which may contain username
-      const profileWithLabel = await frame.$('button[aria-label*="profile"]');
-      if (profileWithLabel) {
-        const label = await profileWithLabel.getAttribute('aria-label');
+    try {
+      for (const selector of selectors) {
+        const element = await frame.$(selector);
+        if (!element) {
+          continue;
+        }
+
+        const text = await element.textContent();
+        if (text) {
+          const lines = text
+            .split('\n')
+            .map(line => line.trim())
+            .filter(Boolean);
+          for (const line of lines) {
+            const normalized = line.toLowerCase();
+            if (ignoredLabels.has(normalized)) {
+              continue;
+            }
+            if (/^[a-z][a-z0-9 ._-]{1,}$/i.test(line) && !line.includes('@')) {
+              return line;
+            }
+          }
+        }
+
+        const label = await element.getAttribute('aria-label');
         if (label && label.includes("'s")) {
-          // Extract name from "User's profile" pattern
           const match = label.match(/^([^']+)'s/);
           if (match) {
             return match[1].trim();
@@ -1000,6 +1030,121 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   private static readonly MODEL_SELECTION_TIMEOUT_MS = 10000;
 
   /**
+   * Candidate selectors for the model switcher button.
+   * The current ChatGPT UI may expose the picker either as a data-testid-backed
+   * button or as a header button labelled with the current model/service name.
+   */
+  private static readonly MODEL_SELECTOR_CANDIDATES = [
+    chatGptFeatureSelectors.modelSelectorButton,
+    'button:has-text("ChatGPT")',
+    'button:has-text("GPT-4o")',
+    'button:has-text("GPT-4o mini")',
+    'button:has-text("o3")',
+    'button:has-text("o1")',
+  ];
+
+  /**
+   * Candidate selectors for the current Deep Research entrypoints.
+   * ChatGPT currently exposes Deep Research as a sidebar link and may still
+   * expose a transient menu item in some shells.
+   */
+  private static readonly DEEP_RESEARCH_ENTRYPOINTS = [
+    chatGptFeatureSelectors.researchSidebarLink,
+    chatGptFeatureSelectors.researchToggle,
+  ] as const;
+
+  /**
+   * Open the composer plus menu and wait for the Radix tools menu to become visible.
+   */
+  private async openComposerPlusMenu(frame: Frame): Promise<boolean> {
+    const composerPlusButton = await frame.$(chatGptFeatureSelectors.composerPlusButton);
+    if (!composerPlusButton || !(await composerPlusButton.isVisible())) {
+      return false;
+    }
+
+    const hasPopup = await composerPlusButton.getAttribute('aria-haspopup');
+    if (hasPopup !== 'menu') {
+      return false;
+    }
+
+    const expanded = await composerPlusButton.getAttribute('aria-expanded');
+    if (expanded !== 'true') {
+      await composerPlusButton.click();
+    }
+
+    try {
+      await frame.waitForSelector(chatGptFeatureSelectors.researchToggle, {
+        state: 'visible',
+        timeout: 5000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Find the deep research menu item, opening the composer plus menu if needed.
+   */
+  private async findDeepResearchMenuItem(frame: Frame) {
+    const existingMenuItem = await frame.$(chatGptFeatureSelectors.researchToggle);
+    if (existingMenuItem && (await existingMenuItem.isVisible())) {
+      return existingMenuItem;
+    }
+
+    const menuOpened = await this.openComposerPlusMenu(frame);
+    if (!menuOpened) {
+      return null;
+    }
+
+    const menuItem = await frame.$(chatGptFeatureSelectors.researchToggle);
+    if (menuItem && (await menuItem.isVisible())) {
+      return menuItem;
+    }
+
+    return null;
+  }
+
+  /**
+   * Find the model selector button in the current UI shell.
+   */
+  private async findModelSelectorButton(frame: Frame) {
+    for (const selector of ChatGptAdapter.MODEL_SELECTOR_CANDIDATES) {
+      try {
+        const element = await frame.$(selector);
+        if (element && (await element.isVisible())) {
+          return element;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Find the Deep Research entrypoint in the current UI shell.
+   */
+  private async findDeepResearchEntrypoint(frame: Frame) {
+    const menuItem = await this.findDeepResearchMenuItem(frame);
+    if (menuItem) {
+      return { element: menuItem, selector: chatGptFeatureSelectors.researchToggle };
+    }
+
+    for (const selector of [chatGptFeatureSelectors.researchSidebarLink]) {
+      try {
+        const element = await frame.$(selector);
+        if (element && (await element.isVisible())) {
+          return { element, selector };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  /**
    * Get the currently selected model.
    *
    * Extracts the current model from the model selector button.
@@ -1014,7 +1159,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    */
   async currentModel(frame: Frame): Promise<string | null> {
     // Find the model selector button using the feature selector
-    const modelSelectorButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
+    const modelSelectorButton = await this.findModelSelectorButton(frame);
 
     if (!modelSelectorButton) {
       // Model selector not found - might be on a page without it
@@ -1090,11 +1235,11 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     // Step 1: Click the model selector button to open the dropdown
-    const modelSelectorButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
+    const modelSelectorButton = await this.findModelSelectorButton(frame);
     if (!modelSelectorButton) {
       throw ChatError.elementNotFound(
         'Model selector button',
-        chatGptFeatureSelectors.modelSelectorButton,
+        ChatGptAdapter.MODEL_SELECTOR_CANDIDATES.join(', '),
       );
     }
 
@@ -1341,24 +1486,21 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @returns True if Deep Research is enabled, false otherwise (including if toggle not found)
    */
   async isDeepResearchEnabled(frame: Frame): Promise<boolean> {
-    // Find the research toggle button using the feature selector
-    const researchToggle = await frame.$(chatGptFeatureSelectors.researchToggle);
+    const currentUrl = frame.url();
+    if (currentUrl.includes('/deep-research')) {
+      return true;
+    }
 
-    if (!researchToggle) {
-      // Toggle not found - Deep Research is not available/enabled
+    const menuItem = await this.findDeepResearchMenuItem(frame);
+    if (!menuItem) {
       return false;
     }
 
-    // Check aria-pressed attribute (primary method)
-    const ariaPressed = await researchToggle.getAttribute('aria-pressed');
-    if (ariaPressed !== null) {
-      return ariaPressed === 'true';
+    const ariaChecked = await menuItem.getAttribute('aria-checked');
+    if (ariaChecked !== null) {
+      return ariaChecked === 'true';
     }
-
-    // Fallback: check for active CSS class
-    const classList = await researchToggle.evaluate(el => Array.from(el.classList));
-    const activeClasses = ['active', 'enabled', 'selected', 'toggled', 'on'];
-    return activeClasses.some(cls => classList.includes(cls));
+    return false;
   }
 
   /**
@@ -1373,9 +1515,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * This is a Plus/Pro feature. If the toggle is not available, this method will throw.
    *
    * @param frame - The Playwright Frame containing the ChatGPT UI
-   * @param enabled - True to enable Deep Research, false to disable
-   * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
-   */
+  * @param enabled - True to enable Deep Research, false to disable
+  * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
+  */
   async setDeepResearch(frame: Frame, enabled: boolean): Promise<void> {
     // Check current state - if already in desired state, no-op
     const currentState = await this.isDeepResearchEnabled(frame);

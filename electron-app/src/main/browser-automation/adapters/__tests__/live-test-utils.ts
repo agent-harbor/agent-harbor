@@ -31,6 +31,8 @@ export interface LiveTestContext {
   page: Page;
   /** Absolute path to the chromium profile directory */
   profilePath: string;
+  /** Temporary copied profile directory used for this test run */
+  tempProfilePath?: string;
 }
 
 /**
@@ -52,6 +54,11 @@ export interface LiveTestContextOptions {
    * Default: 'default' (matches the Playwright MCP server profile)
    */
   profileName?: string;
+  /**
+   * Whether to launch from an isolated temporary copy of the profile.
+   * Default: true, which avoids Chrome singleton locks from the real profile.
+   */
+  isolateProfile?: boolean;
 }
 
 /**
@@ -200,6 +207,40 @@ function getChromiumPath(): string {
       );
     }
   }
+}
+
+/**
+ * Copy a browser profile into a temporary directory for isolated test runs.
+ * This avoids Chrome singleton locks when the source profile is already open.
+ *
+ * @param sourceProfilePath - Absolute path to the source browser profile
+ * @returns Absolute path to the temporary copied profile
+ */
+function createIsolatedProfileCopy(sourceProfilePath: string): string {
+  const tempProfilePath = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-harbor-live-profile-'));
+  const ignoredEntries = new Set([
+    'SingletonCookie',
+    'SingletonLock',
+    'SingletonSocket',
+    'lockfile',
+    'DevToolsActivePort',
+  ]);
+
+  fs.cpSync(sourceProfilePath, tempProfilePath, {
+    recursive: true,
+    filter: sourcePath => {
+      const entryName = path.basename(sourcePath);
+      if (ignoredEntries.has(entryName)) {
+        return false;
+      }
+      if (entryName.startsWith('Singleton')) {
+        return false;
+      }
+      return true;
+    },
+  });
+
+  return tempProfilePath;
 }
 
 /**
@@ -379,21 +420,27 @@ export async function createLiveTestContext(
   configurePersistentCompositor();
 
   const profileName = options?.profileName ?? DEFAULT_PROFILE_NAME;
-  const profilePath = getLiveTestProfilePath(profileName);
+  const sourceProfilePath = getLiveTestProfilePath(profileName);
+  const isolateProfile = options?.isolateProfile ?? true;
 
   // Verify profile exists
-  if (!fs.existsSync(profilePath)) {
-    throw new Error(`Profile directory not found: ${profilePath}. Run the login setup first.`);
+  if (!fs.existsSync(sourceProfilePath)) {
+    throw new Error(
+      `Profile directory not found: ${sourceProfilePath}. Run the login setup first.`,
+    );
   }
 
-  // Determine headless mode based on LIVE_TESTS_MODE or options
-  // 'headless' mode: no display needed
-  // 'visible' or 'nested' mode: browser window visible (nested assumes compositor is running)
+  // Determine headless mode based on LIVE_TESTS_MODE or options.
+  // An explicit LIVE_TESTS_MODE=headless override must win even if individual
+  // tests were written with headless: false for local debugging.
   const displayMode = getLiveTestDisplayMode();
-  const headless = options?.headless ?? displayMode === 'headless';
+  const headless = displayMode === 'headless' ? true : (options?.headless ?? false);
 
   // Get system chromium path
   const chromiumPath = getChromiumPath();
+  const profilePath = isolateProfile
+    ? createIsolatedProfileCopy(sourceProfilePath)
+    : sourceProfilePath;
 
   // Launch persistent context with anti-detection flags
   const browser = await chromium.launchPersistentContext(profilePath, {
@@ -415,7 +462,8 @@ export async function createLiveTestContext(
   return {
     browser,
     page,
-    profilePath,
+    profilePath: sourceProfilePath,
+    tempProfilePath: isolateProfile ? profilePath : undefined,
   };
 }
 
@@ -427,10 +475,23 @@ export async function createLiveTestContext(
  */
 export async function closeLiveTestContext(ctx: LiveTestContext): Promise<void> {
   try {
-    await ctx.browser.close();
+    await Promise.race([
+      ctx.browser.close(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Timed out closing live test browser context')), 5000),
+      ),
+    ]);
   } catch (error) {
     // Log but don't throw - cleanup should be best-effort
     console.warn('Warning: Failed to close browser context:', error);
+  }
+
+  if (ctx.tempProfilePath) {
+    try {
+      fs.rmSync(ctx.tempProfilePath, { recursive: true, force: true });
+    } catch (error) {
+      console.warn('Warning: Failed to remove temporary live test profile:', error);
+    }
   }
 }
 
