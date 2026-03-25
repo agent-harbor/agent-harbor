@@ -61,6 +61,16 @@ Build a "Playwright for the TUI" workflow that can:
 - The agent-pane visual verification path now records whether copy-mode
   selection produced actual copied text, and later assertions use that concrete
   outcome instead of assuming the tmux buffer changed.
+- The attached runner now classifies the known ignored Codex idle-state drift
+  as a dependent `SKIP` for `DS-014` instead of re-filing it as a fresh product
+  failure when the pane has clearly returned to the prompt.
+- Agent-pane copy/highlight verification now moves the tmux copy-mode cursor
+  into the visible response body before selecting lines, and the live runner
+  pastes the copied text back into the dashboard only after the tmux buffer
+  actually changed.
+- Arena primary-agent setup now prefers the direct draft-agent control path
+  with exact current display names, and the attached launch-options matrix no
+  longer references the stale `delivery-method` field id.
 
 ## Current Live Attach Contract
 
@@ -452,6 +462,48 @@ Latest fix status for the attached runner:
   - `DS-071`
   - `DS-089`
   - `DS-161`
+
+## Latest Attached Run Triage (`qa-dev-loop-22`)
+
+Observed recorded failures from the attached no-exit run before the latest
+runner fixes:
+
+- `DS-210`
+- `DS-118`
+- `DS-274`
+- `DS-275`
+- `DS-276`
+- `DS-282`
+
+Direct trace review and control-socket inspection showed these were runner
+contract drift issues, not new dashboard rendering regressions:
+
+- `DS-210` / `DS-118`
+  - Arena primary-agent setup was still depending on the more fragile modal
+    selector flow with generic labels like `Codex`, even though the runner
+    already had a stable direct draft-agent setter with exact display names.
+- `DS-274` / `DS-275` / `DS-276` / `DS-282`
+  - The runner was still trying to click
+    `modal-field:launch_options:21:delivery-method`, but the live launch-options
+    modal no longer exposes any delivery-method field. The current modal only
+    exposes sandbox, working-copy, fs-snapshots, and the boolean toggles.
+
+Latest fix status for the attached runner:
+
+- Fixed in code:
+  - arena primary-agent selection now prefers the direct draft-agent setter
+    with exact current display names before falling back to the modal
+  - attached launch-options flows no longer reference the stale
+    `delivery-method` field id
+  - generic attach-mode fallback labels now resolve to exact current display
+    names before a launch retry (`Codex` -> `GPT-5.2 Codex (medium)`, etc.)
+- Pending live re-verification on the next attached rerun:
+  - `DS-210`
+  - `DS-118`
+  - `DS-274`
+  - `DS-275`
+  - `DS-276`
+  - `DS-282`
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 

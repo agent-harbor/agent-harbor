@@ -404,6 +404,51 @@ fn qa_script_selects_response_body_before_copying_agent_text() {
     .unwrap();
 }
 
+/// The attached launch-options runner must not click the stale delivery-method
+/// field id after the modal schema was simplified to sandbox/working-copy/fs-snapshots.
+#[test]
+fn qa_script_no_longer_uses_stale_delivery_method_field() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_no_longer_uses_stale_delivery_method_field");
+
+    let source = read_qa_script();
+
+    assert!(
+        !source.contains("modal-field:launch_options:21:delivery-method"),
+        "QA script should not reference the stale launch-options delivery-method field id"
+    );
+
+    writeln!(
+        log,
+        "PASS: runner no longer references the stale delivery-method launch-options field"
+    )
+    .unwrap();
+}
+
+/// Arena primary-agent selection should prefer the direct draft-agent setter
+/// with exact display names so it does not depend on the flakier modal path for
+/// the first model choice in arena mode.
+#[test]
+fn qa_script_uses_direct_primary_agent_setter_for_arena() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_uses_direct_primary_agent_setter_for_arena");
+
+    let source = read_qa_script();
+
+    let arena_fn = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
+
+    assert!(
+        arena_fn.contains("set_attached_dashboard_agents \"$primary_profile\""),
+        "arena runner should use the direct draft-agent setter for the primary arena agent"
+    );
+
+    writeln!(
+        log,
+        "PASS: arena primary-agent path uses the direct draft-agent setter"
+    )
+    .unwrap();
+}
+
 /// Attached agent selection should prefer exact visible option matches before it
 /// types into the modal filter box. Live dashboards already expose the option
 /// list and selected index, so filtering first can accidentally pin the modal to

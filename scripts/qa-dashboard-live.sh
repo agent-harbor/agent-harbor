@@ -363,6 +363,20 @@ quick_task_timeout_for_current_agent() {
   esac
 }
 
+default_display_profile_for_agent_label() {
+  case "$1" in
+  Claude)
+    echo "Claude Opus 4.6"
+    ;;
+  Codex)
+    echo "GPT-5.2 Codex (medium)"
+    ;;
+  *)
+    echo "$1"
+    ;;
+  esac
+}
+
 resolve_agent_display_candidates() {
   local label
   label="$(normalize_text "$1")"
@@ -1272,9 +1286,6 @@ launch_option_enum_index() {
   modal-field:launch_options:3:fs-snapshots:agentfs) echo 3 ;;
   modal-field:launch_options:3:fs-snapshots:git) echo 4 ;;
   modal-field:launch_options:3:fs-snapshots:disable) echo 5 ;;
-  modal-field:launch_options:21:delivery-method:pr) echo 0 ;;
-  modal-field:launch_options:21:delivery-method:branch) echo 1 ;;
-  modal-field:launch_options:21:delivery-method:patch) echo 2 ;;
   *)
     return 1
     ;;
@@ -1337,9 +1348,10 @@ apply_attached_launch_options() {
   if [[ -n "$fs_snapshots" ]]; then
     launch_options_set_enum_value "modal-field:launch_options:3:fs-snapshots" "$fs_snapshots" || return 1
   fi
-  if [[ -n "$delivery_method" ]]; then
-    launch_options_set_enum_value "modal-field:launch_options:21:delivery-method" "$delivery_method" || return 1
-  fi
+  # Delivery method is no longer exposed in the attached launch-options modal.
+  # Keep the argument for caller compatibility, but do not try to drive an
+  # obsolete field id in the live dashboard.
+  : "${delivery_method:=}"
 
   save_launch_options_modal || return 1
 
@@ -1667,12 +1679,18 @@ launch_task_for_current_agent() {
   local prompt="$1"
   local iter="${2:-1}"
   local preferred_profile="$CURRENT_AGENT_LABEL"
+  local fallback_profile="$CURRENT_AGENT_LABEL"
   if [[ "$ATTACH_MODE" == "true" ]]; then
     preferred_profile="$(section_profile_for_iteration "$iter")"
+    fallback_profile="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
   fi
 
   if ! launch_task_for_profile "$prompt" "$preferred_profile"; then
-    launch_task_for_profile "$prompt" "$CURRENT_AGENT_LABEL"
+    if [[ "$fallback_profile" != "$preferred_profile" ]]; then
+      launch_task_for_profile "$prompt" "$fallback_profile"
+    else
+      return 1
+    fi
   fi
 }
 
@@ -4075,17 +4093,21 @@ run_section_p() {
   CURRENT_LOG="$section_log"
   info "=== Section P: Arena Mode Lifecycle ==="
 
-  local primary_label opponent_label launch_scenario
+  local primary_label opponent_label primary_profile opponent_profile launch_scenario
 
   case "$CURRENT_AGENT_LABEL" in
   Claude)
     primary_label="Claude"
     opponent_label="Codex"
+    primary_profile="Claude Opus 4.6"
+    opponent_profile="GPT-5.2 Codex (medium)"
     launch_scenario="DS-117"
     ;;
   *)
     primary_label="Codex"
     opponent_label="Claude"
+    primary_profile="GPT-5.2 Codex (xhigh thinking)"
+    opponent_profile="Claude Opus 4.6"
     launch_scenario="DS-118"
     ;;
   esac
@@ -4100,7 +4122,8 @@ run_section_p() {
     }
 
     if [[ "$ATTACH_MODE" == "true" ]]; then
-      if ! select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_label"; then
+      if ! set_attached_dashboard_agents "$primary_profile" &&
+        ! select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_profile"; then
         record_result "DS-210" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
         record_result "$launch_scenario" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
         stop_dashboard
@@ -4112,7 +4135,7 @@ run_section_p() {
     sleep 1
 
     if [[ "$ATTACH_MODE" == "true" ]]; then
-      select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$opponent_label" || true
+      select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$opponent_profile" || true
     fi
 
     local inspect_json
