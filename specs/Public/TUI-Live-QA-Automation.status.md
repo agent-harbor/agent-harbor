@@ -39,6 +39,10 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- A fresh rebuilt attached rerun is now active on `qa-dev-loop-37` with the
+  current agreed skip list and mandatory per-scenario screenshot/capture
+  artifacts, including `SKIP` results. The active artifact root is
+  `/tmp/ah-dashboard-qa-20260325-222407`.
 - The fresh rebuilt attached rerun on `qa-dev-loop-34` cleared the earlier
   `DS-052` cleanup regression and progressed into Section R, but it exposed a
   real product failure in `DS-282`: the first `cow-overlay + auto` launch could
