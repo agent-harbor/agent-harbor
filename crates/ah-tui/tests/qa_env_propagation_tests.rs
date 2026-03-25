@@ -351,6 +351,32 @@ fn qa_script_selects_visible_task_card_before_action_assertions() {
     .unwrap();
 }
 
+/// When the user explicitly chooses to ignore the Codex idle-state regression,
+/// dependent quick-completion checks should classify that case as a skip rather
+/// than a fresh DS-014 product failure.
+#[test]
+fn qa_script_marks_codex_idle_dependency_as_skip_for_ds014() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_marks_codex_idle_dependency_as_skip_for_ds014");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("codex_idle_prompt_visible_in_task_window()"),
+        "QA script should define a helper that detects the ignored Codex idle-prompt dependency"
+    );
+    assert!(
+        source.contains("dependent on ignored DS-092"),
+        "DS-014 should explicitly classify the ignored Codex idle-state dependency as a skip"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-014 codex idle dependency is classified as a skip"
+    )
+    .unwrap();
+}
+
 /// Attached agent selection should prefer exact visible option matches before it
 /// types into the modal filter box. Live dashboards already expose the option
 /// list and selected index, so filtering first can accidentally pin the modal to

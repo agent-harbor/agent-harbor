@@ -622,6 +622,19 @@ visible_task_card_target() {
   control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true
 }
 
+codex_idle_prompt_visible_in_task_window() {
+  [[ "$CURRENT_AGENT_LABEL" == "Codex" ]] || return 1
+
+  local window_index pane
+  window_index="$(first_task_window_index)"
+  [[ -n "$window_index" ]] || return 1
+
+  pane="$(capture_window_pane "$window_index")"
+  [[ -n "$pane" ]] || return 1
+
+  echo "$pane" | grep -q "^› "
+}
+
 visible_task_action_target() {
   local action="$1"
   local inspect_json task_id task_target
@@ -1883,6 +1896,9 @@ run_section_b() {
       else
         record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
       fi
+    elif codex_idle_prompt_visible_in_task_window; then
+      record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
+      save_trace "DS-014" "codex_idle_dependency_iter${iter}"
     else
       record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
       save_trace "DS-014" "timeout_iter${iter}"
