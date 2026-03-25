@@ -1,0 +1,157 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+mod common;
+
+use ah_tui::view_model::agents_selector_model::Msg;
+use ah_tui::view_model::task_entry::CardFocusElement;
+use ah_tui::view_model::{DashboardFocusState, ModalState};
+use std::io::Write;
+
+#[test]
+fn reset_drafts_for_automation_prunes_extra_cards_and_clears_primary_text() {
+    let (mut log, log_path) =
+        common::create_test_log("reset_drafts_for_automation_prunes_extra_cards");
+
+    let mut vm = common::build_view_model_with_repos();
+    let first_id = vm.draft_cards[0].id.clone();
+    vm.update_draft_text("primary draft text", &first_id);
+    assert!(
+        vm.handle_ctrl_n(),
+        "{}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        vm.handle_ctrl_n(),
+        "{}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    writeln!(log, "draft_count_before={}", vm.draft_cards.len()).expect("write log");
+    vm.open_modal(ModalState::RepositorySearch);
+    writeln!(log, "modal_before={:?}", vm.modal_state).expect("write log");
+
+    vm.update(Msg::ResetDrafts {
+        keep: 1,
+        clear_text: true,
+    })
+    .expect("reset drafts");
+
+    writeln!(log, "draft_count_after={}", vm.draft_cards.len()).expect("write log");
+    writeln!(log, "modal_after={:?}", vm.modal_state).expect("write log");
+    writeln!(
+        log,
+        "focus_after={:?} card_focus={:?}",
+        vm.focus_element, vm.draft_cards[0].focus_element
+    )
+    .expect("write log");
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_eq!(
+        vm.draft_cards.len(),
+        1,
+        "expected reset to keep a single draft card (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "expected reset to close any visible modal (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards[0].description.lines().join("\n"),
+        "",
+        "expected kept draft text to be cleared (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.focus_element,
+        DashboardFocusState::DraftTask(0),
+        "expected focus to return to the primary draft (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards[0].focus_element,
+        CardFocusElement::TaskDescription,
+        "expected textarea focus after reset (log: {log_hint})"
+    );
+    assert!(
+        vm.status_bar
+            .status_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Reset drafts"),
+        "expected reset status message (log: {log_hint})"
+    );
+}
+
+#[test]
+fn reset_drafts_for_automation_clears_arena_and_selected_agents() {
+    let (mut log, log_path) =
+        common::create_test_log("reset_drafts_for_automation_clears_arena_and_selected_agents");
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.draft_cards[0].arena_mode_enabled = true;
+    vm.draft_cards[0].arena_opponent = vm.draft_cards[0].selected_agents.first().cloned();
+    vm.draft_cards[0].advanced_options = Some(Default::default());
+    vm.draft_cards[0].selected_agents = vec![
+        ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.2-codex".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("GPT-5.2 Codex (xhigh thinking)".to_string()),
+            acp_stdio_launch_command: None,
+        },
+        ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "claude-opus-4.6".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Claude Opus 4.6".to_string()),
+            acp_stdio_launch_command: None,
+        },
+    ];
+    vm.set_dashboard_mouse_handoff_suspended(true);
+
+    vm.update(Msg::ResetDrafts {
+        keep: 1,
+        clear_text: true,
+    })
+    .expect("reset drafts");
+
+    writeln!(
+        log,
+        "arena={} selected_agents={} advanced_options={} suspended={}",
+        vm.draft_cards[0].arena_mode_enabled,
+        vm.draft_cards[0].selected_agents.len(),
+        vm.draft_cards[0].advanced_options.is_some(),
+        vm.is_dashboard_mouse_handoff_suspended()
+    )
+    .expect("write log");
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(
+        !vm.draft_cards[0].arena_mode_enabled,
+        "expected arena mode to be cleared (log: {log_hint})"
+    );
+    assert!(
+        vm.draft_cards[0].arena_opponent.is_none(),
+        "expected arena opponent to be cleared (log: {log_hint})"
+    );
+    assert!(
+        vm.draft_cards[0].selected_agents.is_empty(),
+        "expected selected agents to be cleared (log: {log_hint})"
+    );
+    assert!(
+        vm.draft_cards[0].advanced_options.is_none(),
+        "expected advanced options to be reset (log: {log_hint})"
+    );
+    assert!(
+        !vm.is_dashboard_mouse_handoff_suspended(),
+        "expected mouse handoff suspension to be cleared (log: {log_hint})"
+    );
+}

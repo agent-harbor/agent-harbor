@@ -197,3 +197,20 @@ pub async fn set_tui_draft_text_named(
     )
     .await
 }
+
+/// Normalize the set of live dashboard drafts.
+pub async fn reset_tui_drafts_named(
+    name: Option<&str>,
+    keep: usize,
+    clear_text: bool,
+) -> Option<ControlResponse> {
+    call_named(
+        name,
+        "tui.draft.reset",
+        serde_json::json!({
+            "keep": keep,
+            "clear_text": clear_text,
+        }),
+    )
+    .await
+}

@@ -439,6 +439,7 @@ impl PtyStatusClassifier {
 
         let partial_has_stale_activity_artifact =
             is_partial && partial_running_is_stale_artifact(line);
+        let turn_active = log_indicates_agent_turn_active(line);
 
         // Stale-prompt stability is tracked independently from exact-repeat
         // stability. Reset it when not in a stale-prompt partial context.
@@ -446,14 +447,34 @@ impl PtyStatusClassifier {
         // We keep stability tracking alive for mixed partials where Running
         // markers are present but classified as stale screen artifacts.
         let in_stale_prompt_partial_context = is_partial
-            && log_contains_codex_prompt_hint(line)
+            && extract_codex_prompt_signature(line).is_some()
             && (self.partial_has_stale_prompt(line) || partial_has_stale_activity_artifact)
-            && (!log_indicates_agent_turn_active(line) || partial_has_stale_activity_artifact);
+            && (!turn_active || partial_has_stale_activity_artifact);
         if !in_stale_prompt_partial_context {
             self.stale_prompt_stable_since = None;
         }
 
-        let turn_active = log_indicates_agent_turn_active(line);
+        // Prompt-only Codex partials can legitimately return to the SAME idle
+        // suggestion after a reprompt cycle (for example, the footer returns to
+        // "Find and fix a bug in @filename"). These partials often do not carry
+        // enough answer context for `log_indicates_codex_turn_complete()` to
+        // fire, so the old code never emitted Paused even after the screen had
+        // been stable for the full threshold. If the stale prompt signature has
+        // remained visible without real activity long enough, treat it as idle.
+        if in_stale_prompt_partial_context && self.current_state != TaskState::Paused {
+            let stable_since =
+                *self.stale_prompt_stable_since.get_or_insert_with(std::time::Instant::now);
+            if stable_since.elapsed() >= REPEAT_STABLE_THRESHOLD {
+                self.current_state = TaskState::Paused;
+                self.stale_prompt_stable_since = None;
+                self.repeat_stable_since = None;
+                if let Some(sig) = extract_user_prompt_signature(line) {
+                    self.last_idle_prompt_signature = Some(sig);
+                }
+                self.previous_line = Some(line.to_string());
+                return Some(TaskState::Paused);
+            }
+        }
 
         let result = if log_indicates_waiting_for_user_input(line)
             || log_indicates_codex_turn_complete(self.previous_line.as_deref(), line)
@@ -951,10 +972,11 @@ fn extract_user_prompt_signature(message: &str) -> Option<String> {
     Some(prompt.to_ascii_lowercase())
 }
 
-/// Extract the Codex-specific prompt signature (only if the line contains the
-/// prompt hint).
+/// Extract the Codex-specific prompt signature from any line that contains the
+/// Codex prompt marker (`›`), including newer prompt-only renders that move the
+/// footer/context details onto a separate line.
 fn extract_codex_prompt_signature(message: &str) -> Option<String> {
-    if !log_contains_codex_prompt_hint(message) {
+    if !message.contains('›') {
         return None;
     }
     extract_user_prompt_signature(message)
@@ -1163,10 +1185,12 @@ fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &s
 /// previous screen row. Genuine activity has these markers at or near the start,
 /// preceded only by prompt characters (`›`, `❯`) or bullet markers (`•`, `●`).
 fn partial_running_is_stale_artifact(line: &str) -> bool {
-    // Stale artifacts only occur in merged screen buffers that include the Codex
-    // idle prompt. Without the prompt hint, the activity markers are from a
-    // genuine activity-only screen region (e.g. "⚠ Heads up...•Working(0s").
-    if !log_contains_codex_prompt_hint(line) {
+    // Stale artifacts only occur in merged screen buffers that include the
+    // Codex idle prompt. Current Codex renders may show only the bare `› ...`
+    // prompt line, with footer/context details on a separate row, so key off
+    // the presence of a Codex prompt signature rather than the old shortcuts
+    // footer text alone.
+    if extract_codex_prompt_signature(line).is_none() {
         return false;
     }
     let lower = line.to_ascii_lowercase();
@@ -7278,6 +7302,78 @@ mod tests {
 
         // Verify: exactly one Running and one Paused per turn cycle.
         let _ = writeln!(log.file, "PASS: one Running + one Paused per turn");
+    }
+
+    #[test]
+    fn pty_classifier_same_codex_idle_prompt_after_reprompt_partial_marks_paused() {
+        let mut log = TestLog::new(
+            "pty_classifier_same_codex_idle_prompt_after_reprompt_partial_marks_paused",
+        );
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // First turn completes and stores the default idle suggestion as the
+        // last confirmed idle prompt signature.
+        let _ = classifier.classify_line("• Hello world");
+        let first_idle = classifier
+            .classify_line("› Find and fix a bug in @filename? for shortcuts 100% context left");
+        let _ = writeln!(log.file, "first_idle: {first_idle:?}");
+        assert_eq!(first_idle, Some(TaskState::Paused));
+
+        // Fresh reprompt starts a new turn.
+        let reprompt = classifier.classify_line("› Now say goodbye");
+        let _ = writeln!(log.file, "reprompt: {reprompt:?}");
+        assert_eq!(reprompt, None);
+        let running = classifier.classify_line("• Reading goodbye phrasing");
+        let _ = writeln!(log.file, "running: {running:?}");
+        assert_eq!(running, Some(TaskState::Running));
+
+        // Codex returns to the SAME footer prompt after answering the reprompt,
+        // but only as a prompt-only partial line. This is the live DS-093 case:
+        // there is no answer context on this line, so idle detection must come
+        // from stale-prompt stability rather than the two-line answer+prompt
+        // heuristic.
+        classifier.simulate_stale_prompt_stable_for_test();
+        let second_idle = classifier.classify_partial_line(
+            "› Find and fix a bug in @filename? for shortcuts 98% context left",
+        );
+        let _ = writeln!(log.file, "second_idle_partial: {second_idle:?}");
+        assert_eq!(
+            second_idle,
+            Some(TaskState::Paused),
+            "stable prompt-only partial with same idle signature should mark Paused"
+        );
+    }
+
+    #[test]
+    fn pty_classifier_bare_codex_prompt_after_reprompt_partial_marks_paused() {
+        let mut log =
+            TestLog::new("pty_classifier_bare_codex_prompt_after_reprompt_partial_marks_paused");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        let _ = classifier.classify_line("• Hello, world.");
+        let first_idle = classifier.classify_line("› Implement {feature}");
+        let _ = writeln!(log.file, "first_idle: {first_idle:?}");
+        assert_eq!(
+            first_idle,
+            Some(TaskState::Paused),
+            "bare Codex prompt after answer should mark Paused"
+        );
+
+        let reprompt = classifier.classify_line("› Now say goodbye");
+        let _ = writeln!(log.file, "reprompt: {reprompt:?}");
+        assert_eq!(reprompt, None);
+        let running = classifier.classify_line("• Drafting goodbye response");
+        let _ = writeln!(log.file, "running: {running:?}");
+        assert_eq!(running, Some(TaskState::Running));
+
+        classifier.simulate_stale_prompt_stable_for_test();
+        let second_idle = classifier.classify_partial_line("› Implement {feature}");
+        let _ = writeln!(log.file, "second_idle_partial: {second_idle:?}");
+        assert_eq!(
+            second_idle,
+            Some(TaskState::Paused),
+            "stable bare prompt-only partial should mark Paused"
+        );
     }
 
     #[test]

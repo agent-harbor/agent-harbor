@@ -4320,11 +4320,20 @@ pub enum Msg {
     Paste(String),
     /// Replace the contents of a dashboard draft textarea.
     SetDraftText { draft_index: usize, text: String },
+    /// Normalize the set of dashboard drafts for automation.
+    ResetDrafts { keep: usize, clear_text: bool },
     /// Control-socket draft replacement that should acknowledge only after the
     /// dashboard event loop has processed and redrawn the UI.
     ControlSetDraftText {
         draft_index: usize,
         text: String,
+        reply: crossbeam_channel::Sender<Result<(), String>>,
+    },
+    /// Control-socket draft normalization that should acknowledge only after
+    /// the dashboard event loop has processed and redrawn the UI.
+    ControlResetDrafts {
+        keep: usize,
+        clear_text: bool,
         reply: crossbeam_channel::Sender<Result<(), String>>,
     },
     /// Periodic timer tick for animations/updates
@@ -4515,6 +4524,28 @@ impl PartialEq for Msg {
                     ..
                 },
             ) => left_draft_index == right_draft_index && left_text == right_text,
+            (
+                Self::ResetDrafts {
+                    keep: left_keep,
+                    clear_text: left_clear_text,
+                },
+                Self::ResetDrafts {
+                    keep: right_keep,
+                    clear_text: right_clear_text,
+                },
+            ) => left_keep == right_keep && left_clear_text == right_clear_text,
+            (
+                Self::ControlResetDrafts {
+                    keep: left_keep,
+                    clear_text: left_clear_text,
+                    ..
+                },
+                Self::ControlResetDrafts {
+                    keep: right_keep,
+                    clear_text: right_clear_text,
+                    ..
+                },
+            ) => left_keep == right_keep && left_clear_text == right_clear_text,
             (Self::Tick, Self::Tick) | (Self::Quit, Self::Quit) => true,
             _ => false,
         }
@@ -5633,12 +5664,31 @@ impl ViewModel {
                     self.needs_redraw = true;
                 }
             }
+            Msg::ResetDrafts { keep, clear_text } => {
+                if let Err(error) = self.reset_drafts_for_automation(keep, clear_text) {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(error);
+                    self.needs_redraw = true;
+                }
+            }
             Msg::ControlSetDraftText {
                 draft_index,
                 text,
                 reply: _,
             } => {
                 if let Err(error) = self.set_draft_text(draft_index, &text) {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(error.clone());
+                    self.needs_redraw = true;
+                    return Err(error);
+                }
+            }
+            Msg::ControlResetDrafts {
+                keep,
+                clear_text,
+                reply: _,
+            } => {
+                if let Err(error) = self.reset_drafts_for_automation(keep, clear_text) {
                     self.status_bar.status_message = None;
                     self.status_bar.error_message = Some(error.clone());
                     self.needs_redraw = true;
@@ -11842,6 +11892,69 @@ impl ViewModel {
 
         self.status_bar.error_message = None;
         self.status_bar.status_message = Some(format!("Updated draft {}", draft_index + 1));
+        Ok(())
+    }
+
+    fn reset_drafts_for_automation(&mut self, keep: usize, clear_text: bool) -> Result<(), String> {
+        let keep = keep.max(1);
+
+        if self.modal_state != ModalState::None {
+            self.close_modal(false);
+        }
+        let _ = self.clear_dashboard_mouse_handoff_suspension();
+        self.autocomplete.close(&mut self.needs_redraw);
+
+        let (repository, branch, repository_id, preserved_description) = self
+            .draft_cards
+            .first()
+            .map(|card| {
+                (
+                    card.repository.clone(),
+                    card.branch.clone(),
+                    card.repository_id.clone(),
+                    card.description.lines().join("\n"),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    self.current_repository_path.clone().unwrap_or_default(),
+                    String::new(),
+                    None,
+                    String::new(),
+                )
+            });
+
+        self.draft_cards = (0..keep)
+            .map(|index| {
+                let description = if index == 0 && !clear_text {
+                    preserved_description.clone()
+                } else {
+                    String::new()
+                };
+                let mut card = self.create_draft_task(
+                    description,
+                    repository.clone(),
+                    branch.clone(),
+                    Vec::new(),
+                    CardFocusElement::TaskDescription,
+                );
+                card.repository_id = repository_id.clone();
+                card
+            })
+            .collect();
+
+        self.focus_draft_textarea(0)?;
+        self.update_footer();
+        self.needs_redraw = true;
+
+        self.status_bar.error_message = None;
+        self.status_bar.status_message = Some(format!(
+            "Reset drafts to {} clean card{}",
+            keep,
+            if keep == 1 { "" } else { "s" }
+        ));
+        self.needs_full_clear = true;
+        self.needs_redraw = true;
         Ok(())
     }
 

@@ -327,6 +327,9 @@ pub enum TuiSubcommands {
     /// This enables external agents to interact with running agent sessions.
     #[command(name = "send-keys")]
     SendKeys(SendKeysArgs),
+    /// Normalize the live dashboard draft set.
+    #[command(name = "reset-drafts")]
+    ResetDrafts(ResetDraftsArgs),
     /// Inspect the current live dashboard state.
     Inspect(InspectArgs),
     /// Send a click to the live dashboard.
@@ -707,6 +710,62 @@ impl SendKeysArgs {
             "Sent keys to live target",
         )?;
 
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+pub struct ResetDraftsArgs {
+    /// Number of draft cards to keep.
+    #[arg(long, default_value_t = 1)]
+    pub keep: usize,
+
+    /// Clear the kept draft's textarea contents after pruning.
+    #[arg(long)]
+    pub clear: bool,
+
+    /// Emit JSON output instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl ResetDraftsArgs {
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self, name: Option<&str>) -> anyhow::Result<()> {
+        let response = crate::tui_bridge::reset_tui_drafts_named(name, self.keep, self.clear)
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("Dashboard draft reset requires a live dashboard control socket")
+            })?;
+
+        if let Some(err) = response.error {
+            if self.json {
+                crate::exit_json_error(
+                    crate::CliExitCode::RuntimeError,
+                    &format!("Control socket error: {}", err.message),
+                );
+            }
+            anyhow::bail!("Control socket error: {}", err.message);
+        }
+
+        if self.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "reset": true,
+                    "route": "control_socket",
+                    "target": "dashboard_drafts",
+                    "keep": self.keep.max(1),
+                    "clear_text": self.clear,
+                }))?
+            );
+        } else {
+            println!(
+                "Reset dashboard drafts to {} clean card{}",
+                self.keep.max(1),
+                if self.keep.max(1) == 1 { "" } else { "s" }
+            );
+        }
         Ok(())
     }
 }
@@ -1095,7 +1154,8 @@ impl SubcommandOverrides for TuiArgs {
                 TuiSubcommands::SendKeys(_) => {
                     // send-keys doesn't override any config
                 }
-                TuiSubcommands::Inspect(_)
+                TuiSubcommands::ResetDrafts(_)
+                | TuiSubcommands::Inspect(_)
                 | TuiSubcommands::Click(_)
                 | TuiSubcommands::Capture(_) => {
                     // automation helpers don't override any config
@@ -1310,6 +1370,7 @@ impl TuiArgs {
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
             Some(TuiSubcommands::SendKeys(args)) => args.run(instance_name.as_deref()).await,
+            Some(TuiSubcommands::ResetDrafts(args)) => args.run(instance_name.as_deref()).await,
             Some(TuiSubcommands::Inspect(args)) => args.run(instance_name.as_deref()).await,
             Some(TuiSubcommands::Click(args)) => args.run(instance_name.as_deref()).await,
             Some(TuiSubcommands::Capture(args)) => args.run(instance_name.as_deref()).await,
@@ -3996,6 +4057,37 @@ mod tests {
                 }
                 _ => panic!("Expected SendKeys subcommand, got different variant"),
             },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
+    fn test_reset_drafts_cli_parsing() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "--name",
+            "qa-dev-loop",
+            "reset-drafts",
+            "--keep",
+            "2",
+            "--clear",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => {
+                assert_eq!(tui_args.name.as_deref(), Some("qa-dev-loop"));
+                match tui_args.subcommand {
+                    Some(TuiSubcommands::ResetDrafts(args)) => {
+                        assert_eq!(args.keep, 2);
+                        assert!(args.clear);
+                        assert!(args.json);
+                    }
+                    _ => panic!("Expected ResetDrafts subcommand, got different variant"),
+                }
+            }
             _ => panic!("Expected Tui command, got different variant"),
         }
     }

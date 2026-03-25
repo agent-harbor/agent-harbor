@@ -201,7 +201,8 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 let control_reply = match &msg {
                     ViewModelMsg::ControlKeyInput { reply, .. }
                     | ViewModelMsg::ControlMouseClick { reply, .. }
-                    | ViewModelMsg::ControlSetDraftText { reply, .. } => Some(reply.clone()),
+                    | ViewModelMsg::ControlSetDraftText { reply, .. }
+                    | ViewModelMsg::ControlResetDrafts { reply, .. } => Some(reply.clone()),
                     _ => None,
                 };
 
@@ -677,6 +678,7 @@ fn build_dashboard_control_bridge(
     let click_tx_ui = tx_ui;
     let key_input_tx_ui = click_tx_ui.clone();
     let draft_set_tx_ui = click_tx_ui.clone();
+    let draft_reset_tx_ui = click_tx_ui.clone();
 
     ah_core::control_socket::DashboardControlBridge {
         inspect: Arc::new(move |params| {
@@ -868,6 +870,37 @@ fn build_dashboard_control_bridge(
                 "target": "dashboard_draft",
                 "draft_index": draft_index,
                 "text_length": text.chars().count(),
+            }))
+        }),
+        draft_reset: Arc::new(move |params| {
+            let keep = params
+                .get("keep")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let clear_text =
+                params.get("clear_text").and_then(|value| value.as_bool()).unwrap_or(false);
+            let (reply_tx, reply_rx) = chan::bounded(1);
+
+            draft_reset_tx_ui
+                .send(ViewModelMsg::ControlResetDrafts {
+                    keep,
+                    clear_text,
+                    reply: reply_tx,
+                })
+                .map_err(|error| format!("Failed to dispatch dashboard draft reset: {}", error))?;
+
+            reply_rx
+                .recv_timeout(CONTROL_ACTION_TIMEOUT)
+                .map_err(|error| format!("Timed out waiting for dashboard draft reset: {}", error))?
+                .map_err(|error| format!("Dashboard draft reset failed: {}", error))?;
+
+            Ok(serde_json::json!({
+                "reset": true,
+                "route": "control_socket",
+                "target": "dashboard_drafts",
+                "keep": keep.max(1),
+                "clear_text": clear_text,
             }))
         }),
     }
@@ -1172,12 +1205,16 @@ fn build_automation_inspect_payload(
         .enumerate()
         .map(|(draft_index, card)| {
             serde_json::json!({
+                "draft_id": card.id,
                 "draft_index": draft_index,
                 "description": card.description.lines().join("\n"),
                 "repository": card.repository.clone(),
                 "branch": card.branch.clone(),
                 "selected_agents": card.selected_agents.iter().map(|agent| agent.display_name.clone()).collect::<Vec<_>>(),
+                "arena_mode_enabled": card.arena_mode_enabled,
+                "arena_opponent": card.arena_opponent.as_ref().map(|agent| agent.display_name.clone()),
                 "working_copy_mode": card.advanced_options.as_ref().map(|options| options.working_copy_mode.clone()),
+                "arena_non_interactive": card.advanced_options.as_ref().map(|options| options.arena_non_interactive),
             })
         })
         .collect::<Vec<_>>();
@@ -1244,6 +1281,7 @@ fn build_automation_targets(
 fn target_id_for_action(view_model: &ViewModel, action: &MouseAction) -> Option<String> {
     match action {
         MouseAction::FocusDraftTextarea(_) => Some("draft-action:new-task".to_string()),
+        MouseAction::ToggleArenaMode => Some("draft-action:arena".to_string()),
         MouseAction::ActivateRepositoryModal => Some("draft-action:repository".to_string()),
         MouseAction::ActivateBranchModal => Some("draft-action:branch".to_string()),
         MouseAction::ActivateModelModal => Some("draft-action:agent".to_string()),

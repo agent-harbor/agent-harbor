@@ -170,6 +170,8 @@ pub struct DashboardControlBridge {
     pub key_input: Arc<DashboardBridgeFn>,
     /// Replace the contents of a live dashboard draft textarea.
     pub draft_set_text: Arc<DashboardBridgeFn>,
+    /// Normalize the live dashboard draft set (e.g. keep one clean draft).
+    pub draft_reset: Arc<DashboardBridgeFn>,
 }
 
 /// Configuration for the control socket server.
@@ -295,6 +297,7 @@ async fn dispatch_request(
         "tui.click" => handle_tui_click(req, dashboard_bridge),
         "tui.key_input" => handle_tui_key_input(req, dashboard_bridge),
         "tui.draft.set_text" => handle_tui_draft_set_text(req, dashboard_bridge),
+        "tui.draft.reset" => handle_tui_draft_reset(req, dashboard_bridge),
         "tui.refresh" => {
             notify_refresh(refresh_tx);
             ControlResponse::ok(req.id, serde_json::json!({"refreshed": true}))
@@ -723,6 +726,20 @@ fn handle_tui_draft_set_text(
     };
 
     match (bridge.draft_set_text)(&req.params) {
+        Ok(value) => ControlResponse::ok(req.id, value),
+        Err(message) => ControlResponse::err(req.id, -32000, message),
+    }
+}
+
+fn handle_tui_draft_reset(
+    req: &ControlRequest,
+    dashboard_bridge: &Option<DashboardControlBridge>,
+) -> ControlResponse {
+    let Some(bridge) = dashboard_bridge else {
+        return ControlResponse::err(req.id, -32601, "Dashboard draft control is not available");
+    };
+
+    match (bridge.draft_reset)(&req.params) {
         Ok(value) => ControlResponse::ok(req.id, value),
         Err(message) => ControlResponse::err(req.id, -32000, message),
     }

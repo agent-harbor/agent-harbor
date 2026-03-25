@@ -15,7 +15,7 @@
 # Options:
 #   --binary PATH       Path to ah binary (default: target/debug/ah)
 #   --scenario DS-NNN   Run only the specified scenario
-#   --section X         Run only section X (A, B, C, D, E, F, G, H, I, K, L, M, N, O, Q)
+#   --section X         Run only section X (A, B, C, D, E, F, G, H, I, K, L, M, N, O, P, Q)
 #   --agent MODE        Task-agent mode: codex, claude, or both (default: codex)
 #   --attach-name NAME  Reuse an already-running named dashboard instance
 #   --skip-scenario ID  Skip a specific scenario ID (may be repeated)
@@ -230,6 +230,17 @@ control_send_replace() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
+control_reset_drafts() {
+  local keep="${1:-1}"
+  local clear_text="${2:-false}"
+  local args=("${AH_BINARY}" tui --name "${ATTACH_NAME}" reset-drafts --keep "${keep}")
+  if [[ "${clear_text}" == "true" ]]; then
+    args+=(--clear)
+  fi
+  "${args[@]}" >/dev/null
+  sleep_ms "$ACTION_SETTLE_MS"
+}
+
 control_inspect_json() {
   "${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json
 }
@@ -298,6 +309,11 @@ list_task_windows() {
 capture_window_pane() {
   local window_index="$1"
   tmux -L "${TMUX_SOCKET}" capture-pane -t "${TMUX_SESSION}:${window_index}.0" -p 2>/dev/null || true
+}
+
+count_window_panes() {
+  local window_index="$1"
+  tmux -L "${TMUX_SOCKET}" list-panes -t "${TMUX_SESSION}:${window_index}" 2>/dev/null | wc -l | tr -d ' '
 }
 
 dismiss_task_trust_prompts() {
@@ -605,6 +621,43 @@ close_visible_modal_if_any() {
   fi
 }
 
+normalize_attached_primary_draft_state() {
+  local inspect_json arena_enabled arena_non_interactive modal_kind
+
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  if [[ -z "$inspect_json" ]]; then
+    return 1
+  fi
+
+  modal_kind="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)"
+  if [[ -n "$modal_kind" ]]; then
+    close_visible_modal_if_any
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  fi
+
+  arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
+  if [[ "$arena_enabled" == "true" ]]; then
+    control_click_target "draft-action:arena" || true
+    sleep 1
+    close_visible_modal_if_any
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  fi
+
+  arena_non_interactive="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_non_interactive // false' 2>/dev/null || echo false)"
+  if [[ "$arena_non_interactive" == "true" ]]; then
+    control_click_target "draft-action:advanced" || return 1
+    wait_for_attached_modal_kind "launch_options" 5 || return 1
+    control_click_target "modal-field:launch_options:16:arena-mode" || return 1
+    send_keys Space
+    send_keys Enter
+    sleep 1
+    close_visible_modal_if_any
+  fi
+
+  send_mouse_click 6 4
+  sleep_ms "$ACTION_SETTLE_MS"
+}
+
 clear_visible_tasks_in_attached_dashboard() {
   local attempts=0
   local inspect_json task_id task_status clear_target stop_target
@@ -646,26 +699,50 @@ clear_visible_tasks_in_attached_dashboard() {
   done
 }
 
-select_attached_dashboard_agent() {
+select_attached_dashboard_agent_from_target() {
+  local target_id="$1"
+  local label="$2"
   local option_text=""
-  local search_text=""
   local inspect_json=""
+  local option_id=""
+  local current_selection=""
+  local selected_agent_count=0
+  local arena_enabled="false"
+  local verify_attempt=0
   local attempt=0
-  case "$CURRENT_AGENT_LABEL" in
+  case "$label" in
   Claude)
     option_text="Claude Opus 4.6"
-    search_text="opus 4.6"
     ;;
   Codex)
     option_text="GPT-5.2 Codex (xhigh thinking)"
-    search_text="xhigh thinking"
     ;;
   *)
     return 0
     ;;
   esac
 
-  control_click_target "draft-action:agent"
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  selected_agent_count="$(echo "$inspect_json" | jq -r '(.dashboard.drafts[0].selected_agents // []) | length' 2>/dev/null || echo 0)"
+  arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
+  case "$target_id" in
+  draft-action:opponent-agent)
+    current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_opponent // .dashboard.drafts[0].selected_agents[1] // empty' 2>/dev/null || true)"
+    ;;
+  *)
+    current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
+    ;;
+  esac
+
+  if [[ "$target_id" == "draft-action:opponent-agent" && "$current_selection" == "$option_text" ]]; then
+    return 0
+  fi
+
+  if [[ "$current_selection" == "$option_text" && "$selected_agent_count" -eq 1 && "$arena_enabled" != "true" ]]; then
+    return 0
+  fi
+
+  control_click_target "$target_id"
 
   while ((attempt < 10)); do
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
@@ -677,22 +754,48 @@ select_attached_dashboard_agent() {
   done
 
   if ((attempt >= 10)); then
-    error "Agent selector modal did not open for '${CURRENT_AGENT_LABEL}'"
+    error "Agent selector modal did not open for '${label}'"
     return 1
   fi
 
-  send_literal_slow "$search_text"
-
   attempt=0
   while ((attempt < 10)); do
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    if echo "$inspect_json" | jq -e --arg text "$option_text" '
-      .dashboard.active_modal.options[]?
-      | select(.kind == "option" and .text == $text)
-      ' >/dev/null 2>&1; then
-      send_keys Enter
-      sleep 1
-      return 0
+    option_id="$(attached_modal_option_id_by_text "$option_text")"
+    if [[ -n "$option_id" ]]; then
+      if ! control_click_target "$option_id" 2>/dev/null; then
+        # The live modal can redraw between inspect and click, invalidating the
+        # transient target id. Re-inspect and retry instead of failing the whole
+        # section on a stale automation handle.
+        sleep 1
+        attempt=$((attempt + 1))
+        continue
+      fi
+
+      for verify_attempt in $(seq 1 10); do
+        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        if [[ "$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)" == "" ]]; then
+          selected_agent_count="$(echo "$inspect_json" | jq -r '(.dashboard.drafts[0].selected_agents // []) | length' 2>/dev/null || echo 0)"
+          arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
+          case "$target_id" in
+          draft-action:opponent-agent)
+            current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_opponent // .dashboard.drafts[0].selected_agents[1] // empty' 2>/dev/null || true)"
+            ;;
+          *)
+            current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
+            ;;
+          esac
+          if [[ "$target_id" == "draft-action:opponent-agent" && "$current_selection" == "$option_text" ]]; then
+            return 0
+          fi
+          if [[ "$current_selection" == "$option_text" && "$selected_agent_count" -eq 1 && "$arena_enabled" != "true" ]]; then
+            return 0
+          fi
+        fi
+        sleep 1
+      done
+
+      error "Agent selector closed without applying '${option_text}'"
+      return 1
     fi
     sleep 1
     attempt=$((attempt + 1))
@@ -700,6 +803,10 @@ select_attached_dashboard_agent() {
 
   error "Agent selector option '${option_text}' did not become available"
   return 1
+}
+
+select_attached_dashboard_agent() {
+  select_attached_dashboard_agent_from_target "draft-action:agent" "$CURRENT_AGENT_LABEL"
 }
 
 prepare_attached_dashboard() {
@@ -718,7 +825,8 @@ prepare_attached_dashboard() {
   clear_visible_tasks_in_attached_dashboard
   close_visible_modal_if_any
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
-  control_send_replace ""
+  control_reset_drafts 1 true || control_send_replace ""
+  normalize_attached_primary_draft_state || true
   send_mouse_click 6 4
   sleep_ms "$ACTION_SETTLE_MS"
 }
@@ -2362,6 +2470,108 @@ run_section_d() {
   done
 }
 
+run_section_p() {
+  local section_log="${LOG_DIR}/section-P.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section P: Arena Mode Lifecycle ==="
+
+  local primary_label opponent_label launch_scenario
+
+  case "$CURRENT_AGENT_LABEL" in
+  Claude)
+    primary_label="Claude"
+    opponent_label="Codex"
+    launch_scenario="DS-117"
+    ;;
+  *)
+    primary_label="Codex"
+    opponent_label="Claude"
+    launch_scenario="DS-118"
+    ;;
+  esac
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section P iteration $iter/$ITERATIONS [$primary_label vs $opponent_label] ---"
+
+    start_dashboard || {
+      record_result "DS-210" "FAIL" "Dashboard failed to prepare for arena run (iter $iter)"
+      record_result "$launch_scenario" "FAIL" "Dashboard failed to prepare for arena run (iter $iter)"
+      continue
+    }
+
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      if ! select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_label"; then
+        record_result "DS-210" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
+        record_result "$launch_scenario" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
+        stop_dashboard
+        continue
+      fi
+    fi
+
+    control_click_target "draft-action:arena" || true
+    sleep 1
+
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$opponent_label" || true
+    fi
+
+    local inspect_json
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    save_trace "DS-210" "arena_enabled_iter${iter}"
+
+    if echo "$inspect_json" | jq -e '
+      (.dashboard.drafts[0].arena_mode_enabled // false) == true
+      and ((.dashboard.drafts[0].arena_non_interactive // false) == false)
+    ' >/dev/null 2>&1; then
+      record_result "DS-210" "PASS" "Arena draft defaults to interactive mode when enabled (iter $iter)"
+    else
+      record_result "DS-210" "FAIL" "Arena draft was not interactive by default (iter $iter)"
+    fi
+
+    control_click_target "draft-action:advanced" || true
+    sleep 1
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    save_trace "DS-210" "arena_launch_options_iter${iter}"
+    if echo "$inspect_json" | jq -e '
+      (.dashboard.active_modal.kind // "") == "launch_options"
+      and any(.dashboard.targets[]?; .id == "modal-field:launch_options:1:sandbox-profile")
+      and any(.dashboard.targets[]?; .id == "modal-field:launch_options:2:working-copy-mode")
+      and any(.dashboard.targets[]?; .id == "modal-field:launch_options:3:fs-snapshots")
+    ' >/dev/null 2>&1; then
+      info "Arena launch options exposed sandbox, working copy, and snapshot fields (iter $iter)"
+    else
+      warn "Arena launch options did not expose expected environment fields (iter $iter)"
+    fi
+    close_visible_modal_if_any
+
+    control_send_replace "arena live qa ${primary_label,,} vs ${opponent_label,,}: reply READY and wait"
+    control_click_target "draft-action:go" || true
+    sleep 3
+
+    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+      record_result "$launch_scenario" "FAIL" "Arena task window did not appear (iter $iter)"
+      save_trace "$launch_scenario" "no_window_iter${iter}"
+      stop_dashboard
+      continue
+    fi
+
+    local window_index pane_count
+    window_index="$(first_task_window_index)"
+    pane_count="$(count_window_panes "$window_index")"
+    save_trace "$launch_scenario" "arena_window_iter${iter}"
+
+    if [[ -n "$window_index" && "$pane_count" -ge 2 ]]; then
+      record_result "$launch_scenario" "PASS" "Arena launch created a dual-pane task window [$primary_label] (iter $iter)"
+    else
+      record_result "$launch_scenario" "FAIL" "Arena launch did not create a dual-pane window [$primary_label] (iter $iter)"
+    fi
+
+    tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
+    sleep_ms "$ACTION_SETTLE_MS"
+    stop_dashboard
+  done
+}
+
 run_selected_sections_for_current_agent() {
   info "=== Agent mode run: ${CURRENT_AGENT_LABEL} ==="
   if should_run_section "A"; then run_section_a; fi
@@ -2374,6 +2584,7 @@ run_selected_sections_for_current_agent() {
   if should_run_section "K"; then run_section_k; fi
   if should_run_section "L"; then run_section_l; fi
   if should_run_section "N"; then run_section_n; fi
+  if should_run_section "P"; then run_section_p; fi
   if should_run_section "Q"; then run_section_q; fi
   if should_run_section "H"; then run_section_h; fi
   if should_run_section "I"; then run_section_i; fi

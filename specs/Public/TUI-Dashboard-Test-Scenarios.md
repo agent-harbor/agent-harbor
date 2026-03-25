@@ -724,9 +724,9 @@ Legend:
 - `DS-209` Non-interactive arena: full state progression Queued→Running→Completed with battle_complete. `AUTO-PASS`
   Test: `non_interactive_arena_full_state_progression` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Focus: End-to-end state machine from launch to battle_complete; arena_originated preserved.
-- `DS-210` Default Settings are non-interactive arena mode. `AUTO-PASS`
-  Test: `default_settings_are_non_interactive_arena` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
-  Focus: Settings::default().arena_non_interactive() == true — critical invariant.
+- `DS-210` Default Settings are interactive arena mode. `AUTO-PASS`
+  Test: `default_settings_are_interactive_arena` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Settings::default().arena_non_interactive() == false — critical invariant.
 - `DS-175` Non-interactive arena: both sides Failed → battle_complete=true, card state=Failed. `AUTO-PASS`
   Test: `non_interactive_arena_both_sides_fail_sets_battle_complete` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Start both sides, send Failed to both. battle_complete flag set, card state is Failed.
@@ -756,12 +756,12 @@ Legend:
   Scenario: Both sides complete (Running→Paused), mark winner — verify arena persists after
   event processing and after mark_arena_winner. Only explicit try_collapse removes the arena.
   Focus: task_execution.rs, auto-collapse prevention.
-- `DS-182` Settings::default() returns arena_non_interactive()=true and propagates to arena event processing. `AUTO-PASS`
-  Test: `settings_default_is_non_interactive_arena` (`crates/ah-tui/src/view_model/task_execution.rs`)
-  Scenario: Verify Settings::default().arena_non_interactive() returns true AND that
-  processing a Paused event on a never-started side with default settings triggers the
-  non-interactive Paused→Completed/Failed remap (Paused does not persist).
-  Focus: settings.rs, task_execution.rs non-interactive remap propagation.
+- `DS-182` Settings::default() returns arena_non_interactive()=false and keeps interactive arena semantics. `AUTO-PASS`
+  Test: `settings_default_is_interactive_arena` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Verify Settings::default().arena_non_interactive() returns false AND that
+  processing a Paused event with default settings preserves `Paused` rather than remapping it to
+  `Completed`.
+  Focus: settings.rs, task_execution.rs interactive arena default propagation.
 - `DS-183` Interactive arena mode keeps Paused as Paused — no remap to Completed. `AUTO-PASS`
   Test: `interactive_arena_settings_keeps_paused_as_paused` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: With arena_non_interactive=false, Running→Paused on an arena side must keep
