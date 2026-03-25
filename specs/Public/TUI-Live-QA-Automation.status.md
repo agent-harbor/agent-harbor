@@ -55,6 +55,9 @@ Build a "Playwright for the TUI" workflow that can:
 - Agent selection in the attached runner now uses the modal's selected index
   and keyboard navigation rather than relying on transient click targets that
   can disappear during redraw.
+- The control-socket/CLI surface now includes semantic draft-agent replacement
+  so the runner can set draft models directly when the scenario is testing
+  launch/workspace behavior rather than the agent-selector modal itself.
 - The agent-pane visual verification path now records whether copy-mode
   selection produced actual copied text, and later assertions use that concrete
   outcome instead of assuming the tmux buffer changed.

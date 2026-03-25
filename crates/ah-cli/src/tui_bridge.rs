@@ -259,6 +259,40 @@ pub async fn set_tui_draft_text_path(
     .await
 }
 
+/// Replace the selected agent set on a live dashboard draft.
+pub async fn set_tui_draft_agents_named(
+    name: Option<&str>,
+    draft_index: usize,
+    model_names: &[String],
+) -> Option<ControlResponse> {
+    call_named(
+        name,
+        "tui.draft.set_agents",
+        serde_json::json!({
+            "draft_index": draft_index,
+            "model_names": model_names,
+        }),
+    )
+    .await
+}
+
+/// Replace the selected agent set on a live dashboard draft via an explicit socket path.
+pub async fn set_tui_draft_agents_path(
+    path: &Path,
+    draft_index: usize,
+    model_names: &[String],
+) -> Option<ControlResponse> {
+    call_path(
+        path,
+        "tui.draft.set_agents",
+        serde_json::json!({
+            "draft_index": draft_index,
+            "model_names": model_names,
+        }),
+    )
+    .await
+}
+
 /// Normalize the set of live dashboard drafts.
 pub async fn reset_tui_drafts_named(
     name: Option<&str>,

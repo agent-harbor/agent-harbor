@@ -597,6 +597,23 @@ selection_matches_candidate_text() {
   return 1
 }
 
+set_attached_dashboard_agents() {
+  if [[ "$ATTACH_MODE" != "true" ]]; then
+    return 1
+  fi
+
+  local args=()
+  local agent_label
+  for agent_label in "$@"; do
+    [[ -n "$agent_label" ]] || continue
+    args+=(--agent "$agent_label")
+  done
+
+  [[ "${#args[@]}" -gt 0 ]] || return 1
+
+  "${AH_BINARY}" tui --name "${ATTACH_NAME}" set-draft-agents --draft-index 0 "${args[@]}" >/dev/null
+}
+
 visible_task_id() {
   control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true
 }
@@ -1346,6 +1363,7 @@ select_attached_dashboard_agent_from_target() {
   local option_index=""
   local current_selection=""
   local attempt=0
+  local verify_attempt=0
   local candidates=()
   mapfile -t candidates < <(resolve_agent_display_candidates "$label")
   option_text="${candidates[0]:-}"
@@ -1372,10 +1390,13 @@ select_attached_dashboard_agent_from_target() {
 
   attempt=0
   while ((attempt < 8)); do
-    if [[ -n "$filter_query" ]]; then
-      clear_modal_text_input
-      send_literal_slow "$filter_query"
+    if [[ "$(attached_modal_kind)" != "agent_selector" ]]; then
+      control_click_target "$target_id"
       sleep 1
+      if [[ "$(attached_modal_kind)" != "agent_selector" ]]; then
+        attempt=$((attempt + 1))
+        continue
+      fi
     fi
 
     option_index=""
@@ -1388,6 +1409,11 @@ select_attached_dashboard_agent_from_target() {
     done
 
     if [[ -z "$option_index" ]]; then
+      if [[ -n "$filter_query" ]]; then
+        clear_modal_text_input
+        send_literal_slow "$filter_query"
+        sleep 1
+      fi
       sleep 1
       attempt=$((attempt + 1))
       continue
@@ -1409,11 +1435,14 @@ select_attached_dashboard_agent_from_target() {
     done
 
     send_keys Enter
-    sleep 1
-    current_selection="$(selected_agent_label_for_target "$target_id")"
-    if [[ -z "$(attached_modal_kind)" ]] && selection_matches_candidate_text "$current_selection" "${candidates[@]}"; then
-      return 0
-    fi
+    for verify_attempt in $(seq 1 10); do
+      sleep_ms 200
+      current_selection="$(selected_agent_label_for_target "$target_id")"
+      if [[ -z "$(attached_modal_kind)" ]] &&
+        selection_matches_candidate_text "$current_selection" "${candidates[@]}"; then
+        return 0
+      fi
+    done
 
     if [[ -n "$(attached_modal_kind)" ]]; then
       send_keys Escape
@@ -1618,7 +1647,9 @@ launch_task_for_profile() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
     before_window_count="$(count_task_windows)"
     before_visible_count="$(attached_visible_task_count)"
-    select_attached_dashboard_agent_from_target "draft-action:agent" "$profile" || return 1
+    set_attached_dashboard_agents "$profile" ||
+      select_attached_dashboard_agent_from_target "draft-action:agent" "$profile" ||
+      return 1
   fi
   launch_single_task "$prompt"
   if [[ "$ATTACH_MODE" == "true" ]]; then

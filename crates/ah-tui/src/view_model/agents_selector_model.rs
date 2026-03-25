@@ -4328,6 +4328,11 @@ pub enum Msg {
     Paste(String),
     /// Replace the contents of a dashboard draft textarea.
     SetDraftText { draft_index: usize, text: String },
+    /// Replace the selected agents on a dashboard draft.
+    SetDraftAgents {
+        draft_index: usize,
+        model_names: Vec<String>,
+    },
     /// Normalize the set of dashboard drafts for automation.
     ResetDrafts { keep: usize, clear_text: bool },
     /// Control-socket draft replacement that should acknowledge only after the
@@ -4335,6 +4340,13 @@ pub enum Msg {
     ControlSetDraftText {
         draft_index: usize,
         text: String,
+        reply: crossbeam_channel::Sender<Result<(), String>>,
+    },
+    /// Control-socket draft agent replacement that should acknowledge only
+    /// after the dashboard event loop has processed and redrawn the UI.
+    ControlSetDraftAgents {
+        draft_index: usize,
+        model_names: Vec<String>,
         reply: crossbeam_channel::Sender<Result<(), String>>,
     },
     /// Control-socket draft normalization that should acknowledge only after
@@ -4532,6 +4544,28 @@ impl PartialEq for Msg {
                     ..
                 },
             ) => left_draft_index == right_draft_index && left_text == right_text,
+            (
+                Self::SetDraftAgents {
+                    draft_index: left_draft_index,
+                    model_names: left_model_names,
+                },
+                Self::SetDraftAgents {
+                    draft_index: right_draft_index,
+                    model_names: right_model_names,
+                },
+            ) => left_draft_index == right_draft_index && left_model_names == right_model_names,
+            (
+                Self::ControlSetDraftAgents {
+                    draft_index: left_draft_index,
+                    model_names: left_model_names,
+                    ..
+                },
+                Self::ControlSetDraftAgents {
+                    draft_index: right_draft_index,
+                    model_names: right_model_names,
+                    ..
+                },
+            ) => left_draft_index == right_draft_index && left_model_names == right_model_names,
             (
                 Self::ResetDrafts {
                     keep: left_keep,
@@ -5672,6 +5706,17 @@ impl ViewModel {
                     self.needs_redraw = true;
                 }
             }
+            Msg::SetDraftAgents {
+                draft_index,
+                model_names,
+            } => {
+                if let Err(error) = self.set_draft_agents_for_automation(draft_index, &model_names)
+                {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(error);
+                    self.needs_redraw = true;
+                }
+            }
             Msg::ResetDrafts { keep, clear_text } => {
                 if let Err(error) = self.reset_drafts_for_automation(keep, clear_text) {
                     self.status_bar.status_message = None;
@@ -5685,6 +5730,19 @@ impl ViewModel {
                 reply: _,
             } => {
                 if let Err(error) = self.set_draft_text(draft_index, &text) {
+                    self.status_bar.status_message = None;
+                    self.status_bar.error_message = Some(error.clone());
+                    self.needs_redraw = true;
+                    return Err(error);
+                }
+            }
+            Msg::ControlSetDraftAgents {
+                draft_index,
+                model_names,
+                reply: _,
+            } => {
+                if let Err(error) = self.set_draft_agents_for_automation(draft_index, &model_names)
+                {
                     self.status_bar.status_message = None;
                     self.status_bar.error_message = Some(error.clone());
                     self.needs_redraw = true;
@@ -11971,6 +12029,70 @@ impl ViewModel {
             if keep == 1 { "" } else { "s" }
         ));
         self.needs_full_clear = true;
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    fn set_draft_agents_for_automation(
+        &mut self,
+        draft_index: usize,
+        model_names: &[String],
+    ) -> Result<(), String> {
+        if draft_index >= self.draft_cards.len() {
+            return Err(format!(
+                "Draft index {} is out of range for agent replacement",
+                draft_index
+            ));
+        }
+
+        let new_models: Vec<AgentChoice> = model_names
+            .iter()
+            .filter_map(|display_name| {
+                self.available_models
+                    .iter()
+                    .find(|model| model.display_name() == *display_name)
+                    .map(|model| AgentChoice {
+                        agent: model.agent.clone(),
+                        model: model.model.clone(),
+                        count: 1,
+                        settings: model.settings.clone(),
+                        display_name: model.display_name.clone(),
+                        acp_stdio_launch_command: model.acp_stdio_launch_command.clone(),
+                    })
+            })
+            .collect();
+
+        if new_models.len() != model_names.len() {
+            let missing: Vec<String> = model_names
+                .iter()
+                .filter(|display_name| {
+                    !self
+                        .available_models
+                        .iter()
+                        .any(|model| model.display_name() == display_name.as_str())
+                })
+                .cloned()
+                .collect();
+            return Err(format!(
+                "Unknown dashboard agent display name(s): {}",
+                missing.join(", ")
+            ));
+        }
+
+        let mut update_footer_needed = false;
+        {
+            let card = self.draft_cards.get_mut(draft_index).expect("validated draft index");
+
+            if card.selected_agents != new_models {
+                card.selected_agents = new_models;
+                card.on_content_changed();
+                update_footer_needed = true;
+            }
+        }
+
+        if update_footer_needed {
+            self.update_footer();
+        }
         self.needs_redraw = true;
         Ok(())
     }

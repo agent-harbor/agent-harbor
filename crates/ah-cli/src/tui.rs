@@ -341,6 +341,9 @@ pub enum TuiSubcommands {
     /// Normalize the live dashboard draft set.
     #[command(name = "reset-drafts")]
     ResetDrafts(ResetDraftsArgs),
+    /// Replace the selected agent set on a live dashboard draft.
+    #[command(name = "set-draft-agents")]
+    SetDraftAgents(SetDraftAgentsArgs),
     /// Inspect the current live dashboard state.
     Inspect(InspectArgs),
     /// Send a click to the live dashboard.
@@ -806,6 +809,73 @@ impl ResetDraftsArgs {
 }
 
 #[derive(Args)]
+pub struct SetDraftAgentsArgs {
+    /// Draft card index to update.
+    #[arg(long, default_value_t = 0)]
+    pub draft_index: usize,
+
+    /// Agent display name(s) to apply to the draft. Repeat for arena mode.
+    #[arg(long = "agent", required = true)]
+    pub agents: Vec<String>,
+
+    /// Emit JSON output instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl SetDraftAgentsArgs {
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(
+        self,
+        name: Option<&str>,
+        dashboard_socket: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        let response = if let Some(path) = dashboard_socket {
+            crate::tui_bridge::set_tui_draft_agents_path(path, self.draft_index, &self.agents).await
+        } else {
+            crate::tui_bridge::set_tui_draft_agents_named(name, self.draft_index, &self.agents)
+                .await
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Dashboard draft agent replacement requires a live dashboard control socket"
+            )
+        })?;
+
+        if let Some(err) = response.error {
+            if self.json {
+                crate::exit_json_error(
+                    crate::CliExitCode::RuntimeError,
+                    &format!("Control socket error: {}", err.message),
+                );
+            }
+            anyhow::bail!("Control socket error: {}", err.message);
+        }
+
+        if self.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "updated": true,
+                    "route": "control_socket",
+                    "target": "dashboard_draft_agents",
+                    "draft_index": self.draft_index,
+                    "model_names": self.agents,
+                }))?
+            );
+        } else {
+            println!(
+                "Updated dashboard draft {} agents to {}",
+                self.draft_index,
+                self.agents.join(", ")
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Args)]
 pub struct InspectArgs {
     /// Output detail level
     #[arg(long, value_enum, default_value = "summary")]
@@ -1206,6 +1276,7 @@ impl SubcommandOverrides for TuiArgs {
                     // send-keys doesn't override any config
                 }
                 TuiSubcommands::ResetDrafts(_)
+                | TuiSubcommands::SetDraftAgents(_)
                 | TuiSubcommands::Inspect(_)
                 | TuiSubcommands::Click(_)
                 | TuiSubcommands::Capture(_) => {
@@ -1424,6 +1495,9 @@ impl TuiArgs {
                 args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
             }
             Some(TuiSubcommands::ResetDrafts(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
+            Some(TuiSubcommands::SetDraftAgents(args)) => {
                 args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
             }
             Some(TuiSubcommands::Inspect(args)) => {
@@ -4162,6 +4236,46 @@ mod tests {
                         assert!(args.json);
                     }
                     _ => panic!("Expected ResetDrafts subcommand, got different variant"),
+                }
+            }
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
+    fn test_set_draft_agents_cli_parsing() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "--name",
+            "qa-dev-loop",
+            "set-draft-agents",
+            "--draft-index",
+            "1",
+            "--agent",
+            "GPT-5.2 Codex (medium)",
+            "--agent",
+            "Claude Opus 4.6",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => {
+                assert_eq!(tui_args.name.as_deref(), Some("qa-dev-loop"));
+                match tui_args.subcommand {
+                    Some(TuiSubcommands::SetDraftAgents(args)) => {
+                        assert_eq!(args.draft_index, 1);
+                        assert_eq!(
+                            args.agents,
+                            vec![
+                                "GPT-5.2 Codex (medium)".to_string(),
+                                "Claude Opus 4.6".to_string()
+                            ]
+                        );
+                        assert!(args.json);
+                    }
+                    _ => panic!("Expected SetDraftAgents subcommand, got different variant"),
                 }
             }
             _ => panic!("Expected Tui command, got different variant"),

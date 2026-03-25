@@ -202,6 +202,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     ViewModelMsg::ControlKeyInput { reply, .. }
                     | ViewModelMsg::ControlMouseClick { reply, .. }
                     | ViewModelMsg::ControlSetDraftText { reply, .. }
+                    | ViewModelMsg::ControlSetDraftAgents { reply, .. }
                     | ViewModelMsg::ControlResetDrafts { reply, .. } => Some(reply.clone()),
                     _ => None,
                 };
@@ -678,6 +679,7 @@ fn build_dashboard_control_bridge(
     let click_tx_ui = tx_ui;
     let key_input_tx_ui = click_tx_ui.clone();
     let draft_set_tx_ui = click_tx_ui.clone();
+    let draft_set_agents_tx_ui = click_tx_ui.clone();
     let draft_reset_tx_ui = click_tx_ui.clone();
 
     ah_core::control_socket::DashboardControlBridge {
@@ -870,6 +872,60 @@ fn build_dashboard_control_bridge(
                 "target": "dashboard_draft",
                 "draft_index": draft_index,
                 "text_length": text.chars().count(),
+            }))
+        }),
+        draft_set_agents: Arc::new(move |params| {
+            let draft_index = params
+                .get("draft_index")
+                .and_then(|value| value.as_u64())
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            let model_names: Vec<String> = params
+                .get("model_names")
+                .and_then(|value| value.as_array())
+                .ok_or_else(|| {
+                    "Dashboard draft agent replacement requires a string array 'model_names' param"
+                        .to_string()
+                })?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(|s| s.to_string()).ok_or_else(|| {
+                        "Dashboard draft agent replacement requires string 'model_names' entries"
+                            .to_string()
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (reply_tx, reply_rx) = chan::bounded(1);
+
+            draft_set_agents_tx_ui
+                .send(ViewModelMsg::ControlSetDraftAgents {
+                    draft_index,
+                    model_names: model_names.clone(),
+                    reply: reply_tx,
+                })
+                .map_err(|error| {
+                    format!(
+                        "Failed to dispatch dashboard draft agent replacement: {}",
+                        error
+                    )
+                })?;
+
+            reply_rx
+                .recv_timeout(CONTROL_ACTION_TIMEOUT)
+                .map_err(|error| {
+                    format!(
+                        "Timed out waiting for dashboard draft agent replacement: {}",
+                        error
+                    )
+                })?
+                .map_err(|error| format!("Dashboard draft agent replacement failed: {}", error))?;
+
+            Ok(serde_json::json!({
+                "updated": true,
+                "route": "control_socket",
+                "target": "dashboard_draft_agents",
+                "draft_index": draft_index,
+                "model_names": model_names,
             }))
         }),
         draft_reset: Arc::new(move |params| {

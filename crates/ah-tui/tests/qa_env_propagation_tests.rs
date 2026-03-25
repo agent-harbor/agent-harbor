@@ -321,3 +321,68 @@ fn qa_script_uses_inspect_driven_task_action_targets() {
 
     writeln!(log, "PASS: inspect-driven task action targets are used").unwrap();
 }
+
+/// Attached agent selection should prefer exact visible option matches before it
+/// types into the modal filter box. Live dashboards already expose the option
+/// list and selected index, so filtering first can accidentally pin the modal to
+/// the previously selected provider.
+#[test]
+fn qa_script_prefers_visible_agent_option_before_filtering() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_prefers_visible_agent_option_before_filtering");
+
+    let source = read_qa_script();
+
+    let selector_fn = source
+        .split("select_attached_dashboard_agent_from_target() {")
+        .nth(1)
+        .expect("select_attached_dashboard_agent_from_target() should exist");
+
+    let option_scan_pos = selector_fn
+        .find("option_index=\"\"")
+        .expect("selector should scan modal options directly");
+    let filter_pos = selector_fn
+        .find("clear_modal_text_input")
+        .expect("selector should still have a filter fallback");
+
+    assert!(
+        option_scan_pos < filter_pos,
+        "selector should look for an exact visible option before clearing and typing a filter"
+    );
+
+    writeln!(
+        log,
+        "PASS: selector prefers visible option indices before modal filtering"
+    )
+    .unwrap();
+}
+
+/// After pressing Enter on a live agent option, the attached runner should wait
+/// for the modal to close and the draft selection to update before retrying.
+#[test]
+fn qa_script_waits_for_agent_selection_after_enter() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_waits_for_agent_selection_after_enter");
+
+    let source = read_qa_script();
+
+    let selector_fn = source
+        .split("select_attached_dashboard_agent_from_target() {")
+        .nth(1)
+        .expect("select_attached_dashboard_agent_from_target() should exist");
+
+    assert!(
+        selector_fn.contains("for verify_attempt in $(seq 1 10); do"),
+        "selector should poll for the applied selection after pressing Enter"
+    );
+    assert!(
+        selector_fn.contains("selection_matches_candidate_text \"$current_selection\""),
+        "selector should verify the draft selection actually changed to the chosen agent"
+    );
+
+    writeln!(
+        log,
+        "PASS: selector waits for modal close and applied agent selection"
+    )
+    .unwrap();
+}
