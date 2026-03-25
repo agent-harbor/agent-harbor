@@ -2794,6 +2794,18 @@ mod fskit_control {
                 ))),
             }
         }
+
+        #[allow(dead_code)] // Will be used in M3 (mount reuse)
+        pub fn branch_delete(&self, branch: &str) -> Result<()> {
+            let request = Request::branch_delete(branch.to_string(), false);
+            match self.send_request(request)? {
+                Response::BranchDelete(_) => Ok(()),
+                other => Err(Error::provider(format!(
+                    "unexpected response to branch_delete: {:?}",
+                    other
+                ))),
+            }
+        }
     }
 }
 
