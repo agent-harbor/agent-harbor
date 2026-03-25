@@ -12,6 +12,7 @@
 //! isolated branch from the start, enabling easier PR creation and task tracking.
 
 use crate::tui::FsSnapshotsType;
+use ah_domain_types::SnapshotProviderKind;
 use ah_domain_types::WorkspacePrepareOutput;
 use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
 use anyhow::Context;
@@ -282,12 +283,18 @@ impl WorkspacePrepareArgs {
             }
         };
 
+        let resolved_working_copy =
+            resolve_working_copy_mode_for_provider(self.working_copy, provider.kind());
+
         // Prepare the isolated workspace
         tracing::debug!(
-            "Preparing writable workspace with working copy mode: {:?}",
-            self.working_copy
+            requested_working_copy = ?self.working_copy,
+            resolved_working_copy = ?resolved_working_copy,
+            provider = ?provider.kind(),
+            "Preparing writable workspace"
         );
-        let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy) {
+        let workspace = match provider.prepare_writable_workspace(&repo_path, resolved_working_copy)
+        {
             Ok(workspace) => {
                 tracing::info!(
                     "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
@@ -372,6 +379,22 @@ impl WorkspacePrepareArgs {
         // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
+    }
+}
+
+fn resolve_working_copy_mode_for_provider(
+    requested: WorkingCopyMode,
+    provider: SnapshotProviderKind,
+) -> WorkingCopyMode {
+    match requested {
+        WorkingCopyMode::Auto => match provider {
+            SnapshotProviderKind::Zfs
+            | SnapshotProviderKind::Btrfs
+            | SnapshotProviderKind::AgentFs => WorkingCopyMode::CowOverlay,
+            SnapshotProviderKind::Git => WorkingCopyMode::Worktree,
+            SnapshotProviderKind::Auto | SnapshotProviderKind::Disable => WorkingCopyMode::Worktree,
+        },
+        explicit => explicit,
     }
 }
 
@@ -551,7 +574,9 @@ fn tracked_uncommitted_changes(working_dir: &Path) -> anyhow::Result<Vec<String>
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_task_branch;
+    use super::{ensure_task_branch, resolve_working_copy_mode_for_provider};
+    use ah_domain_types::SnapshotProviderKind;
+    use ah_fs_snapshots::WorkingCopyMode;
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -695,6 +720,44 @@ mod tests {
         assert!(
             status_text.contains("README.md"),
             "dirty tracked change should remain present after branch creation"
+        );
+    }
+
+    #[test]
+    fn resolve_working_copy_auto_uses_cow_overlay_for_overlay_providers() {
+        let mut log =
+            TestLog::new("resolve_working_copy_auto_uses_cow_overlay_for_overlay_providers");
+
+        for provider in [
+            SnapshotProviderKind::Zfs,
+            SnapshotProviderKind::Btrfs,
+            SnapshotProviderKind::AgentFs,
+        ] {
+            let resolved =
+                resolve_working_copy_mode_for_provider(WorkingCopyMode::Auto, provider.clone());
+            let _ = writeln!(log.file, "{provider:?} -> {resolved:?}");
+            assert_eq!(
+                resolved,
+                WorkingCopyMode::CowOverlay,
+                "auto working-copy mode should resolve to CowOverlay for {provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_working_copy_auto_uses_worktree_for_git_provider() {
+        let mut log = TestLog::new("resolve_working_copy_auto_uses_worktree_for_git_provider");
+
+        let resolved = resolve_working_copy_mode_for_provider(
+            WorkingCopyMode::Auto,
+            SnapshotProviderKind::Git,
+        );
+        let _ = writeln!(log.file, "Git -> {resolved:?}");
+
+        assert_eq!(
+            resolved,
+            WorkingCopyMode::Worktree,
+            "auto working-copy mode should resolve to Worktree for the Git provider"
         );
     }
 }

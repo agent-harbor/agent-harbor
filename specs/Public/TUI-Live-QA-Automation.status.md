@@ -565,6 +565,28 @@ Latest fix status for the attached runner:
   - `DS-278`
   - `DS-281`
 
+## Follow-up Product Fix After `qa-dev-loop-24`
+
+Fresh rerun finding:
+
+- `DS-019`
+  - Root cause was not a late runner timing issue. On this ZFS-capable host,
+    `ah agent workspace prepare --working-copy auto --fs-snapshots auto`
+    selected the ZFS provider and then passed `WorkingCopyMode::Auto` directly
+    into the provider, which resolves to the unimplemented ZFS worktree path and
+    failed with `Provider error: ZFS worktree mode not implemented - use CowOverlay`.
+
+Fix status:
+
+- Fixed in product code:
+  - `workspace prepare` now resolves `working-copy=auto` to a
+    provider-compatible default before preparing the workspace:
+    `cow-overlay` for `zfs`/`btrfs`/`agentfs`, `worktree` for `git`
+- Verified directly:
+  - `target/debug/ah agent workspace prepare --json --working-copy auto --fs-snapshots auto ...`
+    now succeeds on the current ZFS host and reports `working_copy=cow-overlay`
+    with `provider=zfs`
+
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
 1. Natural completion does not surface a clearable terminal state.
