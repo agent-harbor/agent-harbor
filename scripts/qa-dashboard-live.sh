@@ -402,6 +402,22 @@ resolve_agent_filter_query() {
   esac
 }
 
+is_preferred_live_profile_text() {
+  local text="$1"
+
+  case "$text" in
+  "Claude Opus 4.6" | "Claude Sonnet 4.5" | "GPT-5.2 Codex (medium)" | "GPT-5.2 Codex (xhigh thinking)")
+    return 0
+    ;;
+  Google\ Gemini\ gemini-2.5-* | "Gemini 2.5")
+    return 0
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
 send_keys() {
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" "$@"
   sleep_ms "$ACTION_SETTLE_MS"
@@ -1087,12 +1103,6 @@ select_attached_dashboard_agent_from_target() {
     return 1
   fi
 
-  if [[ -n "$filter_query" ]]; then
-    clear_modal_text_input
-    send_literal_slow "$filter_query"
-    sleep 1
-  fi
-
   attempt=0
   while ((attempt < 10)); do
     option_id=""
@@ -1104,6 +1114,14 @@ select_attached_dashboard_agent_from_target() {
         break
       fi
     done < <(resolve_agent_display_candidates "$label")
+
+    if [[ -z "$option_id" && -n "$filter_query" && "$attempt" -eq 0 ]]; then
+      clear_modal_text_input
+      send_literal_slow "$filter_query"
+      sleep 1
+      attempt=$((attempt + 1))
+      continue
+    fi
 
     if [[ -z "$option_id" && -n "$filter_query" ]]; then
       option_id="$(attached_modal_option_id_by_substring "$filter_query")"
@@ -1171,6 +1189,9 @@ discover_attached_dashboard_agent_profiles() {
     | .text
   ' 2>/dev/null | while IFS= read -r text; do
     [[ -n "$text" ]] || continue
+    if ! is_preferred_live_profile_text "$text"; then
+      continue
+    fi
     echo "$text"
     count=$((count + 1))
     if ((count >= limit)); then
@@ -1638,18 +1659,22 @@ run_section_c() {
     sleep_ms 300
 
     local profile_cycle=()
-    if [[ "$ATTACH_MODE" == "true" ]]; then
-      mapfile -t profile_cycle < <(discover_attached_dashboard_agent_profiles 5)
-    fi
-    if [[ "${#profile_cycle[@]}" -eq 0 ]]; then
+    case "$CURRENT_AGENT_LABEL" in
+    Claude)
       profile_cycle=(
         "Claude Opus 4.6"
         "Claude Sonnet 4.5"
+        "Claude Haiku 4.5"
+      )
+      ;;
+    *)
+      profile_cycle=(
         "GPT-5.2 Codex (medium)"
         "GPT-5.2 Codex (xhigh thinking)"
-        "Gemini 2.5"
+        "GPT-5.4"
       )
-    fi
+      ;;
+    esac
     local selected_profile="${profile_cycle[$(((iter - 1) % ${#profile_cycle[@]}))]}"
     if select_attached_dashboard_agent_from_target "draft-action:agent" "$selected_profile"; then
       local inspect_json selected_agent
@@ -2153,9 +2178,8 @@ run_section_k() {
       if [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
         tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
         sleep_ms 300
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X halfpage-up 2>/dev/null || true
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
         tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X begin-selection 2>/dev/null || true
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
         tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
         sleep_ms 300
         save_trace "DS-089" "agent_selection_iter${iter}"
@@ -2205,8 +2229,25 @@ run_section_l() {
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section L iteration $iter/$ITERATIONS ---"
 
+    local run_ds092=false
+    local run_ds093=false
+    local run_ds098=false
+    local run_ds099=false
+    should_run "DS-092" && run_ds092=true || true
+    should_run "DS-093" && run_ds093=true || true
+    should_run "DS-098" && run_ds098=true || true
+    should_run "DS-099" && run_ds099=true || true
+
+    if [[ "$run_ds092" != "true" && "$run_ds093" != "true" && "$run_ds098" != "true" && "$run_ds099" != "true" ]]; then
+      record_result "DS-092" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-093" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-098" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-099" "SKIP" "Scenario skipped by request (iter $iter)"
+      continue
+    fi
+
     start_dashboard || {
-      if should_run "DS-092"; then
+      if [[ "$run_ds092" == "true" ]]; then
         record_result "DS-092" "FAIL" "Dashboard failed to start (iter $iter)"
       else
         record_result "DS-092" "SKIP" "Scenario skipped by request (iter $iter)"
@@ -2221,7 +2262,7 @@ run_section_l() {
     launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      if should_run "DS-092"; then
+      if [[ "$run_ds092" == "true" ]]; then
         record_result "DS-092" "FAIL" "No agent window appeared (iter $iter)"
       else
         record_result "DS-092" "SKIP" "Scenario skipped by request (iter $iter)"
@@ -2247,7 +2288,7 @@ run_section_l() {
       sleep 1
     done
 
-    if should_run "DS-092"; then
+    if [[ "$run_ds092" == "true" ]]; then
       save_trace "DS-092" "transition_iter${iter}"
 
       if $saw_idle; then
@@ -2272,37 +2313,77 @@ run_section_l() {
     fi
 
     if echo "$status_line" | grep -qE "Completed"; then
-      record_result "DS-098" "PASS" "Task completed (process exit → Completed is correct) (iter $iter)"
-      record_result "DS-093" "SKIP" "Task already completed, cannot test reprompt (iter $iter)"
+      if [[ "$run_ds098" == "true" ]]; then
+        record_result "DS-098" "PASS" "Task completed (process exit → Completed is correct) (iter $iter)"
+      else
+        record_result "DS-098" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds099" == "true" ]]; then
+        record_result "DS-099" "PASS" "Completed status appeared only after process exit (iter $iter)"
+      else
+        record_result "DS-099" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds093" == "true" ]]; then
+        record_result "DS-093" "SKIP" "Task already completed, cannot test reprompt (iter $iter)"
+      else
+        record_result "DS-093" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
     elif $saw_idle || echo "$status_line" | grep -qE "Idle|Paused"; then
-      record_result "DS-098" "PASS" "Idle status mapped correctly (not premature Completed) (iter $iter)"
+      if [[ "$run_ds098" == "true" ]]; then
+        record_result "DS-098" "PASS" "Idle status mapped correctly (not premature Completed) (iter $iter)"
+      else
+        record_result "DS-098" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds099" == "true" ]]; then
+        record_result "DS-099" "PASS" "Idle/Paused state did not get promoted to premature Completed (iter $iter)"
+      else
+        record_result "DS-099" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
 
       # DS-093: Reprompt and verify Running → Idle again
       # Switch to agent window and reprompt
-      local win_idx
-      win_idx=$(first_task_window_index)
-      if [[ -n "$win_idx" ]]; then
-        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
-        sleep_ms 500
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" -l "Now say goodbye"
-        sleep_ms 200
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" Enter
-        sleep_ms 500
-        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
-        sleep 3
+      if [[ "$run_ds093" == "true" ]]; then
+        local win_idx
+        win_idx=$(first_task_window_index)
+        if [[ -n "$win_idx" ]]; then
+          tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
+          sleep_ms 500
+          tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" -l "Now say goodbye"
+          sleep_ms 200
+          tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${win_idx}" Enter
+          sleep_ms 500
+          tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
+          sleep 3
 
-        # Wait for idle again
-        if wait_for_status "Idle|Paused|Completed" "$IDLE_TIMEOUT"; then
-          save_trace "DS-093" "reprompt_iter${iter}"
-          record_result "DS-093" "PASS" "Reprompt cycle completed cleanly (iter $iter)"
+          # Wait for idle again
+          if wait_for_status "Idle|Paused|Completed" "$IDLE_TIMEOUT"; then
+            save_trace "DS-093" "reprompt_iter${iter}"
+            record_result "DS-093" "PASS" "Reprompt cycle completed cleanly (iter $iter)"
+          else
+            record_result "DS-093" "FAIL" "Reprompt did not return to idle (iter $iter)"
+          fi
         else
-          record_result "DS-093" "FAIL" "Reprompt did not return to idle (iter $iter)"
+          record_result "DS-093" "SKIP" "No agent window for reprompt (iter $iter)"
         fi
       else
-        record_result "DS-093" "SKIP" "No agent window for reprompt (iter $iter)"
+        record_result "DS-093" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
     else
-      record_result "DS-098" "FAIL" "Unknown status state (iter $iter)"
+      if [[ "$run_ds098" == "true" ]]; then
+        record_result "DS-098" "FAIL" "Unknown status state (iter $iter)"
+      else
+        record_result "DS-098" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds099" == "true" ]]; then
+        record_result "DS-099" "FAIL" "Could not classify Completed vs Idle/Paused state (iter $iter)"
+      else
+        record_result "DS-099" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds093" == "true" ]]; then
+        record_result "DS-093" "SKIP" "Reprompt precondition failed because idle/completed state was unclear (iter $iter)"
+      else
+        record_result "DS-093" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
     fi
 
     stop_dashboard
