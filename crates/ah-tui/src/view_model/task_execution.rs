@@ -8,7 +8,7 @@ use crate::settings::Settings;
 use crate::view::text_utils::sanitize_display_text;
 use ah_core::SessionEvent;
 use ah_domain_types::task::ToolStatus;
-use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
+use ah_domain_types::{AgentChoice, AgentSoftware, TaskExecution, TaskState};
 use chrono::{DateTime, Utc};
 use std::collections::VecDeque;
 use tracing::{debug, trace};
@@ -24,6 +24,13 @@ pub enum ArenaOutcome {
     Running,
     Winner,
     Loser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeAgentModel {
+    agent: AgentSoftware,
+    model_id: String,
+    display_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1138,6 +1145,10 @@ impl TaskExecutionViewModel {
                 sanitize_display_text(message, None),
                 settings.activity_rows(),
             );
+
+            if let Some(runtime_model) = detect_runtime_agent_model(message) {
+                self.apply_runtime_agent_model(&runtime_model);
+            }
         }
 
         // Handle status changes that affect the entire task
@@ -1809,6 +1820,45 @@ impl TaskExecutionViewModel {
             self.needs_redraw = true;
         }
     }
+
+    fn apply_runtime_agent_model(&mut self, runtime_model: &RuntimeAgentModel) {
+        let agent_cli = runtime_model.agent.cli_arg().to_string();
+        if self.info.agent.as_deref() != Some(agent_cli.as_str()) {
+            self.info.agent = Some(agent_cli);
+            self.needs_redraw = true;
+        }
+
+        if self.info.model.as_deref() != Some(runtime_model.model_id.as_str()) {
+            self.info.model = Some(runtime_model.model_id.clone());
+            self.needs_redraw = true;
+        }
+
+        if let Some(agent) = self.task.agents.first_mut() {
+            if agent.agent.software == runtime_model.agent {
+                if agent.model != runtime_model.model_id {
+                    agent.model = runtime_model.model_id.clone();
+                    self.needs_redraw = true;
+                }
+                if agent.display_name.as_deref() != Some(runtime_model.display_name.as_str()) {
+                    agent.display_name = Some(runtime_model.display_name.clone());
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
+        if let Some(model) = self.metadata.models.first_mut() {
+            if model.agent.software == runtime_model.agent {
+                if model.model != runtime_model.model_id {
+                    model.model = runtime_model.model_id.clone();
+                    self.needs_redraw = true;
+                }
+                if model.display_name.as_deref() != Some(runtime_model.display_name.as_str()) {
+                    model.display_name = Some(runtime_model.display_name.clone());
+                    self.needs_redraw = true;
+                }
+            }
+        }
+    }
 }
 
 /// Process a SessionEvent to update activity rows.
@@ -2320,6 +2370,64 @@ fn clamp_status_update(current: TaskState, incoming: TaskState) -> TaskState {
         }
         incoming
     }
+}
+
+fn is_reasoning_effort_token(token: &str) -> bool {
+    matches!(
+        token,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    )
+}
+
+fn codex_display_name_for_runtime_model(base: &str, effort: Option<&str>) -> String {
+    let base_display = match base {
+        "gpt-5.4" => "GPT-5.4".to_string(),
+        "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
+        "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
+        "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
+        "gpt-5.1-codex" => "GPT-5.1 Codex".to_string(),
+        "gpt-5.1-codex-mini" => "GPT-5.1 Codex Mini".to_string(),
+        "gpt-5.1" => "GPT-5.1".to_string(),
+        "gpt-5.2" => "GPT-5.2".to_string(),
+        _ => base.to_string(),
+    };
+
+    match effort {
+        Some("xhigh") => format!("{base_display} (xhigh thinking)"),
+        Some(other) => format!("{base_display} ({other})"),
+        None => base_display,
+    }
+}
+
+fn detect_runtime_agent_model(message: &str) -> Option<RuntimeAgentModel> {
+    let sanitized = sanitize_display_text(message, None);
+    let model_section = sanitized.split_once("model:")?.1;
+    let candidate = model_section
+        .split("/model")
+        .next()
+        .unwrap_or(model_section)
+        .split('│')
+        .next()
+        .unwrap_or(model_section)
+        .trim();
+
+    let mut tokens = candidate.split_whitespace();
+    let base = tokens.next()?.trim();
+    let base = base.strip_prefix("openai/").unwrap_or(base);
+    if !base.starts_with("gpt-") {
+        return None;
+    }
+
+    let effort = tokens.next().filter(|token| is_reasoning_effort_token(token));
+    let model_id = effort
+        .map(|effort| format!("{base}/{effort}"))
+        .unwrap_or_else(|| base.to_string());
+
+    Some(RuntimeAgentModel {
+        agent: AgentSoftware::Codex,
+        display_name: codex_display_name_for_runtime_model(base, effort),
+        model_id,
+    })
 }
 
 fn combined_arena_state(left: TaskState, right: TaskState) -> TaskState {
@@ -7555,6 +7663,41 @@ mod tests {
         assert_eq!(
             card.estimated_output_tokens, 150,
             "Output tokens should accumulate across multiple Log events"
+        );
+    }
+
+    #[test]
+    fn runtime_codex_model_log_updates_card_metadata() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+
+        card.task.agents[0].agent.software = AgentSoftware::Codex;
+        card.task.agents[0].model = "gpt-5.2-codex/medium".to_string();
+        card.task.agents[0].display_name = Some("GPT-5.2 Codex (medium)".to_string());
+        card.metadata.models = card.task.agents.clone();
+        card.info.agent = Some("codex".to_string());
+        card.info.model = Some("gpt-5.2-codex/medium".to_string());
+
+        card.process_task_event(
+            SessionEvent::Log {
+                message: "│ model:     gpt-5.2-codex xhigh   /model to change      │".to_string(),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(card.info.agent.as_deref(), Some("codex"));
+        assert_eq!(card.info.model.as_deref(), Some("gpt-5.2-codex/xhigh"));
+        assert_eq!(
+            card.task.agents[0].display_name(),
+            "GPT-5.2 Codex (xhigh thinking)"
+        );
+        assert_eq!(card.task.agents[0].model, "gpt-5.2-codex/xhigh");
+        assert_eq!(
+            card.metadata.models[0].display_name(),
+            "GPT-5.2 Codex (xhigh thinking)"
         );
     }
 

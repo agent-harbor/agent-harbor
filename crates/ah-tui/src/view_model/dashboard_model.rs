@@ -1668,6 +1668,15 @@ impl ViewModel {
                                         let status_watch_rx = task_manager_for_session
                                             .task_status_watcher(&session_id);
 
+                                        if apply_latest_watched_status(
+                                            &task_card_for_session,
+                                            &session_id,
+                                            status_watch_rx.as_ref(),
+                                            &settings_for_session,
+                                        ) {
+                                            dirty_flag.store(true, Ordering::Release);
+                                        }
+
                                         // Start a loop to consume events and directly update the task card
                                         loop {
                                             #[allow(unreachable_patterns)]
@@ -7389,6 +7398,32 @@ fn create_task_card_from_execution(
     }
 }
 
+fn apply_latest_watched_status(
+    task_card: &Arc<Mutex<TaskExecutionViewModel>>,
+    session_id: &str,
+    status_watch_rx: Option<&tokio::sync::watch::Receiver<TaskState>>,
+    settings: &Settings,
+) -> bool {
+    let Some(watch_rx) = status_watch_rx else {
+        return false;
+    };
+
+    let latest_status = *watch_rx.borrow();
+    if let Ok(mut task_card) = task_card.lock() {
+        task_card.process_task_event_for_session(
+            session_id,
+            SessionEvent::Status {
+                status: latest_status,
+                ts: chrono::Utc::now(),
+            },
+            settings,
+        );
+        return true;
+    }
+
+    false
+}
+
 /// Create ViewModel representations for draft tasks
 #[allow(unused)]
 fn create_draft_card_view_models(
@@ -8087,5 +8122,62 @@ fn create_status_bar_view_model(
         connection_status: "Connected".to_string(),
         error_message: error_message.cloned(),
         status_message: status_message.cloned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn apply_latest_watched_status_recovers_fast_paused_task() {
+        let settings = Settings::default();
+        let task = TaskExecution {
+            id: "task-watch-sync".to_string(),
+            repository: "/repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex/medium".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("GPT-5.2 Codex (medium)".to_string()),
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Queued,
+            timestamp: "00:00".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+            working_dir: None,
+        };
+
+        let task_card = Arc::new(Mutex::new(create_task_card_from_execution(task, &settings)));
+        {
+            let mut card = task_card.lock().expect("task card lock");
+            card.process_task_event(
+                SessionEvent::Status {
+                    status: TaskState::Running,
+                    ts: chrono::Utc::now(),
+                },
+                &settings,
+            );
+            assert_eq!(card.task.state, TaskState::Running);
+        }
+
+        let (watch_tx, watch_rx) = tokio::sync::watch::channel(TaskState::Running);
+        watch_tx.send(TaskState::Paused).expect("send paused task status");
+
+        assert!(
+            apply_latest_watched_status(&task_card, "session-fast", Some(&watch_rx), &settings),
+            "expected the latest watch status to be applied"
+        );
+
+        let card = task_card.lock().expect("task card lock");
+        assert_eq!(card.task.state, TaskState::Paused);
+        assert_eq!(card.metadata.state, TaskState::Paused);
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: TUI Live QA Automation - Implementation Plan and Status
 started: 2026-03-24
-last_updated: 2026-03-24
+last_updated: 2026-03-25
 ---
 
 # TUI Live QA Automation - Implementation Plan and Status
@@ -35,6 +35,15 @@ Build a "Playwright for the TUI" workflow that can:
 - Existing screenshot-oriented TUI harness code:
   - `tests/e2e-tests/agent-activity-integration/src/harness.rs`
   - `tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs`
+
+## Current Live Attach Contract
+
+- Rebuild `target/debug/ah` from branch `live-qa-contract-probe`.
+- Launch the dashboard with a named instance from a truecolor shell context:
+  - `TERM=xterm-256color` plus the color terminal env var set to `truecolor`, then `target/debug/ah tui --name <instance>`
+- Attach from a normal terminal with:
+  - `TMUX='' tmux -L agent-harbor-<instance> attach -t agent-harbor-<instance>`
+- The launcher now explicitly clears `NO_COLOR` for the dashboard bootstrap path so a non-interactive agent shell does not force the live dashboard into monochrome rendering.
 
 ## Gaps To Close
 
@@ -318,6 +327,29 @@ Notes:
 
 - The ad-hoc one-off runner script produced several false negatives (`LQ-003`, `LQ-014`, `LQ-015`, `LQ-017`, `LQ-018`) because the script itself had tuple/lambda bookkeeping bugs. The artifact review above corrects those outcomes.
 - `LQ-002`, `LQ-004`, and `LQ-016` were originally filed as product failures, but follow-up investigation showed the pack was exercising interactive live Codex sessions with completion-style assertions. These scenarios need a non-interactive completion profile and a wait-for-clear step, not a dashboard code change.
+
+## Later Live Reruns
+
+- `qa-dev-loop-7` / `qa-dev-loop-8`
+  - `DS-076` / `DS-105` reproduced live and were fixed by switching the explicit active tmux client back to the dashboard on `F1`.
+  - stale dashboard handoff status text after returning from a task pane was reproduced live and fixed.
+  - live Codex runtime model metadata drift was reproduced and fixed.
+- `qa-dev-loop-12`
+  - live launch/attach path confirmed after the `NO_COLOR` bootstrap fix.
+  - the actual dashboard process now runs with `TERM=xterm-256color`, the color terminal env var set to `truecolor`, and no `NO_COLOR`.
+
+## Explicit Ignore List For The Next Live Loop
+
+The next full live verification cycle should still skip the previously agreed exclusions:
+
+- `DS-065`
+- `DS-092`
+- `DS-109`
+- `DS-140`
+- `DS-147`
+- `DS-148`
+- `DS-149`
+- `DS-247`
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 

@@ -602,12 +602,54 @@ impl SendKeysArgs {
 
         let snapshot = load_dashboard_snapshot(name).await?;
         let dashboard_target = resolve_dashboard_pane_target(&snapshot)?;
-        let active_target = if matches!(live_target, LiveTarget::Active) {
-            let session_name = dashboard_session_name(&snapshot)?;
-            Some(resolve_active_pane_target(&socket, &session_name)?)
+        let session_name = dashboard_session_name(&snapshot)?;
+        let active_client = if matches!(live_target, LiveTarget::Active) {
+            resolve_active_client_target(&socket, &session_name)?
         } else {
             None
         };
+        let active_target = if matches!(live_target, LiveTarget::Active) {
+            Some(
+                active_client
+                    .as_ref()
+                    .map(|client| client.pane_id.clone())
+                    .unwrap_or(resolve_active_pane_target(&socket, &session_name)?),
+            )
+        } else {
+            None
+        };
+
+        if matches!(live_target, LiveTarget::Active)
+            && keys_match_dashboard_shortcut(literal.as_deref(), &keys)
+        {
+            let client_name = active_client
+                .as_ref()
+                .map(|client| client.client_name.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No tmux client name could be resolved for the active pane F1 shortcut"
+                    )
+                })?;
+
+            switch_tmux_client_to_target(&socket, client_name, &dashboard_target)?;
+            emit_send_keys_result(
+                json,
+                serde_json::json!({
+                    "sent": true,
+                    "route": "tmux_client",
+                    "target": "active",
+                    "shortcut": "F1",
+                    "client_name": client_name,
+                    "tmux_target": dashboard_target,
+                    "keys": self.keys,
+                    "literal": self.literal,
+                }),
+                "Switched the active tmux client back to the dashboard",
+            )?;
+            return Ok(());
+        }
+
         let use_dashboard_control_socket = matches!(live_target, LiveTarget::Dashboard)
             || active_target.as_deref() == Some(dashboard_target.as_str());
 
@@ -2196,7 +2238,7 @@ controlling TTY is available for tmux.",
         effective_name: Option<&str>,
     ) -> String {
         let mut cmd = format!(
-            "{} --fs-snapshots {} tui dashboard",
+            "env -u NO_COLOR {} --fs-snapshots {} tui dashboard",
             std::env::current_exe().unwrap().display(),
             fs_snapshots.as_config_str()
         );
@@ -3361,6 +3403,7 @@ struct ActiveClientTarget {
     activity: u64,
     line_idx: usize,
     session_name: String,
+    client_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3464,12 +3507,15 @@ fn select_active_client_target(
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
 
+        let client_name = fields.get(4).map(|value| value.trim().to_string()).unwrap_or_default();
+
         let candidate = ActiveClientTarget {
             pane_id: pane_id.to_string(),
             tty_path,
             activity,
             line_idx,
             session_name,
+            client_name,
         };
 
         let should_replace = match &best {
@@ -3501,7 +3547,7 @@ fn resolve_active_client_target(
         .args([
             "list-clients",
             "-F",
-            "#{client_activity}\t#{session_name}\t#{pane_id}\t#{client_tty}",
+            "#{client_activity}\t#{session_name}\t#{pane_id}\t#{client_tty}\t#{client_name}",
         ])
         .output()
         .context("Failed to list tmux clients while resolving the active pane target")?;
@@ -3660,6 +3706,33 @@ fn send_tmux_keys(
         .output()
         .with_context(|| format!("Failed to send tmux keys to target '{target}'"))?;
     ensure_tmux_success(&output, &format!("send-keys to tmux target '{target}'"))
+}
+
+fn switch_tmux_client_to_target(
+    socket: &str,
+    client_name: &str,
+    target: &str,
+) -> anyhow::Result<()> {
+    let mut command = tmux_command_for_socket(socket);
+    command.arg("switch-client");
+
+    if !client_name.trim().is_empty() {
+        command.args(["-c", client_name]);
+    }
+
+    command.args(["-t", target]);
+
+    let output = command.output().with_context(|| {
+        format!(
+            "Failed to switch tmux client '{}' to target '{}'",
+            client_name, target
+        )
+    })?;
+    ensure_tmux_success(&output, &format!("switch-client to tmux target '{target}'"))
+}
+
+fn keys_match_dashboard_shortcut(literal: Option<&str>, keys: &[String]) -> bool {
+    literal.is_none() && matches!(keys, [key] if key.eq_ignore_ascii_case("F1"))
 }
 
 fn dispatch_tmux_active_pane_click(
@@ -3930,13 +4003,14 @@ mod tests {
     #[test]
     fn select_active_client_target_prefers_matching_session_over_newer_other_session() {
         let output = "\
-12\tagent-harbor-qa\t%0\t/dev/pts/1\n\
-42\tah:1\t%2\t/dev/pts/2\n\
-18\tagent-harbor-qa\t%1\t/dev/pts/3\n";
+12\tagent-harbor-qa\t%0\t/dev/pts/1\tclient-1\n\
+42\tah:1\t%2\t/dev/pts/2\tclient-2\n\
+18\tagent-harbor-qa\t%1\t/dev/pts/3\tclient-3\n";
 
         let selected =
             select_active_client_target(output, "agent-harbor-qa").expect("selected client");
         assert_eq!(selected.pane_id, "%1");
+        assert_eq!(selected.client_name, "client-3");
         assert_eq!(
             selected.tty_path.as_deref(),
             Some(std::path::Path::new("/dev/pts/3"))
@@ -3946,16 +4020,40 @@ mod tests {
     #[test]
     fn select_active_client_target_ignores_clients_without_panes() {
         let output = "\
-99\tagent-harbor-qa\t\t/dev/pts/1\n\
-42\tagent-harbor-qa\t%3\t/dev/pts/2\n";
+99\tagent-harbor-qa\t\t/dev/pts/1\tclient-a\n\
+42\tagent-harbor-qa\t%3\t/dev/pts/2\tclient-b\n";
 
         let selected =
             select_active_client_target(output, "agent-harbor-qa").expect("selected client");
         assert_eq!(selected.pane_id, "%3");
+        assert_eq!(selected.client_name, "client-b");
         assert_eq!(
             selected.tty_path.as_deref(),
             Some(std::path::Path::new("/dev/pts/2"))
         );
+    }
+
+    #[test]
+    fn switch_tmux_client_to_target_uses_explicit_client_name() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+
+        let result = switch_tmux_client_to_target("qa-dev-loop", "client-7", "qa:0");
+        assert!(
+            result.is_ok(),
+            "expected switch-client to succeed: {result:?}"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("-L qa-dev-loop switch-client -c client-7 -t qa:0"),
+            "expected switch-client to use the explicit active client (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     /// Tests CLI parsing for `ah tui inspect --scope all --json`.
@@ -4578,6 +4676,10 @@ exit 0
             args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
+            cmd.starts_with("env -u NO_COLOR "),
+            "dashboard command must clear NO_COLOR before launching the interactive TUI"
+        );
+        assert!(
             cmd.contains("tui dashboard"),
             "command must use the `tui dashboard` subcommand"
         );
@@ -5008,6 +5110,10 @@ exit 0
             let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, Some(name));
 
             assert!(
+                cmd.starts_with("env -u NO_COLOR "),
+                "command must clear NO_COLOR for name {name:?}, got: {cmd}"
+            );
+            assert!(
                 cmd.contains("tui dashboard"),
                 "command must contain 'tui dashboard' for name {name:?}, got: {cmd}"
             );
@@ -5021,6 +5127,10 @@ exit 0
         // None case: no --name in output.
         let args = make_tui_args_with_name(None);
         let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, None);
+        assert!(
+            cmd.starts_with("env -u NO_COLOR "),
+            "command must clear NO_COLOR when name is None, got: {cmd}"
+        );
         assert!(
             cmd.contains("tui dashboard"),
             "command must contain 'tui dashboard' when name is None, got: {cmd}"

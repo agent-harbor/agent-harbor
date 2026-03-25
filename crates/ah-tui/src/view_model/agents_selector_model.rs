@@ -5335,6 +5335,14 @@ impl ViewModel {
                     card.focus_element = CardFocusElement::TaskDescription;
                 }
             }
+            if self
+                .status_bar
+                .status_message
+                .as_deref()
+                .is_some_and(is_dashboard_mouse_handoff_status_message)
+            {
+                self.status_bar.status_message = None;
+            }
 
             true
         } else {
@@ -12137,6 +12145,10 @@ fn selected_card_for_focus(focus: DashboardFocusState) -> Option<usize> {
     }
 }
 
+fn is_dashboard_mouse_handoff_status_message(message: &str) -> bool {
+    message.starts_with("Focused task pane") || message.starts_with("Focused task window")
+}
+
 fn create_draft_card_textarea(text: &str) -> tui_textarea::TextArea<'static> {
     let mut textarea =
         tui_textarea::TextArea::new(text.lines().map(|s| s.to_string()).collect::<Vec<String>>());
@@ -13941,6 +13953,27 @@ mod tests {
         assert!(
             ViewModel::mouse_action_allowed_when_suspended(&MouseAction::SelectCard(1)),
             "SelectCard(>0) must be allowed when suspended"
+        );
+    }
+
+    #[test]
+    fn clear_dashboard_mouse_handoff_suspension_clears_stale_status_message() {
+        let mut view_model = make_test_view_model();
+        view_model.set_dashboard_mouse_handoff_suspended(true);
+        view_model.status_bar.status_message =
+            Some("Focused task pane • draft mouse actions suspended (F2 to re-enable)".to_string());
+
+        assert!(
+            view_model.clear_dashboard_mouse_handoff_suspension(),
+            "clearing a suspended handoff should report success"
+        );
+        assert!(
+            !view_model.is_dashboard_mouse_handoff_suspended(),
+            "handoff should no longer be suspended after clear"
+        );
+        assert_eq!(
+            view_model.status_bar.status_message, None,
+            "stale handoff status message should be cleared when dashboard control returns"
         );
     }
 

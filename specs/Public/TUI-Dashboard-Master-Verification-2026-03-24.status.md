@@ -95,3 +95,31 @@ Fresh rerun on branch `live-qa-contract-probe` reconfirmed the automated coverag
 - `prek run`: passed
 
 The live dashboard control socket for `qa-dev-loop-6` is still reachable via `ah tui --name qa-dev-loop-6 inspect`, and the rerun did not reveal any new master-list product regressions beyond the previously documented manual classifications.
+
+## Subsequent Live Dashboard Verification Notes
+
+Additional direct-live reruns after the automated green pass refined the status of the manual/dashboard-driven path:
+
+- `qa-dev-loop-7` and `qa-dev-loop-8` exposed three real live regressions outside the automated `AUTO-PASS` surface:
+  - `DS-076` / `DS-105`: `F1` return from an active task pane could leave the tmux client on the task window instead of switching back to the dashboard.
+  - Dashboard handoff status text could stay stuck on `Focused task pane • draft mouse actions suspended (F2 to re-enable)` even after focus had already returned to the draft.
+  - Dashboard/task-info Codex model metadata could drift from the actual live pane runtime model/effort.
+- Those live regressions were fixed in the current worktree:
+  - active-pane `F1` now switches the explicit tmux client back to the dashboard target
+  - stale handoff status text is cleared when dashboard control is restored
+  - live Codex runtime header lines update card/task-info model metadata
+- `DS-092` (`Running -> Idle` exactly once per prompt) is still intentionally ignored for the current live loop. The dashboard can still lag on the repromptable idle transition for live Codex sessions, and that scenario remains outside the immediate fix target for the next loop.
+
+## Live Launch / Attach Contract
+
+The live verification loop also uncovered a launch-environment problem that was not a dashboard rendering bug:
+
+- Starting `ah tui --name ...` from the agent shell inherited `NO_COLOR=1`, which made the dashboard render effectively monochrome even when tmux truecolor negotiation was correct.
+- The live launch path now clears `NO_COLOR` in both the tmux bootstrap wrapper and the dashboard subcommand (`env -u NO_COLOR ... tui dashboard`).
+- A fresh named instance was validated with:
+  - tmux server env: `TERM=xterm-256color`, color terminal env var set to `truecolor`
+  - dashboard process env: `TERM=xterm-256color`, color terminal env var set to `truecolor`, no `NO_COLOR`
+- Current known-good attach form:
+  - `TMUX='' tmux -L agent-harbor-<instance> attach -t agent-harbor-<instance>`
+
+This means future live verification cycles can safely rebuild, relaunch a named dashboard from this branch, and continue using the live-control workflow without manually fixing terminal color state first.

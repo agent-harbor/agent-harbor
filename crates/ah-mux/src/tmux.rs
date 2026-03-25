@@ -202,6 +202,20 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
 /// See: <https://github.com/tmux/tmux/blob/master/imsg.h> (`MAX_IMSGSIZE`)
 const TMUX_ENV_INLINE_LIMIT: usize = 1536;
 
+/// Environment variables that suppress ANSI styling in terminal applications.
+///
+/// `NO_COLOR` is commonly set by non-interactive agent shells so command output
+/// stays compact in logs. The Agent Harbor dashboard is an interactive TUI and
+/// should render with its configured theme even when launched from such a shell,
+/// so we explicitly clear these variables for tmux-backed dashboard sessions.
+const COLOR_SUPPRESSION_ENV_VARS: &[&str] = &["NO_COLOR"];
+
+fn should_force_env_launcher() -> bool {
+    COLOR_SUPPRESSION_ENV_VARS
+        .iter()
+        .any(|key| std::env::var(key).ok().is_some_and(|value| !value.trim().is_empty()))
+}
+
 fn build_new_session_args(
     session_name: &str,
     cwd: Option<&std::path::Path>,
@@ -225,8 +239,9 @@ fn build_new_session_args(
             .iter()
             .map(|(k, v)| 4 + k.len() + 1 + v.len()) // "-e " + key + "=" + value
             .sum();
+        let force_launcher = should_force_env_launcher();
 
-        if env_bytes <= TMUX_ENV_INLINE_LIMIT {
+        if env_bytes <= TMUX_ENV_INLINE_LIMIT && !force_launcher {
             // Small enough — pass inline.
             for (key, value) in env_vars.iter() {
                 args.push("-e".to_string());
@@ -234,10 +249,12 @@ fn build_new_session_args(
             }
         } else {
             // Too large for inline — write a launcher script that sets
-            // the environment and exec's $SHELL. The session will run
-            // this script as its initial command, and subsequent
-            // `send-keys` delivers the dashboard command into the resulting
-            // shell.
+            // the environment and exec's $SHELL. We also force this path when
+            // a parent shell exports `NO_COLOR`, because tmux cannot unset
+            // inherited server environment entries via `-e KEY=VALUE`.
+            // The wrapper explicitly clears those variables before the first
+            // interactive shell starts, keeping the dashboard colorful even
+            // when launched from a non-interactive agent shell.
             if let Some(script_path) = write_env_launcher_script(env_vars) {
                 // Tell new-session to run the launcher as a shell command.
                 // The script exec's $SHELL so the pane ends up in a normal
@@ -282,6 +299,10 @@ fn write_env_launcher_script(env_vars: &[(&str, &str)]) -> Option<std::path::Pat
     writeln!(file, "# Agent Harbor environment launcher (auto-generated)").ok()?;
     // Self-delete on exit so we don't leave temp files around.
     writeln!(file, "trap 'rm -f \"{}\"' EXIT", path.display()).ok()?;
+
+    for key in COLOR_SUPPRESSION_ENV_VARS {
+        writeln!(file, "unset {key}").ok()?;
+    }
 
     for (key, value) in env_vars {
         // Shell-escape the value with single quotes. Any embedded
@@ -517,6 +538,13 @@ impl TmuxMultiplexer {
                 args_redacted.join(" "),
                 stderr
             )))
+        }
+    }
+
+    fn clear_session_color_suppression_env(&self, session_name: &str) {
+        for key in COLOR_SUPPRESSION_ENV_VARS {
+            let _ = self.run_tmux_command(&["set-environment", "-g", "-u", key]);
+            let _ = self.run_tmux_command(&["set-environment", "-t", session_name, "-u", key]);
         }
     }
 
@@ -930,6 +958,7 @@ impl Multiplexer for TmuxMultiplexer {
                     return Err(error);
                 }
             }
+            self.clear_session_color_suppression_env(session_name);
 
             // If an initial command was provided, send it to the session's
             // first window via send-keys so the session shell runs it.
@@ -1364,6 +1393,9 @@ mod tests {
     #[test]
     fn build_new_session_args_uses_inline_for_small_env() {
         let mut log = TestLog::new("build_new_session_args_uses_inline_for_small_env");
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+        let original_no_color = std::env::var("NO_COLOR").ok();
+        std::env::remove_var("NO_COLOR");
 
         let env_vars = [("PATH", "/usr/bin"), ("HOME", "/tmp")];
         let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
@@ -1382,6 +1414,53 @@ mod tests {
             !has_script,
             "Small env vars must not use a launcher script; got args: {args:?}"
         );
+
+        match original_no_color {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
+    }
+
+    #[test]
+    fn build_new_session_args_uses_launcher_script_when_no_color_is_set() {
+        let mut log =
+            TestLog::new("build_new_session_args_uses_launcher_script_when_no_color_is_set");
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+        let original_no_color = std::env::var("NO_COLOR").ok();
+        std::env::set_var("NO_COLOR", "1");
+
+        let env_vars = [("PATH", "/usr/bin"), ("HOME", "/tmp")];
+        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
+        let _ = writeln!(log.file, "args: {args:?}");
+
+        assert!(
+            !args.contains(&"-e".to_string()),
+            "When NO_COLOR is set we must use a launcher script so the initial shell can clear it"
+        );
+
+        let temp_dir = std::env::temp_dir();
+        let expected_prefix = format!("sh {}/ah-env-", temp_dir.display());
+        let last_arg = args.last().expect("args must not be empty");
+        assert!(
+            last_arg.starts_with(&expected_prefix),
+            "Last arg must reference a launcher script; got: {last_arg}, expected prefix: {expected_prefix}"
+        );
+
+        let script_path = last_arg.strip_prefix("sh ").unwrap();
+        let script_content =
+            std::fs::read_to_string(script_path).expect("launcher script must exist");
+        let _ = writeln!(log.file, "script:\n{script_content}");
+        assert!(
+            script_content.contains("unset NO_COLOR"),
+            "Launcher script must clear NO_COLOR so the dashboard TUI keeps color"
+        );
+
+        let _ = std::fs::remove_file(script_path);
+
+        match original_no_color {
+            Some(value) => std::env::set_var("NO_COLOR", value),
+            None => std::env::remove_var("NO_COLOR"),
+        }
     }
 
     /// The launcher script properly escapes single quotes in values.
