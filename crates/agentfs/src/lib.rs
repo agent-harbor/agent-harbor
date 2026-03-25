@@ -67,6 +67,7 @@
 pub mod capability;
 pub mod config;
 pub mod error;
+pub mod hdiutil;
 pub mod mode;
 pub mod modes;
 pub mod output;

@@ -242,122 +242,29 @@ pub(crate) mod fskit_impl {
         Ok(true)
     }
 
-    /// Create a sparse backing disk image using `mkfile`.
+    /// Create a sparse backing disk image using the shared hdiutil utility.
     ///
-    /// The image is created inside the given temporary directory. `mkfile -n`
-    /// creates a sparse file that doesn't actually consume disk space until
-    /// written to, which is efficient for testing.
-    fn create_backing_image(temp_dir: &std::path::Path) -> Result<PathBuf, AgentFsError> {
+    /// The image is created inside the given temporary directory.
+    async fn create_backing_image(temp_dir: &std::path::Path) -> Result<PathBuf, AgentFsError> {
         let image_path = temp_dir.join("backing.dmg");
-        let size_arg = format!("{}m", BACKING_IMAGE_SIZE_MB);
-
-        debug!(
-            "Creating {}MB sparse backing image at {}",
-            BACKING_IMAGE_SIZE_MB,
-            image_path.display()
-        );
-
-        let output = std::process::Command::new("mkfile")
-            .args(["-n", &size_arg, image_path.to_str().unwrap()])
-            .output()
-            .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mkfile: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentFsError::MountFailed(format!(
-                "mkfile failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr
-            )));
-        }
-
+        crate::hdiutil::create_backing_image(&image_path, BACKING_IMAGE_SIZE_MB)
+            .await
+            .map_err(|e| AgentFsError::MountFailed(e))?;
         Ok(image_path)
     }
 
-    /// Attach a raw disk image using `hdiutil` and return the device path.
-    ///
-    /// Runs `hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount <path>`
-    /// which attaches the image as a raw block device without mounting it.
-    /// The output is parsed to extract the `/dev/diskN` device path.
-    ///
-    /// # Output Format
-    ///
-    /// `hdiutil attach` outputs lines like:
-    /// ```text
-    /// /dev/disk8              Apple_partition_scheme
-    /// ```
-    /// We extract the first whitespace-delimited token that starts with `/dev/disk`.
-    fn attach_device(image_path: &std::path::Path) -> Result<String, AgentFsError> {
-        debug!("Attaching raw disk image: {}", image_path.display());
-
-        let output = std::process::Command::new("hdiutil")
-            .args([
-                "attach",
-                "-imagekey",
-                "diskimage-class=CRawDiskImage",
-                "-nomount",
-                image_path.to_str().unwrap(),
-            ])
-            .output()
-            .map_err(|e| {
-                AgentFsError::MountFailed(format!("Failed to run hdiutil attach: {}", e))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentFsError::MountFailed(format!(
-                "hdiutil attach failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        debug!("hdiutil attach output: {}", stdout.trim());
-
-        // Parse the device path from output. Each line may contain a device
-        // path as the first token. We look for `/dev/diskN` pattern.
-        for line in stdout.lines() {
-            let token = line.split_whitespace().next().unwrap_or("");
-            if token.starts_with("/dev/disk") {
-                info!("Attached device: {}", token);
-                return Ok(token.to_string());
-            }
-        }
-
-        Err(AgentFsError::MountFailed(format!(
-            "Could not parse device path from hdiutil output: {}",
-            stdout.trim()
-        )))
+    /// Attach a raw disk image using the shared hdiutil utility.
+    /// Returns the device path (e.g., `/dev/disk8`).
+    async fn attach_device(image_path: &std::path::Path) -> Result<String, AgentFsError> {
+        crate::hdiutil::attach_raw_device(image_path)
+            .await
+            .map_err(|e| AgentFsError::MountFailed(e))
     }
 
-    /// Detach a device using `hdiutil detach`.
-    ///
-    /// This is the reverse of `attach_device`. On failure, a force detach
-    /// is attempted as a fallback.
+    /// Detach a device using the shared hdiutil utility.
     async fn detach_device(device_path: &str) {
-        debug!("Detaching device: {}", device_path);
-
-        let result = Command::new("hdiutil").args(["detach", device_path]).output().await;
-
-        match result {
-            Ok(output) if output.status.success() => {
-                debug!("Device {} detached successfully", device_path);
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!(
-                    "hdiutil detach failed for {}, trying force: {}",
-                    device_path,
-                    stderr.trim()
-                );
-                // Force detach as fallback
-                let _ =
-                    Command::new("hdiutil").args(["detach", "-force", device_path]).output().await;
-            }
-            Err(e) => {
-                warn!("Failed to run hdiutil detach for {}: {}", device_path, e);
-            }
+        if let Err(e) = crate::hdiutil::detach_device(device_path).await {
+            warn!("Failed to detach device {}: {}", device_path, e);
         }
     }
 
@@ -557,10 +464,10 @@ pub(crate) mod fskit_impl {
             debug!("Created temp directory: {}", temp_dir.path().display());
 
             // Step 3: Create the sparse backing disk image.
-            let backing_image = create_backing_image(temp_dir.path())?;
+            let backing_image = create_backing_image(temp_dir.path()).await?;
 
             // Step 4: Attach the image as a raw block device.
-            let device_path = attach_device(&backing_image)?;
+            let device_path = attach_device(&backing_image).await?;
 
             // Step 5: Create the mount point directory inside the temp dir.
             let mount_point = temp_dir.path().join("mount");

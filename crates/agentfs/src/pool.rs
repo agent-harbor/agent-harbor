@@ -180,6 +180,72 @@ impl ResourcePool {
         }
         Ok(stale)
     }
+
+    /// Provision a new sparse device resource and add it to the pool.
+    ///
+    /// This calls hdiutil utilities to create a backing image and attach it
+    /// as a block device. The resulting pool entry is saved with state `Ready`.
+    ///
+    /// # Arguments
+    ///
+    /// * `size_mb` - Size of the sparse backing image in megabytes.
+    #[cfg(target_os = "macos")]
+    pub async fn provision_sparse_device(&self, size_mb: u32) -> std::io::Result<PoolEntry> {
+        self.ensure_pool_dir()?;
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let image_path = self.pool_dir.join(format!("{}.sparseimage", id));
+
+        // Create the backing image
+        crate::hdiutil::create_backing_image(&image_path, size_mb)
+            .await
+            .map_err(std::io::Error::other)?;
+
+        // Attach it as a raw block device
+        let device_path = crate::hdiutil::attach_raw_device(&image_path).await.map_err(|e| {
+            // Clean up the image file on attach failure
+            let _ = std::fs::remove_file(&image_path);
+            std::io::Error::other(e)
+        })?;
+
+        let entry = PoolEntry {
+            id,
+            resource_type: PoolResourceType::SparseDevice,
+            device_path: Some(device_path),
+            mount_point: None,
+            image_path: Some(image_path),
+            created_at: SystemTime::now(),
+            state: PoolEntryState::Ready,
+            size_bytes: (size_mb as u64) * 1024 * 1024,
+        };
+
+        self.save_entry(&entry)?;
+        Ok(entry)
+    }
+
+    /// Destroy a pool entry's resources (detach device, remove image file).
+    ///
+    /// This detaches the block device (if any) and removes the backing image
+    /// file (if any). The pool entry metadata file is also removed.
+    #[cfg(target_os = "macos")]
+    pub async fn destroy_entry(&self, entry: &PoolEntry) -> std::io::Result<()> {
+        // Detach the device if present
+        if let Some(ref device_path) = entry.device_path {
+            crate::hdiutil::detach_device(device_path)
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+
+        // Remove the backing image file if present
+        if let Some(ref image_path) = entry.image_path {
+            if image_path.exists() {
+                std::fs::remove_file(image_path)?;
+            }
+        }
+
+        // Remove the pool entry metadata
+        self.remove_entry(&entry.id)
+    }
 }
 
 #[cfg(test)]
