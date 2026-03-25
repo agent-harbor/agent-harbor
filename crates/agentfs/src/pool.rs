@@ -58,6 +58,19 @@ impl ResourcePool {
         Self { pool_dir, config }
     }
 
+    /// Create a pool with default directory and config, ensuring the pool dir exists.
+    ///
+    /// This is a convenience constructor that uses `default_pool_dir()` and
+    /// `ResourcePoolConfig::default()`, and creates the pool directory if needed.
+    pub fn try_default() -> std::io::Result<Self> {
+        let pool = Self::new(
+            Self::default_pool_dir(),
+            agentfs_core::config::ResourcePoolConfig::default(),
+        );
+        pool.ensure_pool_dir()?;
+        Ok(pool)
+    }
+
     /// Get the default pool directory for the current platform.
     pub fn default_pool_dir() -> PathBuf {
         #[cfg(target_os = "macos")]

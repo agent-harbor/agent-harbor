@@ -427,6 +427,15 @@ pub(crate) mod fskit_impl {
                 state: Arc::new(Mutex::new(None)),
             }
         }
+
+        /// Returns the device path and backing image path if the mount is active.
+        ///
+        /// This is used by the resource pool to save device info when returning
+        /// an owned mount to the pool instead of tearing it down.
+        pub fn device_info(&self) -> Option<(String, PathBuf)> {
+            let guard = self.state.lock().unwrap();
+            guard.as_ref().map(|s| (s.device_path.clone(), s.backing_image.clone()))
+        }
     }
 
     impl Default for FSKitMode {
@@ -623,6 +632,11 @@ mod fskit_impl {
         /// Creates a new FSKitMode instance (stub on unsupported platforms).
         pub fn new() -> Self {
             Self
+        }
+
+        /// Stub: always returns `None` on non-macOS platforms.
+        pub fn device_info(&self) -> Option<(String, std::path::PathBuf)> {
+            None
         }
     }
 

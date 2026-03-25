@@ -1250,6 +1250,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                         branch_id: branch.id.clone(),
                         current_snapshot: Mutex::new(Some(snapshot_id)),
                         owns_mount: false,
+                        pool_entry_id: None,
                     };
 
                     self._state
@@ -1579,37 +1580,43 @@ impl FsSnapshotProvider for AgentFsProvider {
                     }
                     MacOsSession::FSKit(fskit_session) => {
                         if fskit_session.owns_mount {
-                            // FSKit cleanup (owned mount): tear down the in-process mount.
-                            // FSKitMode::teardown() is async, so we use a blocking runtime
-                            // to drive it from this synchronous cleanup method.
-                            tracing::debug!(
-                                mount_point = %fskit_session.mount_point.display(),
-                                "Tearing down FSKit mount during cleanup"
-                            );
-                            if let Some(fskit_mode) = fskit_session.fskit_mode {
-                                let rt = tokio::runtime::Handle::try_current()
-                                    .map(|handle| {
-                                        // We're already inside a tokio runtime; use block_in_place
-                                        // to avoid nesting Runtime::block_on calls.
-                                        handle.block_on(fskit_mode.teardown())
-                                    })
-                                    .unwrap_or_else(|_| {
-                                        // No runtime available; create a temporary one for teardown.
-                                        let rt = tokio::runtime::Runtime::new().expect(
-                                            "Failed to create tokio runtime for FSKit teardown",
+                            // FSKit cleanup (owned mount): try to save the device to the
+                            // resource pool for reuse, otherwise tear down.
+                            let saved_to_pool = self.try_save_fskit_to_pool(&fskit_session);
+
+                            if !saved_to_pool {
+                                // Could not save to pool — tear down the in-process mount.
+                                // FSKitMode::teardown() is async, so we use a blocking runtime
+                                // to drive it from this synchronous cleanup method.
+                                tracing::debug!(
+                                    mount_point = %fskit_session.mount_point.display(),
+                                    "Tearing down FSKit mount during cleanup"
+                                );
+                                if let Some(fskit_mode) = fskit_session.fskit_mode {
+                                    let rt = tokio::runtime::Handle::try_current()
+                                        .map(|handle| {
+                                            // We're already inside a tokio runtime; use block_in_place
+                                            // to avoid nesting Runtime::block_on calls.
+                                            handle.block_on(fskit_mode.teardown())
+                                        })
+                                        .unwrap_or_else(|_| {
+                                            // No runtime available; create a temporary one for teardown.
+                                            let rt = tokio::runtime::Runtime::new().expect(
+                                                "Failed to create tokio runtime for FSKit teardown",
+                                            );
+                                            rt.block_on(fskit_mode.teardown())
+                                        });
+                                    if let Err(err) = rt {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "FSKit teardown failed during cleanup (non-fatal)"
                                         );
-                                        rt.block_on(fskit_mode.teardown())
-                                    });
-                                if let Err(err) = rt {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "FSKit teardown failed during cleanup (non-fatal)"
-                                    );
-                                } else {
-                                    tracing::debug!(
-                                        mount_point = %fskit_session.mount_point.display(),
-                                        "Successfully tore down FSKit mount during cleanup"
-                                    );
+                                    } else {
+                                        tracing::debug!(
+                                            mount_point = %fskit_session.mount_point.display(),
+                                            "Successfully tore down FSKit mount during cleanup"
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -1840,6 +1847,88 @@ impl AgentFsProvider {
         None
     }
 
+    /// Try to save a FSKit session's device info to the resource pool.
+    ///
+    /// When an owned FSKit mount is being cleaned up, this method attempts to
+    /// save the backing device and image path to the resource pool instead of
+    /// tearing them down. This allows subsequent workspace creations to reuse
+    /// the pre-provisioned device, skipping the slow mkfile + hdiutil attach step.
+    ///
+    /// Returns `true` if the device was successfully saved to the pool,
+    /// `false` if saving was not possible (no pool, no device info, save error).
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    fn try_save_fskit_to_pool(&self, fskit_session: &FSKitSession) -> bool {
+        use agentfs::pool::{PoolEntry, PoolEntryState, PoolResourceType};
+
+        // Extract device info from the FSKitMode if available
+        let device_info = fskit_session.fskit_mode.as_ref().and_then(|mode| mode.device_info());
+
+        let (device_path, image_path) = match device_info {
+            Some(info) => info,
+            None => {
+                tracing::debug!("No device info available from FSKitMode, cannot save to pool");
+                return false;
+            }
+        };
+
+        // Access the resource pool from the provider state
+        let guard = self._state.lock().expect("AgentFS provider state poisoned");
+        let pool = match guard.resource_pool.as_ref() {
+            Some(pool) => pool,
+            None => {
+                tracing::debug!("Resource pool not available, skipping pool save");
+                return false;
+            }
+        };
+
+        // Create a pool entry for the device
+        let entry = PoolEntry {
+            id: generate_unique_id(),
+            resource_type: PoolResourceType::SparseDevice,
+            device_path: Some(device_path.clone()),
+            mount_point: Some(fskit_session.mount_point.clone()),
+            image_path: Some(image_path),
+            created_at: std::time::SystemTime::now(),
+            state: PoolEntryState::Ready,
+            // We don't know the exact size here; use 0 as a sentinel.
+            // The pool entry is primarily used for device reuse, not size tracking.
+            size_bytes: 0,
+        };
+
+        match pool.save_entry(&entry) {
+            Ok(()) => {
+                tracing::info!(
+                    pool_entry_id = %entry.id,
+                    device_path = %device_path,
+                    mount_point = %fskit_session.mount_point.display(),
+                    "Saved FSKit device to resource pool for reuse"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    device_path = %device_path,
+                    "Failed to save FSKit device to resource pool (will tear down instead)"
+                );
+                false
+            }
+        }
+    }
+
+    /// Execute a closure with access to the resource pool.
+    ///
+    /// This is the safe way to access the resource pool since it lives inside
+    /// a Mutex-guarded state. Returns `None` if the pool is not available.
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    pub fn resource_pool_with<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&agentfs::pool::ResourcePool) -> R,
+    {
+        let guard = self._state.lock().expect("AgentFS provider state poisoned");
+        guard.resource_pool.as_ref().map(f)
+    }
+
     /// Prepare a writable workspace using FSKit (macOS 15.4+).
     ///
     /// FSKit mode is fundamentally different from FUSE and Interpose because:
@@ -1941,6 +2030,7 @@ impl AgentFsProvider {
             branch_id: branch.id.clone(),
             current_snapshot: Mutex::new(Some(snapshot.id.clone())),
             owns_mount,
+            pool_entry_id: None,
         };
 
         self._state
@@ -2138,12 +2228,44 @@ struct FSKitSession {
     /// If `true`, teardown will unmount the filesystem.
     /// If `false`, cleanup only deletes the branch.
     owns_mount: bool,
+    /// If this session was acquired from the resource pool, the pool entry ID.
+    /// Used during cleanup to release the device back to the pool.
+    pool_entry_id: Option<String>,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
-#[derive(Default)]
 struct AgentFsState {
     sessions: HashMap<String, MacOsSession>,
+    /// Resource pool for pre-provisioned block devices (FSKit).
+    /// When present, owned FSKit sessions may return their device to the pool
+    /// on cleanup instead of tearing it down, enabling faster subsequent workspace creation.
+    resource_pool: Option<agentfs::pool::ResourcePool>,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+impl Default for AgentFsState {
+    fn default() -> Self {
+        let pool = match agentfs::pool::ResourcePool::try_default() {
+            Ok(pool) => {
+                tracing::debug!(
+                    pool_dir = %agentfs::pool::ResourcePool::default_pool_dir().display(),
+                    "Initialized FSKit resource pool"
+                );
+                Some(pool)
+            }
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    "Failed to initialize FSKit resource pool (non-fatal, pool disabled)"
+                );
+                None
+            }
+        };
+        Self {
+            sessions: HashMap::new(),
+            resource_pool: pool,
+        }
+    }
 }
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
