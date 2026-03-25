@@ -54,6 +54,7 @@ export default defineConfig({
     {
       name: 'live',
       testMatch: 'src/**/live-*.test.ts',
+      testIgnore: [],
       timeout: 60000, // Live tests need more time for page load and API responses
       retries: 0, // Don't retry live tests (to avoid API rate limits)
     },
