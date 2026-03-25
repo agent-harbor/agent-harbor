@@ -1098,6 +1098,7 @@ wait_for_status() {
   local pattern="$1" timeout="${2:-$IDLE_TIMEOUT}" interval="${3:-1}"
   local elapsed=0
   while ((elapsed < timeout)); do
+    dismiss_task_trust_prompts
     # Match the actual status line: contains a bullet, a status word, and a date
     if capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | grep -qE "$pattern"; then
       return 0

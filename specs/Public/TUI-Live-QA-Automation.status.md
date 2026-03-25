@@ -113,6 +113,17 @@ Build a "Playwright for the TUI" workflow that can:
   surfacing the last CLI error if the selection never stabilizes.
 - Added regression coverage for that startup race so attached baseline restore
   remains direct, but no longer fails on transient catalog-load timing.
+- The next fresh rerun on `qa-dev-loop-40` advanced past startup, but Section B
+  exposed another attached-runner stall: Codex tasks in isolated clones could
+  still land on the interactive trust prompt after the first window-open check,
+  leaving the dashboard card `Running` while `DS-014` waited forever on a task
+  that had never actually started.
+- `wait_for_status()` now calls `dismiss_task_trust_prompts()` on every poll, so
+  cheap completion scenarios keep clearing the Codex trust gate until the task
+  reaches a real dashboard lifecycle state instead of timing out behind the
+  startup prompt.
+- Added regression coverage for that status-wait integration so trust-prompt
+  dismissal remains part of the attached cheap-completion path.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two

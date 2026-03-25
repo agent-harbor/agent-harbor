@@ -804,6 +804,33 @@ fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
     .unwrap();
 }
 
+/// Cheap completion waits should keep clearing startup trust prompts while they
+/// poll dashboard status, otherwise Codex tasks can remain blocked on the trust
+/// gate after the first window-open check and never reach Idle/Completed.
+#[test]
+fn qa_script_wait_for_status_keeps_dismissing_task_trust_prompts() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_wait_for_status_keeps_dismissing_task_trust_prompts");
+
+    let source = read_qa_script();
+    let fn_body = source
+        .split("wait_for_status() {")
+        .nth(1)
+        .expect("wait_for_status() should exist");
+
+    assert!(
+        fn_body.contains("dismiss_task_trust_prompts")
+            && fn_body.contains("capture_pane | grep -E"),
+        "wait_for_status should clear trust prompts while polling the dashboard status line"
+    );
+
+    writeln!(
+        log,
+        "PASS: wait_for_status dismisses task trust prompts while polling status"
+    )
+    .unwrap();
+}
+
 /// Late attached launch sections should wait for either a visible task card or
 /// actionable launch feedback instead of sampling the dashboard immediately
 /// after a successful launch toast.
