@@ -8,7 +8,7 @@
 //! - Whiteout entries (`.wh.<name>`) for deletions (OCI image layer convention)
 //! - Branch metadata as `__agentfs_metadata.json`
 
-use crate::config::{ArchivalConfig, CompressionAlgorithm};
+use crate::config::{ArchivalConfig, CompressionAlgorithm, PruningPolicy};
 use crate::error::{FsError, FsResult};
 use crate::types::{BranchId, SnapshotId};
 use crate::vfs::{Branch, FsCore};
@@ -31,6 +31,7 @@ pub struct ArchiveManifest {
     pub files_exported: u64,
     pub directories_exported: u64,
     pub whiteouts_exported: u64,
+    pub files_pruned: u64,
     pub total_bytes: u64,
 }
 
@@ -66,6 +67,7 @@ pub fn export_branch_archive<W: Write>(
         files_exported: 0,
         directories_exported: 0,
         whiteouts_exported: 0,
+        files_pruned: 0,
         total_bytes: 0,
     };
 
@@ -73,20 +75,87 @@ pub fn export_branch_archive<W: Write>(
         CompressionAlgorithm::Zstd => {
             let encoder = zstd::Encoder::new(output, 3).map_err(FsError::Io)?;
             let mut builder = tar::Builder::new(encoder);
-            walk_and_archive(core, root_id, &Path::new(""), &mut builder, &mut manifest)?;
+            walk_and_archive(
+                core,
+                root_id,
+                Path::new(""),
+                &mut builder,
+                &mut manifest,
+                &config.pruning_policy,
+            )?;
             add_metadata(&mut builder, &branch_name, &parent_snapshot, &mut manifest)?;
             let encoder = builder.into_inner().map_err(FsError::Io)?;
             encoder.finish().map_err(FsError::Io)?;
         }
         CompressionAlgorithm::Gzip | CompressionAlgorithm::None => {
             let mut builder = tar::Builder::new(output);
-            walk_and_archive(core, root_id, &Path::new(""), &mut builder, &mut manifest)?;
+            walk_and_archive(
+                core,
+                root_id,
+                Path::new(""),
+                &mut builder,
+                &mut manifest,
+                &config.pruning_policy,
+            )?;
             add_metadata(&mut builder, &branch_name, &parent_snapshot, &mut manifest)?;
             builder.into_inner().map_err(FsError::Io)?;
         }
     }
 
     Ok(manifest)
+}
+
+/// Check if a path should be pruned during export.
+fn should_prune(path: &Path, policy: &PruningPolicy) -> bool {
+    match policy {
+        PruningPolicy::Disabled => false,
+        PruningPolicy::Conservative => {
+            // Skip known build/cache directories
+            let known_patterns = [
+                "node_modules",
+                "target",
+                "__pycache__",
+                ".git/objects",
+                "build",
+                "dist",
+                ".cache",
+                ".tox",
+                ".mypy_cache",
+                ".pytest_cache",
+                "vendor", // Go vendor
+                ".gradle",
+                ".m2",
+            ];
+            // Check if any path component matches a known pattern
+            path.components().any(|c| {
+                if let std::path::Component::Normal(s) = c {
+                    let s = s.to_string_lossy();
+                    known_patterns.iter().any(|p| s == *p)
+                } else {
+                    false
+                }
+            })
+        }
+        PruningPolicy::Aggressive => {
+            // Only include files that would be tracked by git
+            // For now, implement as conservative + additional exclusions
+            // Full git integration (git ls-files) deferred
+            if should_prune(path, &PruningPolicy::Conservative) {
+                return true;
+            }
+            // Additional aggressive patterns
+            let aggressive_patterns = [
+                ".o", ".obj", ".a", ".lib", ".so", ".dylib", ".dll", ".class", ".pyc", ".pyo",
+                ".log",
+            ];
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let dotted = format!(".{}", ext);
+                aggressive_patterns.iter().any(|p| dotted == *p)
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Recursively walk the node tree and add entries to the tar archive.
@@ -96,7 +165,14 @@ fn walk_and_archive<W: Write>(
     relative_path: &Path,
     builder: &mut tar::Builder<W>,
     manifest: &mut ArchiveManifest,
+    pruning_policy: &PruningPolicy,
 ) -> FsResult<()> {
+    // Check if this path should be pruned
+    if !relative_path.as_os_str().is_empty() && should_prune(relative_path, pruning_policy) {
+        manifest.files_pruned += 1;
+        return Ok(());
+    }
+
     let node = {
         let nodes = core.nodes().lock().unwrap();
         nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
@@ -132,7 +208,14 @@ fn walk_and_archive<W: Write>(
                 } else {
                     relative_path.join(&name)
                 };
-                walk_and_archive(core, child_id, &child_path, builder, manifest)?;
+                walk_and_archive(
+                    core,
+                    child_id,
+                    &child_path,
+                    builder,
+                    manifest,
+                    pruning_policy,
+                )?;
             }
         }
         NodeKind::File { streams } => {
@@ -240,12 +323,8 @@ fn add_metadata<W: Write>(
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
     };
 
-    let json = serde_json::to_vec_pretty(&metadata).map_err(|e| {
-        FsError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            e.to_string(),
-        ))
-    })?;
+    let json = serde_json::to_vec_pretty(&metadata)
+        .map_err(|e| FsError::Io(std::io::Error::other(e.to_string())))?;
 
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
@@ -414,12 +493,8 @@ fn process_archive_entries<R: Read>(
         if clean_path == "__agentfs_metadata.json" {
             let mut content = String::new();
             entry.read_to_string(&mut content).map_err(FsError::Io)?;
-            let meta: ArchiveMetadata = serde_json::from_str(&content).map_err(|e| {
-                FsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e.to_string(),
-                ))
-            })?;
+            let meta: ArchiveMetadata = serde_json::from_str(&content)
+                .map_err(|e| FsError::Io(std::io::Error::other(e.to_string())))?;
             *metadata = Some(meta);
             continue;
         }
@@ -428,8 +503,7 @@ fn process_archive_entries<R: Read>(
         let file_name = vfs_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         // Check for whiteout entries (.wh.*)
-        if file_name.starts_with(".wh.") {
-            let deleted_name = &file_name[4..]; // strip ".wh." prefix
+        if let Some(deleted_name) = file_name.strip_prefix(".wh.") {
             let deleted_path = vfs_path.parent().unwrap_or(Path::new("/")).join(deleted_name);
             // Ignore errors — the file may not exist in the branch
             let _ = core.unlink_in_branch(branch_id, pid, &deleted_path);
@@ -965,5 +1039,259 @@ mod tests {
         let n = core2.read(&pid, handle, 0, &mut read_buf).unwrap();
         assert_eq!(&read_buf[..n], b"Hello, World!");
         core2.close(&pid, handle).unwrap();
+    }
+
+    /// Helper: create a branch with files in prunable directories and normal source files.
+    fn setup_branch_with_prunable_files(core: &FsCore) -> BranchId {
+        let pid = PID::new(1);
+
+        // Normal source file
+        core.mkdir(&pid, Path::new("/src"), 0o755).unwrap();
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/src/main.rs"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"fn main() {}").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        // node_modules directory with a file
+        core.mkdir(&pid, Path::new("/node_modules"), 0o755).unwrap();
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/node_modules/foo.js"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"module.exports = {}").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        // target directory with a file
+        core.mkdir(&pid, Path::new("/target"), 0o755).unwrap();
+        core.mkdir(&pid, Path::new("/target/debug"), 0o755).unwrap();
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/target/debug/bin"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"\x7fELF").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        // Snapshot and create a branch
+        let snap_id = core.snapshot_create_for_pid(&pid, Some("base")).unwrap();
+        core.branch_create_from_snapshot(snap_id, Some("prunable")).unwrap()
+    }
+
+    #[test]
+    fn test_pruning_conservative() {
+        let core = test_core();
+        let branch_id = setup_branch_with_prunable_files(&core);
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::None,
+            pruning_policy: PruningPolicy::Conservative,
+        };
+
+        let manifest = export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        // node_modules and target should be pruned
+        assert!(manifest.files_pruned > 0, "Expected some files pruned");
+
+        // Verify archive contents
+        let mut archive = tar::Archive::new(&buf[..]);
+        let paths: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().unwrap().to_string_lossy().to_string())
+            .collect();
+
+        assert!(
+            paths.iter().any(|p| p.contains("src/main.rs")),
+            "src/main.rs should be included, got {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("node_modules")),
+            "node_modules should be excluded, got {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("target")),
+            "target should be excluded, got {:?}",
+            paths
+        );
+    }
+
+    #[test]
+    fn test_pruning_disabled() {
+        let core = test_core();
+        let branch_id = setup_branch_with_prunable_files(&core);
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::None,
+            pruning_policy: PruningPolicy::Disabled,
+        };
+
+        let manifest = export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        assert_eq!(manifest.files_pruned, 0, "No files should be pruned");
+
+        // Verify archive contains all files including node_modules and target
+        let mut archive = tar::Archive::new(&buf[..]);
+        let paths: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().unwrap().to_string_lossy().to_string())
+            .collect();
+
+        assert!(
+            paths.iter().any(|p| p.contains("src/main.rs")),
+            "src/main.rs should be included, got {:?}",
+            paths
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("node_modules")),
+            "node_modules should be included when pruning disabled, got {:?}",
+            paths
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("target")),
+            "target should be included when pruning disabled, got {:?}",
+            paths
+        );
+    }
+
+    #[test]
+    fn test_pruning_aggressive() {
+        let core = test_core();
+        let pid = PID::new(1);
+
+        // Create files with extensions that aggressive pruning targets
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/main.rs"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"fn main() {}").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/compiled.o"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"\x00\x00").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/cache.pyc"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"\x00\x00").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        let handle = core
+            .create(
+                &pid,
+                Path::new("/debug.log"),
+                &crate::OpenOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        core.write(&pid, handle, 0, b"some log").unwrap();
+        core.close(&pid, handle).unwrap();
+
+        let snap_id = core.snapshot_create_for_pid(&pid, Some("base")).unwrap();
+        let branch_id = core.branch_create_from_snapshot(snap_id, Some("aggressive")).unwrap();
+
+        let mut buf = Vec::new();
+        let config = ArchivalConfig {
+            compression: CompressionAlgorithm::None,
+            pruning_policy: PruningPolicy::Aggressive,
+        };
+
+        let manifest = export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+        assert!(manifest.files_pruned > 0, "Expected some files pruned");
+
+        // Verify archive contents
+        let mut archive = tar::Archive::new(&buf[..]);
+        let paths: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().unwrap().to_string_lossy().to_string())
+            .collect();
+
+        assert!(
+            paths.iter().any(|p| p.contains("main.rs")),
+            "main.rs should be included, got {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("compiled.o")),
+            ".o files should be excluded, got {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("cache.pyc")),
+            ".pyc files should be excluded, got {:?}",
+            paths
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("debug.log")),
+            ".log files should be excluded, got {:?}",
+            paths
+        );
     }
 }
