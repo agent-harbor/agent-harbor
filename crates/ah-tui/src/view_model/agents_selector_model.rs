@@ -4020,6 +4020,14 @@ impl ViewModel {
 
     /// Handle Ctrl+N to create new draft task
     pub fn handle_ctrl_n(&mut self) -> bool {
+        // Keep Ctrl+N scoped to the bare dashboard. Search/select/create modals
+        // have their own meanings for Enter/selection and should not leak
+        // through to draft creation, which can leave the screen in a confusing
+        // multi-draft state during live QA runs.
+        if self.modal_state != ModalState::None {
+            return false;
+        }
+
         if !self.draft_cards.is_empty() {
             // Create a new draft task based on the first (current) draft
             if let Some(current_card) = self.draft_cards.first() {

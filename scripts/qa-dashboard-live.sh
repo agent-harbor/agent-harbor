@@ -15,7 +15,7 @@
 # Options:
 #   --binary PATH       Path to ah binary (default: target/debug/ah)
 #   --scenario DS-NNN   Run only the specified scenario
-#   --section X         Run only section X (A, B, C, D, E, F, G, H, I, K, L, M, N, O, P, Q)
+#   --section X         Run only the specified section (A, B, C, D, E, F, G, H, I, K, L, M, N, O, P, Q, R, S)
 #   --agent MODE        Task-agent mode: codex, claude, or both (default: codex)
 #   --attach-name NAME  Reuse an already-running named dashboard instance
 #   --skip-scenario ID  Skip a specific scenario ID (may be repeated)
@@ -140,10 +140,51 @@ info() { log INFO "$@"; }
 warn() { log WARN "$@"; }
 error() { log ERROR "$@"; }
 
+normalize_text() {
+  tr '[:upper:]' '[:lower:]' <<<"$1"
+}
+
+capture_current_window_index() {
+  tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || true
+}
+
+scenario_capture_artifacts() {
+  local id="$1" status="$2" msg="$3"
+  local ts prefix current_window task_window
+  ts="$(date +%H%M%S)"
+  prefix="${TRACE_DIR}/${id}_${status}_${ts}"
+
+  {
+    echo "scenario=${id}"
+    echo "status=${status}"
+    echo "message=${msg}"
+    echo "timestamp=$(date --iso-8601=seconds)"
+  } >"${prefix}.meta"
+
+  capture_pane >"${prefix}.dashboard.txt" 2>/dev/null || true
+  capture_pane_raw >"${prefix}.dashboard.raw.txt" 2>/dev/null || true
+  list_windows >"${prefix}.windows.txt" 2>/dev/null || true
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json >"${prefix}.inspect.json" 2>/dev/null || true
+  fi
+
+  current_window="$(capture_current_window_index)"
+  if [[ -n "$current_window" ]]; then
+    capture_window_pane "$current_window" >"${prefix}.current-window.txt" 2>/dev/null || true
+  fi
+
+  task_window="$(first_task_window_index)"
+  if [[ -n "$task_window" ]]; then
+    capture_window_pane "$task_window" >"${prefix}.first-task-window.txt" 2>/dev/null || true
+  fi
+}
+
 record_result() {
   local id="$1" status="$2" msg="$3"
   RUN_COUNT=$((RUN_COUNT + 1))
   echo "$id $status $msg" >>"$SUMMARY_FILE"
+  scenario_capture_artifacts "$id" "$status" "$msg"
   case "$status" in
   PASS)
     PASS_COUNT=$((PASS_COUNT + 1))
@@ -186,6 +227,179 @@ sleep_ms() {
 rand_range() {
   local min="$1" max="$2"
   echo $((RANDOM % (max - min + 1) + min))
+}
+
+scenario_prompt() {
+  local scenario_id="$1"
+  local kind="${2:-quick}"
+  local iter="${3:-1}"
+  local prompts=()
+
+  case "${scenario_id}:${kind}" in
+  DS-028:quick)
+    prompts=(
+      "${scenario_id} agent switch demo: reply ONLY OPUS-CHECK"
+      "${scenario_id} agent switch demo: reply ONLY SONNET-CHECK"
+      "${scenario_id} agent switch demo: reply ONLY CODEX-MEDIUM-CHECK"
+      "${scenario_id} agent switch demo: reply ONLY CODEX-XHIGH-CHECK"
+      "${scenario_id} agent switch demo: reply ONLY GEMINI-CHECK"
+    )
+    ;;
+  DS-041:quick | DS-070:quick | DS-071:quick | DS-073:quick | DS-092:quick)
+    prompts=(
+      "${scenario_id} quick lifecycle check: reply ONLY HELLO"
+      "${scenario_id} quick lifecycle check: reply ONLY READY"
+      "${scenario_id} quick lifecycle check: reply ONLY ACK"
+      "${scenario_id} quick lifecycle check: reply ONLY CLEAR"
+      "${scenario_id} quick lifecycle check: reply ONLY GO"
+    )
+    ;;
+  DS-049:long | DS-052:long)
+    prompts=(
+      "${scenario_id} stop-clear demo: write 10 short bullets about Rust ownership"
+      "${scenario_id} stop-clear demo: write 10 short bullets about Cargo commands"
+      "${scenario_id} stop-clear demo: write 10 short bullets about async Rust"
+      "${scenario_id} stop-clear demo: write 10 short bullets about trait objects"
+      "${scenario_id} stop-clear demo: write 10 short bullets about lifetimes"
+    )
+    ;;
+  DS-019:medium | DS-085:medium | DS-105:medium | DS-108:medium | DS-100:viewer | DS-103:viewer)
+    prompts=(
+      "${scenario_id} viewer focus demo: explain what Cargo.toml does in 2 short sentences"
+      "${scenario_id} viewer focus demo: explain what rustfmt does in 2 short sentences"
+      "${scenario_id} viewer focus demo: explain what clippy does in 2 short sentences"
+      "${scenario_id} viewer focus demo: explain what a worktree is in 2 short sentences"
+      "${scenario_id} viewer focus demo: explain what a snapshot provider is in 2 short sentences"
+    )
+    ;;
+  DS-113:quick | DS-057:quick | DS-063:quick)
+    prompts=(
+      "${scenario_id} multi-task window demo: reply ONLY TASK-ALPHA"
+      "${scenario_id} multi-task window demo: reply ONLY TASK-BETA"
+      "${scenario_id} multi-task window demo: reply ONLY TASK-GAMMA"
+      "${scenario_id} multi-task window demo: reply ONLY TASK-DELTA"
+      "${scenario_id} multi-task window demo: reply ONLY TASK-EPSILON"
+    )
+    ;;
+  DS-117:arena | DS-118:arena | DS-210:arena)
+    prompts=(
+      "${scenario_id} arena interactive demo: reply READY then wait"
+      "${scenario_id} arena interactive demo: reply SET then wait"
+      "${scenario_id} arena interactive demo: reply MATCH then wait"
+      "${scenario_id} arena interactive demo: reply FIGHT then wait"
+      "${scenario_id} arena interactive demo: reply ROUND then wait"
+    )
+    ;;
+  DS-282:same-task-cow)
+    prompts=(
+      "${scenario_id} same task cow-overlay showcase: mock bug fix - prevent double submit on save button; reply with a 3 step plan"
+      "${scenario_id} same task cow-overlay showcase: mock bug fix - persist dark mode toggle; reply with a 3 step plan"
+      "${scenario_id} same task cow-overlay showcase: mock feature - add retry banner after sync failure; reply with a 3 step plan"
+      "${scenario_id} same task cow-overlay showcase: mock bug fix - preserve branch selector after refresh; reply with a 3 step plan"
+      "${scenario_id} same task cow-overlay showcase: mock feature - add task info keyboard shortcut hint; reply with a 3 step plan"
+    )
+    ;;
+  DS-283:same-task-worktree)
+    prompts=(
+      "${scenario_id} same task worktree showcase: mock bug fix - prevent double submit on save button; reply with a 3 step plan"
+      "${scenario_id} same task worktree showcase: mock bug fix - persist dark mode toggle; reply with a 3 step plan"
+      "${scenario_id} same task worktree showcase: mock feature - add retry banner after sync failure; reply with a 3 step plan"
+      "${scenario_id} same task worktree showcase: mock bug fix - preserve branch selector after refresh; reply with a 3 step plan"
+      "${scenario_id} same task worktree showcase: mock feature - add task info keyboard shortcut hint; reply with a 3 step plan"
+    )
+    ;;
+  *)
+    prompts=(
+      "${scenario_id} live qa prompt: reply ONLY READY"
+      "${scenario_id} live qa prompt: reply ONLY ACK"
+      "${scenario_id} live qa prompt: reply ONLY HELLO"
+      "${scenario_id} live qa prompt: reply ONLY GO"
+      "${scenario_id} live qa prompt: reply ONLY OK"
+    )
+    ;;
+  esac
+
+  echo "${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
+}
+
+section_profile_for_iteration() {
+  local iter="${1:-1}"
+  local profiles=()
+
+  case "$CURRENT_AGENT_LABEL" in
+  Claude)
+    profiles=(
+      "Claude Opus 4.6"
+      "Claude Sonnet 4.5"
+    )
+    ;;
+  *)
+    profiles=(
+      "GPT-5.2 Codex (medium)"
+      "GPT-5.2 Codex (xhigh thinking)"
+    )
+    ;;
+  esac
+
+  echo "${profiles[$(((iter - 1) % ${#profiles[@]}))]}"
+}
+
+resolve_agent_display_candidates() {
+  local label
+  label="$(normalize_text "$1")"
+
+  case "$label" in
+  claude | claude-opus | claude_opus | opus | "claude opus 4.6")
+    printf '%s\n' "Claude Opus 4.6"
+    ;;
+  claude-sonnet | claude_sonnet | sonnet | "claude sonnet 4.5")
+    printf '%s\n' "Claude Sonnet 4.5" "Claude Sonnet 4.6" "Claude Sonnet"
+    ;;
+  claude-haiku | claude_haiku | haiku | "claude haiku 4.5")
+    printf '%s\n' "Claude Haiku 4.5" "Claude Haiku"
+    ;;
+  codex | codex-xhigh | codex_xhigh | xhigh | "gpt-5.2 codex xhigh" | "gpt-5.2 codex (xhigh thinking)")
+    printf '%s\n' "GPT-5.2 Codex (xhigh thinking)" "GPT-5.2 Codex (xhigh)"
+    ;;
+  codex-medium | codex_medium | medium | "gpt-5.2 codex medium" | "gpt-5.2 codex (medium)")
+    printf '%s\n' "GPT-5.2 Codex (medium)" "GPT-5.2 Codex (medium thinking)"
+    ;;
+  gemini | "gemini 2.5")
+    printf '%s\n' "Gemini 2.5"
+    ;;
+  *)
+    printf '%s\n' "$1"
+    ;;
+  esac
+}
+
+resolve_agent_filter_query() {
+  local label
+  label="$(normalize_text "$1")"
+
+  case "$label" in
+  claude | claude-opus | claude_opus | opus | "claude opus 4.6")
+    echo "opus"
+    ;;
+  claude-sonnet | claude_sonnet | sonnet | "claude sonnet 4.5")
+    echo "sonnet"
+    ;;
+  claude-haiku | claude_haiku | haiku | "claude haiku 4.5")
+    echo "haiku"
+    ;;
+  codex | codex-xhigh | codex_xhigh | xhigh | "gpt-5.2 codex xhigh" | "gpt-5.2 codex (xhigh thinking)")
+    echo "codex xhigh"
+    ;;
+  codex-medium | codex_medium | medium | "gpt-5.2 codex medium" | "gpt-5.2 codex (medium)")
+    echo "codex medium"
+    ;;
+  gemini | "gemini 2.5")
+    echo "gemini"
+    ;;
+  *)
+    echo "$1"
+    ;;
+  esac
 }
 
 send_keys() {
@@ -271,11 +485,26 @@ attached_modal_option_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.active_modal.options // []) | length' 2>/dev/null || echo 0
 }
 
+attached_draft_count() {
+  control_inspect_json 2>/dev/null | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0
+}
+
 attached_modal_option_id_by_text() {
   local text="$1"
   control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
     .dashboard.active_modal.options[]?
     | select(.kind == "option" and .text == $text)
+    | .id
+  ' 2>/dev/null | head -1
+}
+
+attached_modal_option_id_by_substring() {
+  local needle="$1"
+  control_inspect_json 2>/dev/null | jq -r --arg needle "$needle" '
+    ($needle | ascii_downcase) as $n
+    | .dashboard.active_modal.options[]?
+    | select(.kind == "option")
+    | select(.text | ascii_downcase | contains($n))
     | .id
   ' 2>/dev/null | head -1
 }
@@ -658,6 +887,114 @@ normalize_attached_primary_draft_state() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
+open_launch_options_modal() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_click_target "draft-action:advanced" || return 1
+    wait_for_attached_modal_kind "launch_options" 5
+    return $?
+  fi
+
+  send_keys C-Enter
+  sleep 1
+  modal_is_open
+}
+
+launch_option_enum_index() {
+  local field_id="$1"
+  local value
+  value="$(normalize_text "$2")"
+
+  case "${field_id}:${value}" in
+  modal-field:launch_options:1:sandbox-profile:local) echo 0 ;;
+  modal-field:launch_options:1:sandbox-profile:devcontainer) echo 1 ;;
+  modal-field:launch_options:1:sandbox-profile:vm) echo 2 ;;
+  modal-field:launch_options:1:sandbox-profile:disabled) echo 3 ;;
+  modal-field:launch_options:2:working-copy-mode:auto) echo 0 ;;
+  modal-field:launch_options:2:working-copy-mode:cow-overlay) echo 1 ;;
+  modal-field:launch_options:2:working-copy-mode:worktree) echo 2 ;;
+  modal-field:launch_options:2:working-copy-mode:in-place) echo 3 ;;
+  modal-field:launch_options:3:fs-snapshots:auto) echo 0 ;;
+  modal-field:launch_options:3:fs-snapshots:zfs) echo 1 ;;
+  modal-field:launch_options:3:fs-snapshots:btrfs) echo 2 ;;
+  modal-field:launch_options:3:fs-snapshots:agentfs) echo 3 ;;
+  modal-field:launch_options:3:fs-snapshots:git) echo 4 ;;
+  modal-field:launch_options:3:fs-snapshots:disable) echo 5 ;;
+  modal-field:launch_options:21:delivery-method:pr) echo 0 ;;
+  modal-field:launch_options:21:delivery-method:branch) echo 1 ;;
+  modal-field:launch_options:21:delivery-method:patch) echo 2 ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+draft_option_value() {
+  local key="$1"
+  control_inspect_json 2>/dev/null | jq -r --arg key "$key" '
+    .dashboard.drafts[0][$key] // empty
+  ' 2>/dev/null || true
+}
+
+launch_options_set_enum_value() {
+  local field_id="$1"
+  local value="$2"
+  local option_index=0
+
+  option_index="$(launch_option_enum_index "$field_id" "$value")" || return 1
+  control_click_target "$field_id" || return 1
+  send_keys Space
+  sleep_ms 200
+  if ((option_index > 0)); then
+    for _ in $(seq "$option_index"); do
+      send_keys Down
+      sleep_ms 100
+    done
+  fi
+  send_keys Enter
+  sleep_ms 300
+}
+
+launch_options_toggle_boolean() {
+  local field_id="$1"
+  control_click_target "$field_id" || return 1
+  send_keys Space
+  sleep_ms 300
+}
+
+save_launch_options_modal() {
+  send_keys Enter
+  sleep 1
+  [[ "$(attached_modal_kind)" == "" ]]
+}
+
+apply_attached_launch_options() {
+  local sandbox_profile="${1:-}"
+  local working_copy_mode="${2:-}"
+  local fs_snapshots="${3:-}"
+  local delivery_method="${4:-}"
+
+  open_launch_options_modal || return 1
+
+  if [[ -n "$sandbox_profile" ]]; then
+    launch_options_set_enum_value "modal-field:launch_options:1:sandbox-profile" "$sandbox_profile" || return 1
+  fi
+  if [[ -n "$working_copy_mode" ]]; then
+    launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$working_copy_mode" || return 1
+  fi
+  if [[ -n "$fs_snapshots" ]]; then
+    launch_options_set_enum_value "modal-field:launch_options:3:fs-snapshots" "$fs_snapshots" || return 1
+  fi
+  if [[ -n "$delivery_method" ]]; then
+    launch_options_set_enum_value "modal-field:launch_options:21:delivery-method" "$delivery_method" || return 1
+  fi
+
+  save_launch_options_modal || return 1
+
+  [[ -z "$sandbox_profile" || "$(draft_option_value sandbox_profile)" == "$sandbox_profile" ]] || return 1
+  [[ -z "$working_copy_mode" || "$(draft_option_value working_copy_mode)" == "$working_copy_mode" ]] || return 1
+  [[ -z "$fs_snapshots" || "$(draft_option_value fs_snapshots)" == "$fs_snapshots" ]] || return 1
+}
+
 clear_visible_tasks_in_attached_dashboard() {
   local attempts=0
   local inspect_json task_id task_status clear_target stop_target
@@ -703,6 +1040,7 @@ select_attached_dashboard_agent_from_target() {
   local target_id="$1"
   local label="$2"
   local option_text=""
+  local filter_query=""
   local inspect_json=""
   local option_id=""
   local current_selection=""
@@ -710,17 +1048,8 @@ select_attached_dashboard_agent_from_target() {
   local arena_enabled="false"
   local verify_attempt=0
   local attempt=0
-  case "$label" in
-  Claude)
-    option_text="Claude Opus 4.6"
-    ;;
-  Codex)
-    option_text="GPT-5.2 Codex (xhigh thinking)"
-    ;;
-  *)
-    return 0
-    ;;
-  esac
+  option_text="$(resolve_agent_display_candidates "$label" | head -1)"
+  filter_query="$(resolve_agent_filter_query "$label")"
 
   inspect_json="$(control_inspect_json 2>/dev/null || true)"
   selected_agent_count="$(echo "$inspect_json" | jq -r '(.dashboard.drafts[0].selected_agents // []) | length' 2>/dev/null || echo 0)"
@@ -758,9 +1087,28 @@ select_attached_dashboard_agent_from_target() {
     return 1
   fi
 
+  if [[ -n "$filter_query" ]]; then
+    clear_modal_text_input
+    send_literal_slow "$filter_query"
+    sleep 1
+  fi
+
   attempt=0
   while ((attempt < 10)); do
-    option_id="$(attached_modal_option_id_by_text "$option_text")"
+    option_id=""
+    while IFS= read -r candidate; do
+      [[ -n "$candidate" ]] || continue
+      option_id="$(attached_modal_option_id_by_text "$candidate")"
+      if [[ -n "$option_id" ]]; then
+        option_text="$candidate"
+        break
+      fi
+    done < <(resolve_agent_display_candidates "$label")
+
+    if [[ -z "$option_id" && -n "$filter_query" ]]; then
+      option_id="$(attached_modal_option_id_by_substring "$filter_query")"
+    fi
+
     if [[ -n "$option_id" ]]; then
       if ! control_click_target "$option_id" 2>/dev/null; then
         # The live modal can redraw between inspect and click, invalidating the
@@ -807,6 +1155,31 @@ select_attached_dashboard_agent_from_target() {
 
 select_attached_dashboard_agent() {
   select_attached_dashboard_agent_from_target "draft-action:agent" "$CURRENT_AGENT_LABEL"
+}
+
+discover_attached_dashboard_agent_profiles() {
+  local limit="${1:-5}"
+  local inspect_json count=0
+
+  control_click_target "draft-action:agent" || return 1
+  wait_for_attached_modal_kind "agent_selector" 5 || return 1
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+
+  echo "$inspect_json" | jq -r '
+    .dashboard.active_modal.options[]?
+    | select(.kind == "option")
+    | .text
+  ' 2>/dev/null | while IFS= read -r text; do
+    [[ -n "$text" ]] || continue
+    echo "$text"
+    count=$((count + 1))
+    if ((count >= limit)); then
+      break
+    fi
+  done
+
+  send_keys Escape
+  sleep_ms 300
 }
 
 prepare_attached_dashboard() {
@@ -934,26 +1307,32 @@ type_prompt() {
 
 launch_single_task() {
   local prompt="$1"
+  focus_draft_textarea
   type_prompt "$prompt"
-  # textarea → ArenaModeButton → Repo → Branch → Model → Go = 5 Tabs
-  for _ in $(seq 5); do
-    send_keys Tab
-    sleep_ms 100
-  done
   send_keys Enter
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
 launch_task_for_current_agent() {
   local prompt="$1"
+  local iter="${2:-1}"
+  local preferred_profile="$CURRENT_AGENT_LABEL"
   if [[ "$ATTACH_MODE" == "true" ]]; then
-    select_attached_dashboard_agent || return 1
+    preferred_profile="$(section_profile_for_iteration "$iter")"
   fi
-  if [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
-    launch_single_task_claude "$prompt"
-  else
-    launch_single_task "$prompt"
+
+  if ! launch_task_for_profile "$prompt" "$preferred_profile"; then
+    launch_task_for_profile "$prompt" "$CURRENT_AGENT_LABEL"
   fi
+}
+
+launch_task_for_profile() {
+  local prompt="$1"
+  local profile="${2:-$CURRENT_AGENT_LABEL}"
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    select_attached_dashboard_agent_from_target "draft-action:agent" "$profile" || return 1
+  fi
+  launch_single_task "$prompt"
 }
 
 # Launch a task with Claude agent using the per-run default-agent config.
@@ -1104,12 +1483,11 @@ run_section_b() {
 
     # DS-019: Task title derives from prompt text
     # Launch a task and verify the title appears
-    local prompts=("Say hello world" "Explain what Rust is" "List files in current directory" "Describe lifetimes in Rust" "What is a trait object")
-    local prompt_idx=$(((iter - 1) % ${#prompts[@]}))
-    local prompt="${prompts[$prompt_idx]}"
+    local prompt
+    prompt="$(scenario_prompt "DS-019" "medium" "$iter")"
     local agent_label="$CURRENT_AGENT_LABEL"
 
-    if ! launch_task_for_current_agent "$prompt"; then
+    if ! launch_task_for_current_agent "$prompt" "$iter"; then
       record_result "DS-019" "FAIL" "Task launch failed for '$prompt' [$agent_label] (iter $iter)"
       save_trace "DS-019" "launch_failed_iter${iter}"
       stop_dashboard
@@ -1254,22 +1632,68 @@ run_section_c() {
       record_result "DS-030" "FAIL" "Claude Opus 4.6 not found in catalog (iter $iter)"
     fi
 
-    # Close modal with Escape
+    # Close modal, then select a concrete profile so the live recording shows
+    # real model/reasoning changes and not just the catalog chrome.
     send_keys Escape
     sleep_ms 300
 
+    local profile_cycle=()
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      mapfile -t profile_cycle < <(discover_attached_dashboard_agent_profiles 5)
+    fi
+    if [[ "${#profile_cycle[@]}" -eq 0 ]]; then
+      profile_cycle=(
+        "Claude Opus 4.6"
+        "Claude Sonnet 4.5"
+        "GPT-5.2 Codex (medium)"
+        "GPT-5.2 Codex (xhigh thinking)"
+        "Gemini 2.5"
+      )
+    fi
+    local selected_profile="${profile_cycle[$(((iter - 1) % ${#profile_cycle[@]}))]}"
+    if select_attached_dashboard_agent_from_target "draft-action:agent" "$selected_profile"; then
+      local inspect_json selected_agent
+      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      selected_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
+      save_trace "DS-028" "selected_profile_iter${iter}"
+      if [[ "$selected_agent" == *"${selected_profile%% (*}"* ]]; then
+        record_result "DS-028" "PASS" "Agent selector applied ${selected_profile} (iter $iter)"
+      else
+        record_result "DS-028" "FAIL" "Agent selector did not apply ${selected_profile} (iter $iter)"
+      fi
+    else
+      record_result "DS-028" "FAIL" "Agent selector failed to choose ${selected_profile} (iter $iter)"
+    fi
+
+    if launch_single_task "$(scenario_prompt "DS-028" "quick" "$iter") [${selected_profile}]"; then
+      if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        save_trace "DS-028" "launch_profile_iter${iter}"
+        record_result "DS-028" "PASS" "Selected profile ${selected_profile} launched a live task (iter $iter)"
+      else
+        record_result "DS-028" "FAIL" "Selected profile ${selected_profile} did not create a task window (iter $iter)"
+        save_trace "DS-028" "launch_profile_fail_iter${iter}"
+      fi
+      clear_visible_tasks_in_attached_dashboard
+      control_reset_drafts 1 true || control_send_replace ""
+      normalize_attached_primary_draft_state || true
+    else
+      record_result "DS-028" "FAIL" "Launch from selected profile ${selected_profile} did not start (iter $iter)"
+      save_trace "DS-028" "launch_start_fail_iter${iter}"
+    fi
+
     # Fuzz: open and close modal multiple times.
-    # After closing a modal with Escape, the focus stays on the model selector.
-    # Pressing Enter reopens the modal. We verify the modal is actually open
-    # before sending Escape to avoid hitting the bare dashboard (which arms the
-    # double-ESC quit handler).
+    # Reopen from the draft-action target so the modal fuzz still works after
+    # the live launch/reset above changes focus back to the draft.
     for _ in $(seq "$(rand_range 2 4)"); do
-      send_keys Enter # reopen modal
-      sleep 1         # wait for modal to render
-      # Verify modal is open before sending Escape
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        control_click_target "draft-action:agent"
+      else
+        send_keys Enter
+      fi
+      sleep 1
       if capture_pane | grep -q "Agent Selection"; then
-        send_keys Escape # close modal
-        sleep 1          # wait for close animation
+        send_keys Escape
+        sleep 1
       else
         info "Modal did not reopen — skipping this fuzz cycle"
         break
@@ -1304,9 +1728,9 @@ run_section_e() {
 
     # Launch a quick task — use simple prompts that avoid tool calls
     # Avoid "What is 2+2" (Codex calls tools), avoid containing "DONE" (matches status grep)
-    local prompts=("Say hello" "Reply OK" "Echo test" "Say hi" "Reply with yes")
-    local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_task_for_current_agent "$prompt"
+    local prompt
+    prompt="$(scenario_prompt "DS-041" "quick" "$iter")"
+    launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
@@ -1409,9 +1833,9 @@ run_section_f() {
     }
 
     # Launch a longer-running task so we can test interrupt
-    local prompts=("Write a 200 word essay about Rust" "Explain the borrow checker in detail" "Describe async/await in Rust comprehensively" "Write about trait objects vs generics" "Explain lifetimes with examples")
-    local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_task_for_current_agent "$prompt"
+    local prompt
+    prompt="$(scenario_prompt "DS-049" "long" "$iter")"
+    launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-049" "FAIL" "No agent window appeared (iter $iter)"
@@ -1530,8 +1954,7 @@ run_section_g() {
     info "Launching $num_tasks tasks"
 
     for t in $(seq "$num_tasks"); do
-      local prompts=("task alpha: say hello" "task beta: list files" "task gamma: describe Rust" "task delta: explain traits")
-      launch_task_for_current_agent "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
+      launch_task_for_current_agent "$(scenario_prompt "DS-057" "quick" "$t")" "$t"
       sleep 2
 
       # Go back to textarea for next task (Shift-Tab back or click)
@@ -1670,7 +2093,7 @@ run_section_k() {
     }
 
     # Launch a task
-    launch_task_for_current_agent "Describe the Rust programming language in 50 words"
+    launch_task_for_current_agent "$(scenario_prompt "DS-085" "medium" "$iter")" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-085" "FAIL" "No agent window appeared (iter $iter)"
@@ -1727,10 +2150,36 @@ run_section_k() {
         record_result "DS-105" "PASS" "Open button clicked, active window: '$active_win' (iter $iter)"
       fi
 
+      if [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
+        tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
+        sleep_ms 300
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X halfpage-up 2>/dev/null || true
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X begin-selection 2>/dev/null || true
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
+        sleep_ms 300
+        save_trace "DS-089" "agent_selection_iter${iter}"
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
+        sleep_ms 300
+        local copied_text
+        copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
+        if [[ -n "$copied_text" ]]; then
+          record_result "DS-089" "PASS" "Agent pane selection copied to the tmux buffer (iter $iter)"
+          record_result "DS-161" "PASS" "Agent pane copy flow exited copy-mode with copied text (iter $iter)"
+        else
+          record_result "DS-089" "FAIL" "Agent pane selection did not reach the tmux buffer (iter $iter)"
+          record_result "DS-161" "FAIL" "Agent pane copy flow did not produce copied text (iter $iter)"
+        fi
+      fi
+
       # DS-091: Verify mouse handoff — return to dashboard
-      # Return via selecting window 0
+      # Return via selecting window 0, then visibly paste the copied text into the draft.
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
       sleep_ms 500
+      focus_draft_textarea
+      tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null || true
+      sleep_ms 300
+      save_trace "DS-161" "copied_text_pasted_iter${iter}"
 
       pane=$(capture_pane)
       if echo "$pane" | grep -q "New Task"; then
@@ -1767,9 +2216,9 @@ run_section_l() {
 
     # DS-092: Launch task and verify Running → Idle transition
     # Use simple prompts that don't trigger tool calls (avoid "What is 2+2" — Codex uses tools)
-    local prompts=("Say hello world" "Reply with OK" "Echo test" "Name a fruit" "Say hi")
-    local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_task_for_current_agent "$prompt"
+    local prompt
+    prompt="$(scenario_prompt "DS-092" "quick" "$iter")"
+    launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       if should_run "DS-092"; then
@@ -1876,7 +2325,7 @@ run_section_n() {
     }
 
     # Launch a task
-    launch_task_for_current_agent "Explain what Cargo.toml does"
+    launch_task_for_current_agent "$(scenario_prompt "DS-108" "medium" "$iter")" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-109" "SKIP" "No agent window (iter $iter)"
@@ -1936,6 +2385,11 @@ run_section_q() {
       record_result "DS-132" "FAIL" "Dashboard failed to start (iter $iter)"
       continue
     }
+
+    # First, visibly exercise multiline paste into the dashboard draft itself.
+    local draft_multiline_prompt=$'DS-132 multiline paste demo:\n- line 1: show multiline input\n- line 2: show cheap pasted content\n- line 3: do not launch yet'
+    control_send_replace "$draft_multiline_prompt"
+    save_trace "DS-132" "draft_multiline_iter${iter}"
 
     # Verify escape-time is set correctly by the dashboard
     local escape_time
@@ -2022,9 +2476,9 @@ run_section_h() {
     }
 
     # DS-071: Successful task completes Running → Completed/Idle → Clear
-    local prompts=("Say hello" "Reply OK" "Echo test" "Say hi" "Reply with yes")
-    local prompt="${prompts[$(((iter - 1) % ${#prompts[@]}))]}"
-    launch_task_for_current_agent "$prompt"
+    local prompt
+    prompt="$(scenario_prompt "DS-071" "quick" "$iter")"
+    launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-071" "FAIL" "No agent window appeared (iter $iter)"
@@ -2086,8 +2540,7 @@ run_section_i() {
     local num_tasks=3
     local all_ok=true
     for t in $(seq "$num_tasks"); do
-      local prompts=("task A: say hello" "task B: reply OK" "task C: echo test")
-      launch_task_for_current_agent "${prompts[$(((t - 1) % ${#prompts[@]}))]}"
+      launch_task_for_current_agent "$(scenario_prompt "DS-073" "quick" "$t")" "$t"
       sleep 2
 
       # Return to draft for next task
@@ -2165,9 +2618,8 @@ run_section_o() {
     }
 
     # DS-113: Per-task tmux windows — each task gets its own window, no splits
-    local prompts=("task one: say hello" "task two: reply OK")
-    for prompt in "${prompts[@]}"; do
-      launch_task_for_current_agent "$prompt"
+    for t in 1 2; do
+      launch_task_for_current_agent "$(scenario_prompt "DS-113" "quick" "$t")" "$t"
       sleep 2
       focus_draft_textarea
     done
@@ -2243,7 +2695,7 @@ run_section_m() {
     }
 
     # Launch a task to have something in the session viewer
-    launch_task_for_current_agent "Reply with: HELLO VIEWER"
+    launch_task_for_current_agent "$(scenario_prompt "DS-100" "viewer" "$iter")" "$iter"
     sleep 5
 
     # Find and click the "Open" button on the task card
@@ -2277,11 +2729,19 @@ run_section_m() {
         fi
       fi
 
-      # DS-101: Focus defaults to Terminal — test scroll keys
-      send_keys PgUp
-      sleep_ms 500
-      send_keys PgDn
-      sleep_ms 500
+      # DS-101: Focus defaults to Terminal — test larger scroll movements
+      for _ in $(seq 1 3); do
+        send_keys PgUp
+        sleep_ms 350
+      done
+      send_keys Home
+      sleep_ms 350
+      for _ in $(seq 1 3); do
+        send_keys PgDn
+        sleep_ms 350
+      done
+      send_keys End
+      sleep_ms 350
       local after_scroll
       after_scroll=$(capture_pane)
       save_trace "DS-101" "scroll_iter${iter}"
@@ -2470,6 +2930,175 @@ run_section_d() {
   done
 }
 
+run_section_s() {
+  local section_log="${LOG_DIR}/section-S.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section S: Help, Search, and Launch Option Matrix ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section S iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-249" "FAIL" "Dashboard failed to start (iter $iter)"
+      record_result "DS-284" "FAIL" "Dashboard failed to start (iter $iter)"
+      continue
+    }
+
+    local inspect_json before_focus_kind before_focus_element before_drafts pane
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+    before_focus_element="$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
+    before_drafts="$(attached_draft_count)"
+
+    send_keys '?'
+    sleep 1
+    pane="$(capture_pane)"
+    save_trace "DS-249" "shortcut_help_open_iter${iter}"
+    if [[ "$(attached_modal_kind)" == "shortcut_help" ]] &&
+      echo "$pane" | grep -q "Keyboard Shortcuts"; then
+      record_result "DS-249" "PASS" "Shortcut help opened from question mark (iter $iter)"
+    else
+      record_result "DS-249" "FAIL" "Shortcut help did not open from question mark (iter $iter)"
+    fi
+
+    send_keys PgDn
+    sleep_ms 300
+    send_keys Down
+    sleep_ms 300
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    save_trace "DS-250" "shortcut_help_scroll_iter${iter}"
+    if [[ "$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)" == "shortcut_help" ]] &&
+      [[ "$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)" == "$before_focus_kind" ]] &&
+      [[ "$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)" == "$before_focus_element" ]]; then
+      record_result "DS-250" "PASS" "Shortcut help scrolling stayed isolated from dashboard focus (iter $iter)"
+    else
+      record_result "DS-250" "FAIL" "Shortcut help scrolling leaked focus or closed unexpectedly (iter $iter)"
+    fi
+    send_keys Escape
+    sleep_ms 300
+
+    send_keys /
+    sleep 1
+    if [[ "$(attached_modal_kind)" == "task_search" ]]; then
+      send_literal_slow "ready"
+      sleep_ms 300
+      send_keys Down
+      sleep_ms 200
+      save_trace "DS-284" "task_search_open_iter${iter}"
+      send_keys Escape
+      sleep_ms 300
+      if [[ "$(attached_modal_kind)" == "" && "$(attached_draft_count)" == "$before_drafts" ]]; then
+        record_result "DS-284" "PASS" "Task search round-trip preserved draft count and layout (iter $iter)"
+      else
+        record_result "DS-284" "FAIL" "Task search round-trip changed draft count or left a stuck modal (iter $iter)"
+      fi
+    else
+      record_result "DS-284" "FAIL" "Task search modal did not open (iter $iter)"
+    fi
+
+    if open_branch_modal; then
+      send_literal_slow "ma"
+      sleep_ms 300
+      send_keys C-n
+      sleep 1
+      pane="$(capture_pane)"
+      save_trace "DS-264" "create_branch_iter${iter}"
+      if [[ "$(attached_modal_kind)" == "branch_creation" ]] &&
+        ! echo "$pane" | grep -q "Base Branch (0 available)"; then
+        record_result "DS-264" "PASS" "Branch selector Ctrl+N opened create branch with preserved base-branch context (iter $iter)"
+      else
+        record_result "DS-264" "FAIL" "Create branch dialog lost base-branch context after Ctrl+N (iter $iter)"
+      fi
+      close_visible_modal_if_any
+    else
+      record_result "DS-264" "FAIL" "Branch selector did not open (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "local" "in-place" "disable" "branch"; then
+      save_trace "DS-274" "local_in_place_disable_iter${iter}"
+      record_result "DS-274" "PASS" "Selected local/in-place/disable launch contract in the dashboard (iter $iter)"
+    else
+      record_result "DS-274" "FAIL" "Could not select local/in-place/disable launch contract (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "local" "worktree" "git" "branch"; then
+      save_trace "DS-275" "local_worktree_git_iter${iter}"
+      record_result "DS-275" "PASS" "Selected local/worktree/git launch contract in the dashboard (iter $iter)"
+    else
+      record_result "DS-275" "FAIL" "Could not select local/worktree/git launch contract (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "local" "cow-overlay" "auto" "branch"; then
+      save_trace "DS-276" "local_cow_overlay_auto_iter${iter}"
+      record_result "DS-276" "PASS" "Selected local/cow-overlay/auto launch contract in the dashboard (iter $iter)"
+    else
+      record_result "DS-276" "FAIL" "Could not select local/cow-overlay/auto launch contract (iter $iter)"
+    fi
+
+    local provider provider_ok=true
+    for provider in zfs btrfs agentfs; do
+      if apply_attached_launch_options "local" "worktree" "$provider" "branch"; then
+        save_trace "DS-277" "${provider}_selection_iter${iter}"
+      else
+        provider_ok=false
+      fi
+    done
+    if [[ "$provider_ok" == "true" ]]; then
+      record_result "DS-277" "PASS" "Explicit zfs/btrfs/agentfs selections were all reachable in launch options (iter $iter)"
+    else
+      record_result "DS-277" "FAIL" "At least one explicit snapshot provider selection was not reachable (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "devcontainer" "worktree" "auto" "branch"; then
+      save_trace "DS-279" "devcontainer_selection_iter${iter}"
+      record_result "DS-279" "SKIP" "Devcontainer selection is visible; full launch semantics remain host-configuration dependent (iter $iter)"
+    else
+      record_result "DS-279" "FAIL" "Could not select devcontainer/worktree/auto launch contract (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "vm" "worktree" "auto" "branch"; then
+      save_trace "DS-280" "vm_selection_iter${iter}"
+      record_result "DS-280" "SKIP" "VM selection is visible; full launch semantics remain host-configuration dependent (iter $iter)"
+    else
+      record_result "DS-280" "FAIL" "Could not select vm/worktree/auto launch contract (iter $iter)"
+    fi
+
+    if apply_attached_launch_options "local" "worktree" "git" "branch" &&
+      launch_task_for_current_agent "DS-281 task info metadata demo: reply ONLY TASK-INFO" "$iter"; then
+      sleep 2
+      pane="$(focus_first_task_card)"
+      local info_pos
+      info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
+      if [[ -n "$info_pos" ]]; then
+        local irow icol
+        irow=$(echo "$info_pos" | cut -d, -f1)
+        icol=$(echo "$info_pos" | cut -d, -f2)
+        icol=$((icol + 2))
+        send_mouse_click "$icol" "$irow"
+        sleep 1
+        pane="$(capture_pane)"
+        save_trace "DS-281" "task_info_iter${iter}"
+        if echo "$pane" | grep -qi "worktree" && echo "$pane" | grep -qi "git"; then
+          record_result "DS-281" "PASS" "Task Info reflected worktree/git launch metadata (iter $iter)"
+        else
+          record_result "DS-281" "FAIL" "Task Info did not reflect worktree/git launch metadata (iter $iter)"
+        fi
+        send_keys Escape
+        sleep_ms 300
+      else
+        record_result "DS-281" "FAIL" "Info button was not available after non-default launch (iter $iter)"
+      fi
+      clear_visible_tasks_in_attached_dashboard
+      control_reset_drafts 1 true || control_send_replace ""
+      normalize_attached_primary_draft_state || true
+    else
+      record_result "DS-281" "FAIL" "Could not launch task for Task Info metadata verification (iter $iter)"
+    fi
+
+    stop_dashboard
+  done
+}
+
 run_section_p() {
   local section_log="${LOG_DIR}/section-P.log"
   CURRENT_LOG="$section_log"
@@ -2528,8 +3157,23 @@ run_section_p() {
       record_result "DS-210" "FAIL" "Arena draft was not interactive by default (iter $iter)"
     fi
 
-    control_click_target "draft-action:advanced" || true
-    sleep 1
+    local working_copy_mode fs_snapshots
+    if ((iter % 2 == 1)); then
+      working_copy_mode="cow-overlay"
+      fs_snapshots="auto"
+    else
+      working_copy_mode="worktree"
+      fs_snapshots="git"
+    fi
+
+    if ! apply_attached_launch_options "local" "$working_copy_mode" "$fs_snapshots" "branch"; then
+      record_result "DS-210" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
+      record_result "$launch_scenario" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
+      stop_dashboard
+      continue
+    fi
+
+    open_launch_options_modal || true
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
     save_trace "DS-210" "arena_launch_options_iter${iter}"
     if echo "$inspect_json" | jq -e '
@@ -2544,8 +3188,8 @@ run_section_p() {
     fi
     close_visible_modal_if_any
 
-    control_send_replace "arena live qa ${primary_label,,} vs ${opponent_label,,}: reply READY and wait"
-    control_click_target "draft-action:go" || true
+    control_send_replace "$(scenario_prompt "DS-210" "arena" "$iter")"
+    send_keys Enter
     sleep 3
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
@@ -2572,6 +3216,102 @@ run_section_p() {
   done
 }
 
+run_section_r() {
+  local section_log="${LOG_DIR}/section-R.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section R: Same Task Across Isolated Environments ==="
+
+  local profiles=()
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    mapfile -t profiles < <(discover_attached_dashboard_agent_profiles 5)
+  fi
+  if [[ "${#profiles[@]}" -lt 5 ]]; then
+    profiles=(
+      "Claude Opus 4.6"
+      "Claude Sonnet 4.5"
+      "GPT-5.2 Codex (medium)"
+      "GPT-5.2 Codex (xhigh thinking)"
+      "Gemini 2.5"
+    )
+  fi
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section R iteration $iter/$ITERATIONS ---"
+
+    start_dashboard || {
+      record_result "DS-282" "FAIL" "Dashboard failed to start for cow-overlay matrix (iter $iter)"
+      record_result "DS-283" "FAIL" "Dashboard failed to start for worktree matrix (iter $iter)"
+      continue
+    }
+
+    if ! apply_attached_launch_options "local" "cow-overlay" "auto" "branch"; then
+      record_result "DS-282" "FAIL" "Could not apply cow-overlay/auto launch options (iter $iter)"
+      stop_dashboard
+      continue
+    fi
+
+    local slot=1
+    for profile in "${profiles[@]}"; do
+      launch_task_for_profile "$(scenario_prompt "DS-282" "same-task-cow" "$slot") [${profile}]" "$profile" || true
+      local expected_windows="$slot"
+      local waited=0
+      while ((waited < 15)); do
+        if [[ "$(count_task_windows)" -ge "$expected_windows" ]]; then
+          break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+      done
+      focus_draft_textarea
+      slot=$((slot + 1))
+    done
+
+    sleep 3
+    save_trace "DS-282" "cow_overlay_matrix_iter${iter}"
+    if [[ "$(count_task_windows)" -ge 5 ]]; then
+      record_result "DS-282" "PASS" "Launched 5 same-task variants in isolated cow-overlay environments (iter $iter)"
+    else
+      record_result "DS-282" "FAIL" "Expected 5 cow-overlay task windows, saw $(count_task_windows) (iter $iter)"
+    fi
+
+    clear_visible_tasks_in_attached_dashboard
+    control_reset_drafts 1 true || control_send_replace ""
+    normalize_attached_primary_draft_state || true
+
+    if ! apply_attached_launch_options "local" "worktree" "git" "branch"; then
+      record_result "DS-283" "FAIL" "Could not apply worktree/git launch options (iter $iter)"
+      stop_dashboard
+      continue
+    fi
+
+    slot=1
+    for profile in "${profiles[@]}"; do
+      launch_task_for_profile "$(scenario_prompt "DS-283" "same-task-worktree" "$slot") [${profile}]" "$profile" || true
+      local expected_windows="$slot"
+      local waited=0
+      while ((waited < 15)); do
+        if [[ "$(count_task_windows)" -ge "$expected_windows" ]]; then
+          break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+      done
+      focus_draft_textarea
+      slot=$((slot + 1))
+    done
+
+    sleep 3
+    save_trace "DS-283" "worktree_matrix_iter${iter}"
+    if [[ "$(count_task_windows)" -ge 5 ]]; then
+      record_result "DS-283" "PASS" "Launched 5 same-task variants in isolated worktree environments (iter $iter)"
+    else
+      record_result "DS-283" "FAIL" "Expected 5 worktree task windows, saw $(count_task_windows) (iter $iter)"
+    fi
+
+    stop_dashboard
+  done
+}
+
 run_selected_sections_for_current_agent() {
   info "=== Agent mode run: ${CURRENT_AGENT_LABEL} ==="
   if should_run_section "A"; then run_section_a; fi
@@ -2586,6 +3326,8 @@ run_selected_sections_for_current_agent() {
   if should_run_section "N"; then run_section_n; fi
   if should_run_section "P"; then run_section_p; fi
   if should_run_section "Q"; then run_section_q; fi
+  if should_run_section "R"; then run_section_r; fi
+  if should_run_section "S"; then run_section_s; fi
   if should_run_section "H"; then run_section_h; fi
   if should_run_section "I"; then run_section_i; fi
   if should_run_section "M"; then run_section_m; fi

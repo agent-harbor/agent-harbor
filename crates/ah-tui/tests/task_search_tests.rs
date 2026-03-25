@@ -368,6 +368,50 @@ fn shift_slash_opens_shortcut_help_instead_of_task_search() {
 }
 
 #[test]
+fn ctrl_n_does_not_create_draft_while_task_search_is_open() {
+    let (mut log, log_path) = common::create_test_log("task_search_ctrl_n_does_not_create_draft");
+    let mut vm = common::build_view_model();
+    vm.task_cards = vec![make_task_card(
+        0,
+        "Search target",
+        "agent-harbor",
+        "GPT-5.2",
+        TaskState::Running,
+    )];
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+    press_key(&mut vm, KeyCode::Char('/'));
+    type_query(&mut vm, "search");
+    let initial_drafts = vm.draft_cards.len();
+
+    let handled = vm.handle_ctrl_n();
+    writeln!(
+        log,
+        "handled={handled} modal={:?} drafts={} query={}",
+        vm.modal_state,
+        vm.draft_cards.len(),
+        vm.task_search_query
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        !handled,
+        "Ctrl+N should not create a draft while task search is open (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.modal_state,
+        ModalState::TaskSearch,
+        "Task search modal should remain open (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards.len(),
+        initial_drafts,
+        "Draft count should stay unchanged while task search is open (log: {log_hint})"
+    );
+}
+
+#[test]
 fn ctrl_slash_opens_shortcut_help_from_textarea_focus() {
     let (mut log, log_path) = common::create_test_log("shortcut_help_opens_from_ctrl_slash");
     let mut vm = common::build_view_model();

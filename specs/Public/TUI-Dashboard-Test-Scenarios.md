@@ -1,10 +1,17 @@
+<!--
+Copyright 2026 Schelling Point Labs Inc
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
 ---
+
 title: TUI Dashboard Test Scenarios Master List
 status: active
 last_updated: 2026-03-25
+
 ---
 
-# TUI Dashboard Test Scenarios Master List
+## TUI Dashboard Test Scenarios Master List
 
 This is the canonical running list of dashboard-related test scenarios discovered while working on branch `tui-linux-dashboard`.
 
@@ -1128,7 +1135,7 @@ Legend:
   Test: `fuzz_multi_repo_operations` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
   Focus: 2-10 random repos, add all, list all → count matches, all retrievable by path (256 random cases).
 
-### AC) Multi-Dashboard Instance Isolation
+## AC) Multi-Dashboard Instance Isolation
 
 - `DS-211` Default single dashboard creates `agent-harbor` session on default socket. `AUTO-PASS`
   Test: `default_dashboard_uses_default_socket_and_session` (`crates/ah-cli/src/tui.rs`)
@@ -1388,6 +1395,18 @@ the best available agent, and showing appropriate placeholder labels.
 - `DS-281` Task Info reflects the selected working copy mode and snapshot provider after non-default launch-option combinations. `GAP`
   Scenario: After launching tasks with non-default combinations, opening Task Info should display the effective `Working Copy Mode` and `FS Snapshot Mode` that actually governed the launch. This should match the requested combination or the explicitly reported fallback, so the user can audit what really happened.
   Gap: Task Info field rendering is covered, but there is no dedicated scenario that checks those fields against varied launch-option combinations.
+- `DS-282` Five different agent profiles can launch the same mock task under isolated `cow-overlay` working-copy environments without collapsing into a shared workspace. `GAP`
+  Scenario: Starting from one draft, set sandbox profile `local`, working copy mode `cow-overlay`, and FS snapshots `auto`, then launch the same mock bug-fix or feature-request task five times using five distinct agent/model profiles. Each launch should create its own isolated task/session window, preserve the selected task intent, and avoid mutating the shared dashboard draft into a broken multi-draft state.
+  Gap: The combination matrix covers single-launch correctness, but the master list does not yet include a visible multi-agent same-task isolation scenario for repeated `cow-overlay` launches.
+- `DS-283` Five different agent profiles can launch the same mock task under isolated `worktree` environments without losing per-task branch isolation. `GAP`
+  Scenario: Starting from one draft, set sandbox profile `local`, working copy mode `worktree`, and FS snapshots `git`, then launch the same mock bug-fix or feature-request task five times using five distinct agent/model profiles. The dashboard should show five separate task/session windows, and Task Info should continue to report worktree-backed isolation rather than in-place execution.
+  Gap: The master list lacks a dedicated repeated-launch scenario proving that multiple same-task `worktree` launches remain isolated and observable from the dashboard.
+
+## AM) Task Search and Draft Integrity
+
+- `DS-284` Opening and closing task search must not create extra draft cards or duplicate draft UI state. `GAP`
+  Scenario: With one or more existing task cards visible, open task search with `/` or `Ctrl+F`, type a filter, navigate results, and dismiss the search. The dashboard should return to its previous draft/task focus state without creating additional draft cards, stacked draft modals, or duplicated draft textareas.
+  Gap: Search filtering behavior has automated coverage, but the master list does not yet include a dedicated integrity scenario for draft-count stability across live task-search interactions.
 
 ---
 

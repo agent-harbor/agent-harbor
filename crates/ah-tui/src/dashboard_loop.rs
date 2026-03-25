@@ -1213,7 +1213,9 @@ fn build_automation_inspect_payload(
                 "selected_agents": card.selected_agents.iter().map(|agent| agent.display_name.clone()).collect::<Vec<_>>(),
                 "arena_mode_enabled": card.arena_mode_enabled,
                 "arena_opponent": card.arena_opponent.as_ref().map(|agent| agent.display_name.clone()),
+                "sandbox_profile": card.advanced_options.as_ref().map(|options| options.sandbox_profile.clone()),
                 "working_copy_mode": card.advanced_options.as_ref().map(|options| options.working_copy_mode.clone()),
+                "fs_snapshots": card.advanced_options.as_ref().map(|options| options.fs_snapshots.clone()),
                 "arena_non_interactive": card.advanced_options.as_ref().map(|options| options.arena_non_interactive),
             })
         })
