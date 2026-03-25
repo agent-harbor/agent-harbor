@@ -508,6 +508,8 @@ reset_attached_dashboard_drafts_to_baseline() {
   control_reset_drafts 1 true || control_send_replace ""
   normalize_attached_primary_draft_state || true
   restore_attached_primary_draft_baseline || true
+  restore_attached_primary_draft_launch_defaults || true
+  wait_for_attached_primary_draft_baseline 10 || true
 }
 
 control_inspect_json() {
@@ -891,6 +893,53 @@ wait_for_new_task_artifact() {
   return 1
 }
 
+wait_for_attached_visible_task_card() {
+  local before_visible_count="${1:-0}"
+  local timeout="${2:-$AGENT_START_TIMEOUT}"
+  local elapsed=0
+
+  while ((elapsed < timeout)); do
+    if [[ "$(attached_visible_task_count)" -gt "$before_visible_count" ]]; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+wait_for_attached_task_card_or_feedback() {
+  local before_visible_count="${1:-0}"
+  local timeout="${2:-$AGENT_START_TIMEOUT}"
+  local feedback_regex="${3:-}"
+  local elapsed=0 inspect_json status_message error_message pane
+
+  while ((elapsed < timeout)); do
+    if [[ "$(attached_visible_task_count)" -gt "$before_visible_count" ]]; then
+      echo "task"
+      return 0
+    fi
+
+    if [[ -n "$feedback_regex" ]]; then
+      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      status_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+      error_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+      pane="$(capture_pane)"
+      if printf '%s\n%s\n%s\n' "$status_message" "$error_message" "$pane" | grep -qiE "$feedback_regex"; then
+        echo "feedback"
+        return 0
+      fi
+    fi
+
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  echo "timeout"
+  return 1
+}
+
 kill_stale_task_windows() {
   local line window_index
   while IFS= read -r line; do
@@ -1252,6 +1301,41 @@ restore_attached_primary_draft_baseline() {
 
   send_mouse_click 6 4
   sleep_ms "$ACTION_SETTLE_MS"
+}
+
+restore_attached_primary_draft_launch_defaults() {
+  [[ "$ATTACH_MODE" == "true" ]] || return 0
+  apply_attached_launch_options "local" "auto" "auto" "branch"
+}
+
+wait_for_attached_primary_draft_baseline() {
+  local timeout="${1:-10}"
+  local elapsed=0 inspect_json
+
+  while ((elapsed < timeout)); do
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    if echo "$inspect_json" | jq -e \
+      --arg repo "${ATTACHED_BASE_REPOSITORY:-}" \
+      --arg branch "${ATTACHED_BASE_BRANCH:-}" '
+      (.dashboard.active_modal.kind // "") == ""
+      and (.dashboard.focus.kind // "") == "draft_task"
+      and (.dashboard.focus.element // "") == "TaskDescription"
+      and (.dashboard.drafts[0].description // "") == ""
+      and (($repo == "") or ((.dashboard.drafts[0].repository // "") == $repo))
+      and (($branch == "") or ((.dashboard.drafts[0].branch // "") == $branch))
+      and ((.dashboard.drafts[0].sandbox_profile // "local") == "local")
+      and ((.dashboard.drafts[0].working_copy_mode // "auto") == "auto")
+      and ((.dashboard.drafts[0].fs_snapshots // "auto") == "auto")
+      and ((.dashboard.drafts[0].arena_mode_enabled // false) == false)
+      and ((.dashboard.drafts[0].arena_non_interactive // false) == false)
+    ' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
 }
 
 open_launch_options_modal() {
@@ -3514,8 +3598,9 @@ run_section_s() {
       if apply_attached_launch_options "local" "worktree" "$provider" "branch"; then
         save_trace "DS-277" "${provider}_selection_iter${iter}"
         if launch_task_for_current_agent "DS-277 ${provider} provider honoring demo: reply ONLY ${provider^^}-OK" "$iter"; then
-          sleep 2
-          if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+          local provider_outcome
+          provider_outcome="$(wait_for_attached_task_card_or_feedback 0 "$AGENT_START_TIMEOUT" "${provider}|unsupported|not available|Workspace preparation failed|Failed:")"
+          if [[ "$provider_outcome" == "task" ]] && wait_for_attached_visible_task_card 0 15; then
             provider_success_count=$((provider_success_count + 1))
             save_trace "DS-277" "${provider}_launch_iter${iter}"
             tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
@@ -3583,24 +3668,27 @@ run_section_s() {
 
     if apply_attached_launch_options "local" "worktree" "git" "branch" &&
       launch_task_for_current_agent "DS-281 task info metadata demo: reply ONLY TASK-INFO" "$iter"; then
-      sleep 2
-      focus_first_task_card >/dev/null || true
-      local info_target
-      info_target="$(visible_task_action_target info)"
-      if [[ -n "$info_target" ]]; then
-        control_click_target "$info_target"
-        sleep 1
-        pane="$(capture_pane)"
-        save_trace "DS-281" "task_info_iter${iter}"
-        if echo "$pane" | grep -qi "worktree" && echo "$pane" | grep -qi "git"; then
-          record_result "DS-281" "PASS" "Task Info reflected worktree/git launch metadata (iter $iter)"
+      if wait_for_attached_visible_task_card 0 15; then
+        focus_first_task_card >/dev/null || true
+        local info_target
+        info_target="$(visible_task_action_target info)"
+        if [[ -n "$info_target" ]]; then
+          control_click_target "$info_target"
+          sleep 1
+          pane="$(capture_pane)"
+          save_trace "DS-281" "task_info_iter${iter}"
+          if echo "$pane" | grep -qi "worktree" && echo "$pane" | grep -qi "git"; then
+            record_result "DS-281" "PASS" "Task Info reflected worktree/git launch metadata (iter $iter)"
+          else
+            record_result "DS-281" "FAIL" "Task Info did not reflect worktree/git launch metadata (iter $iter)"
+          fi
+          send_keys Escape
+          sleep_ms 300
         else
-          record_result "DS-281" "FAIL" "Task Info did not reflect worktree/git launch metadata (iter $iter)"
+          record_result "DS-281" "FAIL" "Info button was not available after non-default launch (iter $iter)"
         fi
-        send_keys Escape
-        sleep_ms 300
       else
-        record_result "DS-281" "FAIL" "Info button was not available after non-default launch (iter $iter)"
+        record_result "DS-281" "FAIL" "Task card never appeared after non-default launch (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
       kill_stale_task_windows
@@ -3680,6 +3768,8 @@ run_section_ah() {
       record_result "DS-278" "FAIL" "Dashboard failed to start (iter $iter)"
       continue
     }
+
+    reset_attached_dashboard_drafts_to_baseline
 
     send_keys C-Enter
     sleep_ms 300
@@ -3773,24 +3863,27 @@ run_section_ah() {
 
     if apply_attached_launch_options "local" "worktree" "git" "branch" &&
       launch_task_for_current_agent "DS-259 task info modal demo: reply ONLY TASK-INFO" "$iter"; then
-      sleep 2
-      focus_first_task_card >/dev/null || true
-      local info_target pane
-      info_target="$(visible_task_action_target info)"
-      if [[ -n "$info_target" ]]; then
-        control_click_target "$info_target"
-        sleep 1
-        pane="$(capture_pane)"
-        save_trace "DS-259" "task_info_iter${iter}"
-        if echo "$pane" | grep -qE "Task Info|Working Directory|Working Copy|Snapshot|Branch"; then
-          record_result "DS-259" "PASS" "Task Info opened and rendered structured execution metadata (iter $iter)"
+      if wait_for_attached_visible_task_card 0 15; then
+        focus_first_task_card >/dev/null || true
+        local info_target pane
+        info_target="$(visible_task_action_target info)"
+        if [[ -n "$info_target" ]]; then
+          control_click_target "$info_target"
+          sleep 1
+          pane="$(capture_pane)"
+          save_trace "DS-259" "task_info_iter${iter}"
+          if echo "$pane" | grep -qE "Task Info|Working Directory|Working Copy|Snapshot|Branch"; then
+            record_result "DS-259" "PASS" "Task Info opened and rendered structured execution metadata (iter $iter)"
+          else
+            record_result "DS-259" "FAIL" "Task Info did not render the expected metadata fields (iter $iter)"
+          fi
+          send_keys Escape
+          sleep_ms 300
         else
-          record_result "DS-259" "FAIL" "Task Info did not render the expected metadata fields (iter $iter)"
+          record_result "DS-259" "FAIL" "Info button was not available on the task card (iter $iter)"
         fi
-        send_keys Escape
-        sleep_ms 300
       else
-        record_result "DS-259" "FAIL" "Info button was not available on the task card (iter $iter)"
+        record_result "DS-259" "FAIL" "Task card never appeared for Task Info verification (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
       reset_attached_dashboard_drafts_to_baseline
@@ -3804,7 +3897,7 @@ run_section_ah() {
       local failure_json status_message error_message task_status failure_pane failure_ok provider_named
       failure_ok=false
       provider_named=false
-      for _ in $(seq 1 60); do
+      for _ in $(seq 1 90); do
         sleep 1
         failure_json="$(control_inspect_json 2>/dev/null || true)"
         failure_pane="$(capture_pane)"
@@ -3919,6 +4012,8 @@ run_section_aj() {
       continue
     }
 
+    reset_attached_dashboard_drafts_to_baseline
+
     local inspect_json
     if inspect_json="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json 2>/dev/null)"; then
       save_trace "DS-265" "inspect_contract_iter${iter}"
@@ -3951,54 +4046,59 @@ run_section_aj() {
       record_result "DS-267" "FAIL" "ah task/session wait did not enforce the documented filtered wait CLI contract (iter $iter)"
     fi
 
-    control_send_replace "DS-268 target id demo: reply ONLY TARGETS"
-    send_keys Enter
-    sleep 2
-    focus_first_task_card >/dev/null
-    sleep_ms 300
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    local has_draft_targets has_task_targets
-    has_draft_targets=false
-    has_task_targets=false
-    if echo "$inspect_json" | jq -e '
-      any(.dashboard.targets[]?; (.id // "") | startswith("draft-action:"))
-    ' >/dev/null 2>&1; then
-      has_draft_targets=true
-    fi
-    if echo "$inspect_json" | jq -e '
-      any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
-    ' >/dev/null 2>&1; then
-      has_task_targets=true
-    else
-      local current_task_id
-      current_task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
-      if [[ -n "$current_task_id" ]]; then
-        control_click_target "task-card:${current_task_id}" || true
-        sleep 1
+    if launch_task_for_current_agent "DS-268 target id demo: reply ONLY TARGETS" "$iter"; then
+      if wait_for_attached_visible_task_card 0 15; then
+        focus_first_task_card >/dev/null
+        sleep_ms 300
         inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        local has_draft_targets has_task_targets
+        has_draft_targets=false
+        has_task_targets=false
+        if echo "$inspect_json" | jq -e '
+          any(.dashboard.targets[]?; (.id // "") | startswith("draft-action:"))
+        ' >/dev/null 2>&1; then
+          has_draft_targets=true
+        fi
         if echo "$inspect_json" | jq -e '
           any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
         ' >/dev/null 2>&1; then
           has_task_targets=true
+        else
+          local current_task_id
+          current_task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+          if [[ -n "$current_task_id" ]]; then
+            control_click_target "task-card:${current_task_id}" || true
+            sleep 1
+            inspect_json="$(control_inspect_json 2>/dev/null || true)"
+            if echo "$inspect_json" | jq -e '
+              any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
+            ' >/dev/null 2>&1; then
+              has_task_targets=true
+            fi
+          fi
         fi
-      fi
-    fi
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    if open_launch_options_modal; then
-      inspect_json="$(control_inspect_json 2>/dev/null || true)"
-      save_trace "DS-268" "inspect_target_ids_iter${iter}"
-      if [[ "$has_draft_targets" == "true" && "$has_task_targets" == "true" ]] &&
-        echo "$inspect_json" | jq -e '
-          any(.dashboard.targets[]?; (.id // "") | startswith("modal-field:launch_options:"))
-        ' >/dev/null 2>&1; then
-        record_result "DS-268" "PASS" "ah tui inspect exposed stable draft, task, and modal target ids (iter $iter)"
+        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        if open_launch_options_modal; then
+          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          save_trace "DS-268" "inspect_target_ids_iter${iter}"
+          if [[ "$has_draft_targets" == "true" && "$has_task_targets" == "true" ]] &&
+            echo "$inspect_json" | jq -e '
+              any(.dashboard.targets[]?; (.id // "") | startswith("modal-field:launch_options:"))
+            ' >/dev/null 2>&1; then
+            record_result "DS-268" "PASS" "ah tui inspect exposed stable draft, task, and modal target ids (iter $iter)"
+          else
+            record_result "DS-268" "FAIL" "ah tui inspect did not expose the expected stable target-id families (iter $iter)"
+          fi
+          close_visible_modal_if_any
+          sleep_ms 300
+        else
+          record_result "DS-268" "FAIL" "Could not open a modal to verify stable modal target ids (iter $iter)"
+        fi
       else
-        record_result "DS-268" "FAIL" "ah tui inspect did not expose the expected stable target-id families (iter $iter)"
+        record_result "DS-268" "FAIL" "Task card never appeared for target-id verification (iter $iter)"
       fi
-      close_visible_modal_if_any
-      sleep_ms 300
     else
-      record_result "DS-268" "FAIL" "Could not open a modal to verify stable modal target ids (iter $iter)"
+      record_result "DS-268" "FAIL" "Could not launch a task for target-id verification (iter $iter)"
     fi
     clear_visible_tasks_in_attached_dashboard
     kill_stale_task_windows
@@ -4029,7 +4129,7 @@ run_section_aj() {
     "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --session-id fake-session --target dashboard Enter >/dev/null 2>&1 || ambiguous_rc=$?
     local active_ok=false attached_clients=0
     attached_clients="$(tmux -L "${TMUX_SOCKET}" list-clients -t "${TMUX_SESSION}" 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
-    if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+    if launch_task_for_current_agent "DS-271 active routing demo: reply ONLY ROUTING-OK" "$iter"; then
       local agent_win
       agent_win="$(first_task_window_index)"
       if [[ -n "$agent_win" ]]; then

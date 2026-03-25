@@ -408,7 +408,7 @@ Notes:
 
 - `DS-041` through `DS-048` and `DS-245` through `DS-246` are the user-requested Section `E` exclusion for the attached no-exit OBS run.
 - `DS-092` through `DS-099` are the user-requested Section `L` exclusion for the attached no-exit OBS run, including the classifier-oriented items that are not directly driven by the current shell runner.
-- The attached `qa-dashboard-live.sh` campaign must emit at least one final per-scenario capture bundle for every scenario it records, with dashboard capture plus current-window or task-window capture when one exists.
+- The attached `qa-dashboard-live.sh` campaign must emit at least one final per-scenario capture bundle for every scenario it records, including a dashboard screenshot/text capture plus current-window or task-window capture when one exists.
 - The attached OBS run should visibly exercise real agent-pane behaviors, not just infer them from dashboard state. At minimum the runner should show agent-pane focus, copy-mode scrolling, multi-line selection/highlighting, copy/paste back to the dashboard, and an attempted multi-line prompt edit in a live pane.
 - `DS-277` should be treated as a real provider-honoring launch scenario in the attached run. The runner must attempt explicit `zfs`, `btrfs`, and `agentfs` launches and verify either live task metadata for the selected provider or actionable unsupported-provider feedback on the current host.
 
@@ -504,6 +504,66 @@ Latest fix status for the attached runner:
   - `DS-275`
   - `DS-276`
   - `DS-282`
+
+## Latest Attached Run Triage (`qa-dev-loop-23`)
+
+Observed recorded failures from the fresh rebuilt attached run before the latest
+late-section runner fixes:
+
+- `DS-257`
+- `DS-259`
+- `DS-260`
+- `DS-268`
+- `DS-271`
+- `DS-277`
+- `DS-278`
+- `DS-281`
+
+Direct trace review showed these were attached-run timing/precondition issues
+in the harness rather than a single new dashboard rendering regression:
+
+- `DS-257`
+  - The section started from a mutated primary draft with stale non-default
+    launch options (`worktree`, `disable`, `arena_non_interactive=true`), so
+    the cancel/apply assertion compared against the wrong baseline.
+- `DS-259`
+- `DS-281`
+  - The runner sampled task-card actions immediately after the launch success
+    toast, before the visible task card had populated in dashboard inspect.
+- `DS-260`
+- `DS-278`
+  - Unsupported-provider verification was still sampling the dashboard too
+    early. The failure path needs to wait for visible actionable feedback
+    instead of treating the transient `Task launched in split view successfully`
+    toast as the terminal state.
+- `DS-268`
+  - The stable-target-id check launched a task but then tried to open a modal
+    before the task card/action targets were visible.
+- `DS-271`
+  - The active-target routing check never launched a task in that section, so
+    it could not possibly observe the active client pane.
+- `DS-277`
+  - Explicit provider launches were being classified before the dashboard
+    either showed the new task card or surfaced actionable provider failure
+    feedback.
+
+Latest fix status for the attached runner:
+
+- Fixed in code:
+  - attached draft resets now restore launch defaults (`local/auto/auto`) and
+    wait for a clean focused primary draft before late-section assertions start
+  - late launch sections now wait for either a visible task card or actionable
+    launch feedback before inspecting task metadata or failure text
+  - `DS-271` now launches a real task before validating active-target routing
+- Pending live re-verification on the next rebuilt dashboard:
+  - `DS-257`
+  - `DS-259`
+  - `DS-260`
+  - `DS-268`
+  - `DS-271`
+  - `DS-277`
+  - `DS-278`
+  - `DS-281`
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 

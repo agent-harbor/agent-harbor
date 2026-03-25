@@ -513,3 +513,87 @@ fn qa_script_waits_for_agent_selection_after_enter() {
     )
     .unwrap();
 }
+
+/// Attached baseline resets should explicitly restore launch defaults and wait
+/// for the draft to settle before late-section assertions start sampling state.
+#[test]
+fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_restores_launch_defaults_during_attached_baseline_reset",
+    );
+
+    let source = read_qa_script();
+
+    let reset_fn = source
+        .split("reset_attached_dashboard_drafts_to_baseline() {")
+        .nth(1)
+        .expect("reset_attached_dashboard_drafts_to_baseline() should exist");
+
+    assert!(
+        reset_fn.contains("restore_attached_primary_draft_launch_defaults")
+            && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
+        "attached baseline reset should restore launch defaults and wait for the draft to settle"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached baseline reset restores launch defaults and waits for a clean draft"
+    )
+    .unwrap();
+}
+
+/// Late attached launch sections should wait for either a visible task card or
+/// actionable launch feedback instead of sampling the dashboard immediately
+/// after a successful launch toast.
+#[test]
+fn qa_script_waits_for_task_cards_or_feedback_in_late_launch_sections() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_waits_for_task_cards_or_feedback_in_late_launch_sections",
+    );
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_attached_task_card_or_feedback()"),
+        "QA script should define wait_for_attached_task_card_or_feedback()"
+    );
+    assert!(
+        source.contains("provider_outcome=\"$(wait_for_attached_task_card_or_feedback 0")
+            && source.contains("wait_for_attached_visible_task_card 0 15"),
+        "late launch sections should wait for task cards or actionable feedback before inspecting task actions"
+    );
+
+    writeln!(
+        log,
+        "PASS: late launch sections wait for task cards or actionable feedback"
+    )
+    .unwrap();
+}
+
+/// The DS-271 active-target routing contract only makes sense after the runner
+/// has launched a real task in the attached dashboard.
+#[test]
+fn qa_script_launches_a_task_before_ds271_active_target_check() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_launches_a_task_before_ds271_active_target_check");
+
+    let source = read_qa_script();
+
+    let section_fn = source
+        .split("run_section_aj() {")
+        .nth(1)
+        .expect("run_section_aj() should exist");
+
+    assert!(
+        section_fn.contains(
+            "launch_task_for_current_agent \"DS-271 active routing demo: reply ONLY ROUTING-OK\""
+        ),
+        "DS-271 should launch a real task before it validates active-target routing"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-271 launches a task before active-target validation"
+    )
+    .unwrap();
+}
