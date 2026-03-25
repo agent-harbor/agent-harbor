@@ -1500,7 +1500,7 @@ select_attached_dashboard_agent_from_target() {
   local candidates=()
   mapfile -t candidates < <(resolve_agent_display_candidates "$label")
   option_text="${candidates[0]:-}"
-  filter_query="$(resolve_agent_filter_query "$label")"
+  filter_query="${option_text:-$(resolve_agent_filter_query "$label")}"
 
   current_selection="$(selected_agent_label_for_target "$target_id")"
   if selection_matches_candidate_text "$current_selection" "${candidates[@]}"; then

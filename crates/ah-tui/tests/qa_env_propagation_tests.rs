@@ -547,6 +547,34 @@ fn qa_script_clicks_exact_agent_option_targets_when_available() {
     .unwrap();
 }
 
+/// When the visible modal options are still narrowed from a previous filter,
+/// the attached selector should fall back to typing the exact display label so
+/// the live filter text matches the option text exposed by inspect.
+#[test]
+fn qa_script_prefers_exact_display_label_for_agent_filter_fallback() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_prefers_exact_display_label_for_agent_filter_fallback");
+
+    let source = read_qa_script();
+
+    let selector_fn = source
+        .split("select_attached_dashboard_agent_from_target() {")
+        .nth(1)
+        .expect("select_attached_dashboard_agent_from_target() should exist");
+
+    assert!(
+        selector_fn
+            .contains("filter_query=\"${option_text:-$(resolve_agent_filter_query \"$label\")}\""),
+        "selector should fall back to the exact display label before using the fuzzy filter alias"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached selector prefers the exact display label for filter fallback"
+    )
+    .unwrap();
+}
+
 /// DS-028 launch verification should only run after the selector actually
 /// applied the requested profile, otherwise a default-agent launch can mask a
 /// real selection failure with a false positive pass.

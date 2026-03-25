@@ -606,6 +606,10 @@ Fix status:
   - `DS-028` launch verification now only runs after the requested profile was
     actually applied to the draft, so a default-agent launch cannot mask a
     selector failure
+  - selector filter fallback now types the exact display label (for example
+    `GPT-5.2 Codex (medium)`) instead of a fuzzy alias like `codex medium`,
+    which did not match the live modal option text after the prior `opus`
+    filter scenario
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
