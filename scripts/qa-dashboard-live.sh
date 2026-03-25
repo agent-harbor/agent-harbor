@@ -1491,6 +1491,7 @@ select_attached_dashboard_agent_from_target() {
   local target_id="$1"
   local label="$2"
   local option_text=""
+  local option_id=""
   local filter_query=""
   local option_index=""
   local current_selection=""
@@ -1532,8 +1533,13 @@ select_attached_dashboard_agent_from_target() {
     fi
 
     option_index=""
+    option_id=""
     for option_text in "${candidates[@]}"; do
       [[ -n "$option_text" ]] || continue
+      option_id="$(attached_modal_option_id_by_text "$option_text")"
+      if [[ -n "$option_id" ]]; then
+        break
+      fi
       option_index="$(attached_modal_option_index_by_text "$option_text")"
       if [[ -n "$option_index" ]]; then
         break
@@ -1551,22 +1557,26 @@ select_attached_dashboard_agent_from_target() {
       continue
     fi
 
-    local selected_index
-    selected_index="$(attached_modal_selected_index)"
-    [[ -n "$selected_index" ]] || selected_index=0
+    if [[ -n "$option_id" ]]; then
+      control_click_target "$option_id" || true
+    else
+      local selected_index
+      selected_index="$(attached_modal_selected_index)"
+      [[ -n "$selected_index" ]] || selected_index=0
 
-    while ((selected_index < option_index)); do
-      send_keys Down
-      selected_index=$((selected_index + 1))
-      sleep_ms 100
-    done
-    while ((selected_index > option_index)); do
-      send_keys Up
-      selected_index=$((selected_index - 1))
-      sleep_ms 100
-    done
+      while ((selected_index < option_index)); do
+        send_keys Down
+        selected_index=$((selected_index + 1))
+        sleep_ms 100
+      done
+      while ((selected_index > option_index)); do
+        send_keys Up
+        selected_index=$((selected_index - 1))
+        sleep_ms 100
+      done
 
-    send_keys Enter
+      send_keys Enter
+    fi
     for verify_attempt in $(seq 1 10); do
       sleep_ms 200
       current_selection="$(selected_agent_label_for_target "$target_id")"
@@ -2115,12 +2125,14 @@ run_section_c() {
       ;;
     esac
     local selected_profile="${profile_cycle[$(((iter - 1) % ${#profile_cycle[@]}))]}"
+    local selection_applied=0
     if select_attached_dashboard_agent_from_target "draft-action:agent" "$selected_profile"; then
       local inspect_json selected_agent
       inspect_json="$(control_inspect_json 2>/dev/null || true)"
       selected_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
       save_trace "DS-028" "selected_profile_iter${iter}"
       if [[ "$selected_agent" == *"${selected_profile%% (*}"* ]]; then
+        selection_applied=1
         record_result "DS-028" "PASS" "Agent selector applied ${selected_profile} (iter $iter)"
       else
         record_result "DS-028" "FAIL" "Agent selector did not apply ${selected_profile} (iter $iter)"
@@ -2129,7 +2141,7 @@ run_section_c() {
       record_result "DS-028" "FAIL" "Agent selector failed to choose ${selected_profile} (iter $iter)"
     fi
 
-    if launch_single_task "$(scenario_prompt "DS-028" "quick" "$iter") [${selected_profile}]"; then
+    if ((selection_applied)) && launch_single_task "$(scenario_prompt "DS-028" "quick" "$iter") [${selected_profile}]"; then
       if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
         save_trace "DS-028" "launch_profile_iter${iter}"
         record_result "DS-028" "PASS" "Selected profile ${selected_profile} launched a live task (iter $iter)"
@@ -2139,7 +2151,7 @@ run_section_c() {
       fi
       clear_visible_tasks_in_attached_dashboard
       reset_attached_dashboard_drafts_to_baseline
-    else
+    elif ((selection_applied)); then
       record_result "DS-028" "FAIL" "Launch from selected profile ${selected_profile} did not start (iter $iter)"
       save_trace "DS-028" "launch_start_fail_iter${iter}"
     fi

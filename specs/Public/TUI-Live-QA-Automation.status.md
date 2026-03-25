@@ -587,6 +587,26 @@ Fix status:
     now succeeds on the current ZFS host and reports `working_copy=cow-overlay`
     with `provider=zfs`
 
+## Follow-up Attached Runner Fix After `qa-dev-loop-25`
+
+Fresh rerun finding:
+
+- `DS-028`
+  - The attached live runner reported an initial failure to switch the draft
+    from `Claude Opus 4.6` to `GPT-5.2 Codex (medium)`, but then still logged a
+    task-launch pass even though the launched task window was clearly still
+    Claude. The live failure was therefore a mix of a real selection problem
+    plus a runner false positive.
+
+Fix status:
+
+- Fixed in attached runner:
+  - agent selection now clicks exact live modal option target ids when inspect
+    data exposes them, with keyboard traversal only as fallback
+  - `DS-028` launch verification now only runs after the requested profile was
+    actually applied to the draft, so a default-agent launch cannot mask a
+    selector failure
+
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
 1. Natural completion does not surface a clearable terminal state.

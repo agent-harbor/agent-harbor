@@ -514,6 +514,71 @@ fn qa_script_waits_for_agent_selection_after_enter() {
     .unwrap();
 }
 
+/// Attached agent selection should click exact live modal option targets when
+/// they are already exposed by inspect data instead of relying only on
+/// keyboard traversal from a potentially stale selected index.
+#[test]
+fn qa_script_clicks_exact_agent_option_targets_when_available() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_clicks_exact_agent_option_targets_when_available");
+
+    let source = read_qa_script();
+
+    let selector_fn = source
+        .split("select_attached_dashboard_agent_from_target() {")
+        .nth(1)
+        .expect("select_attached_dashboard_agent_from_target() should exist");
+
+    assert!(
+        selector_fn.contains("option_id=\"$(attached_modal_option_id_by_text \"$option_text\")\"")
+            || selector_fn.contains("option_id=\"$(attached_modal_option_id_by_text")
+            || selector_fn.contains("option_id=\"\""),
+        "selector should track exact modal option ids for click-based selection"
+    );
+    assert!(
+        selector_fn.contains("control_click_target \"$option_id\""),
+        "selector should click exact modal option targets when available"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached selector clicks exact modal option targets when inspect exposes them"
+    )
+    .unwrap();
+}
+
+/// DS-028 launch verification should only run after the selector actually
+/// applied the requested profile, otherwise a default-agent launch can mask a
+/// real selection failure with a false positive pass.
+#[test]
+fn qa_script_requires_applied_selection_before_ds028_launch_check() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_requires_applied_selection_before_ds028_launch_check");
+
+    let source = read_qa_script();
+
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+
+    assert!(
+        section_c.contains("local selection_applied=0"),
+        "DS-028 should track whether the requested profile was applied"
+    );
+    assert!(
+        section_c.contains("selection_applied=1"),
+        "DS-028 should only mark launch checks eligible after selection applies"
+    );
+    assert!(
+        section_c.contains("if ((selection_applied)) && launch_single_task"),
+        "DS-028 launch verification should be gated on a successfully applied selection"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-028 launch verification is gated on an applied selection"
+    )
+    .unwrap();
+}
+
 /// Attached baseline resets should explicitly restore launch defaults and wait
 /// for the draft to settle before late-section assertions start sampling state.
 #[test]
