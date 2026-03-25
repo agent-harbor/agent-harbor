@@ -248,3 +248,76 @@ fn qa_script_forwards_optional_provider_vars() {
 
     writeln!(log, "PASS: optional provider vars present in forward_vars").unwrap();
 }
+
+/// Attached live runs must clean up stale task windows between sections so
+/// later launch assertions do not mistake old windows for new launches.
+#[test]
+fn qa_script_cleans_stale_task_windows_between_attached_sections() {
+    let (mut log, _log_path) = common::create_test_log("qa_script_cleans_stale_task_windows");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("kill_stale_task_windows()"),
+        "QA script should define kill_stale_task_windows() for attached-session cleanup."
+    );
+    assert!(
+        source.contains("kill-window -t"),
+        "QA script should actively kill stale task windows during attached cleanup."
+    );
+    assert!(
+        source.contains("prepare_attached_dashboard") && source.contains("kill_stale_task_windows"),
+        "Attached dashboard preparation should invoke stale task-window cleanup."
+    );
+
+    writeln!(log, "PASS: stale task-window cleanup is defined and wired").unwrap();
+}
+
+/// Attached task launches must compare window/task counts before and after the
+/// launch so pre-existing windows do not cause false positives.
+#[test]
+fn qa_script_waits_for_new_task_artifacts_in_attached_mode() {
+    let (mut log, _log_path) = common::create_test_log("qa_script_waits_for_new_task_artifacts");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_new_task_artifact()"),
+        "QA script should define wait_for_new_task_artifact() for attached launches."
+    );
+    assert!(
+        source.contains("before_window_count=\"$(count_task_windows)\"")
+            && source.contains("before_visible_count=\"$(attached_visible_task_count)\""),
+        "Attached launches should snapshot existing window/task counts before launching."
+    );
+    assert!(
+        source.contains(
+            "wait_for_new_task_artifact \"$before_window_count\" \"$before_visible_count\""
+        ),
+        "Attached launches should wait for counts to increase after the launch."
+    );
+
+    writeln!(log, "PASS: attached launches wait for new task artifacts").unwrap();
+}
+
+/// Task-card action checks in the attached runner should use inspect-driven
+/// action ids instead of scraping rendered text positions.
+#[test]
+fn qa_script_uses_inspect_driven_task_action_targets() {
+    let (mut log, _log_path) = common::create_test_log("qa_script_uses_task_action_targets");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("visible_task_action_target()"),
+        "QA script should define visible_task_action_target() for inspect-driven actions."
+    );
+    assert!(
+        source.contains("visible_task_action_target open")
+            && source.contains("visible_task_action_target info")
+            && source.contains("visible_task_action_target stop"),
+        "QA script should use inspect-driven open/info/stop action targets in live checks."
+    );
+
+    writeln!(log, "PASS: inspect-driven task action targets are used").unwrap();
+}

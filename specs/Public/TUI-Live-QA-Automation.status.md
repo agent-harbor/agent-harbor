@@ -37,6 +37,28 @@ Build a "Playwright for the TUI" workflow that can:
   - `tests/e2e-tests/agent-activity-integration/src/harness.rs`
   - `tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs`
 
+## Recent Progress
+
+- The attached live runner now treats screenshot/capture generation as a hard
+  requirement for every recorded scenario result, including `SKIP`.
+- The `qa-dev-loop-19` investigation showed that several attached live
+  failures were runner-state bleed rather than independent product bugs:
+  stale task windows and leftover visible cards from earlier sections were
+  being mistaken for freshly launched tasks.
+- The runner now snapshots pre-launch window/task counts and waits for a new
+  task artifact before classifying a launch as successful.
+- Attached section cleanup now kills stale task windows in addition to clearing
+  visible dashboard cards, so later sections start from a clean task baseline.
+- Task-card actions in the attached runner now prefer inspect-driven semantic
+  action ids (`open`, `info`, `stop`, `clear`) over scraping rendered card text
+  positions, which reduces focus and redraw flakiness.
+- Agent selection in the attached runner now uses the modal's selected index
+  and keyboard navigation rather than relying on transient click targets that
+  can disappear during redraw.
+- The agent-pane visual verification path now records whether copy-mode
+  selection produced actual copied text, and later assertions use that concrete
+  outcome instead of assuming the tmux buffer changed.
+
 ## Current Live Attach Contract
 
 - Rebuild `target/debug/ah` from branch `live-qa-contract-probe`.

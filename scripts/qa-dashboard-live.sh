@@ -53,6 +53,7 @@ ATTACH_MODE=false
 SKIP_SCENARIOS=()
 ATTACHED_BASE_REPOSITORY="$REPO_ROOT"
 ATTACHED_BASE_BRANCH=""
+LAST_AGENT_COPY_TEXT=""
 
 # Timeouts (seconds)
 DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-15}"
@@ -554,6 +555,67 @@ attached_modal_option_id_by_substring() {
   ' 2>/dev/null | head -1
 }
 
+attached_modal_option_index_by_text() {
+  local text="$1"
+  control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
+    .dashboard.active_modal.options
+    | to_entries[]
+    | select(.value.kind == "option" and .value.text == $text)
+    | .key
+  ' 2>/dev/null | head -1
+}
+
+attached_modal_selected_index() {
+  control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.selected_index // 0' 2>/dev/null || echo 0
+}
+
+selected_agent_label_for_target() {
+  local target_id="$1"
+  local inspect_json
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+
+  case "$target_id" in
+  draft-action:opponent-agent)
+    echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_opponent // .dashboard.drafts[0].selected_agents[1] // empty' 2>/dev/null || true
+    ;;
+  *)
+    echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
+    ;;
+  esac
+}
+
+selection_matches_candidate_text() {
+  local current="$1"
+  shift
+  local candidate
+  for candidate in "$@"; do
+    [[ -n "$candidate" ]] || continue
+    if [[ "$current" == "$candidate" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+visible_task_id() {
+  control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true
+}
+
+visible_task_action_target() {
+  local action="$1"
+  local inspect_json task_id
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+  if [[ -z "$task_id" ]]; then
+    return 0
+  fi
+  if echo "$inspect_json" | jq -e --arg action "$action" '
+    (.dashboard.visible_tasks[0].actions // []) | index($action) != null
+  ' >/dev/null 2>&1; then
+    printf 'task-action:%s:%s\n' "$task_id" "$action"
+  fi
+}
+
 attached_modal_has_option_text() {
   local text="$1"
   control_inspect_json 2>/dev/null | jq -e --arg text "$text" '
@@ -614,6 +676,7 @@ send_literal_active() {
 exercise_active_agent_window_visuals() {
   local scenario_id="$1" iter="$2"
   local active_win copied_text="" sentinel="__qa_live_copy_sentinel__"
+  LAST_AGENT_COPY_TEXT=""
   active_win="$(active_task_window_index)"
   if [[ -z "$active_win" || "$active_win" == "0" ]]; then
     return 1
@@ -636,7 +699,7 @@ exercise_active_agent_window_visuals() {
 
   tmux -L "${TMUX_SOCKET}" set-buffer "${sentinel}" 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X begin-selection 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-down 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
@@ -646,8 +709,19 @@ exercise_active_agent_window_visuals() {
   sleep_ms 500
   copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
   if [[ "$copied_text" == "$sentinel" ]]; then
-    copied_text=""
+    tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
+    sleep_ms 300
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
+    sleep_ms 300
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
+    sleep_ms 500
+    copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
+    if [[ "$copied_text" == "$sentinel" ]]; then
+      copied_text=""
+    fi
   fi
+  LAST_AGENT_COPY_TEXT="$copied_text"
 
   # Attempt a cheap multiline prompt-edit showcase while the pane is live.
   # We do not rely on this for pass/fail because newline handling varies across
@@ -668,6 +742,8 @@ exercise_active_agent_window_visuals() {
     sleep_ms 500
     save_trace "$scenario_id" "agent_copy_paste_iter${iter}"
   fi
+
+  [[ -n "$LAST_AGENT_COPY_TEXT" ]]
 }
 
 count_window_panes() {
@@ -721,6 +797,41 @@ count_task_windows() {
     count=$((count + 1))
   done < <(list_task_windows)
   echo "$count"
+}
+
+attached_visible_task_count() {
+  control_inspect_json 2>/dev/null | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0
+}
+
+wait_for_new_task_artifact() {
+  local before_window_count="${1:-0}"
+  local before_visible_count="${2:-0}"
+  local timeout="${3:-$AGENT_START_TIMEOUT}"
+  local elapsed=0
+
+  while ((elapsed < timeout)); do
+    if [[ "$(count_task_windows)" -gt "$before_window_count" ]]; then
+      dismiss_task_trust_prompts
+      return 0
+    fi
+    if [[ "$(attached_visible_task_count)" -gt "$before_visible_count" ]]; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+kill_stale_task_windows() {
+  local line window_index
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    window_index="${line%%:*}"
+    [[ -n "$window_index" ]] || continue
+    tmux -L "${TMUX_SOCKET}" kill-window -t "${TMUX_SESSION}:${window_index}" 2>/dev/null || true
+  done < <(list_task_windows)
 }
 
 first_task_window_index() {
@@ -1223,6 +1334,8 @@ clear_visible_tasks_in_attached_dashboard() {
 
     attempts=$((attempts + 1))
   done
+
+  kill_stale_task_windows
 }
 
 select_attached_dashboard_agent_from_target() {
@@ -1230,117 +1343,86 @@ select_attached_dashboard_agent_from_target() {
   local label="$2"
   local option_text=""
   local filter_query=""
-  local inspect_json=""
-  local option_id=""
+  local option_index=""
   local current_selection=""
-  local selected_agent_count=0
-  local arena_enabled="false"
-  local verify_attempt=0
   local attempt=0
-  option_text="$(resolve_agent_display_candidates "$label" | head -1)"
+  local candidates=()
+  mapfile -t candidates < <(resolve_agent_display_candidates "$label")
+  option_text="${candidates[0]:-}"
   filter_query="$(resolve_agent_filter_query "$label")"
 
-  inspect_json="$(control_inspect_json 2>/dev/null || true)"
-  selected_agent_count="$(echo "$inspect_json" | jq -r '(.dashboard.drafts[0].selected_agents // []) | length' 2>/dev/null || echo 0)"
-  arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
-  case "$target_id" in
-  draft-action:opponent-agent)
-    current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_opponent // .dashboard.drafts[0].selected_agents[1] // empty' 2>/dev/null || true)"
-    ;;
-  *)
-    current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
-    ;;
-  esac
-
-  if [[ "$target_id" == "draft-action:opponent-agent" && "$current_selection" == "$option_text" ]]; then
+  current_selection="$(selected_agent_label_for_target "$target_id")"
+  if selection_matches_candidate_text "$current_selection" "${candidates[@]}"; then
     return 0
   fi
 
-  if [[ "$current_selection" == "$option_text" && "$selected_agent_count" -eq 1 && "$arena_enabled" != "true" ]]; then
-    return 0
-  fi
-
-  control_click_target "$target_id"
-
-  while ((attempt < 10)); do
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    if [[ "$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)" == "agent_selector" ]]; then
+  while ((attempt < 5)); do
+    control_click_target "$target_id"
+    if [[ "$(attached_modal_kind)" == "agent_selector" ]]; then
       break
     fi
     sleep 1
     attempt=$((attempt + 1))
   done
 
-  if ((attempt >= 10)); then
+  if ((attempt >= 5)); then
     error "Agent selector modal did not open for '${label}'"
     return 1
   fi
 
   attempt=0
-  while ((attempt < 10)); do
-    option_id=""
-    while IFS= read -r candidate; do
-      [[ -n "$candidate" ]] || continue
-      option_id="$(attached_modal_option_id_by_text "$candidate")"
-      if [[ -n "$option_id" ]]; then
-        option_text="$candidate"
-        break
-      fi
-    done < <(resolve_agent_display_candidates "$label")
-
-    if [[ -z "$option_id" && -n "$filter_query" && "$attempt" -eq 0 ]]; then
+  while ((attempt < 8)); do
+    if [[ -n "$filter_query" ]]; then
       clear_modal_text_input
       send_literal_slow "$filter_query"
+      sleep 1
+    fi
+
+    option_index=""
+    for option_text in "${candidates[@]}"; do
+      [[ -n "$option_text" ]] || continue
+      option_index="$(attached_modal_option_index_by_text "$option_text")"
+      if [[ -n "$option_index" ]]; then
+        break
+      fi
+    done
+
+    if [[ -z "$option_index" ]]; then
       sleep 1
       attempt=$((attempt + 1))
       continue
     fi
 
-    if [[ -z "$option_id" && -n "$filter_query" ]]; then
-      option_id="$(attached_modal_option_id_by_substring "$filter_query")"
-    fi
+    local selected_index
+    selected_index="$(attached_modal_selected_index)"
+    [[ -n "$selected_index" ]] || selected_index=0
 
-    if [[ -n "$option_id" ]]; then
-      if ! control_click_target "$option_id" 2>/dev/null; then
-        # The live modal can redraw between inspect and click, invalidating the
-        # transient target id. Re-inspect and retry instead of failing the whole
-        # section on a stale automation handle.
-        sleep 1
-        attempt=$((attempt + 1))
-        continue
-      fi
+    while ((selected_index < option_index)); do
+      send_keys Down
+      selected_index=$((selected_index + 1))
+      sleep_ms 100
+    done
+    while ((selected_index > option_index)); do
+      send_keys Up
+      selected_index=$((selected_index - 1))
+      sleep_ms 100
+    done
 
-      for verify_attempt in $(seq 1 10); do
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
-        if [[ "$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)" == "" ]]; then
-          selected_agent_count="$(echo "$inspect_json" | jq -r '(.dashboard.drafts[0].selected_agents // []) | length' 2>/dev/null || echo 0)"
-          arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
-          case "$target_id" in
-          draft-action:opponent-agent)
-            current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_opponent // .dashboard.drafts[0].selected_agents[1] // empty' 2>/dev/null || true)"
-            ;;
-          *)
-            current_selection="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
-            ;;
-          esac
-          if [[ "$target_id" == "draft-action:opponent-agent" && "$current_selection" == "$option_text" ]]; then
-            return 0
-          fi
-          if [[ "$current_selection" == "$option_text" && "$selected_agent_count" -eq 1 && "$arena_enabled" != "true" ]]; then
-            return 0
-          fi
-        fi
-        sleep 1
-      done
-
-      error "Agent selector closed without applying '${option_text}'"
-      return 1
-    fi
+    send_keys Enter
     sleep 1
+    current_selection="$(selected_agent_label_for_target "$target_id")"
+    if [[ -z "$(attached_modal_kind)" ]] && selection_matches_candidate_text "$current_selection" "${candidates[@]}"; then
+      return 0
+    fi
+
+    if [[ -n "$(attached_modal_kind)" ]]; then
+      send_keys Escape
+      sleep_ms 300
+    fi
     attempt=$((attempt + 1))
   done
 
-  error "Agent selector option '${option_text}' did not become available"
+  error "Agent selector option '${option_text}' did not become available or apply"
   return 1
 }
 
@@ -1399,6 +1481,7 @@ prepare_attached_dashboard() {
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
   close_visible_modal_if_any
   clear_visible_tasks_in_attached_dashboard
+  kill_stale_task_windows
   close_visible_modal_if_any
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
   reset_attached_dashboard_drafts_to_baseline
@@ -1531,10 +1614,16 @@ launch_task_for_current_agent() {
 launch_task_for_profile() {
   local prompt="$1"
   local profile="${2:-$CURRENT_AGENT_LABEL}"
+  local before_window_count=0 before_visible_count=0
   if [[ "$ATTACH_MODE" == "true" ]]; then
+    before_window_count="$(count_task_windows)"
+    before_visible_count="$(attached_visible_task_count)"
     select_attached_dashboard_agent_from_target "draft-action:agent" "$profile" || return 1
   fi
   launch_single_task "$prompt"
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    wait_for_new_task_artifact "$before_window_count" "$before_visible_count" "$AGENT_START_TIMEOUT" || return 1
+  fi
 }
 
 # Launch a task with Claude agent using the per-run default-agent config.
@@ -1686,7 +1775,7 @@ run_section_b() {
     # DS-019: Task title derives from prompt text
     # Launch a task and verify the title appears
     local prompt
-    prompt="DS-019 quick completion demo: reply with OK and stop"
+    prompt="Cargo manifest summary demo: reply with OK and stop"
     local agent_label="$CURRENT_AGENT_LABEL"
 
     if ! launch_task_for_current_agent "$prompt" "$iter"; then
@@ -1705,30 +1794,27 @@ run_section_b() {
       continue
     fi
 
-    local pane
+    local pane title_word action_target
     pane=$(capture_pane)
     save_trace "DS-019" "title_iter${iter}"
 
     # Check that the prompt text (or a meaningful derivative) appears as card title
     # The title should contain some words from the prompt
-    local first_word
-    first_word=$(echo "$prompt" | awk '{print $1}')
-    if echo "$pane" | grep -qi "$first_word"; then
-      record_result "DS-019" "PASS" "Task title contains prompt word '$first_word' [$agent_label] (iter $iter)"
+    title_word="Cargo"
+    if echo "$pane" | grep -qi "$title_word"; then
+      record_result "DS-019" "PASS" "Task title contains prompt word '$title_word' [$agent_label] (iter $iter)"
     else
-      record_result "DS-019" "FAIL" "Task title missing prompt word '$first_word' [$agent_label] (iter $iter)"
+      record_result "DS-019" "FAIL" "Task title missing prompt word '$title_word' [$agent_label] (iter $iter)"
     fi
 
     # DS-018: Running card shows Interrupt/Kill action
-    if echo "$pane" | grep -qE "Interrupt|Kill|Running|Idle"; then
-      record_result "DS-018" "PASS" "Running/Idle task shows action button [$agent_label] (iter $iter)"
+    action_target="$(visible_task_action_target stop)"
+    if [[ -n "$action_target" ]]; then
+      record_result "DS-018" "PASS" "Running/Idle task exposes stop action [$agent_label] (iter $iter)"
+    elif [[ -n "$(visible_task_action_target clear)" ]]; then
+      record_result "DS-018" "PASS" "Task completed quickly, clear action exposed [$agent_label] (iter $iter)"
     else
-      # May have completed already — check for Clear
-      if echo "$pane" | grep -q "Clear"; then
-        record_result "DS-018" "PASS" "Task completed quickly, Clear button visible [$agent_label] (iter $iter)"
-      else
-        record_result "DS-018" "FAIL" "No action button found on task card [$agent_label] (iter $iter)"
-      fi
+      record_result "DS-018" "FAIL" "No visible task action target found on the task card [$agent_label] (iter $iter)"
     fi
 
     # DS-014/DS-015: Wait for completion and verify done cue.
@@ -2107,12 +2193,11 @@ run_section_f() {
     local pane
     pane=$(focus_first_task_card)
     local task_id stop_target clear_target
-    task_id="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
-    stop_target="task-action:${task_id}:stop"
-    clear_target="task-action:${task_id}:clear"
+    task_id="$(visible_task_id)"
+    stop_target="$(visible_task_action_target stop)"
+    clear_target="$(visible_task_action_target clear)"
 
-    if [[ -n "$task_id" ]] &&
-      control_inspect_json 2>/dev/null | jq -e --arg id "$stop_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
+    if [[ -n "$task_id" && -n "$stop_target" ]]; then
       info "Clicking stop target ${stop_target}"
       control_click_target "$stop_target"
       sleep 3
@@ -2121,8 +2206,7 @@ run_section_f() {
       record_result "DS-049" "PASS" "Stop action target clicked for selected task (iter $iter)"
     else
       # Task may have already completed
-      if [[ -n "$task_id" ]] &&
-        control_inspect_json 2>/dev/null | jq -e --arg id "$clear_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
+      if [[ -n "$task_id" && -n "$clear_target" ]]; then
         record_result "DS-049" "PASS" "Task completed before stop could be tested (iter $iter)"
       else
         record_result "DS-049" "FAIL" "No stop action target exposed for selected task (iter $iter)"
@@ -2132,8 +2216,8 @@ run_section_f() {
     # DS-052: Clear completed task card
     sleep 2
     pane=$(capture_pane)
-    if [[ -n "$task_id" ]] &&
-      control_inspect_json 2>/dev/null | jq -e --arg id "$clear_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
+    clear_target="$(visible_task_action_target clear)"
+    if [[ -n "$task_id" && -n "$clear_target" ]]; then
       info "Clicking clear target ${clear_target}"
       control_click_target "$clear_target"
       sleep 3
@@ -2373,19 +2457,12 @@ run_section_k() {
     fi
 
     # DS-086/DS-105: Open agent window and interact
-    # Find Open button
     pane=$(focus_first_task_card)
-    local open_pos
-    open_pos=$(echo "$pane" | awk '{
-            if (match($0, /Open/)) { print NR "," RSTART }
-        }' | head -1)
+    local open_target
+    open_target="$(visible_task_action_target open)"
 
-    if [[ -n "$open_pos" ]]; then
-      local row col
-      row=$(echo "$open_pos" | cut -d, -f1)
-      col=$(echo "$open_pos" | cut -d, -f2)
-      col=$((col + 2))
-      send_mouse_click "$col" "$row"
+    if [[ -n "$open_target" ]]; then
+      control_click_target "$open_target"
       sleep 1
 
       # Verify we switched to agent window
@@ -2402,10 +2479,7 @@ run_section_k() {
       fi
 
       if [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
-        exercise_active_agent_window_visuals "DS-089" "$iter" || true
-        local copied_text
-        copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
-        if [[ -n "$copied_text" ]]; then
+        if exercise_active_agent_window_visuals "DS-089" "$iter"; then
           record_result "DS-089" "PASS" "Agent pane selection copied to the tmux buffer (iter $iter)"
           record_result "DS-161" "PASS" "Agent pane copy flow exited copy-mode with copied text (iter $iter)"
         else
@@ -2419,7 +2493,8 @@ run_section_k() {
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
       sleep_ms 500
       focus_draft_textarea
-      if tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null; then
+      if [[ -n "$LAST_AGENT_COPY_TEXT" ]] &&
+        tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null; then
         sleep_ms 300
       fi
       save_trace "DS-161" "copied_text_pasted_iter${iter}"
@@ -2960,14 +3035,10 @@ run_section_o() {
     # DS-110: Click Info button on task card
     local pane
     pane=$(focus_first_task_card)
-    local info_pos
-    info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
-    if [[ -n "$info_pos" ]]; then
-      local irow icol
-      irow=$(echo "$info_pos" | cut -d, -f1)
-      icol=$(echo "$info_pos" | cut -d, -f2)
-      icol=$((icol + 2))
-      send_mouse_click "$icol" "$irow"
+    local info_target
+    info_target="$(visible_task_action_target info)"
+    if [[ -n "$info_target" ]]; then
+      control_click_target "$info_target"
       sleep 1
       local after_pane
       after_pane=$(capture_pane)
@@ -3010,15 +3081,11 @@ run_section_m() {
     # Find and click the "Open" button on the task card
     local pane
     pane=$(focus_first_task_card)
-    local open_pos
-    open_pos=$(echo "$pane" | awk '{ if (match($0, /Open/)) { print NR "," RSTART } }' | head -1)
+    local open_target
+    open_target="$(visible_task_action_target open)"
 
-    if [[ -n "$open_pos" ]]; then
-      local orow ocol
-      orow=$(echo "$open_pos" | cut -d, -f1)
-      ocol=$(echo "$open_pos" | cut -d, -f2)
-      ocol=$((ocol + 2))
-      send_mouse_click "$ocol" "$orow"
+    if [[ -n "$open_target" ]]; then
+      control_click_target "$open_target"
       sleep 2
 
       local viewer_pane
@@ -3310,6 +3377,9 @@ run_section_s() {
     else
       record_result "DS-284" "FAIL" "Task search modal did not open (iter $iter)"
     fi
+    clear_visible_tasks_in_attached_dashboard
+    kill_stale_task_windows
+    reset_attached_dashboard_drafts_to_baseline
 
     if open_branch_modal; then
       send_literal_slow "ma"
@@ -3328,6 +3398,7 @@ run_section_s() {
     else
       record_result "DS-264" "FAIL" "Branch selector did not open (iter $iter)"
     fi
+    reset_attached_dashboard_drafts_to_baseline
 
     if apply_attached_launch_options "local" "in-place" "disable" "branch"; then
       save_trace "DS-274" "local_in_place_disable_iter${iter}"
@@ -3425,15 +3496,11 @@ run_section_s() {
     if apply_attached_launch_options "local" "worktree" "git" "branch" &&
       launch_task_for_current_agent "DS-281 task info metadata demo: reply ONLY TASK-INFO" "$iter"; then
       sleep 2
-      pane="$(focus_first_task_card)"
-      local info_pos
-      info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
-      if [[ -n "$info_pos" ]]; then
-        local irow icol
-        irow=$(echo "$info_pos" | cut -d, -f1)
-        icol=$(echo "$info_pos" | cut -d, -f2)
-        icol=$((icol + 2))
-        send_mouse_click "$icol" "$irow"
+      focus_first_task_card >/dev/null || true
+      local info_target
+      info_target="$(visible_task_action_target info)"
+      if [[ -n "$info_target" ]]; then
+        control_click_target "$info_target"
         sleep 1
         pane="$(capture_pane)"
         save_trace "DS-281" "task_info_iter${iter}"
@@ -3448,6 +3515,7 @@ run_section_s() {
         record_result "DS-281" "FAIL" "Info button was not available after non-default launch (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
+      kill_stale_task_windows
       reset_attached_dashboard_drafts_to_baseline
     else
       record_result "DS-281" "FAIL" "Could not launch task for Task Info metadata verification (iter $iter)"
@@ -3549,7 +3617,7 @@ run_section_ah() {
       fi
 
       launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
-      control_click_target "modal-button:launch_options:cancel" || true
+      send_keys Escape
       for _ in $(seq 1 5); do
         sleep 1
         cancel_json="$(control_inspect_json 2>/dev/null || true)"
@@ -3579,7 +3647,7 @@ run_section_ah() {
       open_launch_options_modal || true
       sleep_ms 300
       launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
-      control_click_target "modal-button:launch_options:accept" || true
+      save_launch_options_modal || true
       for _ in $(seq 1 5); do
         sleep 1
         apply_json="$(control_inspect_json 2>/dev/null || true)"
@@ -3618,16 +3686,11 @@ run_section_ah() {
     if apply_attached_launch_options "local" "worktree" "git" "branch" &&
       launch_task_for_current_agent "DS-259 task info modal demo: reply ONLY TASK-INFO" "$iter"; then
       sleep 2
-      local pane
-      pane="$(focus_first_task_card)"
-      local info_pos
-      info_pos=$(echo "$pane" | awk '{ if (match($0, /Info/)) { print NR "," RSTART } }' | head -1)
-      if [[ -n "$info_pos" ]]; then
-        local irow icol
-        irow=$(echo "$info_pos" | cut -d, -f1)
-        icol=$(echo "$info_pos" | cut -d, -f2)
-        icol=$((icol + 2))
-        send_mouse_click "$icol" "$irow"
+      focus_first_task_card >/dev/null || true
+      local info_target pane
+      info_target="$(visible_task_action_target info)"
+      if [[ -n "$info_target" ]]; then
+        control_click_target "$info_target"
         sleep 1
         pane="$(capture_pane)"
         save_trace "DS-259" "task_info_iter${iter}"
@@ -3680,10 +3743,13 @@ run_section_ah() {
         record_result "DS-278" "FAIL" "Unsupported explicit snapshot provider did not surface visible failure guidance (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
+      kill_stale_task_windows
     else
       record_result "DS-260" "FAIL" "Could not select btrfs launch options for failure-path verification (iter $iter)"
       record_result "DS-278" "FAIL" "Could not select unsupported provider for failure-path verification (iter $iter)"
     fi
+
+    reset_attached_dashboard_drafts_to_baseline
 
     stop_dashboard
   done
@@ -3846,6 +3912,9 @@ run_section_aj() {
     else
       record_result "DS-268" "FAIL" "Could not open a modal to verify stable modal target ids (iter $iter)"
     fi
+    clear_visible_tasks_in_attached_dashboard
+    kill_stale_task_windows
+    reset_attached_dashboard_drafts_to_baseline
 
     local socket_path="/run/user/$(id -u)/ah/tui-control-${ATTACH_NAME}.sock"
     if "${AH_BINARY}" tui --dashboard-socket "${socket_path}" --name definitely-wrong inspect --json >/dev/null 2>&1; then
