@@ -17,6 +17,7 @@ extern int32_t af_snapshot_create(uint64_t fs, const char* name, uint8_t* out_id
 extern int32_t af_branch_create_from_snapshot(uint64_t fs, const uint8_t* snap, const char* name, uint8_t* out_id);
 extern int32_t af_bind_process_to_branch(uint64_t fs, const uint8_t* branch);
 extern int32_t af_getattr(uint64_t fs, const char* path, uint8_t* out_attrs, size_t attrs_size);
+extern int32_t af_set_backstore(uint64_t fs, const char* device_path, uint64_t block_size);
 extern int32_t af_set_times(uint64_t fs, const char* path, int64_t atime, int64_t mtime, int64_t ctime, int64_t birthtime);
 extern int32_t af_set_mode(uint64_t fs, const char* path, uint32_t mode);
 extern int32_t af_set_owner(uint64_t fs, const char* path, uint32_t uid, uint32_t gid);

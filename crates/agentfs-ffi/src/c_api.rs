@@ -141,7 +141,29 @@ pub unsafe extern "C" fn af_fs_create(config_json: *const c_char, out_fs: *mut A
         enable_ads: false, // macOS uses xattrs instead of ADS
         track_events: true,
         security: agentfs_core::config::SecurityPolicy::default(),
-        backstore: agentfs_core::config::BackstoreMode::InMemory,
+        backstore: match config.get("backstore") {
+            Some(bs) => {
+                let bs_type = bs.get("type").and_then(|v| v.as_str()).unwrap_or("in_memory");
+                match bs_type {
+                    "bump_allocator" => {
+                        let device_path =
+                            bs.get("device_path").and_then(|v| v.as_str()).unwrap_or("");
+                        let block_size =
+                            bs.get("block_size").and_then(|v| v.as_u64()).unwrap_or(4096);
+                        if device_path.is_empty() {
+                            agentfs_core::config::BackstoreMode::InMemory
+                        } else {
+                            agentfs_core::config::BackstoreMode::BumpAllocator {
+                                device_path: device_path.into(),
+                                block_size,
+                            }
+                        }
+                    }
+                    _ => agentfs_core::config::BackstoreMode::InMemory,
+                }
+            }
+            None => agentfs_core::config::BackstoreMode::InMemory,
+        },
         overlay: agentfs_core::config::OverlayConfig::default(),
         interpose: agentfs_core::config::InterposeConfig::default(),
     };
@@ -188,6 +210,38 @@ pub unsafe extern "C" fn af_set_overlay_root(fs: AfFs, lower_root: *const c_char
         None => return AfResult::AfErrInval,
     };
     match core.set_overlay_root(Path::new(path_str)) {
+        Ok(()) => AfResult::AfOk,
+        Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
+/// Configure backstore to use BumpAllocator mode on an existing FsCore (for FSKit extension).
+/// This switches the storage backend from InMemory to BumpAllocator backed by a device path,
+/// enabling kernel-assisted I/O via physical extent reporting.
+///
+/// # Parameters
+/// - `fs`: Handle to the FsCore instance
+/// - `device_path`: NUL-terminated C string with the path to the backing device (e.g., "/dev/disk8")
+/// - `block_size`: Block alignment size in bytes (typically 4096)
+#[no_mangle]
+pub unsafe extern "C" fn af_set_backstore(
+    fs: AfFs,
+    device_path: *const c_char,
+    block_size: u64,
+) -> AfResult {
+    if device_path.is_null() {
+        return AfResult::AfErrInval;
+    }
+    let path_str = match unsafe { CStr::from_ptr(device_path) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+    let mut instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get_mut(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+    match core.set_backstore_bump_allocator(Path::new(path_str), block_size) {
         Ok(()) => AfResult::AfOk,
         Err(e) => fs_error_to_af_result(&e),
     }

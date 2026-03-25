@@ -137,6 +137,11 @@ pub struct AgentFsProvider {
     platform: PlatformSupport,
     mode: AgentFsMode,
     _state: Arc<Mutex<AgentFsState>>,
+    /// Whether to use kernel-assisted I/O (BumpAllocator backend) in FSKit mode.
+    use_bump_allocator: bool,
+    /// Size of the sparse backing disk image in megabytes (FSKit mode).
+    /// Default: 50 MB. Set from `BackingStorageConfig.sparse_device_size`.
+    sparse_device_size_mb: u32,
 }
 
 impl AgentFsProvider {
@@ -151,6 +156,32 @@ impl AgentFsProvider {
             platform: PlatformSupport::detect(),
             mode,
             _state: Arc::new(Mutex::new(AgentFsState::default())),
+            use_bump_allocator: false,
+            sparse_device_size_mb: 50,
+        }
+    }
+
+    /// Create a new AgentFsProvider with backing storage configuration.
+    ///
+    /// # Parameters
+    /// - `mode`: The transport mode (Auto, Fuse, FSKit, etc.)
+    /// - `use_bump_allocator`: Whether to use BumpAllocator backend for kernel-assisted I/O
+    /// - `sparse_device_size_mb`: Size of the sparse backing image in megabytes
+    pub fn with_backing_config(
+        mode: AgentFsMode,
+        use_bump_allocator: bool,
+        sparse_device_size_mb: u32,
+    ) -> Self {
+        Self {
+            platform: PlatformSupport::detect(),
+            mode,
+            _state: Arc::new(Mutex::new(AgentFsState::default())),
+            use_bump_allocator,
+            sparse_device_size_mb: if sparse_device_size_mb > 0 {
+                sparse_device_size_mb
+            } else {
+                50
+            },
         }
     }
 
@@ -1983,7 +2014,10 @@ impl AgentFsProvider {
                 // we use `block_in_place` to safely block the current thread without panicking.
                 // When no runtime is active, we create a new one.
                 let fskit_mode = agentfs::FSKitMode::new();
-                let config = agentfs::ModeConfig::default().with_base_dir(repo.to_path_buf());
+                let config = agentfs::ModeConfig::default()
+                    .with_base_dir(repo.to_path_buf())
+                    .with_sparse_device_size_mb(self.sparse_device_size_mb)
+                    .with_bump_allocator(self.use_bump_allocator);
 
                 let setup_result = match tokio::runtime::Handle::try_current() {
                     Ok(handle) => {
@@ -2014,6 +2048,25 @@ impl AgentFsProvider {
         // Step 3b: Configure the overlay root so the FsCore serves files
         // from the source repo as the lower (read-only) layer.
         control.set_overlay_root(repo)?;
+
+        // Step 3c: If BumpAllocator mode is requested, configure the FsCore backstore
+        // to use the backing device for data storage with kernel-assisted I/O.
+        if self.use_bump_allocator {
+            if let Some(ref fskit) = fskit_mode {
+                if let Some((device_path, _backing_image)) = fskit.device_info() {
+                    control.configure_backstore(
+                        std::path::Path::new(&device_path),
+                        4096, // block_size — standard 4K alignment
+                    )?;
+                } else {
+                    tracing::warn!(
+                        "BumpAllocator requested but device info not available from FSKitMode"
+                    );
+                }
+            } else {
+                tracing::warn!("BumpAllocator requested but FSKitMode not owned (reused mount)");
+            }
+        }
 
         // Step 4: Create the initial snapshot and branch for workspace isolation.
         let snapshot = control.snapshot_create(Some("initial"), None)?;
@@ -3010,6 +3063,50 @@ mod fskit_control {
             tracing::info!(
                 overlay_root = %path.display(),
                 "Set FSKit overlay root"
+            );
+            Ok(())
+        }
+
+        /// Configure the FsCore backstore to use BumpAllocator mode with the given
+        /// device path. This switches from InMemory to BumpAllocator, enabling
+        /// kernel-assisted I/O via physical extent reporting.
+        ///
+        /// The value is sent as a JSON payload via the `user.afs.backstore` xattr.
+        pub fn configure_backstore(&self, device_path: &Path, block_size: u64) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+
+            let xattr_name = std::ffi::CString::new("user.afs.backstore").unwrap();
+            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
+                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+            let json_str = format!(
+                r#"{{"device_path":"{}","block_size":{}}}"#,
+                device_path.to_str().unwrap_or(""),
+                block_size,
+            );
+            let json_bytes = json_str.as_bytes();
+
+            let rc = unsafe {
+                libc::setxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    json_bytes.as_ptr() as *const libc::c_void,
+                    json_bytes.len(),
+                    0, // position (macOS-specific)
+                    0, // options
+                )
+            };
+            if rc != 0 {
+                return Err(Error::provider(format!(
+                    "failed to configure backstore via xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            tracing::info!(
+                device_path = %device_path.display(),
+                block_size = block_size,
+                "Configured FSKit backstore to BumpAllocator mode"
             );
             Ok(())
         }

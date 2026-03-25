@@ -74,6 +74,21 @@ pub struct ModeConfig {
 
     /// FUSE-specific: path to daemon socket (only used when fuse_standalone=false).
     pub daemon_socket: Option<PathBuf>,
+
+    /// FSKit-specific: size of the sparse backing disk image in megabytes.
+    ///
+    /// FSKit requires a raw disk image as a backing store. Default is 50 MB,
+    /// matching the size used in the reference shell test.
+    pub sparse_device_size_mb: u32,
+
+    /// FSKit-specific: whether to use the BumpAllocator backend for kernel-assisted I/O.
+    ///
+    /// When true, the FSKit extension's FsCore will be reconfigured after mount
+    /// to use BumpAllocator mode backed by the raw device, enabling physical
+    /// extent reporting for kernel-assisted I/O (blockmapFile).
+    ///
+    /// Default: false (InMemory mode).
+    pub use_bump_allocator: bool,
 }
 
 impl Default for ModeConfig {
@@ -85,6 +100,8 @@ impl Default for ModeConfig {
             label: None,
             fuse_standalone: true,
             daemon_socket: None,
+            sparse_device_size_mb: 50,
+            use_bump_allocator: false,
         }
     }
 }
@@ -127,6 +144,18 @@ impl ModeConfig {
     pub fn fuse_daemon(mut self, socket_path: PathBuf) -> Self {
         self.fuse_standalone = false;
         self.daemon_socket = Some(socket_path);
+        self
+    }
+
+    /// Sets the sparse backing disk image size in megabytes (FSKit mode).
+    pub fn with_sparse_device_size_mb(mut self, size_mb: u32) -> Self {
+        self.sparse_device_size_mb = size_mb;
+        self
+    }
+
+    /// Enables or disables BumpAllocator backend for kernel-assisted I/O (FSKit mode).
+    pub fn with_bump_allocator(mut self, enabled: bool) -> Self {
+        self.use_bump_allocator = enabled;
         self
     }
 }

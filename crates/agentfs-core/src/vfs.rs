@@ -6303,6 +6303,31 @@ impl FsCore {
         Ok(())
     }
 
+    /// Switch the storage backend to BumpAllocator mode after FsCore creation.
+    ///
+    /// This reconfigures the FsCore to use a bump-pointer allocator backed by
+    /// the given device path, enabling kernel-assisted I/O via physical extent
+    /// reporting. The device file must already exist and have non-zero size.
+    ///
+    /// This should only be called on a freshly created FsCore before any data
+    /// has been written, as existing in-memory data will not be migrated.
+    pub fn set_backstore_bump_allocator(
+        &mut self,
+        device_path: &Path,
+        block_size: u64,
+    ) -> FsResult<()> {
+        let backend = crate::bump_allocator::BumpAllocatorBackend::new(
+            device_path.to_path_buf(),
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: device_path.to_path_buf(),
+            block_size,
+        };
+        Ok(())
+    }
+
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
         let (node_id, _) = self.resolve_path(pid, path)?;

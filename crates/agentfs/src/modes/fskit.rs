@@ -71,12 +71,14 @@ pub(crate) mod fskit_impl {
     use tokio::time::{Duration, sleep};
     use tracing::{debug, info, warn};
 
-    /// Size of the sparse backing image in megabytes.
+    /// Default size of the sparse backing image in megabytes.
     ///
     /// FSKit requires a raw disk image as a backing store. 50 MB is sufficient
     /// for typical AgentFS operations and matches the size used in the reference
     /// shell test (`tests/fskit/test_basic_mount.sh`).
-    const BACKING_IMAGE_SIZE_MB: u32 = 50;
+    ///
+    /// This default is used when `ModeConfig::sparse_device_size_mb` is not set.
+    const DEFAULT_BACKING_IMAGE_SIZE_MB: u32 = 50;
 
     /// Maximum number of retries when verifying the mount succeeded.
     const MOUNT_VERIFY_RETRIES: u32 = 20;
@@ -244,10 +246,14 @@ pub(crate) mod fskit_impl {
 
     /// Create a sparse backing disk image using the shared hdiutil utility.
     ///
-    /// The image is created inside the given temporary directory.
-    async fn create_backing_image(temp_dir: &std::path::Path) -> Result<PathBuf, AgentFsError> {
+    /// The image is created inside the given temporary directory with the
+    /// specified size in megabytes.
+    async fn create_backing_image(
+        temp_dir: &std::path::Path,
+        size_mb: u32,
+    ) -> Result<PathBuf, AgentFsError> {
         let image_path = temp_dir.join("backing.dmg");
-        crate::hdiutil::create_backing_image(&image_path, BACKING_IMAGE_SIZE_MB)
+        crate::hdiutil::create_backing_image(&image_path, size_mb)
             .await
             .map_err(|e| AgentFsError::MountFailed(e))?;
         Ok(image_path)
@@ -473,7 +479,12 @@ pub(crate) mod fskit_impl {
             debug!("Created temp directory: {}", temp_dir.path().display());
 
             // Step 3: Create the sparse backing disk image.
-            let backing_image = create_backing_image(temp_dir.path()).await?;
+            let image_size_mb = if config.sparse_device_size_mb > 0 {
+                config.sparse_device_size_mb
+            } else {
+                DEFAULT_BACKING_IMAGE_SIZE_MB
+            };
+            let backing_image = create_backing_image(temp_dir.path(), image_size_mb).await?;
 
             // Step 4: Attach the image as a raw block device.
             let device_path = attach_device(&backing_image).await?;

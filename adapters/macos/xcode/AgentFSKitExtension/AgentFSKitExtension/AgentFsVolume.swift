@@ -82,6 +82,9 @@ func af_control_request(_ fs: UInt64, _ request_data: UnsafePointer<UInt8>?, _ r
 @_silgen_name("af_set_overlay_root")
 func af_set_overlay_root(_ fs: UInt64, _ lower_root: UnsafePointer<CChar>?) -> Int32
 
+@_silgen_name("af_set_backstore")
+func af_set_backstore(_ fs: UInt64, _ device_path: UnsafePointer<CChar>?, _ block_size: UInt64) -> Int32
+
 /// Physical extent on the backing block device.
 struct AfBlockExtent {
     var device_offset: UInt64
@@ -212,6 +215,8 @@ final class AgentFsVolume: FSVolume {
     private static let controlRpcXattr = "user.afs.rpc"
     /// The xattr name used for overlay root configuration.
     private static let overlayXattr = "user.afs.overlay"
+    /// The xattr name used for backstore configuration (BumpAllocator mode).
+    private static let backstoreXattr = "user.afs.backstore"
     private static let controlRpcXattrBytes = Data("user.afs.rpc".utf8)
     /// Pending control response buffer, keyed by file handle.
     private var controlResponses: [UInt64: Data] = [:]
@@ -1761,6 +1766,31 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                 af_set_overlay_root(handleId, cPath)
             }
             AgentFsVolume.debugLog("setXattr overlay: result=\(rc)")
+            if rc != 0 {
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+            }
+            return
+        }
+        // Handle backstore configuration: user.afs.backstore
+        // Value format: JSON with "device_path" and optional "block_size" fields.
+        if nameStr == AgentFsVolume.backstoreXattr {
+            guard let data = value else {
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            let jsonStr = String(decoding: data, as: UTF8.self)
+            AgentFsVolume.debugLog("setXattr backstore: json=\(jsonStr)")
+            // Parse JSON to extract device_path and block_size
+            guard let jsonData = jsonStr.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let devicePath = json["device_path"] as? String else {
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            let blockSize = (json["block_size"] as? UInt64) ?? 4096
+            let handleId = coreHandleId
+            let rc = devicePath.withCString { cPath in
+                af_set_backstore(handleId, cPath, blockSize)
+            }
+            AgentFsVolume.debugLog("setXattr backstore: result=\(rc)")
             if rc != 0 {
                 throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }

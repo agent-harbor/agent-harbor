@@ -49,5 +49,6 @@ int agentfs_bridge_xattr_set(void* core, const char* path, const char* name, con
 int agentfs_bridge_xattr_list(void* core, const char* path, void* buffer, size_t buffer_size, size_t* out_len);
 int af_control_request(uint64_t fs, const uint8_t* request_data, size_t request_len, uint8_t* response_data, size_t response_max_len, size_t* response_actual_len);
 int af_set_overlay_root(uint64_t fs, const char* lower_root);
+int af_set_backstore(uint64_t fs, const char* device_path, uint64_t block_size);
 
 #endif // AGENTFSKITFFI_H
