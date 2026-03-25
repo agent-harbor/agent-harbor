@@ -25,6 +25,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 mockall = { workspace = true }
 tempfile = { workspace = true }
+toml = { workspace = true }
 
 # Unix-only dependencies
 [target.'cfg(unix)'.dependencies]
