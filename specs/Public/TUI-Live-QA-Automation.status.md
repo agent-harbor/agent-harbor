@@ -78,6 +78,30 @@ Build a "Playwright for the TUI" workflow that can:
 - Added regression coverage for the inherited-lock case so prepared dirty
   workspaces can still create their task branch after a snapshot/clone carries
   over a transient git lock file.
+- The follow-up `qa-dev-loop-38` focused reruns exposed one more attached-runner
+  gap. Exact agent-selector option ids were being discovered from inspect, but
+  `control_click_target()` still only treated dashboard-card targets as live
+  click candidates, so modal option clicks could time out and fall back to
+  brittle selector state.
+- `control_click_target()` now accepts both dashboard targets and
+  `active_modal.options` ids as valid live click targets, which makes attached
+  modal-option clicks deterministic instead of relying on keyboard fallback for
+  exact-option selection.
+- The same `qa-dev-loop-38` cycle also surfaced a Section A false failure in
+  `DS-011`: the newline demo could start while a stale modal still had focus,
+  so the multiline prompt was typed into the wrong UI and the draft capture
+  looked truncated even though the underlying `Ctrl+J` path was still healthy.
+- Section A now explicitly closes any visible modal and refocuses the draft
+  textarea before the `DS-011` multiline prompt demo, and a focused rerun on
+  `qa-dev-loop-38` restored `DS-011` to `PASS`.
+- Attached baseline reset no longer drives the visible selector modal just to
+  restore the current agent. It now uses the direct draft-agent setter before
+  reopening launch defaults, which removes another source of selector-modal
+  drift between sections.
+- Added structural regression coverage in
+  `crates/ah-tui/tests/qa_env_propagation_tests.rs` for both changes: modal
+  option target ids must be treated as live click candidates, and Section A
+  must refocus the draft textarea before the `DS-011` newline demo.
 - The fresh rebuilt rerun on `qa-dev-loop-32` cleared the earlier late-launch,
   agent-pane, arena, worktree, and help/search regressions all the way through
   `DS-283`, but it exposed one remaining runner failure in `DS-277` and two

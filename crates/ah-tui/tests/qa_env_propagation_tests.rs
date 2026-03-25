@@ -695,15 +695,15 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     assert!(
         reset_fn.contains("restore_attached_primary_draft_launch_defaults")
-            && reset_fn.contains("select_attached_dashboard_agent")
+            && reset_fn.contains("set_attached_dashboard_agents \"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\"")
             && reset_fn.contains("clear_visible_tasks_in_attached_dashboard")
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
-        "attached baseline reset should restore the current agent selection, restore launch defaults, clear leftover task cards, and wait for the draft to settle"
+        "attached baseline reset should restore the current direct agent selection, restore launch defaults, clear leftover task cards, and wait for the draft to settle"
     );
     assert!(
         !reset_fn.contains("normalize_attached_primary_draft_state || true")
             && !reset_fn.contains("restore_attached_primary_draft_baseline || true")
-            && !reset_fn.contains("select_attached_dashboard_agent || true")
+            && !reset_fn.contains("set_attached_dashboard_agents \"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\" || true")
             && !reset_fn.contains("restore_attached_primary_draft_launch_defaults || true")
             && !reset_fn.contains("wait_for_attached_primary_draft_baseline 10 || true"),
         "attached baseline reset should not ignore baseline restore failures"
@@ -711,7 +711,7 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     writeln!(
         log,
-        "PASS: attached baseline reset restores the current agent, launch defaults, clears leftover tasks, and fails fast when the draft is still dirty"
+        "PASS: attached baseline reset restores the current direct agent, launch defaults, clears leftover tasks, and fails fast when the draft is still dirty"
     )
     .unwrap();
 }
@@ -731,15 +731,45 @@ fn qa_script_waits_for_dashboard_targets_before_clicking() {
 
     assert!(
         click_fn.contains(".dashboard.targets[]? | select(.id == $id)")
+            && click_fn.contains(".dashboard.active_modal.options[]? | select(.id == $id)")
             && click_fn.contains("while ((attempts < 10))")
             && click_fn.contains("sleep_ms 150")
             && click_fn.contains("return 1"),
-        "control_click_target() should wait for inspect-driven target presence before clicking and fail cleanly when the target never appears"
+        "control_click_target() should wait for inspect-driven target or modal-option presence before clicking and fail cleanly when the id never appears"
     );
 
     writeln!(
         log,
         "PASS: control_click_target waits for target ids before issuing the click"
+    )
+    .unwrap();
+}
+
+/// The attached Section A newline demo should explicitly close stale modals and
+/// refocus the draft textarea before typing, otherwise multiline input can be
+/// sent into a leftover selector modal instead of the task description.
+#[test]
+fn qa_script_refocuses_textarea_before_ds011_newline_demo() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_refocuses_textarea_before_ds011_newline_demo");
+
+    let source = read_qa_script();
+    let section_a = source
+        .split("run_section_a() {")
+        .nth(1)
+        .expect("run_section_a() should exist");
+
+    assert!(
+        section_a.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && section_a.contains("close_visible_modal_if_any")
+            && section_a.contains("focus_draft_textarea")
+            && section_a.contains("type_prompt \"first line\""),
+        "Section A should close stale modals and refocus the draft textarea before the DS-011 newline demo"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section A refocuses the draft textarea before the DS-011 newline demo"
     )
     .unwrap();
 }

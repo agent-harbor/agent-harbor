@@ -487,7 +487,8 @@ control_click_target() {
 
   while ((attempts < 10)); do
     if control_inspect_json 2>/dev/null | jq -e --arg id "$target_id" '
-      .dashboard.targets[]? | select(.id == $id)
+      (.dashboard.targets[]? | select(.id == $id))
+      // (.dashboard.active_modal.options[]? | select(.id == $id))
     ' >/dev/null 2>&1; then
       "${AH_BINARY}" tui --name "${ATTACH_NAME}" click --target dashboard --target-id "${target_id}" >/dev/null 2>/dev/null
       sleep_ms "$ACTION_SETTLE_MS"
@@ -521,7 +522,7 @@ reset_attached_dashboard_drafts_to_baseline() {
   control_reset_drafts 1 true || control_send_replace "" || return 1
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
-  select_attached_dashboard_agent || return 1
+  set_attached_dashboard_agents "$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")" || return 1
   restore_attached_primary_draft_launch_defaults || return 1
   clear_visible_tasks_in_attached_dashboard
   wait_for_attached_primary_draft_baseline 10 || return 1
@@ -1937,6 +1938,11 @@ run_section_a() {
 
     # DS-011/DS-012: Shift+Enter / Ctrl+J newline insertion
     # Type text, then insert a newline via Ctrl+J
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      close_visible_modal_if_any
+      focus_draft_textarea
+      sleep_ms 200
+    fi
     type_prompt "first line"
     send_keys C-j
     sleep_ms 200
