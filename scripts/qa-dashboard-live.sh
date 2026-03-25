@@ -1536,17 +1536,14 @@ select_attached_dashboard_agent_from_target() {
     option_id=""
     for option_text in "${candidates[@]}"; do
       [[ -n "$option_text" ]] || continue
-      option_id="$(attached_modal_option_id_by_text "$option_text")"
-      if [[ -n "$option_id" ]]; then
-        break
-      fi
       option_index="$(attached_modal_option_index_by_text "$option_text")"
-      if [[ -n "$option_index" ]]; then
+      option_id="$(attached_modal_option_id_by_text "$option_text")"
+      if [[ -n "$option_id" || -n "$option_index" ]]; then
         break
       fi
     done
 
-    if [[ -z "$option_index" ]]; then
+    if [[ -z "$option_id" && -z "$option_index" ]]; then
       if [[ -n "$filter_query" ]]; then
         clear_modal_text_input
         send_literal_slow "$filter_query"

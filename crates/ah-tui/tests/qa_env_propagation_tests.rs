@@ -641,6 +641,43 @@ fn qa_script_falls_back_to_keyboard_selection_after_click_noop() {
     .unwrap();
 }
 
+/// Exact modal option ids should not be discarded as "missing option index"
+/// inside the attached selector loop. If inspect already exposes the exact
+/// modal target id, the script must still enter the selection path instead of
+/// falling back to repeated filter retries.
+#[test]
+fn qa_script_treats_exact_option_ids_as_valid_selection_candidates() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_treats_exact_option_ids_as_valid_selection_candidates");
+
+    let source = read_qa_script();
+
+    let selector_fn = source
+        .split("select_attached_dashboard_agent_from_target() {")
+        .nth(1)
+        .expect("select_attached_dashboard_agent_from_target() should exist");
+
+    assert!(
+        selector_fn
+            .contains("option_index=\"$(attached_modal_option_index_by_text \"$option_text\")\""),
+        "selector should compute the visible modal option index alongside the exact option id"
+    );
+    assert!(
+        selector_fn.contains("if [[ -n \"$option_id\" || -n \"$option_index\" ]]; then"),
+        "selector should treat either an exact option id or a visible option index as a valid match"
+    );
+    assert!(
+        selector_fn.contains("if [[ -z \"$option_id\" && -z \"$option_index\" ]]; then"),
+        "selector should only retry filtering when neither the exact id nor the option index exists"
+    );
+
+    writeln!(
+        log,
+        "PASS: exact modal option ids remain valid selection candidates in the attached selector"
+    )
+    .unwrap();
+}
+
 /// Attached baseline resets should explicitly restore launch defaults and wait
 /// for the draft to settle before late-section assertions start sampling state.
 #[test]

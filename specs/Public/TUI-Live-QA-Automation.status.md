@@ -613,6 +613,8 @@ Fix status:
   - when the exact modal option is visible but click selection is a no-op, the
     runner now still falls back to `selected_index -> option_index -> Enter`
     keyboard navigation before it records `DS-028` as failed
+  - fixed a control-flow bug in that fallback: exact modal option ids are no
+    longer discarded as "missing option index" before the selection step runs
 
 ## Verified Bug Backlog From `qa-dev-loop-4`
 
