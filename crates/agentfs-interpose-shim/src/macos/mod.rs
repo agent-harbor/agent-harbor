@@ -163,6 +163,12 @@ fn daemon_error_to_errno(error_msg: &str) -> c_int {
         libc::EMFILE
     } else if error_msg.contains("busy") {
         libc::EBUSY
+    } else if error_msg.contains("File name too long") || error_msg.contains("name too long") {
+        libc::ENAMETOOLONG
+    } else if error_msg.contains("too many levels of symbolic links")
+        || error_msg.contains("Too many levels of symbolic links")
+    {
+        libc::ELOOP
     } else {
         // Default to EIO for unknown errors
         libc::EIO

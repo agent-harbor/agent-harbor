@@ -3816,6 +3816,16 @@ impl FsCore {
                     return Err("File exists".to_string());
                 }
 
+                // Check if the resolved node is a directory
+                {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if matches!(&node.kind, NodeKind::Directory { .. }) && write {
+                            return Err("Is a directory".to_string());
+                        }
+                    }
+                }
+
                 // If the resolved node is a symlink, follow it by resolving the target
                 let effective_vfs_path = {
                     let nodes = self.nodes.lock().unwrap();
