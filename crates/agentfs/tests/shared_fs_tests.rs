@@ -4442,3 +4442,186 @@ async fn test_dir_perm_enforce_ops(
         )
     });
 }
+
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_pwrite_pread_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_pwrite_pread_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+    require_test_helper!();
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_pwrite_pread_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+    let result = setup
+        .run_command("pwrite-pread-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "pwrite-pread-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_open_excl_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_open_excl_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+    require_test_helper!();
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_open_excl_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+    let result = setup.run_command("open-excl-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "open-excl-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_ctime_update_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_ctime_update_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+    require_test_helper!();
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_ctime_update_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+    let result = setup
+        .run_command("ctime-update-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "ctime-update-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_rename_open_fd_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_rename_open_fd_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+    require_test_helper!();
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_rename_open_fd_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+    let result = setup
+        .run_command("rename-open-fd-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "rename-open-fd-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_nlink_rename_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_nlink_rename_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+    require_test_helper!();
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_nlink_rename_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+    let result = setup
+        .run_command("nlink-rename-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "nlink-rename-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}

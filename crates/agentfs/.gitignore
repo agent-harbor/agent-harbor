@@ -91,3 +91,8 @@ flock_*
 fsync_*
 open_pedge_*
 dir_perm_*
+pwrp_*
+oexcl_*
+ctime_*
+rnfd_*
+nlrn_*

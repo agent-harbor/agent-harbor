@@ -130,6 +130,11 @@ fn main() {
         "fsync-ops" => special::test_fsync_ops(test_args),
         "open-path-edge-ops" => special::test_open_path_edge_ops(test_args),
         "dir-perm-enforce-ops" => special::test_dir_perm_enforce_ops(test_args),
+        "pwrite-pread-ops" => special::test_pwrite_pread_ops(test_args),
+        "open-excl-ops" => special::test_open_excl_ops(test_args),
+        "ctime-update-ops" => special::test_ctime_update_ops(test_args),
+        "rename-open-fd-ops" => special::test_rename_open_fd_ops(test_args),
+        "nlink-rename-ops" => special::test_nlink_rename_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
