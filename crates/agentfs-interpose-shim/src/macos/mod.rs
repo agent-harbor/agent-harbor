@@ -2911,6 +2911,108 @@ mod interpose {
         }
     }
 
+    /// Send ftruncate request to truncate file by file descriptor.
+    /// FD-BASED operation: returns InterposeError for inherited fd classification.
+    fn send_ftruncate_request_typed(fd: c_int, length: off_t) -> Result<(), InterposeError> {
+        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        let request = Request::ftruncate(handle_token, length as u64);
+
+        match send_request(request, |response| match response {
+            Response::Ftruncate(_) => {
+                log_message(&format!("received ftruncate response for fd {}", fd));
+                Some(Ok(()))
+            }
+            Response::Error(err) => {
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
+            }
+            _ => None,
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
+            Err(conn_err) => Err(connection_error(conn_err)),
+        }
+    }
+
+    /// Send futimes request to change file timestamps by file descriptor.
+    /// FD-BASED operation: returns InterposeError for inherited fd classification.
+    fn send_futimes_request_typed(
+        fd: c_int,
+        times: Option<&[timespec; 2]>,
+    ) -> Result<(), InterposeError> {
+        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        let times_data = times.map(|t| {
+            (
+                TimespecData {
+                    tv_sec: t[0].tv_sec as u64,
+                    tv_nsec: t[0].tv_nsec as u32,
+                },
+                TimespecData {
+                    tv_sec: t[1].tv_sec as u64,
+                    tv_nsec: t[1].tv_nsec as u32,
+                },
+            )
+        });
+        let request = Request::futimes(handle_token, times_data);
+
+        match send_request(request, |response| match response {
+            Response::Futimes(_) => {
+                log_message(&format!("received futimes response for fd {}", fd));
+                Some(Ok(()))
+            }
+            Response::Error(err) => {
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
+            }
+            _ => None,
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
+            Err(conn_err) => Err(connection_error(conn_err)),
+        }
+    }
+
+    /// Send futimens request to change file timestamps by file descriptor (nanosecond precision).
+    /// FD-BASED operation: returns InterposeError for inherited fd classification.
+    fn send_futimens_request_typed(
+        fd: c_int,
+        times: Option<&[timespec; 2]>,
+    ) -> Result<(), InterposeError> {
+        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        let times_data = times.map(|t| {
+            (
+                TimespecData {
+                    tv_sec: t[0].tv_sec as u64,
+                    tv_nsec: t[0].tv_nsec as u32,
+                },
+                TimespecData {
+                    tv_sec: t[1].tv_sec as u64,
+                    tv_nsec: t[1].tv_nsec as u32,
+                },
+            )
+        });
+        let request = Request::futimens(handle_token, times_data);
+
+        match send_request(request, |response| match response {
+            Response::Futimens(_) => {
+                log_message(&format!("received futimens response for fd {}", fd));
+                Some(Ok(()))
+            }
+            Response::Error(err) => {
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
+            }
+            _ => None,
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
+            Err(conn_err) => Err(connection_error(conn_err)),
+        }
+    }
+
     /// Send fstatat request and receive file status relative to directory fd
     fn send_fstatat_request(dirfd: c_int, path: &CStr, flags: c_int) -> Result<StatData, String> {
         let resolved_path = resolve_at_path(dirfd, path);
@@ -3667,9 +3769,30 @@ mod interpose {
         unsafe fn ftruncate(fd: c_int, length: off_t) -> c_int => my_ftruncate {
             log_message(&format!("interposing ftruncate({}, {})", fd, length));
 
-            // ftruncate operates on a real fd received via SCM_RIGHTS.
-            // Always use the real syscall since the fd points to the actual file.
-            stackable_hooks::call_next!(fd, length)
+            match send_ftruncate_request_typed(fd, length) {
+                Ok(()) => {
+                    log_message(&format!("ftruncate succeeded for fd {}", fd));
+                    0
+                }
+                Err(InterposeError::InheritedFd(err)) => {
+                    log_message(&format!("ftruncate: inherited fd ({}), falling back to original", err));
+                    stackable_hooks::call_next!(fd, length)
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    log_message(&format!("ftruncate failed (daemon): {} - propagating error", err));
+                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    -1
+                }
+                Err(InterposeError::ConnectionFailed(err)) => {
+                    log_message(&format!("ftruncate failed (connection): {} - failing with EIO", err));
+                    unsafe { *libc::__error() = libc::EIO };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("ftruncate: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(fd, length)
+                }
+            }
         }
     }
 
@@ -3714,9 +3837,36 @@ mod interpose {
         unsafe fn futimes(fd: c_int, times: *const timespec) -> c_int => my_futimes {
             log_message(&format!("interposing futimes({})", fd));
 
-            // futimes operates on a real fd received via SCM_RIGHTS.
-            // Always use the real syscall since the fd points to the actual file.
-            stackable_hooks::call_next!(fd, times)
+            let times_opt = if times.is_null() {
+                None
+            } else {
+                Some(unsafe { &std::ptr::read(times as *const [timespec; 2]) })
+            };
+
+            match send_futimes_request_typed(fd, times_opt) {
+                Ok(()) => {
+                    log_message(&format!("futimes succeeded for fd {}", fd));
+                    0
+                }
+                Err(InterposeError::InheritedFd(err)) => {
+                    log_message(&format!("futimes: inherited fd ({}), falling back to original", err));
+                    stackable_hooks::call_next!(fd, times)
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    log_message(&format!("futimes failed (daemon): {} - propagating error", err));
+                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    -1
+                }
+                Err(InterposeError::ConnectionFailed(err)) => {
+                    log_message(&format!("futimes failed (connection): {} - failing with EIO", err));
+                    unsafe { *libc::__error() = libc::EIO };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("futimes: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(fd, times)
+                }
+            }
         }
     }
 
@@ -3758,13 +3908,42 @@ mod interpose {
     }
 
     /// Interposed futimens function
+    ///
+    /// FD-based operation: for inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn futimens(fd: c_int, times: *const timespec) -> c_int => my_futimens {
             log_message(&format!("interposing futimens({})", fd));
 
-            // futimens operates on a real fd received via SCM_RIGHTS.
-            // Always use the real syscall since the fd points to the actual file.
-            stackable_hooks::call_next!(fd, times)
+            let times_opt = if times.is_null() {
+                None
+            } else {
+                Some(unsafe { &std::ptr::read(times as *const [timespec; 2]) })
+            };
+
+            match send_futimens_request_typed(fd, times_opt) {
+                Ok(()) => {
+                    log_message(&format!("futimens succeeded for fd {}", fd));
+                    0
+                }
+                Err(InterposeError::InheritedFd(err)) => {
+                    log_message(&format!("futimens: inherited fd ({}), falling back to original", err));
+                    stackable_hooks::call_next!(fd, times)
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    log_message(&format!("futimens failed (daemon): {} - propagating error", err));
+                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    -1
+                }
+                Err(InterposeError::ConnectionFailed(err)) => {
+                    log_message(&format!("futimens failed (connection): {} - failing with EIO", err));
+                    unsafe { *libc::__error() = libc::EIO };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("futimens: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(fd, times)
+                }
+            }
         }
     }
 

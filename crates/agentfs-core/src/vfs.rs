@@ -3810,18 +3810,37 @@ impl FsCore {
         // Check if path exists in upper layer (use original path for resolve_path
         // since it does its own path normalization)
         match self.resolve_path(&pid_struct, path) {
-            Ok(_) => {
+            Ok((node_id, _)) => {
                 // O_CREAT|O_EXCL: file must not already exist
                 if create && excl {
                     return Err("File exists".to_string());
                 }
+
+                // If the resolved node is a symlink, follow it by resolving the target
+                let effective_vfs_path = {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if let NodeKind::Symlink { target } = &node.kind {
+                            // Resolve symlink target relative to the symlink's parent directory
+                            let parent = vfs_path.parent().unwrap_or(Path::new("/"));
+                            let resolved = parent.join(target);
+                            std::borrow::Cow::Owned(resolved)
+                        } else {
+                            vfs_path.clone()
+                        }
+                    } else {
+                        vfs_path.clone()
+                    }
+                };
+
                 // File exists in upper layer - open directly from backstore
                 if let Some(backstore) = &self.backstore {
                     use std::os::unix::io::IntoRawFd;
 
-                    // Use vfs_path for constructing the upper path
-                    let upper_path =
-                        backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                    // Use effective_vfs_path for constructing the upper path
+                    let upper_path = backstore
+                        .root_path()
+                        .join(effective_vfs_path.strip_prefix("/").unwrap_or(&effective_vfs_path));
 
                     let mut open_options = std::fs::OpenOptions::new();
                     open_options.read(read);

@@ -2955,20 +2955,51 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let interpose_path = interpose_handle_paths.get(&ftruncate_req.fd).cloned();
                         if let Some(ref path) = interpose_path {
-                            // Interpose mode: truncate the real file on disk
-                            let result: Result<(), String> = std::fs::OpenOptions::new()
-                                .write(true)
-                                .open(path)
-                                .and_then(|f| f.set_len(ftruncate_req.length))
-                                .map_err(|e| format!("ftruncate failed: {}", e));
+                            // Interpose mode: open via fd_open to resolve path to
+                            // the backstore file, then ftruncate the real fd and close it.
+                            let result: Result<(), String> = {
+                                let mut daemon_guard = daemon.lock().unwrap();
+                                match daemon_guard.handle_fd_open(
+                                    path.clone(),
+                                    agentfs_core::platform::O_WRONLY,
+                                    0o644,
+                                    client_pid,
+                                    "ftruncate",
+                                ) {
+                                    Ok(fd) => {
+                                        let truncate_result = unsafe {
+                                            libc::ftruncate(fd, ftruncate_req.length as i64)
+                                        };
+                                        unsafe { libc::close(fd) };
+                                        if truncate_result == 0 {
+                                            Ok(())
+                                        } else {
+                                            Err(format!(
+                                                "ftruncate failed: {}",
+                                                std::io::Error::last_os_error()
+                                            ))
+                                        }
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            };
                             match result {
                                 Ok(()) => {
+                                    // Also update VFS metadata so fstat() returns correct size
+                                    let _ = daemon.lock().unwrap().core.lock().unwrap().truncate(
+                                        &pid,
+                                        std::path::Path::new(path),
+                                        ftruncate_req.length,
+                                    );
                                     let response = Response::ftruncate();
                                     send_response(&mut stream, &response);
                                 }
                                 Err(e) => {
                                     let errno = string_error_to_errno(&e);
-                                    let response = Response::error(e, Some(errno));
+                                    let response = Response::error(
+                                        format!("ftruncate failed: {}", e),
+                                        Some(errno),
+                                    );
                                     send_response(&mut stream, &response);
                                 }
                             }
