@@ -614,6 +614,10 @@ Legend:
   key event and calls `clear_dashboard_mouse_handoff_suspension()` + re-enables crossterm
   mouse capture if the user has returned to the dashboard via F1 (tmux `run-shell` binding).
   Related: DS-091.
+- `DS-309` `Open -> F1 -> first mouse click` succeeds without requiring an extra keyboard action after returning to the dashboard. `GAP`
+  Scenario: Open a task window from the dashboard, return with `F1`, and immediately click a dashboard control such as `Info`, `Open`, or a draft-field/modal launcher without pressing any intermediate key.
+  Verification: The first click after `F1` is honored, the intended dashboard action fires on that click, and the user does not need a sacrificial keyboard event to clear residual tmux/dashboard handoff state.
+  Gap: We have regression coverage for the suspension state machine (`DS-110`, `DS-111`) and live coverage for `Open`/`F1`, but not yet a dedicated end-to-end regression that proves the first post-`F1` mouse click works in the real handoff path.
 - `DS-112` Channel-close fallback emits Completed (not Failed) when broadcast stream closes. `AUTO-PASS`
   Test: `task_marks_failed_when_event_stream_closes_without_terminal_status` (`crates/ah-tui/tests/task_launch_defaults_tests.rs`)
   Note: Test name retained for history; assertion updated to expect `TaskState::Completed`.

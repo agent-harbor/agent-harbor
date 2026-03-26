@@ -61,6 +61,9 @@ Build a "Playwright for the TUI" workflow that can:
     task in one go, in addition to the existing repeated five-launch matrix
   - upgrade the runner from text-only pane captures toward full dashboard +
     agent-window screenshot artifacts that a human observer can audit visually
+  - add or extend Rust-suite automated regression coverage for each master-list
+    scenario while the next live dashboard verification wave is running, so
+    every live-observed scenario eventually has a durable non-chat regression
 
 - The `qa-dev-loop-37` attached rerun exposed two attached-runner regressions in
   the shared draft-reset path. First, launch-options clicks could race a modal
@@ -270,6 +273,7 @@ Build a "Playwright for the TUI" workflow that can:
 - No compact focused-scenario manifest for a first live campaign
 - The current CLI/control socket surface does not yet expose granular dashboard input and capture primitives
 - No preflight/authentication contract for runs that depend on already-authenticated live agent providers
+- The Rust suite still does not provide one dedicated automated regression path for every scenario in the master dashboard list
 
 ## Initial Constraints
 
@@ -315,6 +319,11 @@ now tracked as master-list scenarios/gaps rather than undocumented chat notes.
   - attached QA artifacts must graduate from text/json pane captures to full
     dashboard and agent-window screenshots whenever we claim screenshot
     coverage for a scenario result
+- Next-run verification/test plan:
+  - cover the new `Open -> F1 -> first mouse click` scenario during the next
+    live dashboard run
+  - use that same run to identify missing Rust regression tests and add them so
+    the master list trends toward one automated regression per scenario
 
 ## Preferred Automation Surface
 
