@@ -210,6 +210,7 @@ fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
         FsError::NotImplemented => libc::ENOSYS as u32,
         FsError::PathOutsideWorkspace => libc::EACCES as u32,
         FsError::ReadOnlyFilesystem => libc::EROFS as u32,
+        FsError::TooManySymlinks => libc::ELOOP as u32,
         FsError::Io(_) => libc::EIO as u32,
     }
 }

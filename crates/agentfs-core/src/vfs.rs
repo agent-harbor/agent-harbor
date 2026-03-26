@@ -6424,8 +6424,52 @@ impl FsCore {
         }
 
         // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
-        match self.getattr_with_node_id(pid, path) {
-            Ok((attrs, node_id)) => self.attributes_to_stat_data(attrs, node_id, Some(path)),
+        // stat() follows symlinks, so if the resolved node is a symlink, follow the target
+        self.stat_follow_symlinks(pid, path, 0)
+    }
+
+    /// Stat with symlink following (up to max depth to prevent loops)
+    fn stat_follow_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<StatData> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                // Check if the resolved node is a symlink
+                let symlink_target = {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if let NodeKind::Symlink { target } = &node.kind {
+                            Some(target.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(target) = symlink_target {
+                    // Resolve symlink target relative to parent directory
+                    let parent = path.parent().unwrap_or(Path::new("/"));
+                    let resolved = parent.join(&target);
+                    self.stat_follow_symlinks(pid, &resolved, depth + 1)
+                } else {
+                    let attrs = self.get_node_attributes(node_id)?;
+                    self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+                }
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower(pid) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        let attrs = lower_fs.stat(path)?;
+                        return self.attributes_to_stat_data(attrs, None, Some(path));
+                    }
+                }
+                Err(FsError::NotFound)
+            }
             Err(e) => Err(e),
         }
     }
@@ -7498,6 +7542,34 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             if let Some(node) = nodes.get_mut(&node_id) {
                 node.times.ctime = Self::current_timestamp();
+            }
+        }
+
+        // Create a hard link on the backstore so fd_open can find the file at the new path
+        if let Some(backstore) = &self.backstore {
+            let to_backstore = |p: &Path| -> PathBuf {
+                let vfs_path = if self.config.interpose.enabled {
+                    if let Some(ref lower_root) = self.config.overlay.lower_root {
+                        if let Ok(relative) = p.strip_prefix(lower_root) {
+                            PathBuf::from("/").join(relative)
+                        } else {
+                            p.to_path_buf()
+                        }
+                    } else {
+                        p.to_path_buf()
+                    }
+                } else {
+                    p.to_path_buf()
+                };
+                backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
+            };
+            let old_bs = to_backstore(old_path);
+            let new_bs = to_backstore(new_path);
+            if old_bs.exists() {
+                if let Some(parent) = new_bs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::hard_link(&old_bs, &new_bs);
             }
         }
 

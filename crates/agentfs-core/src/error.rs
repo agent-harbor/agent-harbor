@@ -44,6 +44,8 @@ pub enum FsError {
     PathOutsideWorkspace,
     #[error("read-only filesystem")]
     ReadOnlyFilesystem,
+    #[error("too many levels of symbolic links")]
+    TooManySymlinks,
 }
 
 pub type FsResult<T> = Result<T, FsError>;
