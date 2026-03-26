@@ -1292,3 +1292,80 @@ Important rerun note:
 - `Section AJ` still failed because non-target scenario `DS-271` regressed
   during the same section replay, but the target scenario `DS-268` itself
   passed.
+
+## Targeted Fix Follow-Up After `qa-dev-loop-65`
+
+Fresh targeted verification after the `qa-dev-loop-65` rebuild started with:
+
+- `DS-300` `PASS`
+- `DS-305` `PASS`
+- `DS-287` `FAIL`
+- `DS-303` `FAIL`
+
+The follow-up work split into product fixes versus runner fixes:
+
+- Product-side tmux mouse contract:
+  - installed an explicit root-table `MouseDown1Pane` binding in
+    `crates/ah-cli/src/tui.rs`
+  - contract: forward to mouse-tracking applications via `send-keys -M`,
+    otherwise `select-pane -t =`
+  - goal: restore split-pane click switching in arena/task windows without
+    relying on an implicit tmux default that was not active on fresh servers
+- Runner-side live verification hardening:
+  - `DS-303` no longer uses a fixed `12 x cursor-up` selection probe; it now
+    searches for visible non-empty lines (`directory:`, `OpenAI Codex`,
+    `Claude Code`, `model:`, prompt line) before asserting click-exit from
+    copy-mode
+  - attached branch-baseline restore now waits out the transient `-`
+    placeholder before declaring branch drift
+  - `DS-287` now clicks the opposite arena pane first and then returns to the
+    original pane, instead of incorrectly clicking the already-active pane
+    first
+  - `DS-287` no longer depends on the stale hard-coded
+    `GPT-5.2 Codex (medium)` arena pair; the scenario now uses a stable
+    supported pair (`Claude Opus 4.6` vs `GPT-5.4`) and keeps a selector
+    fallback path
+  - `control_send_replace` now retries and waits for the draft description to
+    settle before proceeding, addressing fresh-dashboard announcement races
+
+## Direct Live Verification (`qa-dev-loop-72`)
+
+Because the attached wrapper still hit intermittent announcement/setup races on
+fresh dashboards (`qa-dev-loop-71`), final confirmation for the remaining two
+scenarios was done directly through the live control socket plus real tmux pane
+interaction on a fresh dashboard `qa-dev-loop-72`.
+
+Direct live results:
+
+- `DS-287` `PASS`
+  - direct control-socket setup launched a 2-pane arena task on
+    `Claude Opus 4.6` vs `GPT-5.4`
+  - real tmux mouse injection switched to the opposite pane and back
+  - observed pane transition: `1 -> 0 -> 1`
+- `DS-303` `PASS`
+  - after dismissing the live Codex trust prompt in the agent pane, the direct
+    tmux copy-mode probe produced a non-empty copied selection
+  - a real tmux mouse click exited copy-mode cleanly
+  - observed mode transition: `1 -> 0`
+
+Regression checks around the same area:
+
+- `DS-089` `PASS`
+- `DS-161` `PASS`
+
+Important interpretation note:
+
+- `DS-287` and `DS-303` are no longer supported as product failures.
+- The remaining instability around them is in the attached runner/setup path,
+  not in the live dashboard behavior once driven directly.
+
+Spec / historical-note inconsistency discovered:
+
+- Older notes around the tmux mouse contract assumed root-table
+  `MouseDown1Pane` should remain unbound to preserve drag behavior.
+- Live split-pane verification showed that fresh tmux servers did not provide
+  reliable pane-click switching under that assumption.
+- Current product contract is now explicit:
+  root `MouseDown1Pane` forwards to mouse-aware applications and otherwise
+  selects the clicked pane, while drag/copy behavior continues through
+  `MouseDrag1Pane` / `MouseDragEnd1Pane`.

@@ -696,6 +696,7 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
     assert!(
         reset_fn.contains("restore_attached_primary_draft_launch_defaults")
             && reset_fn.contains("primary_agent=\"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\"")
+            && reset_fn.contains("set_attached_dashboard_agents \"$primary_agent\"")
             && reset_fn.contains(
                 "select_attached_dashboard_agent_from_target \"draft-action:agent\" \"$primary_agent\""
             )
@@ -716,6 +717,58 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
     writeln!(
         log,
         "PASS: attached baseline reset restores the exact primary agent, reapplies launch defaults, and clears leftover tasks"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift",
+    );
+
+    let source = read_qa_script();
+    let restore_fn = source
+        .split("restore_attached_primary_draft_baseline() {")
+        .nth(1)
+        .expect("restore_attached_primary_draft_baseline() should exist");
+
+    assert!(
+        restore_fn.contains("if [[ \"$current_branch\" == \"-\" ]]; then")
+            && restore_fn.contains("for wait_attempt in $(seq 1 20); do")
+            && restore_fn.contains("current_branch=\"$(attached_primary_draft_field branch)\"")
+            && restore_fn.contains("[[ \"$current_branch\" != \"-\" ]] && break"),
+        "attached branch baseline restore should wait out the transient '-' placeholder before treating it as real drift"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached branch baseline waits out transient placeholder values"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_control_send_replace_waits_for_draft_text_settle() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_control_send_replace_waits_for_draft_text_settle");
+
+    let source = read_qa_script();
+    let helper = source
+        .split("control_send_replace() {")
+        .nth(1)
+        .expect("control_send_replace() should exist");
+
+    assert!(
+        helper.contains("wait_for_attached_primary_draft_text \"$text\" 5")
+            && helper.contains("attached_primary_draft_field description")
+            && helper.contains("while ((attempts < 3)); do"),
+        "control_send_replace should retry and wait for the draft description to reflect the replacement text before proceeding"
+    );
+
+    writeln!(
+        log,
+        "PASS: control_send_replace waits for the draft text to settle before continuing"
     )
     .unwrap();
 }
@@ -1413,6 +1466,113 @@ fn qa_script_ds287_and_ds303_select_the_task_window_before_clicking() {
 }
 
 #[test]
+fn qa_script_ds287_keeps_arena_enabled_while_switching_agents() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds287_keeps_arena_enabled_while_switching_agents");
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let ds287 = section_al
+        .split("if should_run \"DS-287\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-288\"; then").next())
+        .expect("DS-287 block should exist");
+
+    assert!(
+        ds287.contains("arena_mode_enabled")
+            && ds287.contains("local arena_primary_profile=\"Claude Opus 4.6\"")
+            && ds287.contains("local arena_opponent_profile=\"GPT-5.4\"")
+            && ds287.contains("set_attached_dashboard_agents \"$arena_primary_profile\" \"$arena_opponent_profile\"")
+            && ds287.contains("select_attached_dashboard_agent_from_target \"draft-action:opponent-agent\" \"$arena_opponent_profile\"")
+            && ds287.contains("if [[ \"$active_before\" == \"0\" ]]; then")
+            && ds287.contains("first_click_pane=\"1\"")
+            && ds287.contains("first_click_pane=\"0\"")
+            && ds287.contains("click_window_pane_center \"$arena_window\" \"$first_click_pane\"")
+            && ds287.contains("click_window_pane_center \"$arena_window\" \"$second_click_pane\"")
+            && ds287.contains("(.dashboard.drafts[0].selected_agents // []) == [$primary, $opponent]"),
+        "DS-287 should keep arena mode enabled, prefer direct two-agent replacement, fall back to explicit arena selectors, and click the opposite pane first before returning to the original pane"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-287 preserves arena mode and clicks the opposite pane first"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds287_and_ds303_use_real_pty_mouse_injection() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds287_and_ds303_use_real_pty_mouse_injection");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("python3 - \"$TMUX_SOCKET\" \"$TMUX_SESSION\"")
+            && source.contains("master, slave = pty.openpty()")
+            && source.contains("attach-session")
+            && source.contains("tty_path = os.ttyname(slave)")
+            && source.contains("\"list-clients\", \"-F\", \"#{client_tty}\\t#{client_name}\"")
+            && source.contains("if client_tty == tty_path and discovered_name:")
+            && source.contains("\"switch-client\",")
+            && source.contains("\"-c\",")
+            && source.contains("client_name = discovered_name")
+            && source.contains("f\"{session}:{window_index}\"")
+            && source.contains("os.write(master, bytes(payload))"),
+        "DS-287/DS-303 should inject mouse clicks through a real PTY-backed tmux client and switch that client onto the intended task window before sending mouse events"
+    );
+    assert!(
+        !source.contains("attached_client_tty_path()"),
+        "The QA script should no longer depend on the attached client slave tty path for mouse input injection"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-287/DS-303 use PTY-backed tmux mouse injection"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds303_uses_visible_text_selection_before_click_exit() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds303_uses_visible_text_selection_before_click_exit");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+    let helper = source
+        .split("prepare_copy_mode_selection_for_click_exit() {")
+        .nth(1)
+        .expect("prepare_copy_mode_selection_for_click_exit() should exist");
+    let ds303 = section_an
+        .split("if should_run \"DS-303\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("stop_dashboard").next())
+        .expect("DS-303 block should exist");
+
+    assert!(
+        helper.contains(
+            "for needle in \"directory:\" \"OpenAI Codex\" \"Claude Code\" \"model:\" \"› \"; do"
+        ) && helper.contains("copy-selection")
+            && ds303.contains("prepare_copy_mode_selection_for_click_exit")
+            && !ds303.contains("for _ in $(seq 1 12); do"),
+        "DS-303 should use visible non-empty text selection before the click-exit assertion instead of a fixed cursor-up count"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-303 uses robust visible-text selection before click exit"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_ds289_accepts_session_count_as_multi_agent_success() {
     let (mut log, _log_path) =
         common::create_test_log("qa_script_ds289_accepts_session_count_as_multi_agent_success");
@@ -1450,4 +1610,89 @@ fn qa_script_ds296_accepts_compact_token_metadata_forms() {
     );
 
     writeln!(log, "PASS: DS-296 accepts compact token metadata").unwrap();
+}
+
+#[test]
+fn qa_script_ds300_accepts_restored_draft_with_failed_task_feedback() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds300_accepts_restored_draft_with_failed_task_feedback");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_an.contains("[[ \"$outcome\" == \"feedback\" || \"$outcome\" == \"task\" ]]")
+            && section_an
+                .contains("any(.dashboard.visible_tasks[]?; (.status // \"\") == \"failed\")")
+            && section_an.contains("(\"Launch failed|failed\""),
+        "DS-300 should accept either visible feedback or a failed task card as long as the original prompt is restored in the draft"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-300 accepts failed-card feedback with restored prompt"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds305_replaces_repository_modal_input_and_waits_for_exact_path() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds305_replaces_repository_modal_input_and_waits_for_exact_path",
+    );
+
+    let source = read_qa_script();
+    let section_ao = source
+        .split("run_section_ao() {")
+        .nth(1)
+        .expect("run_section_ao() should exist");
+
+    assert!(
+        section_ao.contains("replace_modal_text_input_exact \"${new_repo_path}\"")
+            && section_ao.contains("wait_for_attached_modal_input_value \"${new_repo_path}\" 5")
+            && section_ao.contains("($path | startswith(.text))")
+            && section_ao.contains("(.dashboard.status_bar.status_message // \"\") | test(\"type any directory path and press Enter to use it\"; \"i\")")
+            && section_ao.contains("repo_modal_snapshot")
+            && section_ao.contains("Tip: type any directory path and press Enter to use it"),
+        "DS-305 should replace the modal input with the full path and accept the live direct-entry affordance even when the repository selector truncates the displayed input to a visible prefix"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-305 waits for the full path and checks the direct-entry affordance"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_sections_al_an_ao_honor_single_scenario_filters() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_sections_al_an_ao_honor_single_scenario_filters");
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+    let section_ao = source
+        .split("run_section_ao() {")
+        .nth(1)
+        .expect("run_section_ao() should exist");
+
+    assert!(
+        section_al.contains("if should_run \"DS-287\"; then")
+            && section_an.contains("if should_run \"DS-300\"; then")
+            && section_an.contains("if should_run \"DS-303\"; then")
+            && section_ao.contains("if should_run \"DS-305\"; then"),
+        "Sections AL/AN/AO should honor single-scenario replay filters so targeted reruns do not replay the entire section"
+    );
+
+    writeln!(log, "PASS: AL/AN/AO honor single-scenario replay filters").unwrap();
 }
