@@ -271,6 +271,30 @@ Build a "Playwright for the TUI" workflow that can:
 - Arena primary-agent setup now prefers the direct draft-agent control path
   with exact current display names, and the attached launch-options matrix no
   longer references the stale `delivery-method` field id.
+- The live runner was extended on 2026-03-26 with four new attached sections
+  covering `DS-285` through `DS-309`. Those sections now announce the scenario
+  id and description in the draft before execution and replace that text before
+  launching the real task so OBS recordings can show what is being verified
+  without contaminating the prompt sent to the agent.
+- Smoke runs on `qa-dev-loop-51` confirmed the runner coverage for the new
+  backlog-driven scenarios and produced the first concrete live results:
+  - `PASS`: `DS-285`, `DS-291`, `DS-292`, `DS-297`, `DS-299`, `DS-306`
+  - `SKIP`: `DS-298`, `DS-302`, `DS-304`
+  - `FAIL`: `DS-286`, `DS-287`, `DS-288`, `DS-289`, `DS-290`, `DS-293`,
+    `DS-294`, `DS-295`, `DS-296`, `DS-300`, `DS-301`, `DS-303`, `DS-305`,
+    `DS-307`, `DS-308`, `DS-309`
+- The `qa-dev-loop-51` smoke failures split into three buckets:
+  - confirmed product/UX gaps: arena pairing/click switching, model ordering,
+    divider formatting, token visibility, failed-prompt recovery, agent-window
+    context/footer hints, copy-mode exit, new-repo initiation, merge-back UX,
+    and the first `Open -> F1 -> click` handoff
+  - discoverability gaps: subscription/account switching and uninstall/remove
+    flows are not currently surfaced in the TUI
+  - verification/capture gaps: full-frame screenshot fidelity is still not
+    implemented; current artifacts remain pane text/json captures
+- That 2026-03-26 smoke wave did not yet fix the product failures above. It
+  only established the new live runner coverage and captured durable evidence
+  for the next implementation pass.
 
 ## Current Live Attach Contract
 
