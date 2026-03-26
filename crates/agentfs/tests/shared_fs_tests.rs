@@ -799,6 +799,192 @@ async fn test_statfs_ops(#[case] transport: Transport) {
 }
 
 // =============================================================================
+// pjdfstest-inspired tests (chown, open modes, ftruncate, rmdir, mkdir)
+// =============================================================================
+
+/// Test chown/fchown operations with verification via stat.
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_chown_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_chown_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_chown_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("chown-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("chown-ops test failed for {} transport: {}", transport, e));
+}
+
+/// Test open flag combinations (O_CREAT|O_EXCL, O_APPEND, O_TRUNC, ENOENT).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_open_modes_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_open_modes_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_open_modes_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("open-modes-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "open-modes-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test ftruncate operations via file descriptor (shrink, zero, grow).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_ftruncate_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_ftruncate_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_ftruncate_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("ftruncate-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "ftruncate-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test rmdir operations (empty dir, non-empty dir, ENOENT, ENOTDIR).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_rmdir_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_rmdir_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_rmdir_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("rmdir-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("rmdir-ops test failed for {} transport: {}", transport, e));
+}
+
+/// Test mkdir operations (mode preservation, EEXIST, ENOENT).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_mkdir_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_mkdir_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_mkdir_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("mkdir-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("mkdir-ops test failed for {} transport: {}", transport, e));
+}
+
+// =============================================================================
 // FSKit-specific backstore tests
 // =============================================================================
 //

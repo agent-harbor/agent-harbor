@@ -489,8 +489,14 @@ pub fn available_commands() -> Vec<&'static str> {
         "truncate-ops",
         // Decomposed metadata operations
         "chmod-ops",
+        "chown-ops",
         "time-ops",
         "statfs-ops",
+        // pjdfstest-inspired operations
+        "open-modes-ops",
+        "ftruncate-ops",
+        "rmdir-ops",
+        "mkdir-ops",
         // Dirfd resolution tests (T25 series)
         "--test-t25-1",
         "--test-t25-2",

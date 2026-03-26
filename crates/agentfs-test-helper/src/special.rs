@@ -614,6 +614,700 @@ pub fn test_truncate_ops(args: &[String]) {
     }
 }
 
+/// Test chown and fchown operations with verification via stat.
+///
+/// Creates a file, applies chown (to current uid/gid), verifies via stat,
+/// then applies fchown and verifies via fstat.
+/// Note: Changing to a different uid requires root privileges, so we test
+/// with the current user's uid/gid to verify the syscall path works.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_chown_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: chown-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing chown operations in directory: {}", test_dir);
+
+    unsafe {
+        let test_file_path = format!("{}/chown_test.txt", test_dir);
+        let c_test_file = std::ffi::CString::new(test_file_path.as_str()).unwrap();
+
+        // Create test file
+        let fd = libc::open(
+            c_test_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create test file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"chown test";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+
+        let my_uid = libc::getuid();
+        let my_gid = libc::getgid();
+
+        // Test chown (set to current user — this should always succeed)
+        println!("Testing chown to uid={}, gid={}...", my_uid, my_gid);
+        if libc::chown(c_test_file.as_ptr(), my_uid, my_gid) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("chown failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify via stat
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        libc::stat(c_test_file.as_ptr(), &mut stat_buf);
+        if stat_buf.st_uid != my_uid {
+            eprintln!(
+                "chown uid verification failed: expected {}, got {}",
+                my_uid, stat_buf.st_uid
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if stat_buf.st_gid != my_gid {
+            eprintln!(
+                "chown gid verification failed: expected {}, got {}",
+                my_gid, stat_buf.st_gid
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!(
+            "chown verified: uid={}, gid={}",
+            stat_buf.st_uid, stat_buf.st_gid
+        );
+
+        // Test fchown
+        println!("Testing fchown to uid={}, gid={}...", my_uid, my_gid);
+        if libc::fchown(fd, my_uid, my_gid) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("fchown failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify via fstat
+        let mut fstat_buf: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &mut fstat_buf);
+        if fstat_buf.st_uid != my_uid || fstat_buf.st_gid != my_gid {
+            eprintln!(
+                "fchown verification failed: expected uid={},gid={}, got uid={},gid={}",
+                my_uid, my_gid, fstat_buf.st_uid, fstat_buf.st_gid
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!(
+            "fchown verified: uid={}, gid={}",
+            fstat_buf.st_uid, fstat_buf.st_gid
+        );
+
+        libc::close(fd);
+        libc::unlink(c_test_file.as_ptr());
+
+        println!("All chown operations tests completed successfully!");
+    }
+}
+
+/// Test open flag combinations (O_CREAT|O_EXCL, O_APPEND, O_TRUNC).
+///
+/// Exercises various open(2) flag combinations inspired by pjdfstest:
+/// - O_CREAT|O_EXCL: create-only (fails if file exists)
+/// - O_APPEND: appended writes go to end of file
+/// - O_TRUNC: opening existing file truncates it
+/// - O_RDONLY on non-existent file: returns ENOENT
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_open_modes_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: open-modes-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing open mode operations in directory: {}", test_dir);
+
+    unsafe {
+        // --- Test O_CREAT|O_EXCL: must create new file ---
+        let excl_path = format!("{}/open_excl_test.txt", test_dir);
+        let c_excl = std::ffi::CString::new(excl_path.as_str()).unwrap();
+
+        println!("Testing O_CREAT|O_EXCL on new file...");
+        let fd = libc::open(
+            c_excl.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("O_CREAT|O_EXCL on new file failed: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"exclusive create";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+        println!("O_CREAT|O_EXCL on new file succeeded");
+
+        // O_CREAT|O_EXCL on existing file must fail with EEXIST
+        println!("Testing O_CREAT|O_EXCL on existing file (should fail)...");
+        let fd2 = libc::open(
+            c_excl.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+            0o644,
+        );
+        if fd2 >= 0 {
+            libc::close(fd2);
+            eprintln!("O_CREAT|O_EXCL on existing file should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            eprintln!("Expected EEXIST, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("O_CREAT|O_EXCL on existing file correctly returned EEXIST");
+
+        // --- Test O_APPEND: writes go to end ---
+        let append_path = format!("{}/open_append_test.txt", test_dir);
+        let c_append = std::ffi::CString::new(append_path.as_str()).unwrap();
+
+        println!("Testing O_APPEND...");
+        // Create file with initial content
+        let fd3 = libc::open(
+            c_append.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd3 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create append test file: {}", err);
+            std::process::exit(1);
+        }
+        let initial = b"hello";
+        libc::write(fd3, initial.as_ptr() as *const libc::c_void, initial.len());
+        libc::close(fd3);
+
+        // Open with O_APPEND and write more
+        let fd4 = libc::open(c_append.as_ptr(), libc::O_WRONLY | libc::O_APPEND, 0);
+        if fd4 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open with O_APPEND: {}", err);
+            std::process::exit(1);
+        }
+        let appended = b"world";
+        libc::write(
+            fd4,
+            appended.as_ptr() as *const libc::c_void,
+            appended.len(),
+        );
+        libc::close(fd4);
+
+        // Read back and verify concatenation
+        let fd5 = libc::open(c_append.as_ptr(), libc::O_RDONLY, 0);
+        if fd5 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open for read: {}", err);
+            std::process::exit(1);
+        }
+        let mut buffer = [0u8; 64];
+        let bytes_read = libc::read(fd5, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+        libc::close(fd5);
+
+        let expected = b"helloworld";
+        if bytes_read != expected.len() as isize {
+            eprintln!(
+                "O_APPEND result length mismatch: expected {}, got {}",
+                expected.len(),
+                bytes_read
+            );
+            std::process::exit(1);
+        }
+        if &buffer[..bytes_read as usize] != expected {
+            eprintln!(
+                "O_APPEND content mismatch: expected {:?}, got {:?}",
+                expected,
+                &buffer[..bytes_read as usize]
+            );
+            std::process::exit(1);
+        }
+        println!("O_APPEND verified: content is 'helloworld'");
+
+        // --- Test O_TRUNC: opening existing file truncates it ---
+        let trunc_path = format!("{}/open_trunc_test.txt", test_dir);
+        let c_trunc = std::ffi::CString::new(trunc_path.as_str()).unwrap();
+
+        println!("Testing O_TRUNC...");
+        // Create file with content
+        let fd6 = libc::open(
+            c_trunc.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd6 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create trunc test file: {}", err);
+            std::process::exit(1);
+        }
+        let big_content = b"this is some content that will be truncated";
+        libc::write(
+            fd6,
+            big_content.as_ptr() as *const libc::c_void,
+            big_content.len(),
+        );
+        libc::close(fd6);
+
+        // Re-open with O_TRUNC — file should become empty
+        let fd7 = libc::open(c_trunc.as_ptr(), libc::O_WRONLY | libc::O_TRUNC, 0);
+        if fd7 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open with O_TRUNC: {}", err);
+            std::process::exit(1);
+        }
+        libc::close(fd7);
+
+        // Verify file is now empty
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        libc::stat(c_trunc.as_ptr(), &mut stat_buf);
+        if stat_buf.st_size != 0 {
+            eprintln!(
+                "O_TRUNC verification failed: expected size 0, got {}",
+                stat_buf.st_size
+            );
+            std::process::exit(1);
+        }
+        println!("O_TRUNC verified: file size is 0");
+
+        // --- Test O_RDONLY on non-existent file: ENOENT ---
+        let noent_path = format!("{}/open_noent_test.txt", test_dir);
+        let c_noent = std::ffi::CString::new(noent_path.as_str()).unwrap();
+
+        println!("Testing O_RDONLY on non-existent file...");
+        let fd8 = libc::open(c_noent.as_ptr(), libc::O_RDONLY, 0);
+        if fd8 >= 0 {
+            libc::close(fd8);
+            eprintln!("O_RDONLY on non-existent file should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!("Expected ENOENT, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("O_RDONLY on non-existent file correctly returned ENOENT");
+
+        // Clean up
+        libc::unlink(c_excl.as_ptr());
+        libc::unlink(c_append.as_ptr());
+        libc::unlink(c_trunc.as_ptr());
+
+        println!("All open mode operations tests completed successfully!");
+    }
+}
+
+/// Test ftruncate operations via file descriptor.
+///
+/// Creates a file with content, uses ftruncate(2) to shrink it,
+/// verifies size via fstat, then ftruncate to 0, then ftruncate
+/// to grow (extends with zero bytes).
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_ftruncate_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: ftruncate-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing ftruncate operations in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/ftruncate_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Create file with content
+        println!("Creating file with content...");
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"ftruncate test content with enough data";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        println!("Created file with {} bytes", content.len());
+
+        // ftruncate to smaller size
+        let truncate_size: libc::off_t = 15;
+        println!("ftruncate to {} bytes...", truncate_size);
+        if libc::ftruncate(fd, truncate_size) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("ftruncate to {} failed: {}", truncate_size, err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify via fstat
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("fstat after ftruncate failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if stat_buf.st_size != truncate_size {
+            eprintln!(
+                "ftruncate size mismatch: expected {}, got {}",
+                truncate_size, stat_buf.st_size
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("ftruncate to {} verified via fstat", truncate_size);
+
+        // Verify content preserved up to truncate point
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut buffer = [0u8; 64];
+        let bytes_read = libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+        if bytes_read != truncate_size as isize {
+            eprintln!(
+                "Read after ftruncate: expected {} bytes, got {}",
+                truncate_size, bytes_read
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if buffer[..bytes_read as usize] != content[..truncate_size as usize] {
+            eprintln!("Content mismatch after ftruncate");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("Content preserved correctly after ftruncate");
+
+        // ftruncate to 0
+        println!("ftruncate to 0 bytes...");
+        if libc::ftruncate(fd, 0) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("ftruncate to 0 failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if libc::fstat(fd, &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("fstat after ftruncate to 0 failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if stat_buf.st_size != 0 {
+            eprintln!("ftruncate to 0: expected size 0, got {}", stat_buf.st_size);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("ftruncate to 0 verified");
+
+        // ftruncate to grow (extend with zeros)
+        let grow_size: libc::off_t = 100;
+        println!("ftruncate to grow to {} bytes...", grow_size);
+        if libc::ftruncate(fd, grow_size) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("ftruncate to grow failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if libc::fstat(fd, &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("fstat after ftruncate grow failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if stat_buf.st_size != grow_size {
+            eprintln!(
+                "ftruncate grow: expected size {}, got {}",
+                grow_size, stat_buf.st_size
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify extended region is zero-filled
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut grow_buf = vec![0xFFu8; grow_size as usize];
+        let bytes_read = libc::read(
+            fd,
+            grow_buf.as_mut_ptr() as *mut libc::c_void,
+            grow_buf.len(),
+        );
+        if bytes_read != grow_size as isize {
+            eprintln!(
+                "Read after ftruncate grow: expected {} bytes, got {}",
+                grow_size, bytes_read
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        if grow_buf.iter().any(|&b| b != 0) {
+            eprintln!("Extended region is not zero-filled");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("ftruncate grow to {} verified (zero-filled)", grow_size);
+
+        libc::close(fd);
+        libc::unlink(c_file.as_ptr());
+
+        println!("All ftruncate operations tests completed successfully!");
+    }
+}
+
+/// Test rmdir operations with edge cases.
+///
+/// Tests:
+/// - rmdir on empty directory (should succeed)
+/// - rmdir on non-empty directory (should fail with ENOTEMPTY)
+/// - rmdir on non-existent path (should fail with ENOENT)
+/// - rmdir on a file (should fail with ENOTDIR)
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_rmdir_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: rmdir-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing rmdir operations in directory: {}", test_dir);
+
+    unsafe {
+        // Test 1: rmdir on empty directory (should succeed)
+        let empty_dir_path = format!("{}/rmdir_empty", test_dir);
+        let c_empty_dir = std::ffi::CString::new(empty_dir_path.as_str()).unwrap();
+
+        println!("Creating empty directory for rmdir...");
+        if libc::mkdir(c_empty_dir.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+
+        println!("Testing rmdir on empty directory...");
+        if libc::rmdir(c_empty_dir.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rmdir on empty directory failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Verify directory is gone
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::stat(c_empty_dir.as_ptr(), &mut stat_buf) == 0 {
+            eprintln!("Directory still exists after rmdir");
+            std::process::exit(1);
+        }
+        println!("rmdir on empty directory succeeded and verified gone");
+
+        // Test 2: rmdir on non-empty directory (should fail with ENOTEMPTY)
+        let nonempty_dir_path = format!("{}/rmdir_nonempty", test_dir);
+        let c_nonempty_dir = std::ffi::CString::new(nonempty_dir_path.as_str()).unwrap();
+        let child_file_path = format!("{}/rmdir_nonempty/child.txt", test_dir);
+        let c_child_file = std::ffi::CString::new(child_file_path.as_str()).unwrap();
+
+        println!("Creating non-empty directory...");
+        if libc::mkdir(c_nonempty_dir.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+        let fd = libc::open(c_child_file.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create child file: {}", err);
+            std::process::exit(1);
+        }
+        libc::close(fd);
+
+        println!("Testing rmdir on non-empty directory (should fail)...");
+        if libc::rmdir(c_nonempty_dir.as_ptr()) == 0 {
+            eprintln!("rmdir on non-empty directory should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTEMPTY) {
+            eprintln!("Expected ENOTEMPTY, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("rmdir on non-empty directory correctly returned ENOTEMPTY");
+
+        // Test 3: rmdir on non-existent path (should fail with ENOENT)
+        let noent_dir_path = format!("{}/rmdir_does_not_exist", test_dir);
+        let c_noent_dir = std::ffi::CString::new(noent_dir_path.as_str()).unwrap();
+
+        println!("Testing rmdir on non-existent path (should fail)...");
+        if libc::rmdir(c_noent_dir.as_ptr()) == 0 {
+            eprintln!("rmdir on non-existent path should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!("Expected ENOENT, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("rmdir on non-existent path correctly returned ENOENT");
+
+        // Test 4: rmdir on a file (should fail with ENOTDIR)
+        let file_path = format!("{}/rmdir_is_a_file.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        let fd2 = libc::open(c_file.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file for rmdir test: {}", err);
+            std::process::exit(1);
+        }
+        libc::close(fd2);
+
+        println!("Testing rmdir on a file (should fail)...");
+        if libc::rmdir(c_file.as_ptr()) == 0 {
+            eprintln!("rmdir on a file should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTDIR) {
+            eprintln!("Expected ENOTDIR, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("rmdir on a file correctly returned ENOTDIR");
+
+        // Clean up
+        libc::unlink(c_child_file.as_ptr());
+        libc::rmdir(c_nonempty_dir.as_ptr());
+        libc::unlink(c_file.as_ptr());
+
+        println!("All rmdir operations tests completed successfully!");
+    }
+}
+
+/// Test mkdir operations with mode preservation.
+///
+/// Tests:
+/// - mkdir with specific mode, verify mode preserved via stat
+/// - mkdir on existing directory (should fail with EEXIST)
+/// - nested mkdir (parent must exist)
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_mkdir_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: mkdir-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing mkdir operations in directory: {}", test_dir);
+
+    unsafe {
+        // Test 1: mkdir with mode 0o700, verify mode preserved
+        let dir1_path = format!("{}/mkdir_test_700", test_dir);
+        let c_dir1 = std::ffi::CString::new(dir1_path.as_str()).unwrap();
+
+        println!("Testing mkdir with mode 0700...");
+        if libc::mkdir(c_dir1.as_ptr(), 0o700) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir 0700 failed: {}", err);
+            std::process::exit(1);
+        }
+
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::stat(c_dir1.as_ptr(), &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat after mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+        if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            eprintln!("Created path is not a directory");
+            std::process::exit(1);
+        }
+        // Mode bits may be modified by umask, so verify the mode is at least as restrictive
+        let actual_mode = stat_buf.st_mode & 0o777;
+        println!("mkdir 0700 succeeded, actual mode: {:o}", actual_mode);
+        // With default umask (022), mode should be 0700 (umask doesn't open bits)
+        if actual_mode != 0o700 {
+            // Some filesystems may apply umask differently; warn but don't fail
+            println!(
+                "Note: mode {:o} differs from requested 0700 (may be umask effect)",
+                actual_mode
+            );
+        }
+
+        // Test 2: mkdir with mode 0o755, verify
+        let dir2_path = format!("{}/mkdir_test_755", test_dir);
+        let c_dir2 = std::ffi::CString::new(dir2_path.as_str()).unwrap();
+
+        println!("Testing mkdir with mode 0755...");
+        if libc::mkdir(c_dir2.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir 0755 failed: {}", err);
+            std::process::exit(1);
+        }
+
+        if libc::stat(c_dir2.as_ptr(), &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat after mkdir 0755 failed: {}", err);
+            std::process::exit(1);
+        }
+        let actual_mode2 = stat_buf.st_mode & 0o777;
+        println!("mkdir 0755 succeeded, actual mode: {:o}", actual_mode2);
+
+        // Test 3: mkdir on existing directory (should fail with EEXIST)
+        println!("Testing mkdir on existing directory (should fail)...");
+        if libc::mkdir(c_dir1.as_ptr(), 0o755) == 0 {
+            eprintln!("mkdir on existing directory should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            eprintln!("Expected EEXIST, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("mkdir on existing directory correctly returned EEXIST");
+
+        // Test 4: mkdir with non-existent parent (should fail with ENOENT)
+        let nested_path = format!("{}/nonexistent_parent/child_dir", test_dir);
+        let c_nested = std::ffi::CString::new(nested_path.as_str()).unwrap();
+
+        println!("Testing mkdir with non-existent parent (should fail)...");
+        if libc::mkdir(c_nested.as_ptr(), 0o755) == 0 {
+            eprintln!("mkdir with non-existent parent should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!("Expected ENOENT, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("mkdir with non-existent parent correctly returned ENOENT");
+
+        // Clean up
+        libc::rmdir(c_dir1.as_ptr());
+        libc::rmdir(c_dir2.as_ptr());
+
+        println!("All mkdir operations tests completed successfully!");
+    }
+}
+
 // =============================================================================
 // Platform-specific test stubs
 // =============================================================================

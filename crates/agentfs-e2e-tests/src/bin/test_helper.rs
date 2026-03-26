@@ -42,8 +42,13 @@ fn main() {
         "unlink-ops" => special::test_unlink_ops(test_args),
         "truncate-ops" => special::test_truncate_ops(test_args),
         "chmod-ops" => special::test_chmod_ops(test_args),
+        "chown-ops" => special::test_chown_ops(test_args),
         "time-ops" => special::test_time_ops(test_args),
         "statfs-ops" => special::test_statfs_ops(test_args),
+        "open-modes-ops" => special::test_open_modes_ops(test_args),
+        "ftruncate-ops" => special::test_ftruncate_ops(test_args),
+        "rmdir-ops" => special::test_rmdir_ops(test_args),
+        "mkdir-ops" => special::test_mkdir_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -80,8 +85,13 @@ fn print_usage(program: &str) {
     eprintln!("  unlink-ops      - Test unlink operations (create, unlink, verify gone)");
     eprintln!("  truncate-ops    - Test truncate operations (shrink, truncate to 0)");
     eprintln!("  chmod-ops       - Test chmod/fchmod operations");
+    eprintln!("  chown-ops       - Test chown/fchown operations");
     eprintln!("  time-ops        - Test utimes/futimes operations");
     eprintln!("  statfs-ops      - Test statfs/fstatfs operations");
+    eprintln!("  open-modes-ops  - Test open flag combinations (O_EXCL, O_APPEND, O_TRUNC)");
+    eprintln!("  ftruncate-ops   - Test ftruncate via file descriptor");
+    eprintln!("  rmdir-ops       - Test rmdir with edge cases");
+    eprintln!("  mkdir-ops       - Test mkdir with mode preservation");
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");
