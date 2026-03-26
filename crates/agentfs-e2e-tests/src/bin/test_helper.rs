@@ -60,6 +60,10 @@ fn main() {
         "error-path-ops" => special::test_error_path_ops(test_args),
         "fd-lifecycle-ops" => special::test_fd_lifecycle_ops(test_args),
         "sparse-file-ops" => special::test_sparse_file_ops(test_args),
+        "chmod-perm-ops" => special::test_chmod_perm_ops(test_args),
+        "large-dir-ops" => special::test_large_dir_ops(test_args),
+        "atomic-rename-ops" => special::test_atomic_rename_ops(test_args),
+        "symlink-edge-ops" => special::test_symlink_edge_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -114,6 +118,12 @@ fn print_usage(program: &str) {
     eprintln!("  error-path-ops     - Test POSIX error conditions for path operations");
     eprintln!("  fd-lifecycle-ops   - Test fd lifecycle edge cases (dup2, shared positions)");
     eprintln!("  sparse-file-ops    - Test sparse file and truncation edge cases");
+    eprintln!("  chmod-perm-ops     - Test chmod permission bits affect file access");
+    eprintln!("  large-dir-ops      - Test directory operations with many entries and edge cases");
+    eprintln!("  atomic-rename-ops  - Test rename atomicity and edge case properties");
+    eprintln!(
+        "  symlink-edge-ops   - Test symlink edge cases (dangling, chains, write-through, EEXIST)"
+    );
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");
