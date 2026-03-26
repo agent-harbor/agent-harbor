@@ -76,6 +76,10 @@ fn main() {
         "multi-open-ops" => special::test_multi_open_ops(test_args),
         "mmap-consistency-ops" => special::test_mmap_consistency_ops(test_args),
         "concurrent-fd-ops" => special::test_concurrent_fd_ops(test_args),
+        "file-type-ops" => special::test_file_type_ops(test_args),
+        "utimensat-ops" => special::test_utimensat_ops(test_args),
+        "dup-ops" => special::test_dup_ops(test_args),
+        "path-resolution-ops" => special::test_path_resolution_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
