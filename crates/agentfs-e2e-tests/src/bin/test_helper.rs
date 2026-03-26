@@ -80,6 +80,11 @@ fn main() {
         "utimensat-ops" => special::test_utimensat_ops(test_args),
         "dup-ops" => special::test_dup_ops(test_args),
         "path-resolution-ops" => special::test_path_resolution_ops(test_args),
+        "eloop-ops" => special::test_eloop_ops(test_args),
+        "enametoolong-ops" => special::test_enametoolong_ops(test_args),
+        "suid-sgid-clear-ops" => special::test_suid_sgid_clear_ops(test_args),
+        "eisdir-ops" => special::test_eisdir_ops(test_args),
+        "sticky-bit-ops" => special::test_sticky_bit_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
