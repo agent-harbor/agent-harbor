@@ -1105,3 +1105,92 @@ Tests and harness runs must print only compact summaries on success and artifact
 - Pixel-perfect image regression testing for the entire dashboard
 - Multi-OS live dashboard runs
 - Non-tmux live dashboard attachment
+
+## Latest Attached Run Triage (`qa-dev-loop-59`)
+
+Observed final failure set from the fresh rebuilt single-pass "first-half" live
+run before the dashboard died during `DS-305`:
+
+- `DS-268`
+- `DS-278`
+- `DS-286`
+- `DS-287`
+- `DS-289`
+- `DS-290`
+- `DS-293`
+- `DS-294`
+- `DS-295`
+- `DS-296`
+- `DS-300`
+- `DS-301`
+- `DS-303`
+- `DS-305`
+
+Recorded run summary at the point of failure:
+
+- `PASS`: `102`
+- `FAIL`: `14`
+- `SKIP`: `42`
+- unique scenarios observed: `105`
+- terminal condition:
+  - `Timed out waiting for dashboard draft reset`
+  - `no server running on /tmp/tmux-1018/agent-harbor-qa-dev-loop-59`
+
+Current classification after live trace review:
+
+- Product/runtime issues still requiring fixes:
+  - `DS-278`
+    - Unsupported explicit snapshot-provider failures still do not surface
+      clear attached-run guidance.
+  - `DS-286`
+    - Arena initialization stayed on the same visible pair instead of showing
+      distinct/randomized authenticated agent pairings.
+  - `DS-287`
+    - Arena pane mouse clicks did not move focus between panes.
+  - `DS-289`
+    - One-shot multi-agent fan-out did not launch separate tasks for all
+      selected agents.
+  - `DS-290`
+    - Codex model ordering still presented smaller/older tiers before larger
+      or newer ones.
+  - `DS-293`
+    - No subscription/account management surface was discoverable.
+  - `DS-294`
+    - No uninstall/remove flow was discoverable.
+  - `DS-295`
+    - `TASKS` divider formatting still drifted across densities.
+  - `DS-296`
+    - Default-width active cards still did not expose token-out metadata in the
+      live attached view.
+  - `DS-300`
+    - Failed launches still did not preserve an obvious prompt-recovery route
+      on the dashboard.
+  - `DS-301`
+    - Agent window chrome still did not visibly expose folder/branch context
+      and `F1` return guidance.
+  - `DS-303`
+    - Mouse click still did not exit copy mode cleanly after selection.
+  - `DS-305`
+    - Repository selector still had no visible create/init path for a brand-new
+      repository location.
+- Runner/assertion issue still requiring a harness fix:
+  - `DS-268`
+    - The modal-target-id verification still failed to guarantee an attached
+      modal open path before asserting inspect payload stability.
+
+Fixes already queued in code before the next rerun:
+
+- generic attached baseline reset now restores the exact primary agent, keeps
+  non-sandbox scenarios on `sandbox=disabled`, and short-circuits the ignored
+  Codex prompt-visible dependency paths (`DS-014`, `DS-043`, `DS-045`) instead
+  of consuming the full timeout budget
+- agent-pane copy/highlight and literal `Shift+Enter` multiline coverage were
+  tightened and reverified earlier in the cycle, so the remaining failures are
+  concentrated in the 14 scenarios above rather than the earlier Section `K`
+  gaps
+
+Next step:
+
+- commit the current baseline/timeout fixes
+- fix the 14 scenarios above specifically
+- rebuild and rerun only those 14 scenarios on a fresh attached dashboard

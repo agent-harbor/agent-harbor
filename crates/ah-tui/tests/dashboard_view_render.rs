@@ -929,6 +929,28 @@ fn renders_arena_card_with_metrics() {
     assert_dashboard_snapshots_all_sizes_and_themes("arena_card_with_metrics", &mut vm);
 }
 
+/// DS-296: default-width cards should still surface token-out information even
+/// when there is only room for one metadata line under the status row.
+#[test]
+fn default_width_active_card_shows_token_out_without_resize() {
+    let _guard = make_settings().bind_to_scope();
+    let theme = (STANDARD_THEMES[0].1)();
+    let mut vm = common::build_view_model();
+    vm.task_cards.push(common::make_task_card_with_tokens("ds296", 1_200, 42_000));
+    vm.refresh_task_cards();
+    vm.selected_card = 1;
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+    vm.update_footer();
+
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let ascii = create_dashboard_snapshot("active_task_card_default_width_tokens", &buffer);
+
+    assert!(
+        ascii.contains("↓42.0K"),
+        "default-width task card should show token-out metadata in-card, got:\n{ascii}"
+    );
+}
+
 // ===================================================================
 // Test 5: Settings dialog — open on General tab
 // ===================================================================

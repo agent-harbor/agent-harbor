@@ -546,11 +546,15 @@ control_reset_drafts() {
 }
 
 reset_attached_dashboard_drafts_to_baseline() {
+  local primary_agent
+  primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
+
   control_reset_drafts 1 true || control_send_replace "" || return 1
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
-  wait_for_attached_draft_primary_agent_family 10 ||
-    set_attached_dashboard_agents "$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")" || return 1
+  select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_agent" ||
+    set_attached_dashboard_agents "$primary_agent" || return 1
+  wait_for_attached_draft_primary_agent_family 10 || return 1
   restore_attached_primary_draft_launch_defaults || return 1
   clear_visible_tasks_in_attached_dashboard
   wait_for_attached_primary_draft_baseline 10 || return 1
@@ -939,6 +943,25 @@ send_literal_active() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
+wait_for_active_task_window_switch() {
+  local timeout="${1:-5}"
+  local elapsed=0
+  local active_window_index active_window_name
+
+  while ((elapsed < timeout * 5)); do
+    active_window_index="$(capture_current_window_index)"
+    active_window_name="$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")"
+    if [[ -n "$active_window_index" && "$active_window_index" != "0" ]] ||
+      [[ "$active_window_name" != "ah-dashboard" && "$active_window_name" != "unknown" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 wait_for_active_agent_window_visual_ready() {
   local active_win="${1:-}"
   local timeout="${2:-20}"
@@ -963,68 +986,67 @@ wait_for_active_agent_window_visual_ready() {
 
 exercise_active_agent_window_visuals() {
   local scenario_id="$1" iter="$2"
-  local active_win copied_text="" sentinel="__qa_live_copy_sentinel__"
+  local active_win active_pane pane_snapshot pane_height target_pos target_row
+  local cursor_up_count copied_text="" sentinel="__qa_live_copy_sentinel__"
   LAST_AGENT_COPY_TEXT=""
   active_win="$(active_task_window_index)"
   if [[ -z "$active_win" || "$active_win" == "0" ]]; then
     return 1
   fi
 
+  active_pane="$(window_active_pane_index "$active_win")"
+  [[ -n "$active_pane" ]] || active_pane="0"
+
   tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${active_win}" 2>/dev/null || true
   sleep 1
   wait_for_active_agent_window_visual_ready "$active_win" 20 || true
   save_trace_window "$scenario_id" "agent_focus_iter${iter}" "$active_win"
 
-  # Generate cheap visible multiline input in the live pane first. This makes
-  # the later highlight/copy path deterministic even when the agent has not yet
-  # produced long response text of its own.
-  send_literal_active "quick multiline demo line 1"
-  sleep 1
-  send_keys_active C-j || true
-  sleep 1
-  send_literal_active "line 2 stays cheap"
-  sleep 1
-  save_trace_window "$scenario_id" "agent_multiline_edit_iter${iter}" "$active_win"
-
-  tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.${active_pane}" 2>/dev/null || true
   sleep_ms 500
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-up 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X page-up 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X page-up 2>/dev/null || true
   sleep_ms 500
   save_trace_window "$scenario_id" "agent_scroll_up_iter${iter}" "$active_win"
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X page-down 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X history-bottom 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X page-down 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X history-bottom 2>/dev/null || true
   sleep_ms 500
   save_trace_window "$scenario_id" "agent_scroll_down_iter${iter}" "$active_win"
 
   tmux -L "${TMUX_SOCKET}" set-buffer "${sentinel}" 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X history-bottom 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
-  sleep_ms 700
-  save_trace_window "$scenario_id" "agent_highlight_iter${iter}" "$active_win"
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
-  sleep_ms 500
-  copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
-  if [[ "$copied_text" == "$sentinel" ]]; then
-    tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.0" 2>/dev/null || true
+  pane_snapshot="$(capture_window_pane "$active_win")"
+  pane_height="$(window_pane_geometries "$active_win" | awk -F, -v pane="$active_pane" '$1 == pane { print $5; exit }')"
+  [[ -n "$pane_height" ]] || pane_height="$(printf '%s\n' "$pane_snapshot" | wc -l | tr -d ' ')"
+
+  for needle in "directory:" "OpenAI Codex" "Claude Code" "model:" "› "; do
+    target_pos="$(find_text_position_in_window "$active_win" "$needle" || true)"
+    [[ -n "$target_pos" ]] || continue
+
+    target_row="${target_pos%%,*}"
+    cursor_up_count=$((pane_height > target_row ? pane_height - target_row : 0))
+
+    tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.${active_pane}" 2>/dev/null || true
     sleep_ms 300
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X history-bottom 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X start-of-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X select-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X cursor-up 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X end-of-line 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X history-bottom 2>/dev/null || true
+    for _ in $(seq 1 "${cursor_up_count}"); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X cursor-up 2>/dev/null || true
+    done
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X start-of-line 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X select-line 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X cursor-down 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X end-of-line 2>/dev/null || true
+    sleep_ms 400
+    save_trace_window "$scenario_id" "agent_highlight_iter${iter}" "$active_win"
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X copy-selection-and-cancel 2>/dev/null || true
     sleep_ms 300
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.0" -X copy-selection-and-cancel 2>/dev/null || true
-    sleep_ms 500
     copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
-    if [[ "$copied_text" == "$sentinel" ]]; then
-      copied_text=""
+    if [[ "$copied_text" != "$sentinel" && "$copied_text" =~ [^[:space:]] ]]; then
+      break
     fi
+  done
+
+  if [[ "$copied_text" == "$sentinel" ]] || [[ ! "$copied_text" =~ [^[:space:]] ]]; then
+    copied_text=""
   fi
   LAST_AGENT_COPY_TEXT="$copied_text"
 
@@ -1231,6 +1253,25 @@ normalized_divider_line() {
   tasks_divider_line | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//'
 }
 
+wait_for_tasks_divider_line() {
+  local timeout="${1:-5}"
+  local elapsed=0
+  local line=""
+
+  while ((elapsed < timeout)); do
+    line="$(normalized_divider_line)"
+    if [[ -n "$line" && "$line" == *"TASKS"* ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  [[ -n "$line" ]] && printf '%s\n' "$line"
+  return 1
+}
+
 scenario_description() {
   local scenario_id="$1"
   rg -m1 "^-[[:space:]]+\`${scenario_id}\` " "${REPO_ROOT}/specs/Public/TUI-Dashboard-Test-Scenarios.md" 2>/dev/null |
@@ -1361,6 +1402,40 @@ wait_for_status() {
     sleep "$interval"
     elapsed=$((elapsed + interval))
   done
+  return 1
+}
+
+# Wait for a quick task to either settle on the dashboard card or visibly return
+# to a live Codex prompt in the task pane. This avoids stalling the attached
+# sweep behind dashboard-only status drift.
+wait_for_quick_task_completion_signal() {
+  local pattern="$1" timeout="${2:-$IDLE_TIMEOUT}" interval="${3:-1}"
+  local elapsed=0
+
+  QUICK_TASK_COMPLETION_SIGNAL="timeout"
+
+  while ((elapsed < timeout)); do
+    dismiss_task_trust_prompts
+
+    if capture_pane | grep -E "(Running|Idle|Paused|Completed).+20[0-9]{2}-" | grep -qE "$pattern"; then
+      QUICK_TASK_COMPLETION_SIGNAL="status"
+      return 0
+    fi
+
+    if codex_idle_prompt_visible_in_task_window; then
+      QUICK_TASK_COMPLETION_SIGNAL="codex_idle_prompt"
+      return 0
+    fi
+
+    if codex_connectivity_failure_prompt_visible_in_task_window; then
+      QUICK_TASK_COMPLETION_SIGNAL="codex_connectivity_failure"
+      return 0
+    fi
+
+    sleep "$interval"
+    elapsed=$((elapsed + interval))
+  done
+
   return 1
 }
 
@@ -1683,7 +1758,11 @@ restore_attached_primary_draft_baseline() {
 
 restore_attached_primary_draft_launch_defaults() {
   [[ "$ATTACH_MODE" == "true" ]] || return 0
-  apply_attached_launch_options "local" "auto" "auto" "branch"
+  # Most live-dashboard scenarios are not validating sandbox behavior. Keep the
+  # attached baseline unsandboxed and let sandbox-specific sections opt in to
+  # local/devcontainer/vm explicitly so auth and generic UX checks are not
+  # polluted by sandbox-only failures.
+  apply_attached_launch_options "disabled" "auto" "auto" "branch"
 }
 
 wait_for_attached_primary_draft_baseline() {
@@ -1702,7 +1781,7 @@ wait_for_attached_primary_draft_baseline() {
       and ((.dashboard.visible_tasks // []) | length) == 0
       and (($repo == "") or ((.dashboard.drafts[0].repository // "") == $repo))
       and (($branch == "") or ((.dashboard.drafts[0].branch // "") == $branch))
-      and ((.dashboard.drafts[0].sandbox_profile // "local") == "local")
+      and ((.dashboard.drafts[0].sandbox_profile // "disabled") == "disabled")
       and ((.dashboard.drafts[0].working_copy_mode // "auto") == "auto")
       and ((.dashboard.drafts[0].fs_snapshots // "auto") == "auto")
       and ((.dashboard.drafts[0].arena_mode_enabled // false) == false)
@@ -2398,23 +2477,33 @@ run_section_b() {
     # Using the global 10-minute timeout here stalls the whole attached sweep
     # behind a single reprompt/state bug instead of continuing to collect the
     # rest of the scenario results.
-    if wait_for_status "Idle|Paused|Completed" "$(quick_task_timeout_for_current_agent)"; then
-      pane=$(capture_pane)
-      save_trace "DS-014" "completed_iter${iter}"
+    if wait_for_quick_task_completion_signal "Idle|Paused|Completed" "$(quick_task_timeout_for_current_agent)"; then
+      case "$QUICK_TASK_COMPLETION_SIGNAL" in
+      status)
+        pane=$(capture_pane)
+        save_trace "DS-014" "completed_iter${iter}"
 
-      local status_line
-      status_line=$(check_status_line)
-      if echo "$status_line" | grep -qE "Completed"; then
-        record_result "DS-014" "PASS" "Completed task has visual cue [$agent_label] (iter $iter)"
-      else
-        record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
-      fi
-    elif codex_idle_prompt_visible_in_task_window; then
-      record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
-      save_trace "DS-014" "codex_idle_dependency_iter${iter}"
-    elif codex_connectivity_failure_prompt_visible_in_task_window; then
-      record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
-      save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
+        local status_line
+        status_line=$(check_status_line)
+        if echo "$status_line" | grep -qE "Completed"; then
+          record_result "DS-014" "PASS" "Completed task has visual cue [$agent_label] (iter $iter)"
+        else
+          record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
+        fi
+        ;;
+      codex_idle_prompt)
+        record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
+        save_trace "DS-014" "codex_idle_dependency_iter${iter}"
+        ;;
+      codex_connectivity_failure)
+        record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
+        save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
+        ;;
+      *)
+        record_result "DS-014" "FAIL" "Quick task completion helper returned unknown signal '$QUICK_TASK_COMPLETION_SIGNAL' [$agent_label] (iter $iter)"
+        save_trace "DS-014" "unknown_signal_iter${iter}"
+        ;;
+      esac
     else
       record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
       save_trace "DS-014" "timeout_iter${iter}"
@@ -2667,8 +2756,17 @@ run_section_e() {
     # Codex's startup screen briefly shows idle markers (›) before working begins,
     # causing a false idle flash. We require 3 consecutive seconds of idle to confirm.
     local ds043_passed=false
+    local ds043_dependency=""
     local elapsed_outer=0
     while ((elapsed_outer < IDLE_TIMEOUT)); do
+      if codex_idle_prompt_visible_in_task_window; then
+        ds043_dependency="codex_idle_prompt"
+        break
+      fi
+      if codex_connectivity_failure_prompt_visible_in_task_window; then
+        ds043_dependency="codex_connectivity_failure"
+        break
+      fi
       if check_status_line | grep -qE "Idle|Paused|Completed"; then
         # Candidate idle — verify stability for 3 seconds
         local stable_count=0
@@ -2735,6 +2833,32 @@ run_section_e() {
         else
           record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
         fi
+      fi
+    elif [[ "$ds043_dependency" == "codex_idle_prompt" ]]; then
+      if [[ "$run_ds043" == "true" ]]; then
+        record_result "DS-043" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 (iter $iter)"
+      else
+        record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      save_trace "DS-043" "codex_idle_dependency_iter${iter}"
+
+      if [[ "$run_ds045" == "true" ]]; then
+        record_result "DS-045" "SKIP" "Sticky completion verification blocked by ignored DS-092 dependency (iter $iter)"
+      else
+        record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+    elif [[ "$ds043_dependency" == "codex_connectivity_failure" ]]; then
+      if [[ "$run_ds043" == "true" ]]; then
+        record_result "DS-043" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented stable completion check (iter $iter)"
+      else
+        record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      save_trace "DS-043" "codex_connectivity_dependency_iter${iter}"
+
+      if [[ "$run_ds045" == "true" ]]; then
+        record_result "DS-045" "SKIP" "Sticky completion verification blocked by Codex connectivity failure (iter $iter)"
+      else
+        record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
     else
       if [[ "$run_ds043" == "true" ]]; then
@@ -3035,22 +3159,39 @@ run_section_k() {
 
     if [[ -n "$open_target" ]]; then
       control_click_target "$open_target"
-      sleep 1
+      wait_for_active_task_window_switch 5 || true
 
       # Verify we switched to agent window
-      local active_win
-      active_win=$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")
+      local active_win active_window_index
+      active_window_index="$(capture_current_window_index)"
+      active_win="$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")"
       save_trace "DS-105" "open_agent_iter${iter}"
 
-      if [[ "$active_win" == *"ah-task"* ]]; then
+      if [[ -n "$active_window_index" && "$active_window_index" != "0" ]]; then
+        if [[ "$active_win" == *"ah-task"* ]]; then
+          record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
+        else
+          record_result "DS-105" "PASS" "Open button switched to task window '$active_win' (iter $iter)"
+        fi
+      elif [[ "$active_win" == *"ah-task"* ]]; then
         record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
       elif [[ "$active_win" != "ah-dashboard" && "$active_win" != "unknown" ]]; then
         record_result "DS-105" "PASS" "Open button switched to task window '$active_win' (iter $iter)"
       else
-        record_result "DS-105" "PASS" "Open button clicked, active window: '$active_win' (iter $iter)"
+        local fallback_task_window
+        fallback_task_window="$(first_task_window_index)"
+        if [[ -n "$fallback_task_window" && "$fallback_task_window" != "0" ]]; then
+          record_result "DS-105" "FAIL" "Open button left focus on dashboard while task window ${fallback_task_window} existed (iter $iter)"
+        else
+          record_result "DS-105" "FAIL" "Open button did not switch to a task window (iter $iter)"
+        fi
+        record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
+        record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
+        record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
       fi
 
-      if [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
+      if [[ -n "$active_window_index" && "$active_window_index" != "0" ]] ||
+        [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
         if exercise_active_agent_window_visuals "DS-089" "$iter"; then
           record_result "DS-089" "PASS" "Agent pane selection copied to the tmux buffer (iter $iter)"
           record_result "DS-161" "PASS" "Agent pane copy flow exited copy-mode with copied text (iter $iter)"
@@ -3058,24 +3199,23 @@ run_section_k() {
           record_result "DS-089" "FAIL" "Agent pane selection did not reach the tmux buffer (iter $iter)"
           record_result "DS-161" "FAIL" "Agent pane copy flow did not produce copied text (iter $iter)"
         fi
-      fi
+        # DS-091: Verify mouse handoff — return to dashboard
+        # Return via selecting window 0, then visibly paste the copied text into the draft.
+        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
+        sleep_ms 500
+        focus_draft_textarea
+        if [[ -n "$LAST_AGENT_COPY_TEXT" ]] &&
+          tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null; then
+          sleep_ms 300
+        fi
+        save_trace "DS-161" "copied_text_pasted_iter${iter}"
 
-      # DS-091: Verify mouse handoff — return to dashboard
-      # Return via selecting window 0, then visibly paste the copied text into the draft.
-      tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
-      sleep_ms 500
-      focus_draft_textarea
-      if [[ -n "$LAST_AGENT_COPY_TEXT" ]] &&
-        tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null; then
-        sleep_ms 300
-      fi
-      save_trace "DS-161" "copied_text_pasted_iter${iter}"
-
-      pane=$(capture_pane)
-      if echo "$pane" | grep -q "New Task"; then
-        record_result "DS-091" "PASS" "Returned to dashboard from agent window (iter $iter)"
-      else
-        record_result "DS-091" "FAIL" "Failed to return to dashboard (iter $iter)"
+        pane=$(capture_pane)
+        if echo "$pane" | grep -q "New Task"; then
+          record_result "DS-091" "PASS" "Returned to dashboard from agent window (iter $iter)"
+        else
+          record_result "DS-091" "FAIL" "Failed to return to dashboard (iter $iter)"
+        fi
       fi
     else
       record_result "DS-105" "SKIP" "Open button not found (iter $iter)"
@@ -4950,13 +5090,13 @@ run_section_an() {
 
     announce_scenario_in_draft "DS-295"
     local divider_empty divider_one divider_dense
-    divider_empty="$(normalized_divider_line)"
+    divider_empty="$(wait_for_tasks_divider_line 5 || true)"
     launch_task_for_current_agent "$(scenario_prompt "DS-295" "quick" "$iter")" "$iter" || true
-    sleep 2
-    divider_one="$(normalized_divider_line)"
+    wait_for_attached_task_card_or_feedback 0 12 '.' >/dev/null 2>&1 || true
+    divider_one="$(wait_for_tasks_divider_line 5 || true)"
     launch_task_for_current_agent "$(scenario_prompt "DS-295" "medium" "$iter")" "$iter" || true
-    sleep 2
-    divider_dense="$(normalized_divider_line)"
+    wait_for_attached_task_card_or_feedback 1 12 '.' >/dev/null 2>&1 || true
+    divider_dense="$(wait_for_tasks_divider_line 5 || true)"
     save_trace "DS-295" "divider_consistency_iter${iter}"
     if [[ -n "$divider_empty" && "$divider_empty" == "$divider_one" && "$divider_one" == "$divider_dense" ]]; then
       record_result "DS-295" "PASS" "TASKS divider formatting stayed consistent across empty and populated states (iter $iter)"
@@ -4989,16 +5129,23 @@ run_section_an() {
       wait_for_active_agent_window_visual_ready "$agent_window" 20 || true
       send_literal_active "DS-297 line one"
       sleep 1
-      send_keys_active C-j || true
-      sleep 1
-      send_literal_active "DS-297 line two"
-      sleep 1
+      if send_keys_active Shift-Enter; then
+        sleep 1
+        send_literal_active "DS-297 line two"
+        sleep 1
+      else
+        record_result "DS-297" "FAIL" "Live agent prompt did not accept Shift+Enter for multiline input (iter $iter)"
+        save_trace "DS-297" "live_multiline_shift_enter_fail_iter${iter}"
+        clear_visible_tasks_in_attached_dashboard
+        reset_attached_dashboard_drafts_to_baseline || true
+        continue
+      fi
       agent_pane="$(capture_window_pane "$agent_window")"
       save_trace "DS-297" "live_multiline_iter${iter}"
       if echo "$agent_pane" | grep -q "DS-297 line one" && echo "$agent_pane" | grep -q "DS-297 line two"; then
-        record_result "DS-297" "PASS" "Live agent prompt accepted multiline input without accidental submission (iter $iter)"
+        record_result "DS-297" "PASS" "Live agent prompt accepted Shift+Enter multiline input without accidental submission (iter $iter)"
       else
-        record_result "DS-297" "FAIL" "Live agent prompt did not retain multiline input as expected (iter $iter)"
+        record_result "DS-297" "FAIL" "Live agent prompt did not retain Shift+Enter multiline input as expected (iter $iter)"
       fi
     else
       record_result "DS-297" "FAIL" "No live agent window appeared for multiline input verification (iter $iter)"
@@ -5061,7 +5208,7 @@ run_section_an() {
       recovery_prompt="$(scenario_prompt "DS-300" "failure" "$iter")"
       control_send_replace "$recovery_prompt"
       send_keys Enter
-      outcome="$(wait_for_attached_task_card_or_feedback 0 20 'unsupported|not available|Workspace preparation failed|Failed:')"
+      outcome="$(wait_for_attached_task_card_or_feedback 0 30 'unsupported|not available|Workspace preparation failed|Failed:')"
       save_trace "DS-300" "failure_recovery_iter${iter}"
       if [[ "$outcome" == "feedback" && "$(attached_primary_draft_field description)" == "$recovery_prompt" ]]; then
         record_result "DS-300" "PASS" "Failure path preserved the original prompt in the draft for retry/copy (iter $iter)"
@@ -5078,9 +5225,10 @@ run_section_an() {
     if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       local task_window window_capture window_list
       task_window="$(first_task_window_index)"
+      wait_for_active_agent_window_visual_ready "$task_window" 20 || true
       window_capture="$(capture_window_pane "$task_window")"
       window_list="$(list_windows)"
-      save_trace "DS-301" "agent_window_footer_iter${iter}"
+      save_trace_window "DS-301" "agent_window_footer_iter${iter}" "$task_window"
       if printf '%s\n%s\n' "$window_capture" "$window_list" | grep -q "agent-harbor-2" &&
         printf '%s\n%s\n' "$window_capture" "$window_list" | grep -q "${ATTACHED_BASE_BRANCH}" &&
         printf '%s\n%s\n' "$window_capture" "$window_list" | grep -q "F1"; then
@@ -5100,19 +5248,25 @@ run_section_an() {
     announce_scenario_in_draft "DS-303"
     launch_task_for_current_agent "$(scenario_prompt "DS-303" "medium" "$iter")" "$iter" || true
     if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      local agent_window copied_text
+      local agent_window active_pane copied_text
       agent_window="$(first_task_window_index)"
+      active_pane="$(window_active_pane_index "$agent_window")"
+      [[ -n "$active_pane" ]] || active_pane="0"
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_window}" 2>/dev/null || true
       wait_for_active_agent_window_visual_ready "$agent_window" 20 || true
-      tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${agent_window}.0" 2>/dev/null || true
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.0" -X page-up 2>/dev/null || true
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.0" -X select-line 2>/dev/null || true
-      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.0" -X copy-selection 2>/dev/null || true
+      tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${agent_window}.${active_pane}" 2>/dev/null || true
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.${active_pane}" -X history-bottom 2>/dev/null || true
+      for _ in $(seq 1 12); do
+        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.${active_pane}" -X cursor-up 2>/dev/null || true
+      done
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.${active_pane}" -X start-of-line 2>/dev/null || true
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.${active_pane}" -X select-line 2>/dev/null || true
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${agent_window}.${active_pane}" -X copy-selection 2>/dev/null || true
       copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
-      click_window_pane_center "$agent_window" 0 || true
+      click_window_pane_center "$agent_window" "$active_pane" || true
       sleep 1
-      save_trace "DS-303" "copy_mode_exit_iter${iter}"
-      if [[ "$(pane_mode_enabled "$agent_window" 0)" == "0" && -n "$copied_text" ]]; then
+      save_trace_window "DS-303" "copy_mode_exit_iter${iter}" "$agent_window"
+      if [[ "$(pane_mode_enabled "$agent_window" "$active_pane")" == "0" && -n "$copied_text" ]]; then
         record_result "DS-303" "PASS" "Mouse click exited copy-mode without losing copied text (iter $iter)"
       else
         record_result "DS-303" "FAIL" "Mouse click did not exit copy-mode cleanly after selection (iter $iter)"

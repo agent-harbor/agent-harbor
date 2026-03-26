@@ -695,16 +695,19 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     assert!(
         reset_fn.contains("restore_attached_primary_draft_launch_defaults")
+            && reset_fn.contains("primary_agent=\"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\"")
+            && reset_fn.contains(
+                "select_attached_dashboard_agent_from_target \"draft-action:agent\" \"$primary_agent\""
+            )
             && reset_fn.contains("wait_for_attached_draft_primary_agent_family 10")
-            && reset_fn.contains("set_attached_dashboard_agents \"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\"")
             && reset_fn.contains("clear_visible_tasks_in_attached_dashboard")
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
-        "attached baseline reset should first accept a settled current agent family, otherwise restore the direct agent selection, restore launch defaults, clear leftover task cards, and wait for the draft to settle"
+        "attached baseline reset should explicitly restore the exact primary agent, reapply launch defaults, clear leftover task cards, and wait for the draft to settle"
     );
     assert!(
         !reset_fn.contains("normalize_attached_primary_draft_state || true")
             && !reset_fn.contains("restore_attached_primary_draft_baseline || true")
-            && !reset_fn.contains("set_attached_dashboard_agents \"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\" || true")
+            && !reset_fn.contains("set_attached_dashboard_agents \"$primary_agent\" || true")
             && !reset_fn.contains("restore_attached_primary_draft_launch_defaults || true")
             && !reset_fn.contains("wait_for_attached_primary_draft_baseline 10 || true"),
         "attached baseline reset should not ignore baseline restore failures"
@@ -712,7 +715,42 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 
     writeln!(
         log,
-        "PASS: attached baseline reset accepts a settled current agent family or restores the direct agent, then reapplies launch defaults and clears leftover tasks"
+        "PASS: attached baseline reset restores the exact primary agent, reapplies launch defaults, and clears leftover tasks"
+    )
+    .unwrap();
+}
+
+/// Generic live-dashboard scenarios should run without sandboxing by default so
+/// auth and baseline UX checks are not polluted by sandbox-only failures.
+#[test]
+fn qa_script_uses_disabled_sandbox_for_attached_baseline() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_uses_disabled_sandbox_for_attached_baseline");
+
+    let source = read_qa_script();
+
+    let restore_fn = source
+        .split("restore_attached_primary_draft_launch_defaults() {")
+        .nth(1)
+        .expect("restore_attached_primary_draft_launch_defaults() should exist");
+    assert!(
+        restore_fn
+            .contains("apply_attached_launch_options \"disabled\" \"auto\" \"auto\" \"branch\""),
+        "attached baseline launch defaults should restore disabled/auto/auto so only sandbox-specific scenarios opt into local/devcontainer/vm"
+    );
+
+    let wait_fn = source
+        .split("wait_for_attached_primary_draft_baseline() {")
+        .nth(1)
+        .expect("wait_for_attached_primary_draft_baseline() should exist");
+    assert!(
+        wait_fn.contains("(.dashboard.drafts[0].sandbox_profile // \"disabled\") == \"disabled\""),
+        "attached baseline wait should verify the draft has returned to disabled sandbox mode"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached baseline restore/wait contract expects disabled sandbox mode"
     )
     .unwrap();
 }
@@ -1001,14 +1039,15 @@ fn qa_script_agent_visuals_wait_for_ready_pane_before_copy_mode() {
 
     assert!(
         visuals_fn.contains("wait_for_active_agent_window_visual_ready")
-            && visuals_fn.contains("agent_multiline_edit_iter")
+            && visuals_fn.contains("find_text_position_in_window")
+            && visuals_fn.contains("window_active_pane_index")
             && visuals_fn.contains("copy-mode"),
-        "agent visuals flow should wait for a ready pane, create visible multiline content, and only then enter copy-mode"
+        "agent visuals flow should wait for a ready pane, target visible text in the active pane, and only then enter copy-mode"
     );
 
     writeln!(
         log,
-        "PASS: agent visuals flow waits for a ready pane before copy-mode"
+        "PASS: agent visuals flow waits for a ready pane and targets visible active-pane text before copy-mode"
     )
     .unwrap();
 }
@@ -1142,6 +1181,189 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
     writeln!(
         log,
         "PASS: Section D uses exact modal input and live option texts for repository-selector checks"
+    )
+    .unwrap();
+}
+
+/// Section K should fail deterministically when the Open action never leaves
+/// the dashboard, instead of silently skipping the DS-089/DS-161 checks while
+/// still reporting DS-105 success.
+#[test]
+fn qa_script_section_k_records_failures_when_open_does_not_reach_agent_window() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_k_records_failures_when_open_does_not_reach_agent_window",
+    );
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_active_task_window_switch()"),
+        "QA script should define a helper that waits for the Open action to switch away from the dashboard"
+    );
+
+    let section_k = source.split("run_section_k() {").nth(1).expect("run_section_k() should exist");
+
+    assert!(
+        section_k.contains("wait_for_active_task_window_switch 5 || true")
+            && section_k.contains("record_result \"DS-105\" \"FAIL\" \"Open button did not switch to a task window (iter $iter)\"")
+            && section_k.contains("record_result \"DS-089\" \"FAIL\" \"No active agent window after Open; highlight flow could not be verified (iter $iter)\"")
+            && section_k.contains("record_result \"DS-161\" \"FAIL\" \"No active agent window after Open; copy flow could not be verified (iter $iter)\"")
+            && section_k.contains("record_result \"DS-091\" \"SKIP\" \"Open never left the dashboard, so return-path verification was not meaningful (iter $iter)\""),
+        "Section K should wait for Open to switch windows and record explicit DS-105/DS-089/DS-161 failures when it does not"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section K now records explicit failures when Open never reaches an agent window"
+    )
+    .unwrap();
+}
+
+/// DS-297 should exercise the literal Shift+Enter path in a live agent pane,
+/// not only the Ctrl+J normalization used elsewhere in the dashboard.
+#[test]
+fn qa_script_ds297_uses_shift_enter_for_live_agent_multiline_input() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds297_uses_shift_enter_for_live_agent_multiline_input");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_an.contains("send_keys_active Shift-Enter")
+            && section_an.contains("record_result \"DS-297\" \"FAIL\" \"Live agent prompt did not accept Shift+Enter for multiline input (iter $iter)\"")
+            && section_an.contains("record_result \"DS-297\" \"PASS\" \"Live agent prompt accepted Shift+Enter multiline input without accidental submission (iter $iter)\""),
+        "DS-297 should send literal Shift+Enter in the live agent window and report success/failure against that exact path"
+    );
+    assert!(
+        !section_an.contains("send_keys_active C-j"),
+        "DS-297 should no longer rely on Ctrl+J for the live agent-window multiline verification"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-297 uses literal Shift+Enter for live agent multiline verification"
+    )
+    .unwrap();
+}
+
+/// DS-014 should not block indefinitely on the dashboard-only status line when
+/// the live Codex pane has already returned to a prompt.
+#[test]
+fn qa_script_section_b_uses_quick_completion_helper_for_ds014() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_b_uses_quick_completion_helper_for_ds014");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_quick_task_completion_signal()"),
+        "Expected QA script to define wait_for_quick_task_completion_signal()"
+    );
+    writeln!(log, "FOUND: wait_for_quick_task_completion_signal helper").unwrap();
+
+    let section_b = source.split("run_section_b() {").nth(1).expect("run_section_b() should exist");
+
+    assert!(
+        section_b.contains("wait_for_quick_task_completion_signal \"Idle|Paused|Completed\"")
+            && section_b.contains("case \"$QUICK_TASK_COMPLETION_SIGNAL\" in")
+            && section_b.contains("codex_idle_prompt")
+            && section_b.contains("codex_connectivity_failure"),
+        "DS-014 should use the quick completion helper and branch on prompt-visible Codex dependency signals"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section B now uses the quick completion helper for DS-014"
+    )
+    .unwrap();
+}
+
+/// DS-043 should not wait for the full idle timeout when the live Codex pane is
+/// already back at a prompt and the dashboard is only lagging behind.
+#[test]
+fn qa_script_section_e_short_circuits_ds043_on_codex_prompt_dependency() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_e_short_circuits_ds043_on_codex_prompt_dependency",
+    );
+
+    let source = read_qa_script();
+    let section_e = source.split("run_section_e() {").nth(1).expect("run_section_e() should exist");
+
+    assert!(
+        section_e.contains("local ds043_dependency=\"\"")
+            && section_e.contains("if codex_idle_prompt_visible_in_task_window; then")
+            && section_e.contains("ds043_dependency=\"codex_idle_prompt\"")
+            && section_e.contains("record_result \"DS-043\" \"SKIP\" \"Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 (iter $iter)\"")
+            && section_e.contains("record_result \"DS-045\" \"SKIP\" \"Sticky completion verification blocked by ignored DS-092 dependency (iter $iter)\""),
+        "Section E should short-circuit DS-043/DS-045 when Codex has returned to a prompt but the dashboard is still lagging"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section E short-circuits DS-043/DS-045 on prompt-visible Codex dependency"
+    )
+    .unwrap();
+}
+
+/// Later UX checks must wait for a non-empty divider line instead of sampling
+/// immediately after task mutations, otherwise DS-295 records false drift
+/// because the dashboard has not redrawn yet.
+#[test]
+fn qa_script_waits_for_tasks_divider_before_comparing_ds295() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_waits_for_tasks_divider_before_comparing_ds295");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        source.contains("wait_for_tasks_divider_line()")
+            && section_an.contains("divider_empty=\"$(wait_for_tasks_divider_line 5 || true)\"")
+            && section_an.contains("divider_one=\"$(wait_for_tasks_divider_line 5 || true)\"")
+            && section_an.contains("divider_dense=\"$(wait_for_tasks_divider_line 5 || true)\""),
+        "DS-295 should wait for a rendered TASKS divider before comparing empty/partial/dense states"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-295 waits for a rendered divider before comparing formatting"
+    )
+    .unwrap();
+}
+
+/// DS-301 and DS-303 should capture the real task window instead of the
+/// dashboard window so their evidence reflects the agent pane being tested.
+#[test]
+fn qa_script_captures_task_window_for_agent_chrome_and_copy_mode_checks() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_captures_task_window_for_agent_chrome_and_copy_mode_checks",
+    );
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_an.contains(
+            "save_trace_window \"DS-301\" \"agent_window_footer_iter${iter}\" \"$task_window\""
+        ) && section_an.contains(
+            "save_trace_window \"DS-303\" \"copy_mode_exit_iter${iter}\" \"$agent_window\""
+        ) && section_an.contains("active_pane=\"$(window_active_pane_index \"$agent_window\")\""),
+        "DS-301 and DS-303 should save task-window traces and use the active pane index rather than dashboard window 0"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-301 and DS-303 capture the task window and active pane"
     )
     .unwrap();
 }

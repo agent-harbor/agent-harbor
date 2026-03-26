@@ -1046,11 +1046,6 @@ fn render_compact_task_card(
         TaskState::Draft => ("◌".to_string(), theme.muted, "Draft"),
     };
 
-    let status_left = format!(
-        "{} {} • {}",
-        state_icon, state_label, card.metadata.timestamp
-    );
-
     let is_active_state = matches!(
         state,
         TaskState::Queued
@@ -1080,6 +1075,22 @@ fn render_compact_task_card(
     let content_y = inner.y.saturating_add(content_pad_y);
     let content_width = inner.width.saturating_sub(content_pad_x.saturating_mul(2));
     let content_height = inner.height.saturating_sub(content_pad_y.saturating_mul(2));
+    let compact_status_tokens =
+        !is_arena_card && content_height < 3 && card.estimated_output_tokens > 0;
+    let status_left = if compact_status_tokens {
+        format!(
+            "{} {} • {} • ↓{}",
+            state_icon,
+            state_label,
+            card.metadata.timestamp,
+            format_tokens(card.estimated_output_tokens)
+        )
+    } else {
+        format!(
+            "{} {} • {}",
+            state_icon, state_label, card.metadata.timestamp
+        )
+    };
 
     let show_arena_metadata = !is_arena_card || content_height >= ARENA_MIN_CARD_HEIGHT;
     if show_arena_metadata {
@@ -1202,11 +1213,6 @@ fn render_compact_task_card(
                                     .map(|a| a.model.as_str())
                                     .unwrap_or("Agent")
                             });
-                        lines.push((
-                            agent_name.to_string(),
-                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                        ));
-
                         let now = chrono::Utc::now();
                         let time_str = if let Some(total) = card.elapsed(now) {
                             let running = card.running_duration(now);
@@ -1215,11 +1221,23 @@ fn render_compact_task_card(
                             "—".to_string()
                         };
                         let out_tokens = format_tokens(card.estimated_output_tokens);
-                        let metrics_line = format!("⏱ {}  ↓{}", time_str, out_tokens);
-                        lines.push((
-                            metrics_line,
-                            Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
-                        ));
+                        if max_lines <= 1 {
+                            let compact_line = format!("{agent_name} · ↓{out_tokens}");
+                            lines.push((
+                                compact_line,
+                                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                            ));
+                        } else {
+                            lines.push((
+                                agent_name.to_string(),
+                                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                            ));
+                            let metrics_line = format!("⏱ {}  ↓{}", time_str, out_tokens);
+                            lines.push((
+                                metrics_line,
+                                Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
+                            ));
+                        }
                     }
                 }
                 TaskCardType::Completed {
