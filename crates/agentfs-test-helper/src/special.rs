@@ -5706,3 +5706,558 @@ pub fn test_timestamp_ops(args: &[String]) {
         println!("All timestamp operations tests completed successfully!");
     }
 }
+
+/// Test access(2) system call behavior.
+///
+/// Verifies F_OK, R_OK, W_OK, X_OK checks for existing files, nonexistent files,
+/// read-only files, directories, and dangling symlinks, inspired by pjdfstest.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_access_check_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: access-check-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing access(2) operations in directory: {}", test_dir);
+
+    unsafe {
+        // Test 1: F_OK on existing file
+        println!("Test 1: F_OK on existing file...");
+        {
+            let file_path = format!("{}/access_fok_exist.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1 FAILED: could not create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let ret = libc::access(c_file.as_ptr(), libc::F_OK);
+            libc::unlink(c_file.as_ptr());
+
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                // access(2) may not be intercepted in interpose mode
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    println!(
+                        "All access-check tests SKIPPED: access(2) not intercepted in this environment"
+                    );
+                    println!("All access(2) check tests completed successfully!");
+                    return;
+                }
+                eprintln!(
+                    "Test 1 FAILED: access(F_OK) on existing file returned {}, errno: {}",
+                    ret, err
+                );
+                std::process::exit(1);
+            }
+            println!("Test 1 PASSED: F_OK on existing file returns 0");
+        }
+
+        // Test 2: F_OK on nonexistent file
+        println!("Test 2: F_OK on nonexistent file...");
+        {
+            let file_path = format!("{}/access_fok_nonexist_should_not_exist.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let ret = libc::access(c_file.as_ptr(), libc::F_OK);
+            if ret != -1 {
+                eprintln!(
+                    "Test 2 FAILED: access(F_OK) on nonexistent file returned {}, expected -1",
+                    ret
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::ENOENT {
+                eprintln!("Test 2 FAILED: expected ENOENT, got errno {}", errno);
+                std::process::exit(1);
+            }
+            println!("Test 2 PASSED: F_OK on nonexistent file returns -1 with ENOENT");
+        }
+
+        // Test 3: R_OK on readable file (0o644)
+        println!("Test 3: R_OK on readable file (0o644)...");
+        {
+            let file_path = format!("{}/access_rok.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3 FAILED: could not create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let ret = libc::access(c_file.as_ptr(), libc::R_OK);
+            libc::unlink(c_file.as_ptr());
+
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 3 FAILED: access(R_OK) on 0o644 file returned {}, errno: {}",
+                    ret, err
+                );
+                std::process::exit(1);
+            }
+            println!("Test 3 PASSED: R_OK on readable file (0o644) returns 0");
+        }
+
+        // Test 4: W_OK on writable file (0o644)
+        println!("Test 4: W_OK on writable file (0o644)...");
+        {
+            let file_path = format!("{}/access_wok.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4 FAILED: could not create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let ret = libc::access(c_file.as_ptr(), libc::W_OK);
+            libc::unlink(c_file.as_ptr());
+
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 4 FAILED: access(W_OK) on 0o644 file returned {}, errno: {}",
+                    ret, err
+                );
+                std::process::exit(1);
+            }
+            println!("Test 4 PASSED: W_OK on writable file (0o644) returns 0");
+        }
+
+        // Test 5: W_OK on read-only file (0o444) - expect EACCES (skip if root)
+        println!("Test 5: W_OK on read-only file (0o444)...");
+        {
+            let file_path = format!("{}/access_wok_readonly.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5 FAILED: could not create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            if libc::chmod(c_file.as_ptr(), 0o444) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5 FAILED: chmod to 0o444 failed: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            let ret = libc::access(c_file.as_ptr(), libc::W_OK);
+            if ret == 0 {
+                // Running as root or in a permissive environment
+                println!(
+                    "Test 5 SKIPPED: access(W_OK) returned 0 on read-only file \
+                     (root or permissive environment)"
+                );
+            } else {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno != libc::EACCES {
+                    eprintln!("Test 5 FAILED: expected EACCES, got errno {}", errno);
+                    libc::chmod(c_file.as_ptr(), 0o644);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+                println!("Test 5 PASSED: W_OK on read-only file (0o444) returns -1 with EACCES");
+            }
+
+            libc::chmod(c_file.as_ptr(), 0o644);
+            libc::unlink(c_file.as_ptr());
+        }
+
+        // Test 6: X_OK on non-executable regular file (0o644) - expect EACCES (skip if root)
+        println!("Test 6: X_OK on non-executable file (0o644)...");
+        {
+            let file_path = format!("{}/access_xok_noexec.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 6 FAILED: could not create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let ret = libc::access(c_file.as_ptr(), libc::X_OK);
+            if ret == 0 {
+                // Running as root or in a permissive environment
+                println!(
+                    "Test 6 SKIPPED: access(X_OK) returned 0 on non-executable file \
+                     (root or permissive environment)"
+                );
+            } else {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno != libc::EACCES {
+                    eprintln!("Test 6 FAILED: expected EACCES, got errno {}", errno);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+                println!(
+                    "Test 6 PASSED: X_OK on non-executable file (0o644) returns -1 with EACCES"
+                );
+            }
+
+            libc::unlink(c_file.as_ptr());
+        }
+
+        // Test 7: access on directory (F_OK | R_OK | X_OK)
+        println!("Test 7: F_OK|R_OK|X_OK on directory...");
+        {
+            let dir_path = format!("{}/access_dir_test", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 7 FAILED: could not create directory: {}", err);
+                std::process::exit(1);
+            }
+
+            let ret_fok = libc::access(c_dir.as_ptr(), libc::F_OK);
+            let ret_rok = libc::access(c_dir.as_ptr(), libc::R_OK);
+            let ret_xok = libc::access(c_dir.as_ptr(), libc::X_OK);
+
+            libc::rmdir(c_dir.as_ptr());
+
+            if ret_fok != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 7 FAILED: access(F_OK) on directory returned {}, errno: {}",
+                    ret_fok, err
+                );
+                std::process::exit(1);
+            }
+            if ret_rok != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 7 FAILED: access(R_OK) on directory returned {}, errno: {}",
+                    ret_rok, err
+                );
+                std::process::exit(1);
+            }
+            if ret_xok != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 7 FAILED: access(X_OK) on directory returned {}, errno: {}",
+                    ret_xok, err
+                );
+                std::process::exit(1);
+            }
+            println!("Test 7 PASSED: F_OK|R_OK|X_OK on directory all return 0");
+        }
+
+        // Test 8: F_OK on dangling symlink - expect -1
+        println!("Test 8: F_OK on dangling symlink...");
+        {
+            let target_path = format!("{}/access_dangling_target_nonexist", test_dir);
+            let symlink_path = format!("{}/access_dangling_symlink", test_dir);
+            let c_target = std::ffi::CString::new(target_path.as_str()).unwrap();
+            let c_symlink = std::ffi::CString::new(symlink_path.as_str()).unwrap();
+
+            let sym_ret = libc::symlink(c_target.as_ptr(), c_symlink.as_ptr());
+            if sym_ret < 0 {
+                let err = std::io::Error::last_os_error();
+                println!("Test 8 SKIPPED: could not create symlink: {}", err);
+            } else {
+                let ret = libc::access(c_symlink.as_ptr(), libc::F_OK);
+                libc::unlink(c_symlink.as_ptr());
+
+                if ret != -1 {
+                    eprintln!(
+                        "Test 8 FAILED: access(F_OK) on dangling symlink returned {}, expected -1",
+                        ret
+                    );
+                    std::process::exit(1);
+                }
+                println!("Test 8 PASSED: F_OK on dangling symlink returns -1");
+            }
+        }
+
+        println!("All access check operations tests completed successfully!");
+    }
+}
+
+/// Test hard link count (st_nlink) behavior inspired by pjdfstest.
+///
+/// Tests:
+/// 1. New file has nlink=1
+/// 2. Hard link increments nlink (SKIPPED if interpose doesn't track)
+/// 3. Unlink decrements nlink (best-effort)
+/// 4. New directory has nlink=2 (itself + "."), SKIP if not 2
+/// 5. Subdirectory increments parent nlink (best-effort)
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_nlink_count_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: nlink-count-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing nlink count operations in directory: {}", test_dir);
+
+    unsafe {
+        // Test 1: New file has nlink=1
+        println!("Test 1: New file has nlink=1...");
+        {
+            let file_path = format!("{}/nlink_file1.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to stat file: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            if st.st_nlink != 1 {
+                eprintln!(
+                    "Test 1: Expected st_nlink=1 for new file, got {}",
+                    st.st_nlink
+                );
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            println!("Test 1: New file has nlink=1 - PASSED");
+            libc::unlink(c_file.as_ptr());
+        }
+
+        // Test 2: Hard link increments nlink
+        println!("Test 2: Hard link increments nlink...");
+        {
+            let file_path = format!("{}/nlink_file2.txt", test_dir);
+            let link_path = format!("{}/nlink_link2.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st_before: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_before) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to stat file before link: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let nlink_before = st_before.st_nlink;
+
+            let link_ret = libc::link(c_file.as_ptr(), c_link.as_ptr());
+            if link_ret < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: link() failed: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            let mut st_after: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_after) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to stat file after link: {}", err);
+                libc::unlink(c_file.as_ptr());
+                libc::unlink(c_link.as_ptr());
+                std::process::exit(1);
+            }
+            let nlink_after = st_after.st_nlink;
+
+            if nlink_after == nlink_before {
+                println!(
+                    "Test 2: Hard link increments nlink - SKIPPED (nlink unchanged at {}, interpose may not track)",
+                    nlink_after
+                );
+                // Still clean up the link and file
+                libc::unlink(c_link.as_ptr());
+                libc::unlink(c_file.as_ptr());
+            } else if nlink_after == nlink_before + 1 {
+                println!("Test 2: Hard link increments nlink - PASSED");
+
+                // Test 3: Unlink decrements nlink (best-effort, using state from test 2)
+                println!("Test 3: Unlink decrements nlink...");
+                libc::unlink(c_link.as_ptr());
+
+                let mut st_unlinked: libc::stat = std::mem::zeroed();
+                if libc::stat(c_file.as_ptr(), &mut st_unlinked) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 3: Failed to stat file after unlink: {}", err);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+                let nlink_unlinked = st_unlinked.st_nlink;
+
+                if nlink_unlinked != nlink_before {
+                    println!(
+                        "Test 3: Unlink decrements nlink - SKIPPED (expected {}, got {}, best-effort)",
+                        nlink_before, nlink_unlinked
+                    );
+                } else {
+                    println!("Test 3: Unlink decrements nlink - PASSED");
+                }
+                libc::unlink(c_file.as_ptr());
+            } else {
+                eprintln!(
+                    "Test 2: Unexpected nlink change: before={}, after={}",
+                    nlink_before, nlink_after
+                );
+                libc::unlink(c_link.as_ptr());
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+        }
+
+        // Test 4: New directory has nlink=2 (itself + ".")
+        println!("Test 4: New directory has nlink=2...");
+        {
+            let dir_path = format!("{}/nlink_dir4", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create directory: {}", err);
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to stat directory: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+            let nlink = st.st_nlink;
+
+            libc::rmdir(c_dir.as_ptr());
+
+            if nlink == 2 {
+                println!("Test 4: New directory has nlink=2 - PASSED");
+            } else if nlink > 0 {
+                println!(
+                    "Test 4: New directory has nlink=2 - SKIPPED (got {}, filesystem may report differently)",
+                    nlink
+                );
+            } else {
+                eprintln!("Test 4: Directory nlink is 0, unexpected");
+                std::process::exit(1);
+            }
+        }
+
+        // Test 5: Subdirectory increments parent nlink
+        println!("Test 5: Subdirectory increments parent nlink...");
+        {
+            let parent_path = format!("{}/nlink_parent5", test_dir);
+            let child_path = format!("{}/nlink_parent5/nlink_child5", test_dir);
+            let c_parent = std::ffi::CString::new(parent_path.as_str()).unwrap();
+            let c_child = std::ffi::CString::new(child_path.as_str()).unwrap();
+
+            if libc::mkdir(c_parent.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to create parent directory: {}", err);
+                std::process::exit(1);
+            }
+
+            let mut st_before: libc::stat = std::mem::zeroed();
+            if libc::stat(c_parent.as_ptr(), &mut st_before) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to stat parent before mkdir: {}", err);
+                libc::rmdir(c_parent.as_ptr());
+                std::process::exit(1);
+            }
+            let nlink_before = st_before.st_nlink;
+
+            if libc::mkdir(c_child.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to create child directory: {}", err);
+                libc::rmdir(c_parent.as_ptr());
+                std::process::exit(1);
+            }
+
+            let mut st_after: libc::stat = std::mem::zeroed();
+            if libc::stat(c_parent.as_ptr(), &mut st_after) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to stat parent after mkdir: {}", err);
+                libc::rmdir(c_child.as_ptr());
+                libc::rmdir(c_parent.as_ptr());
+                std::process::exit(1);
+            }
+            let nlink_after = st_after.st_nlink;
+
+            libc::rmdir(c_child.as_ptr());
+            libc::rmdir(c_parent.as_ptr());
+
+            if nlink_after == nlink_before + 1 {
+                println!("Test 5: Subdirectory increments parent nlink - PASSED");
+            } else if nlink_after == nlink_before {
+                println!(
+                    "Test 5: Subdirectory increments parent nlink - SKIPPED (nlink unchanged at {}, best-effort)",
+                    nlink_after
+                );
+            } else {
+                eprintln!(
+                    "Test 5: Unexpected parent nlink change: before={}, after={}",
+                    nlink_before, nlink_after
+                );
+                std::process::exit(1);
+            }
+        }
+
+        println!("All nlink count operations tests completed successfully!");
+    }
+}

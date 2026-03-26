@@ -66,6 +66,8 @@ fn main() {
         "symlink-edge-ops" => special::test_symlink_edge_ops(test_args),
         "open-flags-ops" => special::test_open_flags_ops(test_args),
         "timestamp-ops" => special::test_timestamp_ops(test_args),
+        "nlink-count-ops" => special::test_nlink_count_ops(test_args),
+        "access-check-ops" => special::test_access_check_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -131,6 +133,12 @@ fn print_usage(program: &str) {
     );
     eprintln!(
         "  timestamp-ops      - Test timestamp manipulation (mtime on create/write/utimes/chmod/rename)"
+    );
+    eprintln!(
+        "  nlink-count-ops    - Test hard link count (st_nlink) behavior (pjdfstest inspired)"
+    );
+    eprintln!(
+        "  access-check-ops   - Test access(2) F_OK/R_OK/W_OK/X_OK checks (pjdfstest inspired)"
     );
     #[cfg(target_os = "macos")]
     {

@@ -1753,6 +1753,93 @@ async fn test_timestamp_ops(#[case] transport: Transport) {
     });
 }
 
+/// Test hard link count (st_nlink) behavior inspired by pjdfstest.
+///
+/// Uses best-effort / SKIP semantics for nlink tracking where interpose may not update counts.
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_nlink_count_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_nlink_count_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_nlink_count_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("nlink-count-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "nlink-count-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test access(2) system call behavior (F_OK, R_OK, W_OK, X_OK) inspired by pjdfstest.
+///
+/// Permission-sensitive sub-tests use SKIP semantics when running as root or in a
+/// permissive environment.
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_access_check_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_access_check_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_access_check_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("access-check-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "access-check-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
 // Note: test_fopen is excluded because the interpose shim does not yet implement
 // fopen() interposition (it returns ENOSYS).
 
