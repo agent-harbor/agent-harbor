@@ -755,10 +755,7 @@ fn qa_script_refocuses_textarea_before_ds011_newline_demo() {
         common::create_test_log("qa_script_refocuses_textarea_before_ds011_newline_demo");
 
     let source = read_qa_script();
-    let section_a = source
-        .split("run_section_a() {")
-        .nth(1)
-        .expect("run_section_a() should exist");
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
 
     assert!(
         section_a.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
@@ -794,7 +791,9 @@ fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
     assert!(
         fn_body.contains("attached_draft_agents_match \"$expected_json\"")
             && fn_body.contains("while ((attempts < 12))")
-            && fn_body.contains("if [[ \"$error_output\" == *\"Unknown dashboard agent display name\"* ]]")
+            && fn_body.contains(
+                "if [[ \"$error_output\" == *\"Unknown dashboard agent display name\"* ]]"
+            )
             && fn_body.contains("while ((attempts < 40))")
             && fn_body.contains("sleep_ms 250"),
         "direct attached draft-agent restore should check current selection first, retry while the catalog settles, and suppress transient unknown-display-name startup errors once the desired selection appears"
@@ -1038,6 +1037,111 @@ fn qa_script_launches_a_task_before_ds271_active_target_check() {
     writeln!(
         log,
         "PASS: DS-271 launches a task before active-target validation"
+    )
+    .unwrap();
+}
+
+/// DS-030 should reopen the agent selector after the scenario announcement and
+/// verify Claude Opus through the live modal payload instead of grepping a
+/// stale pane after the announcement closes the selector.
+#[test]
+fn qa_script_reopens_agent_selector_for_ds030_after_announcement() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_reopens_agent_selector_for_ds030");
+
+    let source = read_qa_script();
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+
+    assert!(
+        section_c.contains("announce_scenario_in_draft \"DS-030\"")
+            && section_c.contains("control_click_target \"draft-action:agent\"")
+            && section_c.contains("wait_for_attached_modal_kind \"agent_selector\" 5")
+            && section_c.contains("replace_modal_text_input_exact \"opus\"")
+            && section_c.contains("attached_modal_has_option_text \"Claude Opus 4.6\""),
+        "DS-030 should reopen the agent selector after the dashboard announcement and verify Claude Opus through inspect-backed modal options"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-030 reopens the agent selector after the announcement and checks inspect-backed modal options"
+    )
+    .unwrap();
+}
+
+/// Attached repository and branch modal helpers should tolerate already-open
+/// modals and refocus the draft before clicking the dashboard action target.
+#[test]
+fn qa_script_attached_modal_openers_reuse_open_modal_and_refocus_draft() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_modal_openers_reuse_open_modal");
+
+    let source = read_qa_script();
+    let repo_fn = source
+        .split("open_repository_modal() {")
+        .nth(1)
+        .expect("open_repository_modal() should exist");
+    let branch_fn = source
+        .split("open_branch_modal() {")
+        .nth(1)
+        .expect("open_branch_modal() should exist");
+
+    assert!(
+        repo_fn.contains("if [[ \"$(attached_modal_kind)\" == \"repository_selector\" ]]; then")
+            && repo_fn.contains("focus_draft_textarea || true")
+            && repo_fn.contains("control_click_target \"draft-action:repository\""),
+        "open_repository_modal() should reuse an already-open repository modal and refocus the draft before reopening it in attached mode"
+    );
+    assert!(
+        branch_fn.contains("if [[ \"$(attached_modal_kind)\" == \"branch_selector\" ]]; then")
+            && branch_fn.contains("focus_draft_textarea || true")
+            && branch_fn.contains("control_click_target \"draft-action:branch\""),
+        "open_branch_modal() should reuse an already-open branch modal and refocus the draft before reopening it in attached mode"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached modal openers reuse open modals and refocus the draft before clicking"
+    )
+    .unwrap();
+}
+
+/// The attached repository-selector checks should wait for exact modal input
+/// values and verify accepted suggestions against inspect-backed option texts
+/// instead of a brittle hard-coded path label.
+#[test]
+fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_texts() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_repository_selector_checks_use_exact_modal_input");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_attached_modal_input_value()")
+            && source.contains("attached_modal_option_text_by_index()")
+            && source.contains("replace_modal_text_input_exact()"),
+        "QA script should define exact modal-input and option-text helpers for attached selector checks"
+    );
+
+    let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
+
+    assert!(
+        section_d.contains("replace_modal_text_input_exact \"${repo_prefix}\"")
+            && section_d
+                .contains("wait_for_attached_modal_option_text \"$expected_repo_option\" 5")
+            && section_d.contains("arrow_target_text=\"$(attached_modal_option_text_by_index 1)\"")
+            && section_d.contains(
+                "[[ \"$(attached_primary_draft_field repository)\" == \"$arrow_target_text\" ]]"
+            )
+            && section_d.contains("click_target_text=\"$(attached_modal_option_text_by_index 0)\"")
+            && section_d.contains(
+                "[[ \"$(attached_primary_draft_field repository)\" == \"$click_target_text\" ]]"
+            ),
+        "Section D should wait for the exact typed modal input, use live modal option texts for arrow/click selection, and verify the accepted repository through inspect-backed draft state"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section D uses exact modal input and live option texts for repository-selector checks"
     )
     .unwrap();
 }

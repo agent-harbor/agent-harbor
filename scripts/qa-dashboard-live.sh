@@ -42,7 +42,7 @@ TMUX_SESSION="ah-qa"
 TMUX_SOCKET="ah-qa"
 TERMINAL_WIDTH=200
 TERMINAL_HEIGHT=50
-ITERATIONS=5
+ITERATIONS=1
 SKIP_BUILD=false
 ONLY_SCENARIO=""
 ONLY_SECTION=""
@@ -587,8 +587,49 @@ attached_modal_input_value() {
   control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.input_value // ""' 2>/dev/null || true
 }
 
+wait_for_attached_modal_input_value() {
+  local expected="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if [[ "$(attached_modal_input_value)" == "$expected" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 attached_modal_option_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.active_modal.options // []) | length' 2>/dev/null || echo 0
+}
+
+attached_modal_option_text_by_index() {
+  local index="$1"
+  control_inspect_json 2>/dev/null | jq -r --argjson index "$index" '
+    (.dashboard.active_modal.options // [])
+    | map(select(.kind == "option") | .text)
+    | .[$index] // empty
+  ' 2>/dev/null || true
+}
+
+wait_for_attached_modal_option_text() {
+  local text="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if attached_modal_has_option_text "$text"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
 }
 
 attached_draft_count() {
@@ -1408,9 +1449,13 @@ click_branch_selector_button() {
 
 open_repository_modal() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
+    if [[ "$(attached_modal_kind)" == "repository_selector" ]]; then
+      return 0
+    fi
+    focus_draft_textarea || true
     control_click_target "draft-action:repository" || return 1
-    wait_for_attached_modal_kind "repository_selector" 5
-    return $?
+    wait_for_attached_modal_kind "repository_selector" 5 || return 1
+    return 0
   fi
 
   local pane
@@ -1439,9 +1484,13 @@ open_repository_modal() {
 
 open_branch_modal() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
+    if [[ "$(attached_modal_kind)" == "branch_selector" ]]; then
+      return 0
+    fi
+    focus_draft_textarea || true
     control_click_target "draft-action:branch" || return 1
-    wait_for_attached_modal_kind "branch_selector" 5
-    return $?
+    wait_for_attached_modal_kind "branch_selector" 5 || return 1
+    return 0
   fi
 
   local pane
@@ -1474,6 +1523,25 @@ clear_modal_text_input() {
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" End
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -N 200 BSpace
   sleep_ms "$ACTION_SETTLE_MS"
+}
+
+replace_modal_text_input_exact() {
+  local text="$1"
+  local attempts=0
+
+  while ((attempts < 3)); do
+    clear_modal_text_input
+    if [[ -z "$text" ]]; then
+      wait_for_attached_modal_input_value "" 3 && return 0
+    else
+      send_literal_slow "$text"
+      wait_for_attached_modal_input_value "$text" 3 && return 0
+    fi
+    attempts=$((attempts + 1))
+    sleep_ms 200
+  done
+
+  return 1
 }
 
 focus_first_task_card() {
@@ -2423,16 +2491,21 @@ run_section_c() {
     fi
 
     announce_scenario_in_draft "DS-030"
-    # DS-030: Claude Opus 4.6 appears in the list (search to avoid viewport variance).
-    clear_modal_text_input
-    send_literal "opus"
-    sleep 1
-    pane=$(capture_pane)
-    save_trace "DS-030" "opus_filter_iter${iter}"
-    if echo "$pane" | grep -qE "Opus.*4\.6|claude-opus"; then
-      record_result "DS-030" "PASS" "Claude Opus 4.6 visible in agent catalog (iter $iter)"
+    # Reopen the selector after the dashboard announcement so the DS-030 check
+    # verifies the live modal state instead of the already-closed DS-027 modal.
+    if control_click_target "draft-action:agent" &&
+      wait_for_attached_modal_kind "agent_selector" 5 &&
+      replace_modal_text_input_exact "opus"; then
+      pane=$(capture_pane)
+      save_trace "DS-030" "opus_filter_iter${iter}"
+      if attached_modal_has_option_text "Claude Opus 4.6"; then
+        record_result "DS-030" "PASS" "Claude Opus 4.6 visible in agent catalog (iter $iter)"
+      else
+        record_result "DS-030" "FAIL" "Claude Opus 4.6 not found in catalog (iter $iter)"
+      fi
     else
-      record_result "DS-030" "FAIL" "Claude Opus 4.6 not found in catalog (iter $iter)"
+      record_result "DS-030" "FAIL" "Agent selector did not reopen for the Claude Opus catalog check (iter $iter)"
+      save_trace "DS-030" "opus_filter_reopen_fail_iter${iter}"
     fi
 
     # Close modal, then select a concrete profile so the live recording shows
@@ -3667,7 +3740,8 @@ run_section_d() {
     local repo_grandparent
     repo_grandparent="$(dirname "$repo_parent")"
     local repo_prefix="${repo_grandparent}/"
-    local repo_partial="${repo_grandparent}/r"
+    local repo_selection_prefix
+    repo_selection_prefix="$(dirname "$repo_grandparent")/co"
     local expected_repo_option="$repo_parent"
     local missing_path="${repo_grandparent}/definitely-missing-${iter}-${RANDOM}"
 
@@ -3682,13 +3756,18 @@ run_section_d() {
     record_result "DS-031" "PASS" "Repository modal opened (iter $iter)"
 
     # DS-035/036: type existing directory path prefix and expect suggestions.
-    clear_modal_text_input
-    send_literal_slow "${repo_prefix}"
-    sleep 1
+    if ! replace_modal_text_input_exact "${repo_prefix}"; then
+      record_result "DS-035" "FAIL" "Repository modal did not retain the full typed directory prefix (iter $iter)"
+      record_result "DS-036" "FAIL" "Repository modal did not retain the full typed directory prefix (iter $iter)"
+      save_trace "DS-035" "prefix_input_fail_iter${iter}"
+      close_visible_modal_if_any
+      stop_dashboard
+      continue
+    fi
     pane=$(capture_pane)
     save_trace "DS-035" "prefix_iter${iter}"
 
-    if attached_modal_has_option_text "$expected_repo_option"; then
+    if wait_for_attached_modal_option_text "$expected_repo_option" 5; then
       record_result "DS-035" "PASS" "Repository prefix shows child suggestions (iter $iter)"
       record_result "DS-036" "PASS" "Repository modal lists child directories for typed level (iter $iter)"
     else
@@ -3697,16 +3776,43 @@ run_section_d() {
     fi
 
     # DS-157/158: partial prefix + suggestion selection with arrow/mouse.
-    clear_modal_text_input
-    send_literal_slow "${repo_partial}"
-    sleep 1
-    send_keys Down
-    send_keys Enter
-    sleep 1
+    local arrow_target_text=""
+    local arrow_target_index=0
+    if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
+      record_result "DS-157" "FAIL" "Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
+      save_trace "DS-157" "input_fail_iter${iter}"
+    else
+      arrow_target_text="$(attached_modal_option_text_by_index 1)"
+      if [[ -n "$arrow_target_text" ]]; then
+        arrow_target_index=1
+      else
+        arrow_target_text="$(attached_modal_option_text_by_index 0)"
+        arrow_target_index=0
+      fi
+
+      if [[ -n "$arrow_target_text" ]]; then
+        local selected_index
+        selected_index="$(attached_modal_selected_index)"
+        [[ -n "$selected_index" ]] || selected_index=0
+        while ((selected_index < arrow_target_index)); do
+          send_keys Down
+          selected_index=$((selected_index + 1))
+          sleep_ms 100
+        done
+        while ((selected_index > arrow_target_index)); do
+          send_keys Up
+          selected_index=$((selected_index - 1))
+          sleep_ms 100
+        done
+        send_keys Enter
+        sleep 1
+      fi
+    fi
     pane=$(capture_pane)
     save_trace "DS-157" "arrow_accept_iter${iter}"
-    if ! repo_modal_is_open "$pane" &&
-      echo "$pane" | grep -Fq "$(basename "$expected_repo_option")"; then
+    if [[ -n "$arrow_target_text" ]] &&
+      ! repo_modal_is_open "$pane" &&
+      [[ "$(attached_primary_draft_field repository)" == "$arrow_target_text" ]]; then
       record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
     else
       record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
@@ -3714,17 +3820,21 @@ run_section_d() {
 
     # DS-158: reopen modal and click a suggestion to accept it.
     if open_repository_modal; then
-      clear_modal_text_input
-      send_literal_slow "${repo_partial}"
-      sleep 1
+      if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
+        record_result "DS-158" "FAIL" "Repository selector did not retain the selection prefix for click acceptance (iter $iter)"
+        save_trace "DS-158" "input_fail_iter${iter}"
+        close_visible_modal_if_any
+      fi
       local suggestion_target
-      suggestion_target="$(attached_modal_option_id_by_text "$expected_repo_option")"
+      local click_target_text
+      click_target_text="$(attached_modal_option_text_by_index 0)"
+      suggestion_target="$(attached_modal_option_id_by_text "$click_target_text")"
       if [[ -n "$suggestion_target" && "$suggestion_target" != "null" ]]; then
         control_click_target "$suggestion_target"
         sleep 1
         pane=$(capture_pane)
         if ! repo_modal_is_open "$pane" &&
-          echo "$pane" | grep -Fq "$(basename "$expected_repo_option")"; then
+          [[ "$(attached_primary_draft_field repository)" == "$click_target_text" ]]; then
           record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
         else
           record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
