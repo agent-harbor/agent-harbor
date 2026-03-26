@@ -1450,3 +1450,35 @@ Updated interpretation:
   was runner-only
 - there is no fresh product regression confirmed in Section K after the
   `qa-dev-loop-79` rerun
+
+## Fresh Reverification (`qa-dev-loop-80`)
+
+After rebuilding `target/debug/ah` again and starting a brand-new attached
+dashboard instance `qa-dev-loop-80`, the previously failing scenarios were
+rerun directly against the fresh dashboard:
+
+- `DS-287` `PASS`
+  - `Arena pane focus switched on consecutive mouse clicks without keyboard refocus`
+- `DS-303` `PASS`
+  - `Mouse click exited copy-mode without losing copied text`
+- `DS-105` `PASS`
+  - `Open button switched to agent window ...`
+- `DS-089` `PASS`
+  - `Agent pane selection copied to the tmux buffer`
+- `DS-161` `PASS`
+  - `Agent pane copy flow exited copy-mode with copied text`
+- `DS-091` `PASS`
+  - `Returned to dashboard from agent window`
+
+Artifact roots for the fresh reruns:
+
+- `DS-287`: `/tmp/ah-dashboard-qa-20260326-173445`
+- `DS-303`: `/tmp/ah-dashboard-qa-20260326-173617`
+- `DS-105` / `DS-089` / `DS-161` / `DS-091`: `/tmp/ah-dashboard-qa-20260326-173724`
+
+Interpretation:
+
+- the latest fresh rebuild did not surface any new product regression in this
+  previously failing set
+- no new runner issue was required to make these reruns pass
+- no new spec inconsistency was identified in this narrow post-fix checkpoint
