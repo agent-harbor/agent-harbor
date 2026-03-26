@@ -15,6 +15,8 @@ pub mod watch_service;
 
 // Re-export the main daemon types
 pub use daemon::AgentFsDaemon;
+#[cfg(unix)]
+pub use daemon::handle_client_connection;
 pub use daemon::send_fd_response;
 pub use watch_service::{WatchService, WatchServiceEventSink};
 

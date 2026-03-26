@@ -166,8 +166,6 @@ use agentfs_proto::messages::{
     FilesystemQuery, FilesystemState, FsStats, SnapshotInfo as ProtoSnapshotInfo,
 };
 
-// Use handshake types and functions from this crate
-use crate::handshake::*;
 use crate::{WatchService, WatchServiceEventSink, decode_ssz_message, encode_ssz_message};
 
 #[cfg(target_os = "macos")]
@@ -181,7 +179,6 @@ use crate::macos::kqueue::SInt32;
 const COMPONENT: &str = "agentfs-daemon";
 
 /// Helper function to get PID for client operations (avoids nested locking issues)
-#[allow(dead_code)]
 fn get_client_pid_helper(daemon: &Arc<Mutex<AgentFsDaemon>>, client_pid: u32) -> PID {
     let daemon_guard = daemon.lock().unwrap();
     daemon_guard.registered_pid(client_pid).unwrap_or_else(|| PID::new(client_pid))
@@ -1797,38 +1794,22 @@ fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io:
     Ok(())
 }
 
-#[allow(dead_code)]
+/// Handle a complete client connection: handshake, registration, and request dispatch.
+///
+/// This is the canonical entry point for serving a single client. Both the
+/// standalone binary and the library use this single implementation to ensure
+/// all request types are handled consistently.
+///
+/// The caller is responsible only for accepting the raw `UnixStream` from the
+/// listener — everything else (handshake, process registration, request dispatch,
+/// cleanup) is handled here.
 #[cfg(unix)]
-fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, client_pid: u32) {
-    // Register the process with the daemon
-    {
-        let mut daemon = daemon.lock().unwrap();
-        if let Err(err) = daemon.register_process(client_pid, 0, 0, 0) {
-            trace!(
-                component = COMPONENT,
-                "AgentFsDaemon: register_process failed for pid {}: {}", client_pid, err
-            );
-            return;
-        }
-        // Register the connection for sending unsolicited messages
-        daemon.register_connection(
-            client_pid,
-            stream.try_clone().expect("Failed to clone stream"),
-        );
-    }
+pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>) {
+    use crate::HandshakeMessage;
 
-    // Ensure cleanup happens when function exits
-    let cleanup = || {
-        let mut daemon = daemon.lock().unwrap();
-        daemon.unregister_connection(client_pid);
-        // Clean up all watch registrations for this process
-        daemon.cleanup_process_watches(client_pid, "unused-session");
-    };
-
-    // Handle handshake
+    // --- Handshake phase ---
     let mut len_buf = [0u8; 4];
     if stream.read_exact(&mut len_buf).is_err() {
-        cleanup();
         return;
     }
 
@@ -1836,20 +1817,58 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
     let mut msg_buf = vec![0u8; msg_len];
 
     if stream.read_exact(&mut msg_buf).is_err() {
-        cleanup();
         return;
     }
 
-    if let Ok(_handshake) = decode_ssz_message::<HandshakeMessage>(&msg_buf) {
-        // Send back a simple text acknowledgment
-        let ack = b"OK\n";
-        let _ = stream.write_all(ack);
-        let _ = stream.flush();
-    } else {
-        cleanup();
+    let handshake = match decode_ssz_message::<HandshakeMessage>(&msg_buf) {
+        Ok(HandshakeMessage::Handshake(data)) => data,
+        _ => return,
+    };
+
+    let client_pid = handshake.process.pid;
+    let session_id = String::from_utf8_lossy(&handshake.session_id).to_string();
+
+    info!(
+        component = COMPONENT,
+        "handle_client_connection: pid={}, session_id={}", client_pid, session_id
+    );
+
+    // Send handshake acknowledgment
+    if stream.write_all(b"OK\n").is_err() || stream.flush().is_err() {
         return;
     }
 
+    // --- Registration phase ---
+    {
+        let mut daemon = daemon.lock().unwrap();
+        if let Err(err) = daemon.register_process(
+            client_pid,
+            handshake.process.ppid,
+            handshake.process.uid,
+            handshake.process.gid,
+        ) {
+            error!(
+                component = COMPONENT,
+                "AgentFsDaemon: register_process failed for pid {}: {}", client_pid, err
+            );
+            return;
+        }
+        daemon.register_connection(
+            client_pid,
+            stream.try_clone().expect("Failed to clone stream"),
+        );
+    }
+
+    // Ensure cleanup happens when function exits
+    let daemon_clone = daemon.clone();
+    let session_id_clone = session_id.clone();
+    let cleanup = move || {
+        let mut daemon = daemon_clone.lock().unwrap();
+        daemon.unregister_connection(client_pid);
+        daemon.cleanup_process_watches(client_pid, &session_id_clone);
+    };
+
+    // --- Request dispatch loop ---
     loop {
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf) {
