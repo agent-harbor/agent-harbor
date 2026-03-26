@@ -1305,6 +1305,129 @@ async fn test_unlink_open_fd_ops(#[case] transport: Transport) {
     });
 }
 
+/// Test POSIX error conditions for path operations (ENAMETOOLONG, ENOTDIR, etc.).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_error_path_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_error_path_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_error_path_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("error-path-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "error-path-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test file descriptor lifecycle edge cases (dup2, shared positions, independent fds).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_fd_lifecycle_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_fd_lifecycle_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_fd_lifecycle_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("fd-lifecycle-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "fd-lifecycle-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test sparse file and truncation edge cases (ftruncate extend, seek holes, truncate+extend).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_sparse_file_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_sparse_file_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_sparse_file_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("sparse-file-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "sparse-file-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
 // =============================================================================
 // FSKit-specific backstore tests
 // =============================================================================

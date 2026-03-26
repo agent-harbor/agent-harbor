@@ -57,6 +57,9 @@ fn main() {
         "append-ops" => special::test_append_ops(test_args),
         "readlink-ops" => special::test_readlink_ops(test_args),
         "unlink-open-fd-ops" => special::test_unlink_open_fd_ops(test_args),
+        "error-path-ops" => special::test_error_path_ops(test_args),
+        "fd-lifecycle-ops" => special::test_fd_lifecycle_ops(test_args),
+        "sparse-file-ops" => special::test_sparse_file_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -108,6 +111,9 @@ fn print_usage(program: &str) {
     eprintln!("  append-ops      - Test O_APPEND write semantics");
     eprintln!("  readlink-ops    - Test readlink and symlink target verification");
     eprintln!("  unlink-open-fd-ops - Test open-unlink-read pattern (fd survives unlink)");
+    eprintln!("  error-path-ops     - Test POSIX error conditions for path operations");
+    eprintln!("  fd-lifecycle-ops   - Test fd lifecycle edge cases (dup2, shared positions)");
+    eprintln!("  sparse-file-ops    - Test sparse file and truncation edge cases");
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");
