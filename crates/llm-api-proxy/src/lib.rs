@@ -4,9 +4,11 @@
 pub mod anti_halting;
 pub mod backends;
 pub mod config;
+pub mod control;
 pub mod converters;
 pub mod error;
 pub mod expected_events;
+pub mod logging;
 pub mod metrics;
 pub mod notification_socket;
 pub mod openai_responses_types;

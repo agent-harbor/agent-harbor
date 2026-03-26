@@ -355,11 +355,21 @@ pub struct LlmApiProxy {
     http_client: reqwest::Client,
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
+    /// Shared request/response logger with runtime-configurable settings.
+    logger: Arc<crate::logging::RequestLogger>,
 }
 
 impl LlmApiProxy {
     /// Create a new proxy instance
     pub async fn new(config: ProxyConfig) -> Result<Self> {
+        Self::with_logging(config, crate::logging::LoggingConfig::default()).await
+    }
+
+    /// Create a new proxy instance with explicit logging configuration.
+    pub async fn with_logging(
+        config: ProxyConfig,
+        logging_config: crate::logging::LoggingConfig,
+    ) -> Result<Self> {
         // Validate configuration
         config.validate()?;
 
@@ -392,6 +402,8 @@ impl LlmApiProxy {
             })
         };
 
+        let logger = Arc::new(crate::logging::RequestLogger::new(logging_config));
+
         Ok(Self {
             config,
             router,
@@ -400,7 +412,13 @@ impl LlmApiProxy {
             session_manager,
             http_client,
             backend_router,
+            logger,
         })
+    }
+
+    /// Get a handle to the logger (for sharing with control API).
+    pub fn logger(&self) -> &Arc<crate::logging::RequestLogger> {
+        &self.logger
     }
 
     /// Check if scenario mode is enabled
@@ -471,6 +489,16 @@ impl LlmApiProxy {
         // Record request metrics
         self.metrics.record_request_start(&request).await;
 
+        // Build logging context from request headers.
+        let log_ctx = crate::logging::LogContext {
+            scenario: request.headers.get("x-scenario-name").cloned(),
+            api_key: Self::extract_api_key_from_headers(&request.headers),
+            backend_name: None, // will be set by backend routing if applicable
+        };
+
+        // Log the incoming request.
+        self.logger.log_request(&request, &log_ctx).await;
+
         let result = match request.mode {
             ProxyMode::Live => self.handle_live_request(&request).await,
             ProxyMode::Scenario => self.handle_scenario_request(&request).await,
@@ -481,6 +509,8 @@ impl LlmApiProxy {
         match &result {
             Ok(response) => {
                 self.metrics.record_request_success(&request, response, duration).await;
+                // Log the response.
+                self.logger.log_response(&request, response, &log_ctx).await;
             }
             Err(error) => {
                 self.metrics.record_request_error(&request, error, duration).await;

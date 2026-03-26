@@ -11,7 +11,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use futures::stream;
 use llm_api_proxy::notification_socket::NotificationSocketServer;
 use llm_api_proxy::proxy::ProxyResponse;
@@ -40,6 +40,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Query or change logging settings on a running proxy instance
+    Logging {
+        /// Base URL of the running proxy (default: http://127.0.0.1:18081)
+        #[arg(long, default_value = "http://127.0.0.1:18081")]
+        proxy_url: String,
+
+        #[command(subcommand)]
+        action: LoggingAction,
+    },
+    /// Generate shell completions and print to stdout
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Run a proxy server that forwards requests to real LLM APIs
     Proxy {
         /// Port to bind the proxy server to
@@ -144,11 +159,57 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum LoggingAction {
+    /// Show current logging configuration
+    Status,
+    /// Enable request/response logging
+    Enable {
+        /// Path template for log output (use "stdout" for console)
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Disable logging
+    Disable,
+    /// Update individual logging settings
+    Set {
+        /// Enable or disable header logging
+        #[arg(long)]
+        headers: Option<bool>,
+        /// Enable or disable body logging
+        #[arg(long)]
+        body: Option<bool>,
+        /// Enable or disable response logging
+        #[arg(long)]
+        responses: Option<bool>,
+        /// Enable or disable compact JSON output
+        #[arg(long)]
+        minimize: Option<bool>,
+        /// Set log output path (use "stdout" for console)
+        #[arg(long)]
+        path: Option<String>,
+        /// Filter to specific models (comma-separated, supports trailing *)
+        #[arg(long, value_delimiter = ',')]
+        model_filter: Option<Vec<String>>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Logging { proxy_url, action } => {
+            run_logging_command(&proxy_url, action).await?;
+        }
+        Commands::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "llm-api-proxy",
+                &mut std::io::stdout(),
+            );
+        }
         Commands::Proxy {
             port,
             provider,
@@ -247,13 +308,19 @@ async fn run_proxy_server(
     tracing::info!("Log body: {}", log_body);
     tracing::info!("Log responses: {}", log_responses);
 
-    // Set logging environment variables
-    if let Some(log_path) = &request_log_path {
-        std::env::set_var("REQUEST_LOG_TEMPLATE", log_path);
-        tracing::info!("Set REQUEST_LOG_TEMPLATE={}", log_path.display());
-    }
+    // Build structured logging config from CLI flags.
+    let logging_config = llm_api_proxy::logging::config_from_cli(
+        request_log_path.map(|p| p.to_string_lossy().into_owned()),
+        log_headers,
+        log_body,
+        log_responses,
+        minimize_logs,
+    );
 
-    // Set logging policy flags
+    // Keep env vars for backward compat with ScenarioPlayer's logging.
+    if let Some(ref path) = logging_config.log_path {
+        std::env::set_var("REQUEST_LOG_TEMPLATE", path);
+    }
     std::env::set_var(
         "LLM_API_PROXY_LOG_HEADERS",
         if log_headers { "true" } else { "false" },
@@ -305,9 +372,9 @@ async fn run_proxy_server(
         }
     }
 
-    // Create the proxy
+    // Create the proxy with logging
     tracing::info!("Creating proxy in live mode");
-    let proxy = match LlmApiProxy::new(config).await {
+    let proxy = match LlmApiProxy::with_logging(config, logging_config).await {
         Ok(p) => {
             tracing::info!("Proxy created successfully");
             p
@@ -317,6 +384,12 @@ async fn run_proxy_server(
             return Err(e.into());
         }
     };
+
+    // Build control API state from the logger's config handle.
+    let control_state = llm_api_proxy::control::ControlState {
+        logging_config: proxy.logger().config_handle(),
+    };
+
     let proxy = std::sync::Arc::new(tokio::sync::RwLock::new(proxy));
 
     // Start notification socket server if configured.
@@ -403,6 +476,7 @@ async fn run_proxy_server(
             post(move |body| handle_end_session(proxy_for_end_session.clone(), body)),
         )
         .route("/health", axum::routing::get(|| async { "OK" }))
+        .merge(llm_api_proxy::control::control_router(control_state))
         .fallback(|req: axum::http::Request<axum::body::Body>| async move {
             tracing::warn!("Unhandled request path: {}", req.uri());
             (axum::http::StatusCode::NOT_FOUND, "Not Found")
@@ -427,6 +501,73 @@ async fn run_proxy_server(
 
     // Run the server
     axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+/// Run a logging CLI command against a running proxy instance.
+async fn run_logging_command(
+    proxy_url: &str,
+    action: LoggingAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let url = format!("{}/_admin/logging", proxy_url.trim_end_matches('/'));
+
+    match action {
+        LoggingAction::Status => {
+            let resp = client.get(&url).send().await?;
+            let cfg: llm_api_proxy::logging::LoggingConfig = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        LoggingAction::Enable { path } => {
+            let mut patch = serde_json::Map::new();
+            patch.insert("enabled".into(), serde_json::json!(true));
+            if let Some(p) = path {
+                patch.insert("log_path".into(), serde_json::json!(p));
+            }
+            let resp = client.patch(&url).json(&serde_json::Value::Object(patch)).send().await?;
+            let cfg: llm_api_proxy::logging::LoggingConfig = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        LoggingAction::Disable => {
+            let mut patch = serde_json::Map::new();
+            patch.insert("enabled".into(), serde_json::json!(false));
+            let resp = client.patch(&url).json(&serde_json::Value::Object(patch)).send().await?;
+            let cfg: llm_api_proxy::logging::LoggingConfig = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        LoggingAction::Set {
+            headers,
+            body,
+            responses,
+            minimize,
+            path,
+            model_filter,
+        } => {
+            let mut patch = serde_json::Map::new();
+            if let Some(v) = headers {
+                patch.insert("log_headers".into(), serde_json::json!(v));
+            }
+            if let Some(v) = body {
+                patch.insert("log_body".into(), serde_json::json!(v));
+            }
+            if let Some(v) = responses {
+                patch.insert("log_responses".into(), serde_json::json!(v));
+            }
+            if let Some(v) = minimize {
+                patch.insert("minimize".into(), serde_json::json!(v));
+            }
+            if let Some(v) = path {
+                patch.insert("log_path".into(), serde_json::json!(v));
+            }
+            if let Some(v) = model_filter {
+                patch.insert("model_filter".into(), serde_json::json!(v));
+            }
+            let resp = client.patch(&url).json(&serde_json::Value::Object(patch)).send().await?;
+            let cfg: llm_api_proxy::logging::LoggingConfig = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+    }
 
     Ok(())
 }
