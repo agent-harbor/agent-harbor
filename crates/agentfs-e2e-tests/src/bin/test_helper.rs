@@ -95,6 +95,11 @@ fn main() {
         "unlink-error-ops" => special::test_unlink_error_ops(test_args),
         "link-error-ops" => special::test_link_error_ops(test_args),
         "large-file-ops2" => special::test_large_file_ops2(test_args),
+        "enotempty-ops" => special::test_enotempty_ops(test_args),
+        "open-creat-ops" => special::test_open_creat_ops(test_args),
+        "rename-overwrite-ops" => special::test_rename_overwrite_ops(test_args),
+        "ftruncate-error-ops" => special::test_ftruncate_error_ops(test_args),
+        "chown-suid-clear-ops" => special::test_chown_suid_clear_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

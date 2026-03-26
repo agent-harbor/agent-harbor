@@ -12,3 +12,8 @@ concurrent_*
 fcntl_*
 mmap_*
 xattr_*
+enotempty_*
+open_creat_*
+rename_ow_*
+ftrunc_err_*
+chown_suid_*
