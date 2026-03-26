@@ -2585,3 +2585,221 @@ async fn test_path_resolution_ops(
         )
     });
 }
+
+/// Test posix_fallocate space preallocation (pjdfstest inspired).
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_posix_fallocate_ops(
+    #[case] transport: Transport,
+    #[case] backstore: BackstoreConfig,
+) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_posix_fallocate_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_posix_fallocate_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command(
+            "posix-fallocate-ops",
+            &[setup.working_dir.to_str().unwrap()],
+        )
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "posix-fallocate-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+/// Test umask interaction with file and directory creation (pjdfstest open/mkdir inspired).
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_umask_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_umask_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_umask_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("umask-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "umask-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+/// Test renaming a file/directory onto itself (pjdfstest rename-00 through rename-03 inspired).
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_rename_self_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_rename_self_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_rename_self_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("rename-self-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "rename-self-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+/// Test that writes to an open fd continue working after the file is unlinked (pjdfstest unlink-14 inspired).
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_write_after_unlink_ops(
+    #[case] transport: Transport,
+    #[case] backstore: BackstoreConfig,
+) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_write_after_unlink_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_write_after_unlink_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command(
+            "write-after-unlink-ops",
+            &[setup.working_dir.to_str().unwrap()],
+        )
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "write-after-unlink-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}
+
+/// Test that directory link count (st_nlink) changes correctly with mkdir/rmdir (pjdfstest mkdir/rmdir inspired).
+#[rstest]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_dir_nlink_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_dir_nlink_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_dir_nlink_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("dir-nlink-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "dir-nlink-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
+}

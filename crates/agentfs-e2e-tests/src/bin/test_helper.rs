@@ -85,6 +85,11 @@ fn main() {
         "suid-sgid-clear-ops" => special::test_suid_sgid_clear_ops(test_args),
         "eisdir-ops" => special::test_eisdir_ops(test_args),
         "sticky-bit-ops" => special::test_sticky_bit_ops(test_args),
+        "posix-fallocate-ops" => special::test_posix_fallocate_ops(test_args),
+        "umask-ops" => special::test_umask_ops(test_args),
+        "rename-self-ops" => special::test_rename_self_ops(test_args),
+        "write-after-unlink-ops" => special::test_write_after_unlink_ops(test_args),
+        "dir-nlink-ops" => special::test_dir_nlink_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

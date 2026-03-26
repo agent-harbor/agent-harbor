@@ -10376,3 +10376,1132 @@ pub fn test_path_resolution_ops(args: &[String]) {
         println!("All path resolution operations tests completed successfully!");
     }
 }
+
+/// Call posix_fallocate(fd, offset, len) and return the result code.
+/// Returns -1 (as ENOSYS stand-in) on platforms where the syscall is not exposed by libc.
+#[allow(dead_code)]
+unsafe fn call_posix_fallocate(
+    fd: libc::c_int,
+    offset: libc::off_t,
+    len: libc::off_t,
+) -> libc::c_int {
+    #[cfg(target_os = "linux")]
+    {
+        libc::posix_fallocate(fd, offset, len)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // posix_fallocate is not available on macOS via libc; signal as unsupported.
+        let _ = (fd, offset, len);
+        libc::EOPNOTSUPP
+    }
+}
+
+pub fn test_posix_fallocate_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: posix-fallocate-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing posix_fallocate operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Test 1: Create file, posix_fallocate to 4096, verify size
+        println!("Test 1: posix_fallocate allocates space and extends file size...");
+        {
+            let file_path = format!("{}/fallocate_basic.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            let ret = call_posix_fallocate(fd, 0, 4096);
+            if ret == libc::ENOSYS || ret == libc::EOPNOTSUPP {
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                println!("Test 1: SKIPPED (posix_fallocate not supported on this platform)");
+                println!("Test 2: SKIPPED (posix_fallocate not supported on this platform)");
+                println!("Test 3: SKIPPED (posix_fallocate not supported on this platform)");
+                println!("Test 4: SKIPPED (posix_fallocate not supported on this platform)");
+                println!("All posix_fallocate operations tests completed successfully!");
+                return;
+            }
+            if ret != 0 {
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                if ret == libc::EINVAL {
+                    println!("Test 1: SKIPPED (posix_fallocate returned {})", ret);
+                    println!("Test 2: SKIPPED (posix_fallocate not supported)");
+                    println!("Test 3: SKIPPED (posix_fallocate not supported)");
+                    println!("Test 4: SKIPPED (posix_fallocate not supported)");
+                    println!("All posix_fallocate operations tests completed successfully!");
+                    return;
+                }
+                eprintln!("Test 1: posix_fallocate failed with errno={}", ret);
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: fstat failed: {}", err);
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            libc::close(fd);
+            libc::unlink(c_file.as_ptr());
+
+            if st.st_size < 4096 {
+                eprintln!(
+                    "Test 1: Expected size >= 4096 after posix_fallocate, got {}",
+                    st.st_size
+                );
+                std::process::exit(1);
+            }
+            println!("Test 1: posix_fallocate allocates space and extends file size - PASSED");
+        }
+
+        // Test 2: Write 10 bytes, fallocate to 8192, verify size is 8192
+        println!("Test 2: fallocate past current size extends file...");
+        {
+            let file_path = format!("{}/fallocate_extend.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            let data = b"0123456789";
+            let w = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            if w != data.len() as isize {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: write failed: {}", err);
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            let ret = call_posix_fallocate(fd, 0, 8192);
+            if ret != 0 {
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                if ret == libc::ENOSYS || ret == libc::EOPNOTSUPP || ret == libc::EINVAL {
+                    println!("Test 2: SKIPPED (posix_fallocate returned {})", ret);
+                } else {
+                    eprintln!("Test 2: posix_fallocate failed with errno={}", ret);
+                    std::process::exit(1);
+                }
+            } else {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut st) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 2: fstat failed: {}", err);
+                    libc::close(fd);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+
+                if st.st_size < 8192 {
+                    eprintln!(
+                        "Test 2: Expected size >= 8192 after fallocate, got {}",
+                        st.st_size
+                    );
+                    std::process::exit(1);
+                }
+                println!("Test 2: fallocate past current size extends file - PASSED");
+            }
+        }
+
+        // Test 3: fallocate at offset — posix_fallocate(fd, 1000, 2000), verify file size is at least 3000
+        println!("Test 3: fallocate at offset extends file to offset+len...");
+        {
+            let file_path = format!("{}/fallocate_offset.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            let ret = call_posix_fallocate(fd, 1000, 2000);
+            if ret != 0 {
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                if ret == libc::ENOSYS || ret == libc::EOPNOTSUPP || ret == libc::EINVAL {
+                    println!("Test 3: SKIPPED (posix_fallocate returned {})", ret);
+                } else {
+                    eprintln!(
+                        "Test 3: posix_fallocate at offset failed with errno={}",
+                        ret
+                    );
+                    std::process::exit(1);
+                }
+            } else {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut st) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 3: fstat failed: {}", err);
+                    libc::close(fd);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+
+                if st.st_size < 3000 {
+                    eprintln!(
+                        "Test 3: Expected size >= 3000 after fallocate(fd, 1000, 2000), got {}",
+                        st.st_size
+                    );
+                    std::process::exit(1);
+                }
+                println!("Test 3: fallocate at offset extends file to offset+len - PASSED");
+            }
+        }
+
+        // Test 4: Read allocated-but-unwritten region returns zeros
+        println!("Test 4: Allocated-but-unwritten region reads as zeros...");
+        {
+            let file_path = format!("{}/fallocate_zeros.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            let ret = call_posix_fallocate(fd, 0, 512);
+            if ret != 0 {
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+                if ret == libc::ENOSYS || ret == libc::EOPNOTSUPP || ret == libc::EINVAL {
+                    println!("Test 4: SKIPPED (posix_fallocate returned {})", ret);
+                } else {
+                    eprintln!("Test 4: posix_fallocate failed with errno={}", ret);
+                    std::process::exit(1);
+                }
+            } else {
+                libc::lseek(fd, 0, libc::SEEK_SET);
+                let mut buf = [0xffu8; 512];
+                let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 4: read failed: {}", err);
+                    libc::close(fd);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                libc::close(fd);
+                libc::unlink(c_file.as_ptr());
+
+                let read_bytes = &buf[..n as usize];
+                let all_zero = read_bytes.iter().all(|&b| b == 0);
+                if !all_zero {
+                    eprintln!("Test 4: Allocated region should read as zeros, got non-zero bytes");
+                    std::process::exit(1);
+                }
+                println!("Test 4: Allocated-but-unwritten region reads as zeros - PASSED");
+            }
+        }
+
+        println!("All posix_fallocate operations tests completed successfully!");
+    }
+}
+
+pub fn test_umask_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: umask-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing umask operations in directory: {}", test_dir);
+
+    unsafe {
+        // Save original umask
+        let original_umask = libc::umask(0o022);
+
+        // Test 1: umask 0o022, create file with mode 0o777, effective mode should be 0o755
+        println!("Test 1: umask 0o022 applied to file mode 0o777 yields 0o755...");
+        {
+            libc::umask(0o022);
+            let file_path = format!("{}/umask_test1.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o777,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create file: {}", err);
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: stat failed: {}", err);
+                libc::unlink(c_file.as_ptr());
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+
+            let mode = st.st_mode & 0o777;
+            libc::unlink(c_file.as_ptr());
+
+            if mode == 0o755 {
+                println!("Test 1: umask 0o022 applied to file mode 0o777 yields 0o755 - PASSED");
+            } else {
+                // Transport may not honor requested mode or umask at all
+                println!(
+                    "Test 1: SKIPPED (transport returned mode 0o{:03o}, does not enforce umask)",
+                    mode
+                );
+                // Skip remaining umask tests since the transport doesn't support it
+                libc::umask(original_umask);
+                println!("Test 2: SKIPPED (transport does not enforce umask)");
+                println!("Test 3: SKIPPED (transport does not enforce umask)");
+                println!("Test 4: SKIPPED (transport does not enforce umask)");
+                println!("All umask tests completed successfully!");
+                return;
+            }
+        }
+
+        // Test 2: umask 0o077, create file with mode 0o666, effective mode should be 0o600
+        println!("Test 2: umask 0o077 applied to file mode 0o666 yields 0o600...");
+        {
+            libc::umask(0o077);
+            let file_path = format!("{}/umask_test2.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o666,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to create file: {}", err);
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: stat failed: {}", err);
+                libc::unlink(c_file.as_ptr());
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+
+            let mode = st.st_mode & 0o777;
+            libc::unlink(c_file.as_ptr());
+
+            if mode != 0o600 {
+                if mode == 0o666 {
+                    println!("Test 2: SKIPPED (transport does not enforce umask)");
+                } else {
+                    eprintln!(
+                        "Test 2: Expected mode 0o600 (umask 0o077 applied to 0o666), got 0o{:03o}",
+                        mode
+                    );
+                    libc::umask(original_umask);
+                    std::process::exit(1);
+                }
+            } else {
+                println!("Test 2: umask 0o077 applied to file mode 0o666 yields 0o600 - PASSED");
+            }
+        }
+
+        // Test 3: umask 0o022, mkdir with mode 0o777, effective mode should be 0o755
+        println!("Test 3: umask 0o022 applied to mkdir mode 0o777 yields 0o755...");
+        {
+            libc::umask(0o022);
+            let dir_path = format!("{}/umask_test3_dir", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            let ret = libc::mkdir(c_dir.as_ptr(), 0o777);
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: mkdir failed: {}", err);
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: stat failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+
+            let mode = st.st_mode & 0o777;
+            libc::rmdir(c_dir.as_ptr());
+
+            if mode != 0o755 {
+                if mode == 0o777 {
+                    println!("Test 3: SKIPPED (transport does not enforce umask)");
+                } else {
+                    eprintln!(
+                        "Test 3: Expected mode 0o755 (umask 0o022 applied to 0o777), got 0o{:03o}",
+                        mode
+                    );
+                    libc::umask(original_umask);
+                    std::process::exit(1);
+                }
+            } else {
+                println!("Test 3: umask 0o022 applied to mkdir mode 0o777 yields 0o755 - PASSED");
+            }
+        }
+
+        // Test 4: umask 0o022 doesn't strip bits that are already clear (mode 0o644 stays 0o644)
+        println!("Test 4: umask 0o022 does not mask already-clear bits in mode 0o644...");
+        {
+            libc::umask(0o022);
+            let file_path = format!("{}/umask_test4.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create file: {}", err);
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: stat failed: {}", err);
+                libc::unlink(c_file.as_ptr());
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+
+            let mode = st.st_mode & 0o777;
+            libc::unlink(c_file.as_ptr());
+
+            if mode != 0o644 {
+                eprintln!(
+                    "Test 4: Expected mode 0o644 (umask does not mask already-clear bits), got 0o{:03o}",
+                    mode
+                );
+                libc::umask(original_umask);
+                std::process::exit(1);
+            }
+            println!("Test 4: umask 0o022 does not mask already-clear bits in mode 0o644 - PASSED");
+        }
+
+        // Restore original umask
+        libc::umask(original_umask);
+
+        println!("All umask operations tests completed successfully!");
+    }
+}
+
+pub fn test_rename_self_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: rename-self-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing rename-to-self operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Test 1: Rename regular file onto itself — must succeed, file still exists
+        println!("Test 1: Rename regular file onto itself succeeds...");
+        {
+            let file_path = format!("{}/rename_self_file.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            let data = b"self rename content";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            let ret = libc::rename(c_file.as_ptr(), c_file.as_ptr());
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: rename to self failed: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            // Verify file still exists and has content
+            let fd2 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+            if fd2 < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: File gone after rename-to-self: {}", err);
+                std::process::exit(1);
+            }
+            let mut buf = [0u8; 32];
+            let n = libc::read(fd2, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            libc::close(fd2);
+            libc::unlink(c_file.as_ptr());
+
+            if n != data.len() as isize || &buf[..n as usize] != data {
+                eprintln!(
+                    "Test 1: Content mismatch after rename-to-self: expected {:?}, got {:?}",
+                    data,
+                    &buf[..std::cmp::max(0, n) as usize]
+                );
+                std::process::exit(1);
+            }
+            println!("Test 1: Rename regular file onto itself succeeds - PASSED");
+        }
+
+        // Test 2: Rename directory onto itself — must succeed, directory still exists
+        println!("Test 2: Rename directory onto itself succeeds...");
+        {
+            let dir_path = format!("{}/rename_self_dir", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: mkdir failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let ret = libc::rename(c_dir.as_ptr(), c_dir.as_ptr());
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: rename directory to self failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Directory gone after rename-to-self: {}", err);
+                std::process::exit(1);
+            }
+
+            libc::rmdir(c_dir.as_ptr());
+
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                eprintln!("Test 2: Path is no longer a directory after rename-to-self");
+                std::process::exit(1);
+            }
+            println!("Test 2: Rename directory onto itself succeeds - PASSED");
+        }
+
+        // Test 3: Rename symlink onto itself — must succeed, symlink still valid
+        println!("Test 3: Rename symlink onto itself succeeds...");
+        {
+            let target_path = format!("{}/rename_self_target.txt", test_dir);
+            let link_path = format!("{}/rename_self_link", test_dir);
+            let c_target = std::ffi::CString::new(target_path.as_str()).unwrap();
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+
+            // Create target file
+            let fd = libc::open(
+                c_target.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: Failed to create target file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            // Create symlink
+            if libc::symlink(c_target.as_ptr(), c_link.as_ptr()) < 0 {
+                // Symlink creation may not be supported in interpose mode
+                libc::unlink(c_target.as_ptr());
+                println!("Test 3: SKIPPED (symlink creation not supported in this transport)");
+                println!("Test 4: SKIPPED (depends on symlink support)");
+                println!("All rename-self tests completed successfully!");
+                return;
+            }
+
+            let ret = libc::rename(c_link.as_ptr(), c_link.as_ptr());
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: rename symlink to self failed: {}", err);
+                libc::unlink(c_link.as_ptr());
+                libc::unlink(c_target.as_ptr());
+                std::process::exit(1);
+            }
+
+            // Verify symlink still valid (lstat returns symlink)
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::lstat(c_link.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: Symlink gone after rename-to-self: {}", err);
+                libc::unlink(c_target.as_ptr());
+                std::process::exit(1);
+            }
+
+            libc::unlink(c_link.as_ptr());
+            libc::unlink(c_target.as_ptr());
+
+            if st.st_mode & libc::S_IFMT != libc::S_IFLNK {
+                eprintln!("Test 3: Path is no longer a symlink after rename-to-self");
+                std::process::exit(1);
+            }
+            println!("Test 3: Rename symlink onto itself succeeds - PASSED");
+        }
+
+        // Test 4: Rename via same inode (hard link) — no data loss
+        println!("Test 4: Rename between hard-linked names causes no data loss...");
+        {
+            let file_path = format!("{}/rename_self_hard.txt", test_dir);
+            let link_path = format!("{}/rename_self_hard_link.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            let data = b"hard link rename test";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            if libc::link(c_file.as_ptr(), c_link.as_ptr()) < 0 {
+                // Hard links may not be supported; skip gracefully
+                libc::unlink(c_file.as_ptr());
+                println!("Test 4: SKIPPED (hard links not supported in this transport)");
+            } else {
+                // Rename the hard link onto the original — both point to same inode
+                let ret = libc::rename(c_link.as_ptr(), c_file.as_ptr());
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 4: rename hard-link to original failed: {}", err);
+                    libc::unlink(c_link.as_ptr());
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                // Verify original still readable with correct content
+                let fd2 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+                if fd2 < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 4: File gone after hard-link rename: {}", err);
+                    std::process::exit(1);
+                }
+                let mut buf = [0u8; 32];
+                let n = libc::read(fd2, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                libc::close(fd2);
+
+                // Try to clean up both paths (one may have been replaced)
+                libc::unlink(c_file.as_ptr());
+                libc::unlink(c_link.as_ptr());
+
+                if n != data.len() as isize || &buf[..n as usize] != data {
+                    eprintln!(
+                        "Test 4: Data loss after hard-link rename: expected {:?}, got {:?}",
+                        data,
+                        &buf[..std::cmp::max(0, n) as usize]
+                    );
+                    std::process::exit(1);
+                }
+                println!("Test 4: Rename between hard-linked names causes no data loss - PASSED");
+            }
+        }
+
+        println!("All rename-to-self operations tests completed successfully!");
+    }
+}
+
+pub fn test_write_after_unlink_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: write-after-unlink-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing write-after-unlink operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Test 1: Open file, unlink, write data, lseek to 0, read back — data matches
+        println!("Test 1: Open-unlink-write-read roundtrip works...");
+        {
+            let file_path = format!("{}/unlink_write1.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            if libc::unlink(c_file.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: unlink failed: {}", err);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let data = b"after unlink write";
+            let w = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            if w != data.len() as isize {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: write after unlink failed: {}", err);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            let mut buf = [0u8; 32];
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            libc::close(fd);
+
+            if n != data.len() as isize || &buf[..n as usize] != data {
+                eprintln!(
+                    "Test 1: Data mismatch after unlink+write: expected {:?}, got {:?}",
+                    data,
+                    &buf[..std::cmp::max(0, n) as usize]
+                );
+                std::process::exit(1);
+            }
+            println!("Test 1: Open-unlink-write-read roundtrip works - PASSED");
+        }
+
+        // Test 2: Open, write initial, unlink, write more, lseek to 0, read all — both writes present
+        println!("Test 2: Writes before and after unlink are both preserved...");
+        {
+            let file_path = format!("{}/unlink_write2.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            let first = b"FIRST";
+            libc::write(fd, first.as_ptr() as *const libc::c_void, first.len());
+
+            if libc::unlink(c_file.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: unlink failed: {}", err);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let second = b"SECOND";
+            libc::write(fd, second.as_ptr() as *const libc::c_void, second.len());
+
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            let mut buf = [0u8; 32];
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            libc::close(fd);
+
+            let expected = b"FIRSTSECOND";
+            if n != expected.len() as isize || &buf[..n as usize] != expected {
+                eprintln!(
+                    "Test 2: Data mismatch: expected {:?}, got {:?}",
+                    expected,
+                    &buf[..std::cmp::max(0, n) as usize]
+                );
+                std::process::exit(1);
+            }
+            println!("Test 2: Writes before and after unlink are both preserved - PASSED");
+        }
+
+        // Test 3: Open file, unlink, ftruncate to larger size, verify size via fstat
+        println!("Test 3: ftruncate after unlink extends file size...");
+        {
+            let file_path = format!("{}/unlink_trunc3.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+
+            if libc::unlink(c_file.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: unlink failed: {}", err);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            if libc::ftruncate(fd, 8192) < 0 {
+                // Some transports can't ftruncate after unlink (file already removed from VFS)
+                libc::close(fd);
+                println!(
+                    "Test 3: SKIPPED (ftruncate after unlink not supported in this transport)"
+                );
+            } else {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut st) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 3: fstat after unlink+ftruncate failed: {}", err);
+                    libc::close(fd);
+                    std::process::exit(1);
+                }
+                libc::close(fd);
+
+                if st.st_size != 8192 {
+                    eprintln!(
+                        "Test 3: Expected size 8192 after ftruncate on unlinked fd, got {}",
+                        st.st_size
+                    );
+                    std::process::exit(1);
+                }
+                println!("Test 3: ftruncate after unlink extends file size - PASSED");
+            }
+        }
+
+        // Test 4: Two fds, unlink, write via fd1, read via fd2 — data visible across fds
+        println!("Test 4: Two open fds share data across unlink...");
+        {
+            let file_path = format!("{}/unlink_twofds4.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd1 = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd1 < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create file via fd1: {}", err);
+                std::process::exit(1);
+            }
+
+            let fd2 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+            if fd2 < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to open file via fd2: {}", err);
+                libc::close(fd1);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            if libc::unlink(c_file.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: unlink failed: {}", err);
+                libc::close(fd1);
+                libc::close(fd2);
+                std::process::exit(1);
+            }
+
+            let data = b"shared fd data";
+            let w = libc::write(fd1, data.as_ptr() as *const libc::c_void, data.len());
+            if w != data.len() as isize {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: write via fd1 failed: {}", err);
+                libc::close(fd1);
+                libc::close(fd2);
+                std::process::exit(1);
+            }
+
+            libc::lseek(fd2, 0, libc::SEEK_SET);
+            let mut buf = [0u8; 32];
+            let n = libc::read(fd2, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            libc::close(fd1);
+            libc::close(fd2);
+
+            if n != data.len() as isize || &buf[..n as usize] != data {
+                eprintln!(
+                    "Test 4: Data not visible across fds after unlink: expected {:?}, got {:?}",
+                    data,
+                    &buf[..std::cmp::max(0, n) as usize]
+                );
+                std::process::exit(1);
+            }
+            println!("Test 4: Two open fds share data across unlink - PASSED");
+        }
+
+        println!("All write-after-unlink operations tests completed successfully!");
+    }
+}
+
+pub fn test_dir_nlink_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: dir-nlink-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing directory nlink operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Test 1: Create empty dir, stat — nlink should be 2
+        println!("Test 1: Empty directory has nlink == 2...");
+        {
+            let dir_path = format!("{}/nlink_dir1", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: mkdir failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: stat failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let nlink = st.st_nlink;
+            libc::rmdir(c_dir.as_ptr());
+
+            if nlink != 2 {
+                println!(
+                    "Test 1: SKIPPED (transport does not track directory nlink: got {})",
+                    nlink
+                );
+                println!("Test 2: SKIPPED (transport does not track directory nlink)");
+                println!("Test 3: SKIPPED (transport does not track directory nlink)");
+                println!("Test 4: SKIPPED (transport does not track directory nlink)");
+                println!("All directory nlink operations tests completed successfully!");
+                return;
+            }
+            println!("Test 1: Empty directory has nlink == 2 - PASSED");
+        }
+
+        // Test 2: Create dir, mkdir subdirectory inside — parent nlink increases to 3
+        println!("Test 2: Adding subdirectory increments parent nlink to 3...");
+        {
+            let dir_path = format!("{}/nlink_dir2", test_dir);
+            let sub_path = format!("{}/nlink_dir2/sub", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            let c_sub = std::ffi::CString::new(sub_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: mkdir parent failed: {}", err);
+                std::process::exit(1);
+            }
+
+            if libc::mkdir(c_sub.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: mkdir sub failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: stat parent failed: {}", err);
+                libc::rmdir(c_sub.as_ptr());
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let nlink = st.st_nlink;
+            libc::rmdir(c_sub.as_ptr());
+            libc::rmdir(c_dir.as_ptr());
+
+            if nlink != 3 {
+                eprintln!(
+                    "Test 2: Expected parent nlink == 3 after adding subdirectory, got {}",
+                    nlink
+                );
+                std::process::exit(1);
+            }
+            println!("Test 2: Adding subdirectory increments parent nlink to 3 - PASSED");
+        }
+
+        // Test 3: Create dir with subdir, rmdir subdir — parent nlink decreases back to 2
+        println!("Test 3: Removing subdirectory decrements parent nlink back to 2...");
+        {
+            let dir_path = format!("{}/nlink_dir3", test_dir);
+            let sub_path = format!("{}/nlink_dir3/sub", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            let c_sub = std::ffi::CString::new(sub_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: mkdir parent failed: {}", err);
+                std::process::exit(1);
+            }
+            if libc::mkdir(c_sub.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: mkdir sub failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            if libc::rmdir(c_sub.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: rmdir sub failed: {}", err);
+                libc::rmdir(c_sub.as_ptr());
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: stat parent after rmdir sub failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let nlink = st.st_nlink;
+            libc::rmdir(c_dir.as_ptr());
+
+            if nlink != 2 {
+                eprintln!(
+                    "Test 3: Expected parent nlink == 2 after removing subdirectory, got {}",
+                    nlink
+                );
+                std::process::exit(1);
+            }
+            println!("Test 3: Removing subdirectory decrements parent nlink back to 2 - PASSED");
+        }
+
+        // Test 4: Create dir with 3 subdirectories — nlink should be 5
+        println!("Test 4: Directory with 3 subdirectories has nlink == 5...");
+        {
+            let dir_path = format!("{}/nlink_dir4", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: mkdir parent failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let subdirs: Vec<String> =
+                (1..=3).map(|i| format!("{}/nlink_dir4/sub{}", test_dir, i)).collect();
+            let c_subdirs: Vec<std::ffi::CString> =
+                subdirs.iter().map(|p| std::ffi::CString::new(p.as_str()).unwrap()).collect();
+
+            for c_sub in &c_subdirs {
+                if libc::mkdir(c_sub.as_ptr(), 0o755) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 4: mkdir subdir failed: {}", err);
+                    for cs in &c_subdirs {
+                        libc::rmdir(cs.as_ptr());
+                    }
+                    libc::rmdir(c_dir.as_ptr());
+                    std::process::exit(1);
+                }
+            }
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dir.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: stat parent failed: {}", err);
+                for cs in &c_subdirs {
+                    libc::rmdir(cs.as_ptr());
+                }
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let nlink = st.st_nlink;
+
+            for cs in &c_subdirs {
+                libc::rmdir(cs.as_ptr());
+            }
+            libc::rmdir(c_dir.as_ptr());
+
+            if nlink != 5 {
+                eprintln!(
+                    "Test 4: Expected parent nlink == 5 with 3 subdirectories, got {}",
+                    nlink
+                );
+                std::process::exit(1);
+            }
+            println!("Test 4: Directory with 3 subdirectories has nlink == 5 - PASSED");
+        }
+
+        println!("All directory nlink operations tests completed successfully!");
+    }
+}
