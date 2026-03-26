@@ -1416,3 +1416,37 @@ Fresh regression note from the same dashboard:
     without first ensuring a real tmux client is present for `Open` to retarget
   - do not treat this `qa-dev-loop-78` `Section K` result as a confirmed
     product regression yet
+
+## Fresh Attached Verification (`qa-dev-loop-79`)
+
+The `qa-dev-loop-78` Section K failure was fixed in the runner by explicitly
+provisioning or detecting a real attached tmux client before the `Open` check,
+and by classifying the no-client case as an observation gap instead of a false
+product failure.
+
+Fresh attached results on `qa-dev-loop-79`:
+
+- `DS-105` `PASS`
+  - `Open button switched to agent window ...`
+- `DS-089` `PASS`
+  - `Agent pane selection copied to the tmux buffer`
+- `DS-161` `PASS`
+  - `Agent pane copy flow exited copy-mode with copied text`
+- `DS-091` `PASS`
+  - `Returned to dashboard from agent window`
+
+Runner fixes in this batch:
+
+- Section K now ensures an attached tmux client exists before it judges `Open`
+  retargeting on the live dashboard
+- attached `Open` verification now accepts a client-window switch as success,
+  not only a session-window switch
+- when no tmux client can be observed, Section K now records `SKIP` instead of
+  misclassifying the case as a product failure
+
+Updated interpretation:
+
+- the earlier `qa-dev-loop-78` `DS-105` / `DS-089` / `DS-161` failure cluster
+  was runner-only
+- there is no fresh product regression confirmed in Section K after the
+  `qa-dev-loop-79` rerun

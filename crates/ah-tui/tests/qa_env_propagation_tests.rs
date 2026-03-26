@@ -1335,14 +1335,12 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
     .unwrap();
 }
 
-/// Section K should fail deterministically when the Open action never leaves
-/// the dashboard, instead of silently skipping the DS-089/DS-161 checks while
-/// still reporting DS-105 success.
+/// Section K should provision or detect a real attached tmux client before it
+/// judges whether the Open action switched away from the dashboard.
 #[test]
-fn qa_script_section_k_records_failures_when_open_does_not_reach_agent_window() {
-    let (mut log, _log_path) = common::create_test_log(
-        "qa_script_section_k_records_failures_when_open_does_not_reach_agent_window",
-    );
+fn qa_script_section_k_observes_open_with_a_real_attached_client() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_k_observes_open_with_a_real_attached_client");
 
     let source = read_qa_script();
 
@@ -1354,17 +1352,42 @@ fn qa_script_section_k_records_failures_when_open_does_not_reach_agent_window() 
     let section_k = source.split("run_section_k() {").nth(1).expect("run_section_k() should exist");
 
     assert!(
-        section_k.contains("wait_for_active_task_window_switch 5 || true")
-            && section_k.contains("record_result \"DS-105\" \"FAIL\" \"Open button did not switch to a task window (iter $iter)\"")
-            && section_k.contains("record_result \"DS-089\" \"FAIL\" \"No active agent window after Open; highlight flow could not be verified (iter $iter)\"")
-            && section_k.contains("record_result \"DS-161\" \"FAIL\" \"No active agent window after Open; copy flow could not be verified (iter $iter)\"")
-            && section_k.contains("record_result \"DS-091\" \"SKIP\" \"Open never left the dashboard, so return-path verification was not meaningful (iter $iter)\""),
-        "Section K should wait for Open to switch windows and record explicit DS-105/DS-089/DS-161 failures when it does not"
+        source.contains("start_ephemeral_attached_tmux_client()")
+            && source.contains("ensure_attached_tmux_client()")
+            && source.contains("wait_for_attached_client_window_switch()")
+            && section_k.contains("ensure_attached_tmux_client 0 || true")
+            && section_k.contains("wait_for_attached_client_window_switch 5 || true")
+            && section_k.contains("record_result \"DS-105\" \"PASS\" \"Open button switched an attached tmux client to task window")
+            && section_k.contains("stop_ephemeral_attached_tmux_client"),
+        "Section K should ensure a real attached tmux client exists, observe Open through that client, and clean up the temporary client afterward"
     );
 
     writeln!(
         log,
-        "PASS: Section K now records explicit failures when Open never reaches an agent window"
+        "PASS: Section K observes Open through a real attached tmux client"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_k_skips_when_open_retargeting_cannot_be_observed() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_k_skips_when_open_retargeting_cannot_be_observed",
+    );
+
+    let source = read_qa_script();
+    let section_k = source.split("run_section_k() {").nth(1).expect("run_section_k() should exist");
+
+    assert!(
+        section_k.contains("record_result \"DS-105\" \"SKIP\" \"No tmux client was attached, so Open retargeting could not be observed (iter $iter)\"")
+            && section_k.contains("record_result \"DS-089\" \"SKIP\" \"Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)\"")
+            && section_k.contains("record_result \"DS-161\" \"SKIP\" \"Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)\""),
+        "Section K should classify the no-client case as an observation gap instead of a false product failure"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section K downgrades no-client Open retargeting to SKIP"
     )
     .unwrap();
 }

@@ -54,6 +54,7 @@ SKIP_SCENARIOS=()
 ATTACHED_BASE_REPOSITORY="$REPO_ROOT"
 ATTACHED_BASE_BRANCH=""
 LAST_AGENT_COPY_TEXT=""
+EPHEMERAL_ATTACHED_CLIENT_PID=""
 
 # Timeouts (seconds)
 DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-15}"
@@ -994,6 +995,23 @@ wait_for_active_task_window_switch() {
   return 1
 }
 
+wait_for_attached_client_window_switch() {
+  local timeout="${1:-5}"
+  local elapsed=0
+  local client_window
+
+  while ((elapsed < timeout * 5)); do
+    client_window="$(attached_non_dashboard_client_window)"
+    if [[ -n "$client_window" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 wait_for_active_agent_window_visual_ready() {
   local active_win="${1:-}"
   local timeout="${2:-20}"
@@ -1383,6 +1401,159 @@ announce_scenario_in_draft() {
 
 attached_client_size() {
   tmux -L "${TMUX_SOCKET}" list-clients -t "${TMUX_SESSION}" -F "#{client_width},#{client_height}" 2>/dev/null | head -1
+}
+
+attached_client_count() {
+  tmux -L "${TMUX_SOCKET}" list-clients -t "${TMUX_SESSION}" 2>/dev/null | wc -l | tr -d ' ' || echo 0
+}
+
+attached_non_dashboard_client_window() {
+  tmux -L "${TMUX_SOCKET}" list-clients -t "${TMUX_SESSION}" \
+    -F "#{window_index}"$'\t'"#{window_name}" 2>/dev/null |
+    awk -F '\t' '$1 != "0" || ($2 != "ah-dashboard" && $2 != "unknown") { print $0; exit }'
+}
+
+start_ephemeral_attached_tmux_client() {
+  local window_index="${1:-0}"
+  local before_count
+  before_count="$(attached_client_count)"
+
+  python3 - "$TMUX_SOCKET" "$TMUX_SESSION" "$window_index" >/dev/null 2>&1 <<'PY' &
+import os
+import pty
+import fcntl
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import select
+
+socket, session, window_index = sys.argv[1:]
+master, slave = pty.openpty()
+tty_path = os.ttyname(slave)
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["COLORTERM"] = "truecolor"
+env.pop("TMUX", None)
+env.pop("TMUX_PANE", None)
+env.pop("NO_COLOR", None)
+
+child = subprocess.Popen(
+    ["tmux", "-L", socket, "attach-session", "-t", session],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+running = True
+
+def stop(_signum, _frame):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+deadline = time.time() + 2.0
+while time.time() < deadline:
+    readable, _, _ = select.select([master], [], [], 0.1)
+    if readable:
+        try:
+            os.read(master, 8192)
+        except OSError:
+            break
+
+for _ in range(10):
+    client_name = ""
+    try:
+        clients = subprocess.run(
+            ["tmux", "-L", socket, "list-clients", "-F", "#{client_tty}\t#{client_name}"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+        )
+        for line in clients.stdout.splitlines():
+            client_tty, _, discovered_name = line.partition("\t")
+            if client_tty == tty_path and discovered_name:
+                client_name = discovered_name
+                break
+    except Exception:
+        client_name = ""
+
+    try:
+        switch_command = ["tmux", "-L", socket, "switch-client"]
+        if client_name:
+            switch_command.extend(["-c", client_name])
+        switch_command.extend(["-t", f"{session}:{window_index}"])
+        subprocess.run(
+            switch_command,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+    except Exception:
+        pass
+
+    time.sleep(0.1)
+
+while running and child.poll() is None:
+    readable, _, _ = select.select([master], [], [], 0.2)
+    if readable:
+        try:
+            os.read(master, 8192)
+        except OSError:
+            break
+
+if child.poll() is None:
+    child.terminate()
+    try:
+        child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+os.close(master)
+PY
+  EPHEMERAL_ATTACHED_CLIENT_PID=$!
+
+  local elapsed=0
+  while ((elapsed < 20)); do
+    if [[ "$(attached_client_count)" -gt "$before_count" ]]; then
+      return 0
+    fi
+    sleep_ms 250
+    elapsed=$((elapsed + 1))
+  done
+
+  stop_ephemeral_attached_tmux_client
+  return 1
+}
+
+stop_ephemeral_attached_tmux_client() {
+  if [[ -n "${EPHEMERAL_ATTACHED_CLIENT_PID:-}" ]]; then
+    kill "${EPHEMERAL_ATTACHED_CLIENT_PID}" >/dev/null 2>&1 || true
+    wait "${EPHEMERAL_ATTACHED_CLIENT_PID}" 2>/dev/null || true
+    EPHEMERAL_ATTACHED_CLIENT_PID=""
+  fi
+}
+
+ensure_attached_tmux_client() {
+  local window_index="${1:-0}"
+
+  if [[ "$(attached_client_count)" -gt 0 ]]; then
+    return 0
+  fi
+
+  start_ephemeral_attached_tmux_client "$window_index"
 }
 
 session_client_size() {
@@ -3360,8 +3531,24 @@ run_section_k() {
     open_target="$(visible_task_action_target open)"
 
     if [[ -n "$open_target" ]]; then
+      local client_observable=false client_window client_window_index="" client_window_name=""
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        ensure_attached_tmux_client 0 || true
+        if [[ "$(attached_client_count)" -gt 0 ]]; then
+          client_observable=true
+        fi
+      fi
+
       control_click_target "$open_target"
       wait_for_active_task_window_switch 5 || true
+      if [[ "$client_observable" == "true" ]]; then
+        wait_for_attached_client_window_switch 5 || true
+        client_window="$(attached_non_dashboard_client_window)"
+        if [[ -n "$client_window" ]]; then
+          client_window_index="${client_window%%$'\t'*}"
+          client_window_name="${client_window#*$'\t'}"
+        fi
+      fi
 
       # Verify we switched to agent window
       local active_win active_window_index
@@ -3375,6 +3562,8 @@ run_section_k() {
         else
           record_result "DS-105" "PASS" "Open button switched to task window '$active_win' (iter $iter)"
         fi
+      elif [[ -n "$client_window_index" ]]; then
+        record_result "DS-105" "PASS" "Open button switched an attached tmux client to task window '$client_window_name' (iter $iter)"
       elif [[ "$active_win" == *"ah-task"* ]]; then
         record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
       elif [[ "$active_win" != "ah-dashboard" && "$active_win" != "unknown" ]]; then
@@ -3382,18 +3571,27 @@ run_section_k() {
       else
         local fallback_task_window
         fallback_task_window="$(first_task_window_index)"
-        if [[ -n "$fallback_task_window" && "$fallback_task_window" != "0" ]]; then
+        if [[ "$ATTACH_MODE" == "true" && "$client_observable" != "true" ]]; then
+          record_result "DS-105" "SKIP" "No tmux client was attached, so Open retargeting could not be observed (iter $iter)"
+          record_result "DS-089" "SKIP" "Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)"
+          record_result "DS-161" "SKIP" "Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)"
+          record_result "DS-091" "SKIP" "Open retargeting could not be observed without an attached tmux client (iter $iter)"
+        elif [[ -n "$fallback_task_window" && "$fallback_task_window" != "0" ]]; then
           record_result "DS-105" "FAIL" "Open button left focus on dashboard while task window ${fallback_task_window} existed (iter $iter)"
+          record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
+          record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
+          record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
         else
           record_result "DS-105" "FAIL" "Open button did not switch to a task window (iter $iter)"
+          record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
+          record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
+          record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
         fi
-        record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
-        record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
-        record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
       fi
 
       if [[ -n "$active_window_index" && "$active_window_index" != "0" ]] ||
-        [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]]; then
+        [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]] ||
+        [[ -n "$client_window_index" ]]; then
         if exercise_active_agent_window_visuals "DS-089" "$iter"; then
           record_result "DS-089" "PASS" "Agent pane selection copied to the tmux buffer (iter $iter)"
           record_result "DS-161" "PASS" "Agent pane copy flow exited copy-mode with copied text (iter $iter)"
@@ -3419,6 +3617,7 @@ run_section_k() {
           record_result "DS-091" "FAIL" "Failed to return to dashboard (iter $iter)"
         fi
       fi
+      stop_ephemeral_attached_tmux_client
     else
       record_result "DS-105" "SKIP" "Open button not found (iter $iter)"
     fi
