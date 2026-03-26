@@ -90,6 +90,11 @@ fn main() {
         "rename-self-ops" => special::test_rename_self_ops(test_args),
         "write-after-unlink-ops" => special::test_write_after_unlink_ops(test_args),
         "dir-nlink-ops" => special::test_dir_nlink_ops(test_args),
+        "nofollow-ops" => special::test_nofollow_ops(test_args),
+        "truncate-error-ops" => special::test_truncate_error_ops(test_args),
+        "unlink-error-ops" => special::test_unlink_error_ops(test_args),
+        "link-error-ops" => special::test_link_error_ops(test_args),
+        "large-file-ops2" => special::test_large_file_ops2(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
