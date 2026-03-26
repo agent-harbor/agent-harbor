@@ -370,7 +370,7 @@ section_profile_for_iteration() {
     ;;
   *)
     profiles=(
-      "GPT-5.2 Codex (medium)"
+      "GPT-5.4"
       "GPT-5.2 Codex (xhigh thinking)"
     )
     ;;
@@ -396,7 +396,7 @@ default_display_profile_for_agent_label() {
     echo "Claude Opus 4.6"
     ;;
   Codex)
-    echo "GPT-5.2 Codex (medium)"
+    echo "GPT-5.4"
     ;;
   *)
     echo "$1"
@@ -418,8 +418,8 @@ resolve_agent_display_candidates() {
   claude-haiku | claude_haiku | haiku | "claude haiku 4.5")
     printf '%s\n' "Claude Haiku 4.5" "Claude Haiku"
     ;;
-  codex | codex-xhigh | codex_xhigh | xhigh | "gpt-5.2 codex xhigh" | "gpt-5.2 codex (xhigh thinking)")
-    printf '%s\n' "GPT-5.2 Codex (xhigh thinking)" "GPT-5.2 Codex (xhigh)"
+  codex | codex-xhigh | codex_xhigh | xhigh | "gpt-5.4" | "gpt-5.2 codex xhigh" | "gpt-5.2 codex (xhigh thinking)")
+    printf '%s\n' "GPT-5.4" "GPT-5.2 Codex (xhigh thinking)" "GPT-5.2 Codex (xhigh)"
     ;;
   codex-medium | codex_medium | medium | "gpt-5.2 codex medium" | "gpt-5.2 codex (medium)")
     printf '%s\n' "GPT-5.2 Codex (medium)" "GPT-5.2 Codex (medium thinking)"
@@ -447,8 +447,8 @@ resolve_agent_filter_query() {
   claude-haiku | claude_haiku | haiku | "claude haiku 4.5")
     echo "haiku"
     ;;
-  codex | codex-xhigh | codex_xhigh | xhigh | "gpt-5.2 codex xhigh" | "gpt-5.2 codex (xhigh thinking)")
-    echo "codex xhigh"
+  codex | codex-xhigh | codex_xhigh | xhigh | "gpt-5.4" | "gpt-5.2 codex xhigh" | "gpt-5.2 codex (xhigh thinking)")
+    echo "gpt-5.4"
     ;;
   codex-medium | codex_medium | medium | "gpt-5.2 codex medium" | "gpt-5.2 codex (medium)")
     echo "codex medium"
@@ -730,7 +730,7 @@ attached_draft_primary_agent_matches_current_label_family() {
 
   case "$CURRENT_AGENT_LABEL" in
   Codex)
-    [[ "$current" == *"Codex"* ]]
+    [[ "$current" == *"Codex"* || "$current" == GPT-5.* ]]
     ;;
   Claude)
     [[ "$current" == *"Claude"* ]]
@@ -787,6 +787,7 @@ set_attached_dashboard_agents() {
   expected_json="$(printf '%s\n' "$@" | jq -R . | jq -s .)"
   local attempts=0
   local error_output=""
+  local selector_fallback_hint=false
 
   while ((attempts < 12)); do
     if attached_draft_agents_match "$expected_json"; then
@@ -806,6 +807,7 @@ set_attached_dashboard_agents() {
   done
 
   if [[ "$error_output" == *"Unknown dashboard agent display name"* ]]; then
+    selector_fallback_hint=true
     attempts=0
     while ((attempts < 40)); do
       if attached_draft_agents_match "$expected_json"; then
@@ -816,7 +818,7 @@ set_attached_dashboard_agents() {
     done
   fi
 
-  if [[ -n "$error_output" ]]; then
+  if [[ -n "$error_output" && "$selector_fallback_hint" != "true" ]]; then
     printf '%s\n' "$error_output" >&2
   fi
   return 1
@@ -1923,9 +1925,7 @@ restore_attached_primary_draft_baseline() {
   current_branch="$(attached_primary_draft_field branch)"
   if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" ]]; then
     open_branch_modal || return 1
-    clear_modal_text_input
-    send_literal_slow "${ATTACHED_BASE_BRANCH}"
-    sleep 1
+    replace_modal_text_input_exact "${ATTACHED_BASE_BRANCH}" || return 1
     option_id="$(attached_modal_option_id_by_text "${ATTACHED_BASE_BRANCH}")"
     if [[ -n "$option_id" && "$option_id" != "null" ]]; then
       control_click_target "$option_id" || return 1
@@ -1934,6 +1934,11 @@ restore_attached_primary_draft_baseline() {
       sleep 1
     fi
     [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any
+    for wait_attempt in $(seq 1 20); do
+      current_branch="$(attached_primary_draft_field branch)"
+      [[ "$current_branch" == "$ATTACHED_BASE_BRANCH" ]] && break
+      sleep_ms 250
+    done
   fi
 
   current_branch="$(attached_primary_draft_field branch)"
@@ -2490,7 +2495,7 @@ EOF
   else
     cat >"$config_path" <<'EOF'
 [[default-agents]]
-model = "gpt-5.2-codex"
+model = "gpt-5.4"
 count = 1
 
 [default-agents.agent]

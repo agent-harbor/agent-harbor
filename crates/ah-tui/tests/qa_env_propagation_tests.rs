@@ -722,6 +722,103 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
 }
 
 #[test]
+fn qa_script_codex_baseline_prefers_gpt54_on_fresh_dashboards() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_codex_baseline_prefers_gpt54_on_fresh_dashboards");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("echo \"GPT-5.4\"")
+            && source.contains(
+                "profiles=(\n      \"GPT-5.4\"\n      \"GPT-5.2 Codex (xhigh thinking)\""
+            )
+            && source.contains("printf '%s\\n' \"GPT-5.4\" \"GPT-5.2 Codex (xhigh thinking)\"")
+            && source.contains("echo \"gpt-5.4\"")
+            && source.contains("model = \"gpt-5.4\""),
+        "the attached runner should prefer GPT-5.4 as the generic Codex baseline for fresh dashboards and keep xhigh as the alternating reasoning-level variant"
+    );
+
+    writeln!(
+        log,
+        "PASS: the attached runner prefers GPT-5.4 as the fresh-dashboard Codex baseline"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_unknown_agent_replace_soft_fails_quietly_for_selector_fallback() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_unknown_agent_replace_soft_fails_quietly_for_selector_fallback",
+    );
+
+    let source = read_qa_script();
+    let set_agents = source
+        .split("set_attached_dashboard_agents() {")
+        .nth(1)
+        .expect("set_attached_dashboard_agents() should exist");
+
+    assert!(
+        set_agents.contains("local selector_fallback_hint=false")
+            && set_agents.contains("selector_fallback_hint=true")
+            && set_agents.contains(
+                "if [[ -n \"$error_output\" && \"$selector_fallback_hint\" != \"true\" ]]; then"
+            ),
+        "set_attached_dashboard_agents should treat unknown-display-name errors as a quiet soft failure so selector fallback can recover without polluting the live run logs"
+    );
+
+    writeln!(
+        log,
+        "PASS: unknown draft-agent replacement errors stay quiet while selector fallback recovers"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_codex_family_wait_accepts_gpt54_labels() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_codex_family_wait_accepts_gpt54_labels");
+
+    let source = read_qa_script();
+    let matcher = source
+        .split("attached_draft_primary_agent_matches_current_label_family() {")
+        .nth(1)
+        .expect("attached_draft_primary_agent_matches_current_label_family() should exist");
+
+    assert!(
+        matcher.contains("[[ \"$current\" == *\"Codex\"* || \"$current\" == GPT-5.* ]]"),
+        "the attached baseline family wait should accept GPT-5.4-style Codex labels, not only names that literally contain 'Codex'"
+    );
+
+    writeln!(log, "PASS: Codex family waits accept GPT-5.4-style labels").unwrap();
+}
+
+#[test]
+fn qa_script_branch_restore_waits_for_base_branch_after_modal_apply() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_branch_restore_waits_for_base_branch_after_modal_apply");
+
+    let source = read_qa_script();
+    let restore = source
+        .split("restore_attached_primary_draft_baseline() {")
+        .nth(1)
+        .expect("restore_attached_primary_draft_baseline() should exist");
+
+    assert!(
+        restore.contains("replace_modal_text_input_exact \"${ATTACHED_BASE_BRANCH}\"")
+            && restore.contains("for wait_attempt in $(seq 1 20); do")
+            && restore.contains("[[ \"$current_branch\" == \"$ATTACHED_BASE_BRANCH\" ]] && break"),
+        "branch baseline restore should replace the modal input with the exact base branch and wait for the draft branch field to settle before declaring drift"
+    );
+
+    writeln!(
+        log,
+        "PASS: branch restore waits for the base branch to settle after modal apply"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift() {
     let (mut log, _log_path) = common::create_test_log(
         "qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift",

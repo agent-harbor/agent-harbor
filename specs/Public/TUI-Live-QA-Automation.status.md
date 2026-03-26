@@ -1369,3 +1369,50 @@ Spec / historical-note inconsistency discovered:
   root `MouseDown1Pane` forwards to mouse-aware applications and otherwise
   selects the clicked pane, while drag/copy behavior continues through
   `MouseDrag1Pane` / `MouseDragEnd1Pane`.
+
+## Fresh Attached Verification (`qa-dev-loop-78`)
+
+After tightening the attached baseline restore for fresh dashboards, the
+previously failing attached-run scenarios were reverified on a new dashboard
+`qa-dev-loop-78` without falling back to manual control-socket scripting.
+
+Fresh attached results:
+
+- `DS-287` `PASS`
+  - `Section AL` now completes on a fresh attached dashboard
+  - arena click-switch verification passed live:
+    `Arena pane focus switched on consecutive mouse clicks without keyboard
+refocus`
+- `DS-303` `PASS`
+  - `Section AN` now completes on a fresh attached dashboard
+  - copy-mode exit verification passed live:
+    `Mouse click exited copy-mode without losing copied text`
+
+Runner fixes that made the fresh attached rerun stable:
+
+- generic Codex attached baseline now prefers `GPT-5.4` instead of the older
+  `GPT-5.2 Codex (medium)` restore path
+- attached draft-agent replacement now treats
+  `Unknown dashboard agent display name` as a quiet soft failure so selector
+  fallback can recover without polluting the live log
+- attached Codex-family waits now accept `GPT-5.4`-style labels instead of
+  requiring the literal substring `Codex`
+- branch baseline restore now replaces the modal input with the exact base
+  branch and waits for the draft branch field to settle before declaring drift
+
+Fresh regression note from the same dashboard:
+
+- `Section K` replay on `qa-dev-loop-78` surfaced a new runner-only issue:
+  - `DS-105` `FAIL`
+    - `Open button left focus on dashboard while task window 1 existed`
+  - cascading false failures:
+    - `DS-089` `FAIL`
+    - `DS-161` `FAIL`
+    - `DS-091` `SKIP`
+- Current interpretation:
+  - this looks like the same class of no-real-client issue already seen in
+    other attached checks
+  - the task window exists, but the attached runner is judging focus movement
+    without first ensuring a real tmux client is present for `Open` to retarget
+  - do not treat this `qa-dev-loop-78` `Section K` result as a confirmed
+    product regression yet
