@@ -1482,3 +1482,35 @@ Interpretation:
   previously failing set
 - no new runner issue was required to make these reruns pass
 - no new spec inconsistency was identified in this narrow post-fix checkpoint
+
+## Fresh Reverification (`qa-dev-loop-81`)
+
+A second rebuilt fresh dashboard rerun on `qa-dev-loop-81` repeated the same
+formerly failing scenario set and stayed green:
+
+- `DS-287` `PASS`
+  - `Arena pane focus switched on consecutive mouse clicks without keyboard refocus`
+- `DS-303` `PASS`
+  - `Mouse click exited copy-mode without losing copied text`
+- `DS-105` `PASS`
+  - `Open button switched to agent window ...`
+- `DS-089` `PASS`
+  - `Agent pane selection copied to the tmux buffer`
+- `DS-161` `PASS`
+  - `Agent pane copy flow exited copy-mode with copied text`
+- `DS-091` `PASS`
+  - `Returned to dashboard from agent window`
+
+Artifact roots for the second fresh reruns:
+
+- `DS-287`: `/tmp/ah-dashboard-qa-20260326-174051`
+- `DS-303`: `/tmp/ah-dashboard-qa-20260326-174354`
+- `DS-105` / `DS-089` / `DS-161` / `DS-091`: `/tmp/ah-dashboard-qa-20260326-174502`
+
+Interpretation:
+
+- the same previously failing scenarios now pass on two consecutive rebuilt
+  fresh dashboards (`qa-dev-loop-80` and `qa-dev-loop-81`)
+- no new runner issue emerged in this follow-up verification
+- no additional product issue or spec inconsistency was identified in this
+  verification pass
