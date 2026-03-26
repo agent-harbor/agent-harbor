@@ -69,6 +69,7 @@ impl DynamicRouter {
             metrics: Default::default(),
             security: Default::default(),
             scenario: Default::default(),
+            backends: None,
         };
 
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(temp_config));

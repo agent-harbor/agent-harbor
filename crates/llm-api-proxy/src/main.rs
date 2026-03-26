@@ -79,6 +79,16 @@ enum Commands {
         /// and broadcasts them to connected clients.
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
+
+        /// Comma-separated list of local inference backend URLs.
+        /// Enables health checking, model discovery, and session-affinity routing.
+        /// Example: --backends http://gpu-001:8000,http://gpu-002:8000
+        #[arg(long, value_delimiter = ',')]
+        backends: Option<Vec<String>>,
+
+        /// Disable session affinity (consistent hashing) for backend routing.
+        #[arg(long)]
+        no_session_affinity: bool,
     },
     /// Run a test server for integration testing
     TestServer {
@@ -149,6 +159,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             notification_socket,
+            backends,
+            no_session_affinity,
         } => {
             run_proxy_server(
                 port,
@@ -160,6 +172,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 notification_socket,
+                backends,
+                no_session_affinity,
             )
             .await?;
         }
@@ -210,6 +224,8 @@ async fn run_proxy_server(
     log_responses: bool,
     minimize_logs: bool,
     notification_socket: Option<PathBuf>,
+    backends: Option<Vec<String>>,
+    no_session_affinity: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
     tracing::info!("Mode: Live proxy to real LLM APIs");
@@ -262,6 +278,30 @@ async fn run_proxy_server(
     if let Some(api_key) = api_key {
         if let Some(provider_config) = config.providers.get_mut(&config.routing.default_provider) {
             provider_config.api_key = Some(api_key);
+        }
+    }
+
+    // Configure local inference backends
+    if let Some(backend_urls) = backends {
+        if !backend_urls.is_empty() {
+            tracing::info!(
+                "Configuring {} local inference backends",
+                backend_urls.len()
+            );
+            let backend_configs: Vec<llm_api_proxy::config::BackendConfig> = backend_urls
+                .iter()
+                .enumerate()
+                .map(|(i, url)| llm_api_proxy::config::BackendConfig {
+                    name: format!("backend-{}", i),
+                    url: url.clone(),
+                    health_endpoint: None,
+                })
+                .collect();
+            config.backends = Some(llm_api_proxy::config::BackendsConfig {
+                backends: backend_configs,
+                health_check_interval_secs: 10,
+                session_affinity: !no_session_affinity,
+            });
         }
     }
 

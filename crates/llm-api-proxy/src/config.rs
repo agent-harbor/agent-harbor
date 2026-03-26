@@ -27,6 +27,12 @@ pub struct ProxyConfig {
 
     /// Scenario playback configuration
     pub scenario: ScenarioConfig,
+
+    /// Local inference backend configuration (optional).
+    /// When set, the proxy can route requests to self-hosted backends
+    /// (vLLM, llama-server, Ollama) with health checking and session affinity.
+    #[serde(default)]
+    pub backends: Option<BackendsConfig>,
 }
 
 impl Default for ProxyConfig {
@@ -128,6 +134,7 @@ impl Default for ProxyConfig {
             metrics: MetricsConfig::default(),
             security: SecurityConfig::default(),
             scenario: ScenarioConfig::default(),
+            backends: None,
         }
     }
 }
@@ -473,6 +480,40 @@ impl ProxyConfig {
         }
 
         Ok(())
+    }
+}
+
+/// Configuration for a single local inference backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendConfig {
+    /// Display name (e.g. "gpu-server-001-vllm").
+    pub name: String,
+    /// Base URL (e.g. "http://gpu-server-001:8000").
+    pub url: String,
+    /// Health check endpoint path (default: "/health").
+    #[serde(default)]
+    pub health_endpoint: Option<String>,
+}
+
+/// Configuration for local inference backend routing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackendsConfig {
+    /// List of local OpenAI-compatible inference backends.
+    pub backends: Vec<BackendConfig>,
+    /// Health check interval in seconds.
+    pub health_check_interval_secs: u64,
+    /// Use consistent hashing for session affinity (preserves KV cache).
+    pub session_affinity: bool,
+}
+
+impl Default for BackendsConfig {
+    fn default() -> Self {
+        Self {
+            backends: Vec::new(),
+            health_check_interval_secs: 10,
+            session_affinity: true,
+        }
     }
 }
 

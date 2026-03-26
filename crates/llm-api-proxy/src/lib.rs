@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod anti_halting;
+pub mod backends;
 pub mod config;
 pub mod converters;
 pub mod error;
@@ -15,7 +16,7 @@ pub mod scenario;
 pub mod subscription_mode;
 pub mod translation_common;
 
-pub use config::{AuthMode, ProxyConfig};
+pub use config::{AuthMode, BackendConfig, BackendsConfig, ProxyConfig};
 pub use error::{Error, Result};
 pub use proxy::LlmApiProxy;
 
