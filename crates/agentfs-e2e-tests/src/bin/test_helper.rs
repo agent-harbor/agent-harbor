@@ -70,6 +70,12 @@ fn main() {
         "access-check-ops" => special::test_access_check_ops(test_args),
         "rename-edge-ops" => special::test_rename_edge_ops(test_args),
         "scatter-gather-ops" => special::test_scatter_gather_ops(test_args),
+        "lseek-ops" => special::test_lseek_ops(test_args),
+        "fcntl-lock-ops" => special::test_fcntl_lock_ops(test_args),
+        "readdir-ops" => special::test_readdir_ops(test_args),
+        "multi-open-ops" => special::test_multi_open_ops(test_args),
+        "mmap-consistency-ops" => special::test_mmap_consistency_ops(test_args),
+        "concurrent-fd-ops" => special::test_concurrent_fd_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

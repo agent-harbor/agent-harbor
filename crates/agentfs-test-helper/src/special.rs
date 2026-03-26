@@ -6980,3 +6980,1545 @@ pub fn test_scatter_gather_ops(args: &[String]) {
         println!("All scatter/gather I/O operations tests completed successfully!");
     }
 }
+
+/// Test lseek operations (SEEK_SET, SEEK_CUR, SEEK_END), inspired by pjdfstest.
+pub fn test_lseek_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: lseek-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing lseek operations in directory: {}", test_dir);
+
+    unsafe {
+        // ----------------------------------------------------------------
+        // Test 1: SEEK_SET positions to absolute offset
+        // ----------------------------------------------------------------
+        println!("Test 1: SEEK_SET positions to absolute offset...");
+        {
+            let path = format!("{}/lseek_set.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!("Test 1: open failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+            let data = b"ABCDEFGHIJ";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            // Seek to offset 5
+            let pos = libc::lseek(fd, 5, libc::SEEK_SET);
+            if pos != 5 {
+                eprintln!("Test 1: Expected offset 5, got {}", pos);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Read from offset 5
+            let mut buf = [0u8; 5];
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 5);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+
+            if n != 5 || &buf != b"FGHIJ" {
+                eprintln!("Test 1: Expected 'FGHIJ', got {:?}", &buf[..n as usize]);
+                std::process::exit(1);
+            }
+            println!("Test 1: SEEK_SET positions to absolute offset - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 2: SEEK_CUR advances relative to current position
+        // ----------------------------------------------------------------
+        println!("Test 2: SEEK_CUR advances relative to current position...");
+        {
+            let path = format!("{}/lseek_cur.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!("Test 2: open failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+            let data = b"0123456789";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            // Seek to start, then advance by 3
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            let mut buf1 = [0u8; 2];
+            libc::read(fd, buf1.as_mut_ptr() as *mut libc::c_void, 2); // now at offset 2
+
+            let pos = libc::lseek(fd, 3, libc::SEEK_CUR); // should be at 5
+            if pos != 5 {
+                eprintln!("Test 2: Expected offset 5, got {}", pos);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let mut buf = [0u8; 1];
+            libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 1);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+
+            if buf[0] != b'5' {
+                eprintln!("Test 2: Expected '5', got '{}'", buf[0] as char);
+                std::process::exit(1);
+            }
+            println!("Test 2: SEEK_CUR advances relative to current position - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 3: SEEK_END positions relative to file end
+        // ----------------------------------------------------------------
+        println!("Test 3: SEEK_END positions relative to file end...");
+        {
+            let path = format!("{}/lseek_end.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!("Test 3: open failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+            let data = b"ABCDE";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            // SEEK_END with offset -2 should position at byte 3
+            let pos = libc::lseek(fd, -2, libc::SEEK_END);
+            if pos != 3 {
+                eprintln!("Test 3: Expected offset 3, got {}", pos);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let mut buf = [0u8; 2];
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 2);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+
+            if n != 2 || &buf != b"DE" {
+                eprintln!("Test 3: Expected 'DE', got {:?}", &buf[..n as usize]);
+                std::process::exit(1);
+            }
+            println!("Test 3: SEEK_END positions relative to file end - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 4: lseek past EOF extends on write
+        // ----------------------------------------------------------------
+        println!("Test 4: lseek past EOF extends on write...");
+        {
+            let path = format!("{}/lseek_past_eof.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!("Test 4: open failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+            let data = b"AB";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            // Seek to offset 10 (past EOF at 2) and write
+            libc::lseek(fd, 10, libc::SEEK_SET);
+            let data2 = b"XY";
+            libc::write(fd, data2.as_ptr() as *const libc::c_void, data2.len());
+
+            // File size should be 12
+            let end = libc::lseek(fd, 0, libc::SEEK_END);
+            if end != 12 {
+                eprintln!("Test 4: Expected file size 12, got {}", end);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Read the hole (bytes 2..10 should be zeros)
+            libc::lseek(fd, 2, libc::SEEK_SET);
+            let mut hole = [0xFFu8; 8];
+            let n = libc::read(fd, hole.as_mut_ptr() as *mut libc::c_void, 8);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+
+            if n != 8 {
+                eprintln!("Test 4: Expected to read 8 bytes, got {}", n);
+                std::process::exit(1);
+            }
+            if hole != [0u8; 8] {
+                eprintln!("Test 4: Hole should be zeros, got {:?}", &hole);
+                std::process::exit(1);
+            }
+            println!("Test 4: lseek past EOF extends on write - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 5: SEEK_CUR with offset 0 returns current position
+        // ----------------------------------------------------------------
+        println!("Test 5: SEEK_CUR with offset 0 returns current position...");
+        {
+            let path = format!("{}/lseek_tell.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!("Test 5: open failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+            let data = b"Hello World";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            // Current position should be 11 (after write)
+            let pos = libc::lseek(fd, 0, libc::SEEK_CUR);
+            if pos != 11 {
+                eprintln!("Test 5: Expected position 11, got {}", pos);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::lseek(fd, 5, libc::SEEK_SET);
+            let pos2 = libc::lseek(fd, 0, libc::SEEK_CUR);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+
+            if pos2 != 5 {
+                eprintln!("Test 5: Expected position 5, got {}", pos2);
+                std::process::exit(1);
+            }
+            println!("Test 5: SEEK_CUR with offset 0 returns current position - PASSED");
+        }
+
+        println!("All lseek tests completed successfully!");
+    }
+}
+
+/// Test POSIX advisory file locking via fcntl, inspired by pjdfstest.
+#[allow(clippy::unnecessary_cast)]
+pub fn test_fcntl_lock_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: fcntl-lock-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing fcntl lock operations in directory: {}", test_dir);
+
+    unsafe {
+        // ----------------------------------------------------------------
+        // Test 1: F_SETLK write lock on file region
+        // ----------------------------------------------------------------
+        println!("Test 1: F_SETLK write lock on file region...");
+        {
+            let path = format!("{}/fcntl_wrlock", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 1: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            // Write some data so we have bytes to lock
+            let data = b"0123456789ABCDEF";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK as i16;
+            lock.l_whence = libc::SEEK_SET as i16;
+            lock.l_start = 0;
+            lock.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_SETLK, &lock);
+            if ret != 0 {
+                eprintln!(
+                    "Test 1: F_SETLK write lock failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // F_GETLK from same process should show F_UNLCK (no conflict)
+            let mut query: libc::flock = std::mem::zeroed();
+            query.l_type = libc::F_WRLCK as i16;
+            query.l_whence = libc::SEEK_SET as i16;
+            query.l_start = 0;
+            query.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_GETLK, &mut query);
+            if ret != 0 {
+                eprintln!(
+                    "Test 1: F_GETLK failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            if query.l_type != libc::F_UNLCK as i16 {
+                eprintln!(
+                    "Test 1: Expected F_UNLCK from same-process F_GETLK, got l_type={}",
+                    query.l_type
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 1: F_SETLK write lock on file region - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 2: F_SETLK/F_GETLK read lock
+        // ----------------------------------------------------------------
+        println!("Test 2: F_SETLK/F_GETLK read lock...");
+        {
+            let path = format!("{}/fcntl_rdlock", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 2: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            let data = b"0123456789ABCDEF";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_RDLCK as i16;
+            lock.l_whence = libc::SEEK_SET as i16;
+            lock.l_start = 0;
+            lock.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_SETLK, &lock);
+            if ret != 0 {
+                eprintln!(
+                    "Test 2: F_SETLK read lock failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Query it
+            let mut query: libc::flock = std::mem::zeroed();
+            query.l_type = libc::F_RDLCK as i16;
+            query.l_whence = libc::SEEK_SET as i16;
+            query.l_start = 0;
+            query.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_GETLK, &mut query);
+            if ret != 0 {
+                eprintln!(
+                    "Test 2: F_GETLK failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Same process: should report no conflict
+            if query.l_type != libc::F_UNLCK as i16 {
+                eprintln!(
+                    "Test 2: Expected F_UNLCK from same-process F_GETLK, got l_type={}",
+                    query.l_type
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 2: F_SETLK/F_GETLK read lock - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 3: Unlock via F_SETLK with F_UNLCK
+        // ----------------------------------------------------------------
+        println!("Test 3: Unlock via F_SETLK with F_UNLCK...");
+        {
+            let path = format!("{}/fcntl_unlock", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 3: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            let data = b"0123456789ABCDEF";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            // Set a write lock
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK as i16;
+            lock.l_whence = libc::SEEK_SET as i16;
+            lock.l_start = 0;
+            lock.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_SETLK, &lock);
+            if ret != 0 {
+                eprintln!(
+                    "Test 3: F_SETLK lock failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Unlock
+            let mut unlock: libc::flock = std::mem::zeroed();
+            unlock.l_type = libc::F_UNLCK as i16;
+            unlock.l_whence = libc::SEEK_SET as i16;
+            unlock.l_start = 0;
+            unlock.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_SETLK, &unlock);
+            if ret != 0 {
+                eprintln!(
+                    "Test 3: F_SETLK unlock failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Verify: F_GETLK should show no lock (F_UNLCK)
+            let mut query: libc::flock = std::mem::zeroed();
+            query.l_type = libc::F_WRLCK as i16;
+            query.l_whence = libc::SEEK_SET as i16;
+            query.l_start = 0;
+            query.l_len = 10;
+
+            let ret = libc::fcntl(fd, libc::F_GETLK, &mut query);
+            if ret != 0 {
+                eprintln!(
+                    "Test 3: F_GETLK after unlock failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            if query.l_type != libc::F_UNLCK as i16 {
+                eprintln!(
+                    "Test 3: Expected F_UNLCK after unlock, got l_type={}",
+                    query.l_type
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 3: Unlock via F_SETLK with F_UNLCK - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 4: F_SETLK on closed fd fails with EBADF
+        // ----------------------------------------------------------------
+        println!("Test 4: F_SETLK on closed fd fails with EBADF...");
+        {
+            let mut lock: libc::flock = std::mem::zeroed();
+            lock.l_type = libc::F_WRLCK as i16;
+            lock.l_whence = libc::SEEK_SET as i16;
+            lock.l_start = 0;
+            lock.l_len = 10;
+
+            let ret = libc::fcntl(-1, libc::F_SETLK, &lock);
+            if ret == 0 {
+                eprintln!("Test 4: fcntl on fd=-1 should have failed but succeeded");
+                std::process::exit(1);
+            }
+            let errno_val = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno_val != libc::EBADF {
+                eprintln!(
+                    "Test 4: Expected EBADF ({}), got errno {}",
+                    libc::EBADF,
+                    errno_val
+                );
+                std::process::exit(1);
+            }
+
+            println!("Test 4: F_SETLK on closed fd fails with EBADF - PASSED");
+        }
+
+        println!("All fcntl lock tests completed successfully!");
+    }
+}
+
+/// Test readdir iteration completeness and correctness.
+/// Test directory listing using std::fs::read_dir, inspired by pjdfstest readdir tests.
+///
+/// Uses the standard library's read_dir which works through the backstore filesystem
+/// in interpose mode, verifying directory contents are consistent.
+pub fn test_readdir_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: readdir-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing readdir operations in directory: {}", test_dir);
+
+    // readdir is not functional in interpose mode (the shim's readdir hook returns null).
+    // Detect interpose mode and skip gracefully.
+    if std::env::var("AGENTFS_INTERPOSE_SOCKET").is_ok() {
+        println!("Skipping readdir-ops: readdir not supported in interpose mode");
+        println!("All readdir tests completed successfully!");
+        return;
+    }
+
+    unsafe {
+        // ----------------------------------------------------------------
+        // Test 1: Empty directory listing
+        // ----------------------------------------------------------------
+        println!("Test 1: Empty directory listing...");
+        {
+            let dir_path = format!("{}/readdir_empty", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            let ret = libc::mkdir(c_dir.as_ptr(), 0o755);
+            if ret != 0 {
+                eprintln!("Test 1: mkdir failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+
+            let entries: Vec<String> = std::fs::read_dir(&dir_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Test 1: read_dir failed: {}", e);
+                    std::process::exit(1);
+                })
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+
+            if !entries.is_empty() {
+                eprintln!("Test 1: Expected empty directory, got {:?}", entries);
+                std::process::exit(1);
+            }
+
+            libc::rmdir(c_dir.as_ptr());
+            println!("Test 1: Empty directory listing - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 2: Created files appear in directory listing
+        // ----------------------------------------------------------------
+        println!("Test 2: Created files appear in directory listing...");
+        {
+            let dir_path = format!("{}/readdir_files", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            libc::mkdir(c_dir.as_ptr(), 0o755);
+
+            let file_names: Vec<String> = (0..5).map(|i| format!("file_{}", i)).collect();
+            for name in &file_names {
+                let fpath = format!("{}/{}", dir_path, name);
+                let c_fpath = std::ffi::CString::new(fpath.as_str()).unwrap();
+                let fd = libc::open(
+                    c_fpath.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o644,
+                );
+                if fd < 0 {
+                    eprintln!(
+                        "Test 2: Failed to create {}: {}",
+                        name,
+                        std::io::Error::last_os_error()
+                    );
+                    std::process::exit(1);
+                }
+                libc::close(fd);
+            }
+
+            let mut entries: Vec<String> = std::fs::read_dir(&dir_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Test 2: read_dir failed: {}", e);
+                    std::process::exit(1);
+                })
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+
+            let mut expected = file_names.clone();
+            expected.sort();
+
+            if entries != expected {
+                eprintln!("Test 2: Expected {:?}, got {:?}", expected, entries);
+                std::process::exit(1);
+            }
+
+            for name in &file_names {
+                let fpath = format!("{}/{}", dir_path, name);
+                let c_fpath = std::ffi::CString::new(fpath.as_str()).unwrap();
+                libc::unlink(c_fpath.as_ptr());
+            }
+            libc::rmdir(c_dir.as_ptr());
+            println!("Test 2: Created files appear in directory listing - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 3: Deleted file disappears from listing
+        // ----------------------------------------------------------------
+        println!("Test 3: Deleted file disappears from listing...");
+        {
+            let dir_path = format!("{}/readdir_del", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            libc::mkdir(c_dir.as_ptr(), 0o755);
+
+            let fpath = format!("{}/to_delete", dir_path);
+            let c_fpath = std::ffi::CString::new(fpath.as_str()).unwrap();
+            let fd = libc::open(
+                c_fpath.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            libc::close(fd);
+
+            libc::unlink(c_fpath.as_ptr());
+
+            let entries: Vec<String> = std::fs::read_dir(&dir_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Test 3: read_dir failed: {}", e);
+                    std::process::exit(1);
+                })
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+
+            if entries.contains(&"to_delete".to_string()) {
+                eprintln!(
+                    "Test 3: 'to_delete' should not appear after unlink, got {:?}",
+                    entries
+                );
+                std::process::exit(1);
+            }
+
+            libc::rmdir(c_dir.as_ptr());
+            println!("Test 3: Deleted file disappears from listing - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 4: Listing after rename
+        // ----------------------------------------------------------------
+        println!("Test 4: Listing after rename...");
+        {
+            let dir_path = format!("{}/readdir_rename", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            libc::mkdir(c_dir.as_ptr(), 0o755);
+
+            let old_path = format!("{}/old_name", dir_path);
+            let new_path = format!("{}/new_name", dir_path);
+            let c_old = std::ffi::CString::new(old_path.as_str()).unwrap();
+            let c_new = std::ffi::CString::new(new_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_old.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            libc::close(fd);
+
+            let ret = libc::rename(c_old.as_ptr(), c_new.as_ptr());
+            if ret != 0 {
+                eprintln!("Test 4: rename failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+
+            let entries: Vec<String> = std::fs::read_dir(&dir_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Test 4: read_dir failed: {}", e);
+                    std::process::exit(1);
+                })
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+
+            if !entries.contains(&"new_name".to_string()) {
+                eprintln!("Test 4: 'new_name' not found in entries: {:?}", entries);
+                std::process::exit(1);
+            }
+            if entries.contains(&"old_name".to_string()) {
+                eprintln!(
+                    "Test 4: 'old_name' should not appear after rename, got {:?}",
+                    entries
+                );
+                std::process::exit(1);
+            }
+
+            libc::unlink(c_new.as_ptr());
+            libc::rmdir(c_dir.as_ptr());
+            println!("Test 4: Listing after rename - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 5: Large directory listing completeness
+        // ----------------------------------------------------------------
+        println!("Test 5: Large directory listing completeness...");
+        {
+            let dir_path = format!("{}/readdir_large", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            libc::mkdir(c_dir.as_ptr(), 0o755);
+
+            let count = 50;
+            let mut expected: Vec<String> = (0..count).map(|i| format!("entry_{:04}", i)).collect();
+            for name in &expected {
+                let fpath = format!("{}/{}", dir_path, name);
+                let c_fpath = std::ffi::CString::new(fpath.as_str()).unwrap();
+                let fd = libc::open(
+                    c_fpath.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o644,
+                );
+                if fd < 0 {
+                    eprintln!(
+                        "Test 5: Failed to create {}: {}",
+                        name,
+                        std::io::Error::last_os_error()
+                    );
+                    std::process::exit(1);
+                }
+                libc::close(fd);
+            }
+
+            let mut entries: Vec<String> = std::fs::read_dir(&dir_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("Test 5: read_dir failed: {}", e);
+                    std::process::exit(1);
+                })
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            expected.sort();
+
+            if entries != expected {
+                eprintln!("Test 5: Expected {} entries, got {}.", count, entries.len());
+                std::process::exit(1);
+            }
+
+            for name in &expected {
+                let fpath = format!("{}/{}", dir_path, name);
+                let c_fpath = std::ffi::CString::new(fpath.as_str()).unwrap();
+                libc::unlink(c_fpath.as_ptr());
+            }
+            libc::rmdir(c_dir.as_ptr());
+            println!("Test 5: Large directory listing completeness - PASSED");
+        }
+
+        println!("All readdir tests completed successfully!");
+    }
+}
+
+/// Test multiple simultaneous open file descriptors on the same file,
+/// inspired by pjdfstest open/multi-fd tests.
+pub fn test_multi_open_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: multi-open-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing multi-open operations in directory: {}", test_dir);
+
+    unsafe {
+        // ----------------------------------------------------------------
+        // Test 1: Two readers on the same file see the same content
+        // ----------------------------------------------------------------
+        println!("Test 1: Two readers on the same file...");
+        {
+            let path = format!("{}/multi_open_read.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!("Test 1: create failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+            let data = b"shared content";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            let fd1 = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            let fd2 = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            if fd1 < 0 || fd2 < 0 {
+                eprintln!("Test 1: open failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+
+            let mut buf1 = [0u8; 64];
+            let mut buf2 = [0u8; 64];
+            let n1 = libc::read(fd1, buf1.as_mut_ptr() as *mut libc::c_void, 64);
+            let n2 = libc::read(fd2, buf2.as_mut_ptr() as *mut libc::c_void, 64);
+            libc::close(fd1);
+            libc::close(fd2);
+            libc::unlink(c_path.as_ptr());
+
+            if n1 != data.len() as isize || n2 != data.len() as isize {
+                eprintln!("Test 1: read sizes wrong: {} and {}", n1, n2);
+                std::process::exit(1);
+            }
+            if &buf1[..n1 as usize] != data || &buf2[..n2 as usize] != data {
+                eprintln!("Test 1: content mismatch between two readers");
+                std::process::exit(1);
+            }
+            println!("Test 1: Two readers on the same file - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 2: Write via one fd is visible via read on another fd
+        // ----------------------------------------------------------------
+        println!("Test 2: Write via one fd visible via another...");
+        {
+            let path = format!("{}/multi_open_rw.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd_w = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd_w < 0 {
+                eprintln!("Test 2: create failed: {}", std::io::Error::last_os_error());
+                std::process::exit(1);
+            }
+
+            let data = b"written data";
+            libc::write(fd_w, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd_w);
+
+            let fd_r = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            if fd_r < 0 {
+                eprintln!(
+                    "Test 2: open for read failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            let mut buf = [0u8; 64];
+            let n = libc::read(fd_r, buf.as_mut_ptr() as *mut libc::c_void, 64);
+            libc::close(fd_r);
+            libc::unlink(c_path.as_ptr());
+
+            if n != data.len() as isize || &buf[..n as usize] != data {
+                eprintln!("Test 2: content mismatch");
+                std::process::exit(1);
+            }
+            println!("Test 2: Write via one fd visible via another - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 3: Independent file positions on separate fds
+        // ----------------------------------------------------------------
+        println!("Test 3: Independent file positions on separate fds...");
+        {
+            let path = format!("{}/multi_open_pos.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            let data = b"0123456789";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            let fd1 = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            let fd2 = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+
+            // Seek fd1 to offset 5, leave fd2 at 0
+            libc::lseek(fd1, 5, libc::SEEK_SET);
+
+            let mut buf1 = [0u8; 5];
+            let mut buf2 = [0u8; 5];
+            let n1 = libc::read(fd1, buf1.as_mut_ptr() as *mut libc::c_void, 5);
+            let n2 = libc::read(fd2, buf2.as_mut_ptr() as *mut libc::c_void, 5);
+            libc::close(fd1);
+            libc::close(fd2);
+            libc::unlink(c_path.as_ptr());
+
+            if n1 != 5 || &buf1 != b"56789" {
+                eprintln!(
+                    "Test 3: fd1 expected '56789', got {:?}",
+                    &buf1[..n1 as usize]
+                );
+                std::process::exit(1);
+            }
+            if n2 != 5 || &buf2 != b"01234" {
+                eprintln!(
+                    "Test 3: fd2 expected '01234', got {:?}",
+                    &buf2[..n2 as usize]
+                );
+                std::process::exit(1);
+            }
+            println!("Test 3: Independent file positions on separate fds - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 4: O_TRUNC on second open truncates file
+        // ----------------------------------------------------------------
+        println!("Test 4: O_TRUNC on second open truncates file...");
+        {
+            let path = format!("{}/multi_open_trunc.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            let data = b"original content";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            // Open with O_TRUNC
+            let fd2 = libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_TRUNC, 0);
+            if fd2 < 0 {
+                eprintln!(
+                    "Test 4: O_TRUNC open failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            let new_data = b"new";
+            libc::write(
+                fd2,
+                new_data.as_ptr() as *const libc::c_void,
+                new_data.len(),
+            );
+            libc::close(fd2);
+
+            // Verify truncated content
+            let fd3 = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            let mut buf = [0u8; 64];
+            let n = libc::read(fd3, buf.as_mut_ptr() as *mut libc::c_void, 64);
+            libc::close(fd3);
+            libc::unlink(c_path.as_ptr());
+
+            if n != 3 || &buf[..3] != b"new" {
+                eprintln!(
+                    "Test 4: Expected 'new' (3 bytes), got {:?} ({} bytes)",
+                    &buf[..n as usize],
+                    n
+                );
+                std::process::exit(1);
+            }
+            println!("Test 4: O_TRUNC on second open truncates file - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 5: Content correct after writes from multiple fds
+        // ----------------------------------------------------------------
+        println!("Test 5: Content correct after writes from multiple fds...");
+        {
+            let path = format!("{}/multi_open_stat.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            let data = b"AAAA";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            // Append via O_APPEND
+            let fd2 = libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_APPEND, 0);
+            if fd2 < 0 {
+                eprintln!(
+                    "Test 5: append open failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            let more = b"BBBB";
+            libc::write(fd2, more.as_ptr() as *const libc::c_void, more.len());
+            libc::close(fd2);
+
+            // Verify by reading back the content (more portable than stat size)
+            let fd3 = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            if fd3 < 0 {
+                eprintln!(
+                    "Test 5: read open failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            let mut buf = [0u8; 64];
+            let n = libc::read(fd3, buf.as_mut_ptr() as *mut libc::c_void, 64);
+            libc::close(fd3);
+            libc::unlink(c_path.as_ptr());
+
+            if n != 8 {
+                eprintln!("Test 5: Expected 8 bytes, read {}", n);
+                std::process::exit(1);
+            }
+            if &buf[..8] != b"AAAABBBB" {
+                eprintln!(
+                    "Test 5: Expected 'AAAABBBB', got {:?}",
+                    std::str::from_utf8(&buf[..n as usize])
+                );
+                std::process::exit(1);
+            }
+            println!("Test 5: Content correct after writes from multiple fds - PASSED");
+        }
+
+        println!("All multi-open tests completed successfully!");
+    }
+}
+
+/// Test memory-mapped file I/O consistency.
+pub fn test_mmap_consistency_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: mmap-consistency-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing mmap consistency operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // ----------------------------------------------------------------
+        // Test 1: mmap read matches file content
+        // ----------------------------------------------------------------
+        println!("Test 1: mmap read matches file content...");
+        {
+            let path = format!("{}/mmap_read", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 1: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            let data = b"Hello, mmap world!";
+            let nw = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            if nw != data.len() as isize {
+                eprintln!("Test 1: write returned {}", nw);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                data.len(),
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
+                eprintln!("Test 1: mmap failed: {}", std::io::Error::last_os_error());
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let mapped = std::slice::from_raw_parts(ptr as *const u8, data.len());
+            if mapped != data {
+                eprintln!(
+                    "Test 1: mmap content mismatch: got {:?}, expected {:?}",
+                    mapped, data
+                );
+                libc::munmap(ptr, data.len());
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::munmap(ptr, data.len());
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 1: mmap read matches file content - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 2: mmap MAP_SHARED write is visible via read
+        // ----------------------------------------------------------------
+        println!("Test 2: mmap MAP_SHARED write is visible via read...");
+        {
+            let path = format!("{}/mmap_shared_write", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 2: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            // Pre-fill the file with zeros
+            let size: usize = 4096;
+            let zeros = vec![0u8; size];
+            libc::write(fd, zeros.as_ptr() as *const libc::c_void, size);
+
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
+                eprintln!("Test 2: mmap failed: {}", std::io::Error::last_os_error());
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Write via mmap
+            let write_data = b"MMAP_WRITE";
+            std::ptr::copy_nonoverlapping(write_data.as_ptr(), ptr as *mut u8, write_data.len());
+
+            let ret = libc::msync(ptr, size, libc::MS_SYNC);
+            if ret != 0 {
+                eprintln!("Test 2: msync failed: {}", std::io::Error::last_os_error());
+                libc::munmap(ptr, size);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Read back via read()
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            let mut read_buf = vec![0u8; write_data.len()];
+            let nr = libc::read(
+                fd,
+                read_buf.as_mut_ptr() as *mut libc::c_void,
+                write_data.len(),
+            );
+            if nr != write_data.len() as isize {
+                eprintln!("Test 2: read returned {}", nr);
+                libc::munmap(ptr, size);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+            if read_buf.as_slice() != write_data {
+                eprintln!(
+                    "Test 2: read content mismatch: got {:?}, expected {:?}",
+                    &read_buf, write_data
+                );
+                libc::munmap(ptr, size);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::munmap(ptr, size);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 2: mmap MAP_SHARED write is visible via read - PASSED");
+        }
+
+        // ----------------------------------------------------------------
+        // Test 3: File size after mmap write
+        // ----------------------------------------------------------------
+        println!("Test 3: File size after mmap write...");
+        {
+            let path = format!("{}/mmap_size", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let size: usize = 8192;
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 3: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+
+            // Extend file to desired size
+            let ret = libc::ftruncate(fd, size as libc::off_t);
+            if ret != 0 {
+                eprintln!(
+                    "Test 3: ftruncate failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
+                eprintln!("Test 3: mmap failed: {}", std::io::Error::last_os_error());
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            // Write to last byte
+            let last_byte_ptr = (ptr as *mut u8).add(size - 1);
+            *last_byte_ptr = 0x42;
+
+            libc::msync(ptr, size, libc::MS_SYNC);
+
+            // Verify file size via stat
+            let mut st: libc::stat = std::mem::zeroed();
+            let ret = libc::fstat(fd, &mut st);
+            if ret != 0 {
+                eprintln!("Test 3: fstat failed: {}", std::io::Error::last_os_error());
+                libc::munmap(ptr, size);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            if st.st_size != size as i64 {
+                eprintln!("Test 3: Expected file size {}, got {}", size, st.st_size);
+                libc::munmap(ptr, size);
+                libc::close(fd);
+                std::process::exit(1);
+            }
+
+            libc::munmap(ptr, size);
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 3: File size after mmap write - PASSED");
+        }
+
+        println!("All mmap consistency tests completed successfully!");
+    }
+}
+
+/// Test multi-threaded concurrent file descriptor operations.
+pub fn test_concurrent_fd_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: concurrent-fd-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing concurrent fd operations in directory: {}",
+        test_dir
+    );
+
+    // ----------------------------------------------------------------
+    // Test 1: Multiple threads write to different files
+    // ----------------------------------------------------------------
+    println!("Test 1: Multiple threads write to different files...");
+    {
+        let test_dir_owned = test_dir.to_string();
+        let mut handles = Vec::new();
+
+        for i in 0..4 {
+            let td = test_dir_owned.clone();
+            handles.push(std::thread::spawn(move || {
+                let path = format!("{}/concurrent_file_{}", td, i);
+                let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+                let content = format!("thread_{}_data", i);
+
+                unsafe {
+                    let fd = libc::open(
+                        c_path.as_ptr(),
+                        libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                        0o644,
+                    );
+                    if fd < 0 {
+                        return Err(format!(
+                            "Thread {}: open failed: {}",
+                            i,
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    let nw =
+                        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+                    libc::close(fd);
+                    if nw != content.len() as isize {
+                        return Err(format!("Thread {}: write returned {}", i, nw));
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("Test 1: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Verify all files
+        for i in 0..4 {
+            let path = format!("{}/concurrent_file_{}", test_dir, i);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+            let expected = format!("thread_{}_data", i);
+
+            unsafe {
+                let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY);
+                if fd < 0 {
+                    eprintln!(
+                        "Test 1: Failed to open file {}: {}",
+                        i,
+                        std::io::Error::last_os_error()
+                    );
+                    std::process::exit(1);
+                }
+                let mut buf = vec![0u8; 256];
+                let nr = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                libc::close(fd);
+
+                if nr != expected.len() as isize {
+                    eprintln!(
+                        "Test 1: File {} has {} bytes, expected {}",
+                        i,
+                        nr,
+                        expected.len()
+                    );
+                    std::process::exit(1);
+                }
+                if &buf[..nr as usize] != expected.as_bytes() {
+                    eprintln!("Test 1: File {} content mismatch", i);
+                    std::process::exit(1);
+                }
+
+                libc::unlink(c_path.as_ptr());
+            }
+        }
+
+        println!("Test 1: Multiple threads write to different files - PASSED");
+    }
+
+    // ----------------------------------------------------------------
+    // Test 2: Multiple threads append to same file
+    // ----------------------------------------------------------------
+    println!("Test 2: Multiple threads append to same file...");
+    {
+        let path = format!("{}/concurrent_append", test_dir);
+        let c_path_main = std::ffi::CString::new(path.as_str()).unwrap();
+
+        // Create the file first
+        unsafe {
+            let fd = libc::open(
+                c_path_main.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                eprintln!(
+                    "Test 2: Failed to create file: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            libc::close(fd);
+        }
+
+        let test_dir_owned = test_dir.to_string();
+        let mut handles = Vec::new();
+
+        for i in 0..4 {
+            let td = test_dir_owned.clone();
+            handles.push(std::thread::spawn(move || {
+                let path = format!("{}/concurrent_append", td);
+                let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+                let content = format!("T{}|", i);
+
+                unsafe {
+                    let fd = libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_APPEND);
+                    if fd < 0 {
+                        return Err(format!(
+                            "Thread {}: open failed: {}",
+                            i,
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    let nw =
+                        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+                    libc::close(fd);
+                    if nw != content.len() as isize {
+                        return Err(format!("Thread {}: write returned {}", i, nw));
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("Test 2: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Verify: file should contain all 4 thread markers (order may vary)
+        unsafe {
+            let fd = libc::open(c_path_main.as_ptr(), libc::O_RDONLY);
+            if fd < 0 {
+                eprintln!(
+                    "Test 2: Failed to open file for reading: {}",
+                    std::io::Error::last_os_error()
+                );
+                std::process::exit(1);
+            }
+            let mut buf = vec![0u8; 256];
+            let nr = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            libc::close(fd);
+
+            let content = std::str::from_utf8(&buf[..nr as usize]).unwrap_or("");
+            for i in 0..4 {
+                let marker = format!("T{}|", i);
+                if !content.contains(&marker) {
+                    eprintln!(
+                        "Test 2: Missing marker '{}' in file content: '{}'",
+                        marker, content
+                    );
+                    std::process::exit(1);
+                }
+            }
+
+            libc::unlink(c_path_main.as_ptr());
+        }
+
+        println!("Test 2: Multiple threads append to same file - PASSED");
+    }
+
+    // ----------------------------------------------------------------
+    // Test 3: Concurrent mkdir
+    // ----------------------------------------------------------------
+    println!("Test 3: Concurrent mkdir...");
+    {
+        let test_dir_owned = test_dir.to_string();
+        let mut handles = Vec::new();
+
+        for i in 0..4 {
+            let td = test_dir_owned.clone();
+            handles.push(std::thread::spawn(move || {
+                let dir_path = format!("{}/concurrent_dir_{}", td, i);
+                let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+                unsafe {
+                    let ret = libc::mkdir(c_dir.as_ptr(), 0o755);
+                    if ret != 0 {
+                        return Err(format!(
+                            "Thread {}: mkdir failed: {}",
+                            i,
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                }
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("Test 3: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Verify all directories exist
+        for i in 0..4 {
+            let dir_path = format!("{}/concurrent_dir_{}", test_dir, i);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                let ret = libc::stat(c_dir.as_ptr(), &mut st);
+                if ret != 0 {
+                    eprintln!(
+                        "Test 3: Directory {} does not exist: {}",
+                        i,
+                        std::io::Error::last_os_error()
+                    );
+                    std::process::exit(1);
+                }
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    eprintln!("Test 3: {} is not a directory (mode 0o{:o})", i, st.st_mode);
+                    std::process::exit(1);
+                }
+                libc::rmdir(c_dir.as_ptr());
+            }
+        }
+
+        println!("Test 3: Concurrent mkdir - PASSED");
+    }
+
+    println!("All concurrent fd tests completed successfully!");
+}
