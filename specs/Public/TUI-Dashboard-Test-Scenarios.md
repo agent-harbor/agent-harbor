@@ -1408,6 +1408,117 @@ the best available agent, and showing appropriate placeholder labels.
   Scenario: With one or more existing task cards visible, open task search with `/` or `Ctrl+F`, type a filter, navigate results, and dismiss the search. The dashboard should return to its previous draft/task focus state without creating additional draft cards, stacked draft modals, or duplicated draft textareas.
   Gap: Search filtering behavior has automated coverage, but the master list does not yet include a dedicated integrity scenario for draft-count stability across live task-search interactions.
 
+## AN) Arena Mode Defaults and Multi-Agent Launch
+
+- `DS-285` Arena mode defaults to interactive operation unless the user explicitly switches it to non-interactive. `GAP`
+  Scenario: Starting from a fresh draft, enable Arena mode and launch options without touching the arena-delivery toggle. The resulting draft and launch metadata should indicate interactive arena behavior by default rather than silently selecting non-interactive mode.
+  Verification: A fresh arena draft shows interactive as the default, and a launched arena task behaves like an interactive pair until the user explicitly changes the delivery method.
+  Gap: We have repeated live reports that arena still appears non-interactive by default, but no dedicated scenario row has existed in the master list.
+- `DS-286` Arena draft populates Agent 1 and Agent 2 from the authenticated agent set, with two distinct selections and no hidden providers. `GAP`
+  Scenario: On a host authenticated to multiple providers, enable Arena mode on a fresh draft. Arena should populate two distinct agent selections chosen from the currently available authenticated catalog rather than pinning a hard-coded pair or hiding previously unselected providers.
+  Verification: Agent 1 and Agent 2 are distinct, both come from the visible authenticated picker catalog, and repeated fresh arena initializations on a host with more than two available agents should not always collapse to the exact same pair.
+  Gap: Existing arena-default scenarios cover preference heuristics, not random/visible authenticated-set population.
+- `DS-287` Arena mode allows mouse switching between agents without an extra refocus step. `GAP`
+  Scenario: Open an interactive arena task, click Agent 1, then click Agent 2, then click back again. The focused arena side should switch immediately on each click without requiring keyboard refocus or reopening the window.
+  Verification: Each click changes the active arena side and updates focus indicators/keystroke routing on the first attempt.
+  Gap: Live review reported that clicks can get stuck on one side until refocus, but the master list does not yet isolate that interaction.
+- `DS-288` Non-interactive arena streams Claude output promptly instead of appearing stalled. `GAP`
+  Scenario: Launch a non-interactive arena task with Claude on one side and observe the live pane and card state from first token through completion.
+  Verification: Claude output begins promptly enough to distinguish healthy progress from a stall, and the dashboard does not sit in a misleading idle/running limbo while the pane is visibly waiting on first output.
+  Gap: Non-interactive arena timing has not yet been captured as its own provider-specific scenario.
+- `DS-289` One launch action can fan out the same task to multiple distinct selected agents in a single go. `GAP`
+  Scenario: Starting from one draft, select multiple different agents/models before pressing `Enter` once to launch. The dashboard should create one task/session per selected agent from that single launch action, preserving the same prompt intent across all launched instances.
+  Verification: A single submit event produces multiple separate task cards/windows tied to the selected agents, without requiring repeated manual relaunches or corrupting the draft state.
+  Gap: `DS-282` and `DS-283` cover repeated same-task launches, but the master list does not yet include a true one-shot multi-agent fan-out scenario.
+
+## AO) Catalog Ordering, Discovery, and Accounts
+
+- `DS-290` Model picker orders versions from newest/highest to oldest/smaller within each provider family. `GAP`
+  Scenario: Open the agent picker for providers with multiple closely related models or reasoning tiers. The list should present higher/newer entries first rather than loading from smallest/oldest upward.
+  Verification: Representative groups such as GPT-5.x Codex or Claude family entries appear in descending usefulness/version order, with older or smaller variants below newer/higher-capability ones.
+  Gap: Current catalog-load scenarios verify freshness, not sort order quality.
+- `DS-291` `ah onboard` does not hide unselected agents from the later dashboard model picker. `GAP`
+  Scenario: Run onboarding with only a subset of agents selected, then open the dashboard model picker later.
+  Verification: The picker still shows all discoverable agents/models, with onboard choices influencing defaults but not removing unselected entries from discoverability.
+  Gap: Live review reported that onboard can make later discovery harder, but no dedicated scenario currently tracks it.
+- `DS-292` The dashboard agent picker discovers the full current authenticated catalog and refreshes when newer models become available. `GAP`
+  Scenario: Open the dashboard model picker on a host with multiple installed/authenticated providers, then refresh or reopen it after the catalog updates.
+  Verification: All currently authenticated agents/models appear, newly available models become visible without requiring a full reinstall workflow, and the picker does not remain stuck on a stale subset.
+  Gap: `DS-027` through `DS-030` cover background load, but not completeness against the live authenticated catalog.
+- `DS-293` Dashboard exposes subscription/account visibility, active-subscription switching, and combined usage/limit stats across subscriptions. `GAP`
+  Scenario: Open the account/subscription UI for a provider with multiple subscriptions or billing contexts.
+  Verification: The UI lists all visible subscriptions, shows which one is active, allows switching the active subscription, and surfaces both per-subscription and combined usage/limit information clearly enough to reason about quota.
+  Gap: This is a requested feature area with no current dedicated dashboard scenario.
+- `DS-294` Uninstall/remove flows are discoverable from the dashboard/onboarding surface and update the picker cleanly. `GAP`
+  Scenario: Starting from an installed/authenticated provider, attempt to remove or uninstall it from the dashboard or onboarding surface.
+  Verification: A visible uninstall/remove action exists, succeeds or fails actionably, and the model picker/catalog updates accordingly without leaving ghost entries.
+  Gap: Live review identified a missing uninstall path, and the master list does not yet track it.
+
+## AP) Dashboard and Agent-Window UX
+
+- `DS-295` `TASKS` divider formatting remains consistent across empty, partial, and dense dashboards. `GAP`
+  Scenario: Observe the `TASKS` divider with zero tasks, one row of tasks, and an overflowed grid.
+  Verification: Divider label casing, separators, spacing, and alignment remain consistent regardless of task count, card width, or focus state.
+  Gap: Layout tests cover grid geometry, not divider visual consistency.
+- `DS-296` Default-width task cards show token-out metadata without requiring a resize. `GAP`
+  Scenario: Launch a task that produces token usage/output metadata and observe the card at the default dashboard width.
+  Verification: The card surfaces the token-out metric in its normal width budget; resizing the terminal should not be required to make the metric appear.
+  Gap: Live review reported that token-out is only visible after resize, but no dedicated scenario exists.
+- `DS-297` Live agent prompts support newline insertion via `Shift+Enter` (or documented equivalent) without accidental submission. `GAP`
+  Scenario: Focus a live agent pane at a prompt and attempt multiline input using `Shift+Enter` or the documented multiline equivalent.
+  Verification: The prompt editor inserts a newline in the live agent pane without submitting the partial command, and the resulting multiline input remains editable.
+  Gap: Draft multiline entry is covered; live agent-pane multiline editing is not.
+- `DS-298` Command-delete in the New Task modal clears the line instead of inserting literal markup. `GAP`
+  Scenario: Focus the New Task textarea and press command-delete / whole-line-delete on a compatible terminal.
+  Verification: The current line clears (or the documented delete behavior occurs) and no literal markup such as `<u></u>` appears in the draft text.
+  Gap: This specific terminal-key decoding issue has only been reported manually.
+- `DS-299` Copy/select works from the Create New Task modal and the broader dashboard surface. `GAP`
+  Scenario: Highlight text in the New Task modal and elsewhere on the dashboard using mouse or keyboard selection.
+  Verification: The selected text can be copied without corrupting the dashboard state, and copy support behaves consistently across draft, modal, and non-modal dashboard surfaces.
+  Gap: Current live runner focuses agent-pane copying more than dashboard-surface copying.
+- `DS-300` Failed tasks preserve a prompt-recovery path so long prompts can be copied or restored without retyping. `GAP`
+  Scenario: Launch a task with a long prompt, force a failure, and then attempt to recover the original prompt.
+  Verification: The user can copy the original prompt from the failed task or restore it into a new draft directly from the dashboard/Task Info flow without manual re-entry.
+  Gap: Live review identified this as a real usability problem, but the master list does not yet cover it.
+- `DS-301` Agent windows show current branch/folder context and an `F1 to Dashboard` hint in visible chrome/footer text. `GAP`
+  Scenario: Open a live agent window on a task with known repository and branch context.
+  Verification: The visible agent window chrome/footer includes the working folder, current branch, and an `F1` dashboard-return hint without requiring hidden knowledge of tmux bindings.
+  Gap: We verify the `F1` behavior itself, but not the discoverability text in the pane UI.
+- `DS-302` Clicking tmux footer/window names switches between agent windows. `GAP`
+  Scenario: With multiple task windows open, click the tmux footer/window-name region instead of using keyboard window navigation.
+  Verification: The click switches to the intended task window immediately and keeps the dashboard/task focus model coherent afterward.
+  Gap: Current live verification mostly uses explicit tmux commands or dashboard actions, not footer-click navigation.
+- `DS-303` Mouse click exits copy-mode after scrolling without breaking highlight/copy behavior. `GAP`
+  Scenario: Enter copy-mode in an agent window, scroll several lines, make a highlight selection, then attempt to exit copy-mode with a mouse click.
+  Verification: A click can exit copy-mode cleanly when appropriate, without losing text-selection correctness or leaving the pane in a broken input state.
+  Gap: Live review called out manual copy-mode exit friction; the master list does not yet encode the desired click-exit behavior.
+
+## AQ) Repositories, Workspaces, and Recovery Flows
+
+- `DS-304` macOS `local + cow-overlay + auto` launch from the TUI matches the CLI contract or fails with provider-specific actionable guidance. `GAP`
+  Scenario: On macOS, configure sandbox profile `local`, working copy mode `cow-overlay`, and FS snapshots `auto`, then launch the same task from the CLI and the TUI.
+  Verification: The TUI path either succeeds with the same effective isolation as the CLI or surfaces a concrete actionable provider/sandbox error instead of only `execv returned unexpectedly with rc=-1 (Operation not permitted (os error 1))`.
+  Gap: Live review reported a TUI/CLI parity break on macOS, but the master list only had generic overlay scenarios.
+- `DS-305` Repo selector can initialize or start from a brand-new repository path, not only pre-existing repos. `GAP`
+  Scenario: Open the repository selector and attempt to target a new path/repo that does not yet exist in the discovered list.
+  Verification: The flow either supports initializing/starting from a new repo path directly or presents a documented actionable path to create it without leaving the selector in a dead end.
+  Gap: Current repo-selector scenarios only cover existing or missing paths, not new-repo creation.
+- `DS-306` Repo discovery finds the full local repository set rather than a partial curated subset. `GAP`
+  Scenario: On a machine with multiple valid repositories under different parent directories, open the repository selector after background loading completes.
+  Verification: The selector finds all expected repos on disk according to the documented discovery rules, not just a subset remembered from prior sessions.
+  Gap: Existing repo-selector scenarios cover filtering and typed paths, not completeness against the host filesystem.
+- `DS-307` Worktree and `cow-overlay` tasks expose a merge-back or automation-toggle path for integrating results into the base branch. `GAP`
+  Scenario: Complete or stop a task launched in an isolated worktree or `cow-overlay` workspace, then inspect Task Info/actions for integration controls.
+  Verification: The dashboard exposes a merge-back action or an explicit automation toggle/workflow for applying changes back to the base branch, with clear guardrails around conflicts and branch state.
+  Gap: This is a requested workflow feature with no current dedicated scenario.
+
+## AR) Capture Fidelity
+
+- `DS-308` Live QA artifacts capture the full visible dashboard and agent-window viewport, not only cropped text fragments. `GAP`
+  Scenario: During a live run, record the dashboard and a live agent window while headers, footers, and body content are all visible.
+  Verification: Each recorded scenario result includes artifacts that preserve the full visible dashboard frame and the full active agent-window frame, including footer/status regions, rather than only partial pane excerpts or inspect JSON.
+  Gap: The current runner produces useful text/json pane captures, but it does not yet guarantee literal full-frame screenshots, and some captures have been observed to miss outer chrome.
+
 ---
 
 Update protocol:

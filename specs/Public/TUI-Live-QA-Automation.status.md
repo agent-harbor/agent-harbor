@@ -1,7 +1,7 @@
 ---
 title: TUI Live QA Automation - Implementation Plan and Status
 started: 2026-03-24
-last_updated: 2026-03-25
+last_updated: 2026-03-26
 ---
 
 # TUI Live QA Automation - Implementation Plan and Status
@@ -38,6 +38,29 @@ Build a "Playwright for the TUI" workflow that can:
   - `tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs`
 
 ## Recent Progress
+
+- The current live-QA docs now distinguish between full-pane text/json captures
+  and literal pixel screenshots. The attached runner has been producing
+  per-scenario pane captures under the run `traces/` directory, but it does not
+  yet guarantee full-frame image screenshots of the entire dashboard viewport
+  plus the full active agent pane. That remains an explicit gap for future
+  live-recording work.
+- Older `qa-dev-loop-1` notes that described auth-paused tasks as rendering
+  like generic idle cards should now be treated as historical observations, not
+  current confirmed product truth. Subsequent cycles focused on other regressions,
+  and we have not re-established that specific login-required rendering bug on a
+  fresh dashboard with a deterministic auth-failure fixture.
+- Added a new user-review backlog to the master scenario list for arena-mode
+  defaults, catalog ordering/discoverability, agent-pane input/selection
+  behavior, repo discovery, recovery UX, subscriptions/account visibility,
+  merge-back ergonomics, uninstall flow, and full-frame capture fidelity.
+- The plan now explicitly tracks three review-driven priorities for the next
+  live verification wave:
+  - prove arena mode defaults to interactive behavior unless explicitly changed
+  - verify a single launch can fan out to multiple distinct agents for the same
+    task in one go, in addition to the existing repeated five-launch matrix
+  - upgrade the runner from text-only pane captures toward full dashboard +
+    agent-window screenshot artifacts that a human observer can audit visually
 
 - The `qa-dev-loop-37` attached rerun exposed two attached-runner regressions in
   the shared draft-reset path. First, launch-options clicks could race a modal
@@ -241,7 +264,7 @@ Build a "Playwright for the TUI" workflow that can:
 
 - No structured scenario runner for a live manually-started dashboard
 - No first-class artifact manifest for dashboard QA runs
-- No unified capture pipeline for dashboard pane plus mapped agent panes
+- No unified full-frame image screenshot pipeline for dashboard pane plus mapped agent panes
 - No bug bundle format that an implementation agent can consume directly
 - No fix-loop runner that reuses the exact failed scenarios against a rebuilt dashboard
 - No compact focused-scenario manifest for a first live campaign
@@ -255,6 +278,43 @@ Build a "Playwright for the TUI" workflow that can:
 - The first version should optimize for deterministic text/ANSI/tmux captures, not pixel-perfect image diffing.
 - Richer CLI/control-socket commands are explicitly in scope when they reduce runner brittleness or remove ad-hoc tmux scripting.
 - Primary wave-1 verification uses authenticated live agents with simple prompts. Mock agents may still be useful for debugging, but they do not satisfy the main verification goal because they do not exercise real agent-pane behavior.
+
+## 2026-03-26 User Review Backlog
+
+The following items were raised after extended OBS-based live review. They are
+now tracked as master-list scenarios/gaps rather than undocumented chat notes.
+
+- Arena mode/backdrop:
+  - arena should default to interactive mode
+  - arena should pick two distinct authenticated agents from the currently
+    available set instead of pinning a static pair
+  - arena cards/panes should allow direct clicking between agents without an
+    extra refocus dance
+  - non-interactive arena should still show prompt/output progress immediately
+- Agent catalog/discovery:
+  - model ordering should prefer newer/higher-capability entries first
+  - `ah onboard` should not hide unselected agents from the later model picker
+  - the TUI should discover the full repo set and current agent/model catalog
+  - subscriptions/usage visibility and active-subscription switching need a
+    dedicated dashboard flow
+- Agent-window/dashboard UX:
+  - `Shift+Enter` and command-delete behavior in live agent prompts need
+    dedicated verification
+  - token-out metadata should remain visible in normal card widths
+  - agent windows should show branch/folder context and an `F1` footer hint
+  - tmux footer window-name clicks, copy-mode exit behavior, and copy support
+    from dashboard/task-creation surfaces need explicit checks
+  - failed tasks need a prompt-recovery/copy path so long prompts are reusable
+- Workspace/repo flows:
+  - macOS `local + cow-overlay + auto` launches should match CLI behavior from
+    inside the TUI and surface actionable errors when they cannot
+  - merge-back ergonomics for `worktree` / `cow-overlay` workflows need a
+    documented button or automation path
+  - creating a brand-new repo from the repo selector remains a requested gap
+- Capture fidelity:
+  - attached QA artifacts must graduate from text/json pane captures to full
+    dashboard and agent-window screenshots whenever we claim screenshot
+    coverage for a scenario result
 
 ## Preferred Automation Surface
 
