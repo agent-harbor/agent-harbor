@@ -1251,3 +1251,44 @@ Automated regression coverage added in this batch:
 - `qa_script_ds287_and_ds303_select_the_task_window_before_clicking`
 - `qa_script_ds289_accepts_session_count_as_multi_agent_success`
 - `qa_script_ds296_accepts_compact_token_metadata_forms`
+
+## Targeted 14-Scenario Rerun (`qa-dev-loop-62`)
+
+Fresh attached rerun on `qa-dev-loop-62` covered the `qa-dev-loop-59`
+failure set by replaying the owning sections `AH`, `AJ`, `AL`, `AM`, `AN`,
+and `AO` on a freshly rebuilt dashboard.
+
+Targeted scenario outcomes:
+
+- `PASS`
+  - `DS-268`
+  - `DS-278`
+  - `DS-286`
+  - `DS-289`
+  - `DS-290`
+  - `DS-293`
+  - `DS-294`
+  - `DS-295`
+  - `DS-296`
+  - `DS-301`
+- `FAIL`
+  - `DS-287`
+    - Arena pane mouse clicks still left focus on the same pane (`1 -> 1 -> 1`)
+      instead of switching between panes.
+  - `DS-300`
+    - The dashboard still left the failed task card visible while retaining the
+      prompt text in Draft 1, so the current live assertion did not count it as
+      a preserved prompt-recovery route.
+  - `DS-303`
+    - Mouse click still did not exit copy mode cleanly after selection in the
+      live Codex pane.
+  - `DS-305`
+    - The repository selector showed the typed-path hint and `/tmp` suggestion,
+      but the live surface still lacked an explicit create/init affordance for a
+      brand-new repository path.
+
+Important rerun note:
+
+- `Section AJ` still failed because non-target scenario `DS-271` regressed
+  during the same section replay, but the target scenario `DS-268` itself
+  passed.
