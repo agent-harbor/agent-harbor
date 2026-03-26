@@ -110,6 +110,16 @@ fn main() {
         "stat-symlink-ops" => special::test_stat_symlink_ops(test_args),
         "open-dir-error-ops" => special::test_open_dir_error_ops(test_args),
         "creat-semantics-ops" => special::test_creat_semantics_ops(test_args),
+        "rename-notempty-ops" => special::test_rename_notempty_ops(test_args),
+        "link-nofollow-ops" => special::test_link_nofollow_ops(test_args),
+        "unlink-eisdir-ops" => special::test_unlink_eisdir_ops(test_args),
+        "write-boundary-ops" => special::test_write_boundary_ops(test_args),
+        "readdir-complete-ops" => special::test_readdir_complete_ops(test_args),
+        "fstat-types-ops" => special::test_fstat_types_ops(test_args),
+        "cross-dev-ops" => special::test_cross_dev_ops(test_args),
+        "truncate-perm-ops" => special::test_truncate_perm_ops(test_args),
+        "open-many-ops" => special::test_open_many_ops(test_args),
+        "mtime-update-ops" => special::test_mtime_update_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
