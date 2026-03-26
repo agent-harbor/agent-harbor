@@ -109,6 +109,7 @@ pub enum Request {
     DaemonStateStats(DaemonStateStatsRequest),            // version - for testing
     DaemonStateFilesystem(DaemonStateFilesystemRequest),  // dummy data - for testing
     DaemonStateBackstore(DaemonStateBackstoreRequest),    // version - for testing
+    Rmdir((Vec<u8>, RmdirRequest)),                       // (version, request)
 }
 
 /// Response union - operation-specific success responses or errors
@@ -209,6 +210,7 @@ pub enum Response {
     WatchDrainEvents(WatchDrainEventsResponse),
     DaemonState(DaemonStateResponseWrapper),
     Error(ErrorResponse),
+    Rmdir(RmdirResponse),
 }
 
 /// Error response
@@ -805,6 +807,16 @@ pub struct RemoveRequest {
 /// Remove response payload (empty on success)
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct RemoveResponse {}
+
+/// Rmdir request payload
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct RmdirRequest {
+    pub path: Vec<u8>,
+}
+
+/// Rmdir response payload (empty on success)
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct RmdirResponse {}
 
 /// Mkdir request payload
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -2087,6 +2099,15 @@ impl Request {
         ))
     }
 
+    pub fn rmdir(path: String) -> Self {
+        Self::Rmdir((
+            b"1".to_vec(),
+            RmdirRequest {
+                path: path.into_bytes(),
+            },
+        ))
+    }
+
     pub fn mkdir(path: String, mode: u32) -> Self {
         Self::Mkdir((
             b"1".to_vec(),
@@ -2403,6 +2424,10 @@ impl Response {
 
     pub fn remove() -> Self {
         Self::Remove(RemoveResponse {})
+    }
+
+    pub fn rmdir() -> Self {
+        Self::Rmdir(RmdirResponse {})
     }
 
     pub fn mkdir() -> Self {

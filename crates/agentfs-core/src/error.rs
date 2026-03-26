@@ -26,6 +26,8 @@ pub enum FsError {
     IsADirectory,
     #[error("busy")]
     Busy,
+    #[error("directory not empty")]
+    DirectoryNotEmpty,
     #[error("too many open files")]
     TooManyOpenFiles,
     #[error("bad file descriptor")]

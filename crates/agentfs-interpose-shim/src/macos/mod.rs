@@ -124,25 +124,45 @@ fn classify_fd_error(error_msg: String) -> InterposeError {
 /// This maps common daemon error messages to libc errno values so that
 /// applications receive the correct error codes.
 fn daemon_error_to_errno(error_msg: &str) -> c_int {
-    // Common error message patterns from the daemon
-    if error_msg.contains("No such file or directory") || error_msg.contains("NotFound") {
+    // Match FsError display strings from the daemon (e.g. "stat failed: not found")
+    if error_msg.contains("not found") || error_msg.contains("No such file or directory") {
         libc::ENOENT
-    } else if error_msg.contains("bad file descriptor") || error_msg.contains("BadFileDescriptor") {
+    } else if error_msg.contains("bad file descriptor") {
         libc::EBADF
-    } else if error_msg.contains("Write operations not yet supported") {
-        libc::EROFS // Read-only filesystem - indicates writes not supported
-    } else if error_msg.contains("Permission denied") {
+    } else if error_msg.contains("read-only filesystem")
+        || error_msg.contains("Write operations not yet supported")
+    {
+        libc::EROFS
+    } else if error_msg.contains("access denied")
+        || error_msg.contains("path outside workspace")
+        || error_msg.contains("Permission denied")
+    {
         libc::EACCES
-    } else if error_msg.contains("File exists") {
+    } else if error_msg.contains("operation not permitted") {
+        libc::EPERM
+    } else if error_msg.contains("already exists") || error_msg.contains("File exists") {
         libc::EEXIST
-    } else if error_msg.contains("Not a directory") {
+    } else if error_msg.contains("not a directory") || error_msg.contains("Not a directory") {
         libc::ENOTDIR
-    } else if error_msg.contains("Is a directory") {
+    } else if error_msg.contains("is a directory") || error_msg.contains("Is a directory") {
         libc::EISDIR
-    } else if error_msg.contains("File too large") {
-        libc::EFBIG
-    } else if error_msg.contains("unsupported request") {
+    } else if error_msg.contains("directory not empty") {
+        libc::ENOTEMPTY
+    } else if error_msg.contains("no space left") || error_msg.contains("File too large") {
+        libc::ENOSPC
+    } else if error_msg.contains("unsupported") {
         libc::ENOTSUP
+    } else if error_msg.contains("not implemented") {
+        libc::ENOSYS
+    } else if error_msg.contains("invalid argument")
+        || error_msg.contains("name not allowed")
+        || error_msg.contains("InvalidArgument")
+    {
+        libc::EINVAL
+    } else if error_msg.contains("too many open files") {
+        libc::EMFILE
+    } else if error_msg.contains("busy") {
+        libc::EBUSY
     } else {
         // Default to EIO for unknown errors
         libc::EIO
@@ -1235,6 +1255,13 @@ static KQUEUE_FDS: std::sync::LazyLock<Mutex<HashSet<c_int>>> =
 
 // Track doorbell ident per kqueue (kq_fd -> doorbell_ident)
 static DOORBELL_IDENTS: std::sync::LazyLock<Mutex<HashMap<c_int, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Map local file descriptors (received via SCM_RIGHTS) to daemon handle tokens.
+/// The daemon assigns a monotonic token on fd_open and sends it in fd_response.fd.
+/// fd-based operations send this token instead of the local fd, allowing the daemon
+/// to resolve the file path for VFS operations.
+static FD_HANDLE_MAP: std::sync::LazyLock<Mutex<HashMap<c_int, u32>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Queue for FSEvents broadcasts received from daemon: stream_id -> Vec<FsEventBroadcastRequest>
@@ -2356,12 +2383,17 @@ mod interpose {
             Ok(response) => match response {
                 Response::FdOpen(fd_response) => {
                     log_message(&format!(
-                        "received fd_open response (msg_fd={}, received_fd={})",
+                        "received fd_open response (handle_token={}, received_fd={})",
                         fd_response.fd, received_fd
                     ));
                     // Use the fd received via SCM_RIGHTS, not the one in the message
                     if received_fd < 0 {
                         return Err("no file descriptor received via SCM_RIGHTS".to_string());
+                    }
+                    // Store mapping: local fd → daemon handle token
+                    // The token is used for fd-based operations (fstat, fchmod, fchown, ftruncate)
+                    if fd_response.fd != 0 {
+                        FD_HANDLE_MAP.lock().unwrap().insert(received_fd, fd_response.fd);
                     }
                     Ok(received_fd)
                 }
@@ -2857,7 +2889,8 @@ mod interpose {
     /// - `Err(InterposeError::InheritedFd)` when the fd is an inherited one not known to daemon
     /// - `Err(InterposeError::ConnectionFailed)` for connection/communication failures
     fn send_fstat_request_typed(fd: c_int) -> Result<StatData, InterposeError> {
-        let request = Request::fstat(fd as u32);
+        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        let request = Request::fstat(handle_token);
 
         match send_request(request, |response| match response {
             Response::Fstat(fstat_response) => {
@@ -2890,17 +2923,15 @@ mod interpose {
                     "received fstatat response for resolved path {}",
                     path_str
                 ));
-                Some(fstatat_response.stat)
+                Some(Ok(fstatat_response.stat))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send chown request to change file owner and group
@@ -2911,17 +2942,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Chown(_) => {
                 log_message("received chown response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send lchown request to change file owner and group (without following symlinks)
@@ -2932,37 +2961,38 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Lchown(_) => {
                 log_message("received lchown response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send fchown request to change file owner and group by file descriptor
-    fn send_fchown_request(fd: c_int, uid: uid_t, gid: gid_t) -> Result<(), String> {
-        let request = Request::fchown(fd as u32, uid, gid);
+    fn send_fchown_request(fd: c_int, uid: uid_t, gid: gid_t) -> Result<(), InterposeError> {
+        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        let request = Request::fchown(handle_token, uid, gid);
 
-        send_request(request, |response| match response {
+        match send_request(request, |response| match response {
             Response::Fchown(_) => {
                 log_message(&format!("received fchown response for fd {}", fd));
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        }) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
+            Err(conn_err) => Err(connection_error(conn_err)),
+        }
     }
 
     /// Send fchownat request to change file owner and group relative to directory fd
@@ -2983,17 +3013,15 @@ mod interpose {
                     "received fchownat response for resolved path {}",
                     path_str
                 ));
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send chmod request to change file mode
@@ -3004,23 +3032,22 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Chmod(_) => {
                 log_message("received chmod response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send fchmod request to change file mode by file descriptor
     /// Returns Result<(), InterposeError> to properly classify daemon errors for FD-based fallback
     fn send_fchmod_request_typed(fd: c_int, mode: mode_t) -> Result<(), InterposeError> {
-        let request = Request::fchmod(fd as u32, mode as u32);
+        let handle_token = FD_HANDLE_MAP.lock().unwrap().get(&fd).copied().unwrap_or(fd as u32);
+        let request = Request::fchmod(handle_token, mode as u32);
 
         match send_request(request, |response| match response {
             Response::Fchmod(_) => {
@@ -3058,17 +3085,15 @@ mod interpose {
                     "received fchmodat response for resolved path {}",
                     path_str
                 ));
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send statfs request to get filesystem statistics
@@ -3079,17 +3104,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Statfs(statfs_response) => {
                 log_message("received statfs response");
-                Some(statfs_response.statfs)
+                Some(Ok(statfs_response.statfs))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send fstatfs request to get filesystem statistics by file descriptor
@@ -3124,39 +3147,18 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Truncate(_) => {
                 log_message("received truncate response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send ftruncate request to change file size by file descriptor
-    fn send_ftruncate_request(fd: c_int, length: off_t) -> Result<(), String> {
-        let request = Request::ftruncate(fd as u32, length as u64);
-
-        send_request(request, |response| match response {
-            Response::Ftruncate(_) => {
-                log_message(&format!("received ftruncate response for fd {}", fd));
-                Some(())
-            }
-            Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
-            }
-            _ => None,
-        })
-    }
-
     /// Send utimes request to change file access and modification times
     fn send_utimes_request(path: &CStr, times: Option<&[timespec; 2]>) -> Result<(), String> {
         let path_str = path.to_string_lossy().into_owned();
@@ -3177,42 +3179,6 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Utimes(_) => {
                 log_message("received utimes response");
-                Some(())
-            }
-            Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
-            }
-            _ => None,
-        })
-    }
-
-    /// Send futimes request to change file access and modification times by file descriptor
-    /// Send futimes request with proper error classification for FD-based fallback
-    fn send_futimes_request_typed(
-        fd: c_int,
-        times: Option<&[timespec; 2]>,
-    ) -> Result<(), InterposeError> {
-        let times_data = times.map(|t| {
-            (
-                TimespecData {
-                    tv_sec: t[0].tv_sec as u64,
-                    tv_nsec: t[0].tv_nsec as u32,
-                },
-                TimespecData {
-                    tv_sec: t[1].tv_sec as u64,
-                    tv_nsec: t[1].tv_nsec as u32,
-                },
-            )
-        });
-        let request = Request::futimes(fd as u32, times_data);
-
-        match send_request(request, |response| match response {
-            Response::Futimes(_) => {
-                log_message(&format!("received futimes response for fd {}", fd));
                 Some(Ok(()))
             }
             Response::Error(err) => {
@@ -3221,12 +3187,7 @@ mod interpose {
                 Some(Err(error_msg))
             }
             _ => None,
-        }) {
-            Ok(Ok(())) => Ok(()),
-            // FD-based operation: classify error to detect inherited FDs
-            Ok(Err(daemon_err)) => Err(classify_fd_error(daemon_err)),
-            Err(conn_err) => Err(connection_error(conn_err)),
-        }
+        })?
     }
 
     /// Send utimensat request to change file access and modification times relative to directory fd
@@ -3258,49 +3219,15 @@ mod interpose {
                     "received utimensat response for resolved path {}",
                     path_str
                 ));
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
-    }
-
-    /// Send futimens request to change file access and modification times by file descriptor (nanosecond precision)
-    fn send_futimens_request(fd: c_int, times: Option<&[timespec; 2]>) -> Result<(), String> {
-        let times_data = times.map(|t| {
-            (
-                TimespecData {
-                    tv_sec: t[0].tv_sec as u64,
-                    tv_nsec: t[0].tv_nsec as u32,
-                },
-                TimespecData {
-                    tv_sec: t[1].tv_sec as u64,
-                    tv_nsec: t[1].tv_nsec as u32,
-                },
-            )
-        });
-        let request = Request::futimens(fd as u32, times_data);
-
-        send_request(request, |response| match response {
-            Response::Futimens(_) => {
-                log_message(&format!("received futimens response for fd {}", fd));
-                Some(())
-            }
-            Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
-            }
-            _ => None,
-        })
+        })?
     }
 
     /// Interposed stat function
@@ -3740,24 +3667,9 @@ mod interpose {
         unsafe fn ftruncate(fd: c_int, length: off_t) -> c_int => my_ftruncate {
             log_message(&format!("interposing ftruncate({}, {})", fd, length));
 
-            match send_ftruncate_request(fd, length) {
-                Ok(()) => {
-                    log_message(&format!("ftruncate succeeded for fd {}", fd));
-                    0 // Success
-                }
-                Err(err) => {
-                    // FD-based: allow fallback for inherited FDs
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("ftruncate: inherited fd ({}), falling back to original", err));
-                        stackable_hooks::call_next!(fd, length)
-                    } else {
-                        log_message(&format!("ftruncate failed: {} - failing with errno (no fallback)", err));
-                        let errno = daemon_error_to_errno(&err);
-                        unsafe { *libc::__error() = errno };
-                        -1
-                    }
-                }
-            }
+            // ftruncate operates on a real fd received via SCM_RIGHTS.
+            // Always use the real syscall since the fd points to the actual file.
+            stackable_hooks::call_next!(fd, length)
         }
     }
 
@@ -3800,44 +3712,11 @@ mod interpose {
     /// FD-based operation: for inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn futimes(fd: c_int, times: *const timespec) -> c_int => my_futimes {
-            let times_opt = if times.is_null() {
-                // Use current time if times is NULL
-                None
-            } else {
-                Some(unsafe { &std::ptr::read(times as *const [timespec; 2]) })
-            };
-            log_message(&format!("interposing futimes({}, times={:?})", fd, times_opt.as_ref().map(|t| (t[0].tv_sec, t[1].tv_sec))));
+            log_message(&format!("interposing futimes({})", fd));
 
-            match send_futimes_request_typed(fd, times_opt) {
-                Ok(()) => {
-                    log_message(&format!("futimes succeeded for fd {}", fd));
-                    0 // Success
-                }
-                Err(InterposeError::InheritedFd(err)) => {
-                    // FD is an inherited one (stdin/stdout/stderr, or opened before shim loaded)
-                    // Fallback is acceptable for inherited FDs as they existed before sandboxing
-                    log_message(&format!("futimes: inherited fd ({}), falling back to original", err));
-                    stackable_hooks::call_next!(fd, times)
-                }
-                Err(InterposeError::DaemonError(err)) => {
-                    // Daemon returned an error - propagate it
-                    log_message(&format!("futimes failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                    -1
-                }
-                Err(InterposeError::ConnectionFailed(err)) => {
-                    // Connection failed - fail with EIO (can't verify if FD is daemon-managed or not)
-                    log_message(&format!("futimes failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
-                    -1
-                }
-                Err(InterposeError::NeverConnected(_)) => {
-                    // Shim was never connected to a daemon - graceful degradation per README
-                    // Fall back to native syscall
-                    log_message("futimes: socket not configured, falling back to native syscall");
-                    stackable_hooks::call_next!(fd, times)
-                }
-            }
+            // futimes operates on a real fd received via SCM_RIGHTS.
+            // Always use the real syscall since the fd points to the actual file.
+            stackable_hooks::call_next!(fd, times)
         }
     }
 
@@ -3881,34 +3760,11 @@ mod interpose {
     /// Interposed futimens function
     stackable_hooks::hook! {
         unsafe fn futimens(fd: c_int, times: *const timespec) -> c_int => my_futimens {
-            let times_opt = if times.is_null() {
-                // Use current time if times is NULL
-                None
-            } else {
-                Some(unsafe { &std::ptr::read(times as *const [timespec; 2]) })
-            };
-            log_message(&format!("interposing futimens({}, times={:?})", fd, times_opt.as_ref().map(|t| (t[0].tv_sec, t[1].tv_sec))));
+            log_message(&format!("interposing futimens({})", fd));
 
-            match send_futimens_request(fd, times_opt) {
-                Ok(()) => {
-                    log_message(&format!("futimens succeeded for fd {}", fd));
-                    0 // Success
-                }
-                Err(err) => {
-                    // futimens is FD-based - fall back for inherited FDs or if never connected
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("futimens: inherited fd ({}), falling back to original", err));
-                        stackable_hooks::call_next!(fd, times)
-                    } else if !is_socket_configured() {
-                        log_message("futimens: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(fd, times)
-                    } else {
-                        log_message(&format!("futimens failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
-                }
-            }
+            // futimens operates on a real fd received via SCM_RIGHTS.
+            // Always use the real syscall since the fd points to the actual file.
+            stackable_hooks::call_next!(fd, times)
         }
     }
 
@@ -3984,19 +3840,23 @@ mod interpose {
                     log_message(&format!("fchown succeeded for fd {}", fd));
                     0 // Success
                 }
-                Err(err) => {
-                    // fchown is FD-based - fall back for inherited FDs or if never connected
-                    if is_inherited_fd_error(&err) {
-                        log_message(&format!("fchown: inherited fd ({}), falling back to original", err));
-                        stackable_hooks::call_next!(fd, uid, gid)
-                    } else if !is_socket_configured() {
-                        log_message("fchown: socket not configured, falling back to native syscall");
-                        stackable_hooks::call_next!(fd, uid, gid)
-                    } else {
-                        log_message(&format!("fchown failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
-                        -1
-                    }
+                Err(InterposeError::InheritedFd(err)) => {
+                    log_message(&format!("fchown: inherited fd ({}), falling back to original", err));
+                    stackable_hooks::call_next!(fd, uid, gid)
+                }
+                Err(InterposeError::DaemonError(err)) => {
+                    log_message(&format!("fchown failed (daemon): {} - propagating error", err));
+                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    -1
+                }
+                Err(InterposeError::ConnectionFailed(err)) => {
+                    log_message(&format!("fchown failed (connection): {} - failing with EIO", err));
+                    unsafe { *libc::__error() = libc::EIO };
+                    -1
+                }
+                Err(InterposeError::NeverConnected(_)) => {
+                    log_message("fchown: socket not configured, falling back to native syscall");
+                    stackable_hooks::call_next!(fd, uid, gid)
                 }
             }
         }
@@ -4141,17 +4001,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Rename(_) => {
                 log_message("received rename response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send renameat request
@@ -4170,17 +4028,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Renameat(_) => {
                 log_message("received renameat response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send renameatx_np request (macOS-specific)
@@ -4204,17 +4060,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::RenameatxNp(_) => {
                 log_message("received renameatx_np response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send link request
@@ -4226,17 +4080,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Link(_) => {
                 log_message("received link response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send linkat request
@@ -4256,17 +4108,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Linkat(_) => {
                 log_message("received linkat response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send symlink request
@@ -4278,17 +4128,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Symlink(_) => {
                 log_message("received symlink response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send symlinkat request
@@ -4305,17 +4153,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Symlinkat(_) => {
                 log_message("received symlinkat response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send unlink request
@@ -4326,17 +4172,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Unlink(_) => {
                 log_message("received unlink response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send unlinkat request
@@ -4348,17 +4192,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Unlinkat(_) => {
                 log_message("received unlinkat response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send remove request (alias for unlink)
@@ -4369,17 +4211,34 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Remove(_) => {
                 log_message("received remove response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
+    }
+
+    /// Send rmdir request
+    fn send_rmdir_request(path: &CStr) -> Result<(), String> {
+        let path_str = path.to_string_lossy().into_owned();
+        let request = Request::rmdir(path_str);
+
+        send_request(request, |response| match response {
+            Response::Rmdir(_) => {
+                log_message("received rmdir response");
+                Some(Ok(()))
+            }
+            Response::Error(err) => {
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
+            }
+            _ => None,
+        })?
     }
 
     /// Send mkdir request
@@ -4390,17 +4249,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Mkdir(_) => {
                 log_message("received mkdir response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Send mkdirat request
@@ -4412,17 +4269,15 @@ mod interpose {
         send_request(request, |response| match response {
             Response::Mkdirat(_) => {
                 log_message("received mkdirat response");
-                Some(())
+                Some(Ok(()))
             }
             Response::Error(err) => {
-                log_message(&format!(
-                    "daemon error: {}",
-                    String::from_utf8_lossy(&err.error)
-                ));
-                None
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
             }
             _ => None,
-        })
+        })?
     }
 
     /// Interposed rename function
@@ -4773,6 +4628,39 @@ mod interpose {
         }
     }
 
+    /// Interposed rmdir function
+    ///
+    /// CRITICAL: Per AgentFS.md requirements, path-based operations must NOT fall back.
+    stackable_hooks::hook! {
+        unsafe fn rmdir(path: *const c_char) -> c_int => my_rmdir {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing rmdir({})", c_path.to_string_lossy()));
+
+            match send_rmdir_request(c_path) {
+                Ok(()) => {
+                    log_message("rmdir succeeded");
+                    0 // Success
+                }
+                Err(err) => {
+                    // Check if we were never connected (graceful degradation)
+                    if !is_socket_configured() {
+                        log_message("rmdir: socket not configured, falling back to native syscall");
+                        stackable_hooks::call_next!(path)
+                    } else {
+                        // rmdir is path-based - NEVER fall back to real syscall
+                        log_message(&format!("rmdir failed: {} - propagating error (no fallback)", err));
+                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        -1
+                    }
+                }
+            }
+        }
+    }
+
     /// Interposed mkdirat function
     stackable_hooks::hook! {
         unsafe fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int => my_mkdirat {
@@ -4856,11 +4744,12 @@ mod interpose {
                 }
             }
 
-            // Remove fd mapping before closing
+            // Remove fd mappings before closing
             with_dirfd_mapping(|mapping| {
                 mapping.remove_path(fd);
                 log_message(&format!("removed fd {} from tracking", fd));
             });
+            FD_HANDLE_MAP.lock().unwrap().remove(&fd);
 
             stackable_hooks::call_next!(fd)
         }

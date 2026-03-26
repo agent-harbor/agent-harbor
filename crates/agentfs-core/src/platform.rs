@@ -114,6 +114,14 @@ pub const O_CREAT: u32 = 0o0100; // 64
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const O_CREAT: u32 = 0o0100; // Default to Linux value
 
+/// Error if file exists (with O_CREAT).
+#[cfg(target_os = "macos")]
+pub const O_EXCL: u32 = 0x800; // 2048
+#[cfg(target_os = "linux")]
+pub const O_EXCL: u32 = 0o0200; // 128
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_EXCL: u32 = 0o0200; // Default to Linux value
+
 /// Truncate file to zero length.
 #[cfg(target_os = "macos")]
 pub const O_TRUNC: u32 = 0x400; // 1024

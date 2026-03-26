@@ -3803,6 +3803,7 @@ impl FsCore {
         // Support file creation and writing for interpose mode
         let truncate = (flags & platform::O_TRUNC) != 0;
         let append = (flags & platform::O_APPEND) != 0;
+        let excl = (flags & platform::O_EXCL) != 0;
 
         let pid_struct = PID(pid);
 
@@ -3810,6 +3811,10 @@ impl FsCore {
         // since it does its own path normalization)
         match self.resolve_path(&pid_struct, path) {
             Ok(_) => {
+                // O_CREAT|O_EXCL: file must not already exist
+                if create && excl {
+                    return Err("File exists".to_string());
+                }
                 // File exists in upper layer - open directly from backstore
                 if let Some(backstore) = &self.backstore {
                     use std::os::unix::io::IntoRawFd;
@@ -3845,6 +3850,10 @@ impl FsCore {
                 if let Some(lower_fs) = &self.lower_fs {
                     match lower_fs.stat(&vfs_path) {
                         Ok(attrs) => {
+                            // O_CREAT|O_EXCL: file must not already exist (even in lower layer)
+                            if create && excl {
+                                return Err("File exists".to_string());
+                            }
                             // File exists in lower layer, check size limits
                             if attrs.len > self.config.interpose.max_copy_bytes {
                                 return Err("File too large for forwarding".to_string());
@@ -5009,7 +5018,7 @@ impl FsCore {
         match &node.kind {
             NodeKind::Directory { children } => {
                 if !children.is_empty() {
-                    return Err(FsError::Busy);
+                    return Err(FsError::DirectoryNotEmpty);
                 }
             }
             _ => return Err(FsError::NotADirectory),
