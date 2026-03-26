@@ -1367,3 +1367,87 @@ fn qa_script_captures_task_window_for_agent_chrome_and_copy_mode_checks() {
     )
     .unwrap();
 }
+
+#[test]
+fn qa_script_ds268_refocuses_draft_before_retrying_modal_targets() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds268_refocuses_draft_before_retrying_modal_targets");
+
+    let source = read_qa_script();
+    let section_aj = source
+        .split("run_section_aj() {")
+        .nth(1)
+        .expect("run_section_aj() should exist");
+
+    assert!(
+        section_aj.contains("focus_draft_textarea || true")
+            && section_aj.contains("if open_launch_options_modal; then"),
+        "DS-268 should restore draft focus before retrying the launch-options modal"
+    );
+
+    writeln!(log, "PASS: DS-268 retries after restoring draft focus").unwrap();
+}
+
+#[test]
+fn qa_script_ds287_and_ds303_select_the_task_window_before_clicking() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds287_and_ds303_select_the_task_window_before_clicking");
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_al.contains("select-window -t \"${TMUX_SESSION}:${arena_window}\"")
+            && section_an.contains("select-window -t \"${TMUX_SESSION}:${agent_window}\""),
+        "DS-287 and DS-303 should select the task window before sending pane clicks"
+    );
+
+    writeln!(log, "PASS: DS-287/DS-303 select the task window first").unwrap();
+}
+
+#[test]
+fn qa_script_ds289_accepts_session_count_as_multi_agent_success() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds289_accepts_session_count_as_multi_agent_success");
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+
+    assert!(
+        source.contains("attached_max_visible_task_session_count()")
+            && section_al.contains("[[ \"$(attached_max_visible_task_session_count)\" -ge 3 ]]"),
+        "DS-289 should treat session_count >= 3 as a valid fan-out success case"
+    );
+
+    writeln!(log, "PASS: DS-289 accepts multi-session launches").unwrap();
+}
+
+#[test]
+fn qa_script_ds296_accepts_compact_token_metadata_forms() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds296_accepts_compact_token_metadata_forms");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_an.contains("token.?out|output tokens|tokens out|↓[[:space:]]*[0-9]+")
+            && section_an.contains("|total out"),
+        "DS-296 should accept the compact token-out formats rendered by default-width cards"
+    );
+
+    writeln!(log, "PASS: DS-296 accepts compact token metadata").unwrap();
+}

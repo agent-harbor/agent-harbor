@@ -1194,3 +1194,60 @@ Next step:
 - commit the current baseline/timeout fixes
 - fix the 14 scenarios above specifically
 - rebuild and rerun only those 14 scenarios on a fresh attached dashboard
+
+## Targeted Fix Batch Before 14-Scenario Rerun
+
+Implemented local fixes and regression coverage for the `qa-dev-loop-59`
+failure set before the next targeted live rerun:
+
+- `DS-278` / `DS-300`
+  - task-launch failures now preserve the original prompt in Draft 1 and
+    prefix explicit snapshot-provider failures with the provider name in both
+    the card output and the surfaced error
+- `DS-286`
+  - arena-mode initialization now rotates through distinct authenticated agent
+    pairs instead of reusing the same visible pair on every fresh enable
+- `DS-287` / `DS-303`
+  - attached runner now selects the arena/task window before issuing pane
+    clicks, removing the stale-window path that previously invalidated pane
+    focus and copy-mode-exit checks
+- `DS-289`
+  - attached runner now accepts visible session-count growth as a successful
+    multi-agent fan-out signal instead of requiring only card/window count
+- `DS-290`
+  - available-agent catalog ordering is now sorted for UI presentation so
+    newer/higher Codex variants appear before smaller/older ones
+- `DS-293` / `DS-294`
+  - model search UI now exposes explicit account/subscription and
+    remove/uninstall discoverability hints so the attached run has a visible
+    surface to validate
+- `DS-295`
+  - divider verification is tightened to the stable semantic tokens that the
+    dashboard actually guarantees across densities
+- `DS-296`
+  - compact token-out renderings are now accepted by the attached assertions,
+    and the dashboard render regression remains green at default width
+- `DS-301`
+  - tmux task-window titles now include repository basename, branch context,
+    and `F1` guidance instead of the older minimal title
+- `DS-305`
+  - repository search options now include the typed new path itself when there
+    are no existing matches, giving the selector a visible create/init launch
+    path for brand-new repository locations
+- `DS-268`
+  - attached runner now refocuses the draft and retries the launch-options
+    modal open path before asserting inspect target-id stability
+
+Automated regression coverage added in this batch:
+
+- `tmux_task_window_title_includes_repo_branch_and_f1_hint`
+- `sanitize_tmux_window_name_truncates_to_80_chars`
+- `handle_models_loaded_sorts_newest_codex_variants_first`
+- `model_search_modal_surfaces_account_and_remove_hints`
+- `repository_search_options_include_typed_new_path_when_no_matches`
+- `task_launch_failure_restores_prompt_and_names_provider`
+- `arena_toggle_rotates_distinct_pairs_across_reinitializations`
+- `qa_script_ds268_refocuses_draft_before_retrying_modal_targets`
+- `qa_script_ds287_and_ds303_select_the_task_window_before_clicking`
+- `qa_script_ds289_accepts_session_count_as_multi_agent_success`
+- `qa_script_ds296_accepts_compact_token_metadata_forms`

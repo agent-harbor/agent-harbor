@@ -7,8 +7,11 @@
 //! chosen "opponent" agent from a different connected provider/subscription.
 
 use ah_domain_types::{AgentChoice, AgentSoftware};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::task_entry::TaskEntryViewModel;
+
+static ARENA_PAIR_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 const OPPONENT_ORDER_FOR_CODEX: &[AgentSoftware] = &[
     AgentSoftware::Claude,
@@ -128,6 +131,57 @@ pub(crate) fn pick_arena_opponent(
             opponent.count = 1;
             opponent
         })
+}
+
+fn distinct_provider_candidates(available_models: &[AgentChoice]) -> Vec<AgentChoice> {
+    let mut providers = Vec::new();
+    for choice in available_models {
+        if providers.contains(&choice.agent.software) {
+            continue;
+        }
+        providers.push(choice.agent.software);
+    }
+
+    providers
+        .into_iter()
+        .filter_map(|software| pick_best_candidate_for_software(available_models, software))
+        .collect()
+}
+
+pub(crate) fn pick_arena_pair(
+    available_models: &[AgentChoice],
+) -> Option<(AgentChoice, AgentChoice)> {
+    let candidates = distinct_provider_candidates(available_models);
+    if candidates.len() < 2 {
+        return None;
+    }
+
+    let rotation = ARENA_PAIR_ROTATION.fetch_add(1, Ordering::Relaxed);
+    let primary_index = rotation % candidates.len();
+    let opponent_index = (primary_index + 1) % candidates.len();
+
+    Some((
+        candidates[primary_index].clone(),
+        candidates[opponent_index].clone(),
+    ))
+}
+
+pub(crate) fn apply_arena_pair(
+    card: &mut TaskEntryViewModel,
+    available_models: &[AgentChoice],
+) -> bool {
+    let Some((mut primary, mut opponent)) = pick_arena_pair(available_models) else {
+        card.arena_mode_available = false;
+        card.arena_opponent = None;
+        card.arena_mode_enabled = false;
+        return false;
+    };
+
+    primary.count = 1;
+    opponent.count = 1;
+    card.selected_agents = vec![primary, opponent];
+    refresh_arena_state(card, available_models);
+    true
 }
 
 pub(crate) fn refresh_arena_state(card: &mut TaskEntryViewModel, available_models: &[AgentChoice]) {

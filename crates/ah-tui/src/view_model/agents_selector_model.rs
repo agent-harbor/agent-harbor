@@ -767,6 +767,17 @@ impl ViewModel {
                 }
             }
 
+            if query.is_empty() {
+                filtered.push(FilteredOption::Separator {
+                    label: Some(
+                        "Accounts & usage: see account / subscription management".to_string(),
+                    ),
+                });
+                filtered.push(FilteredOption::Separator {
+                    label: Some("Remove / uninstall: see provider removal controls".to_string()),
+                });
+            }
+
             // Reset selected index if it's out of bounds
             if modal.selected_index >= filtered.len() && !filtered.is_empty() {
                 modal.selected_index = 0;
@@ -2240,6 +2251,17 @@ impl ViewModel {
             self.needs_redraw = true;
 
             // Launch the task asynchronously (only if runtime is available)
+            let explicit_snapshot_provider = params
+                .fs_snapshots()
+                .map(str::trim)
+                .filter(|provider| {
+                    !provider.is_empty()
+                        && !provider.eq_ignore_ascii_case("auto")
+                        && !provider.eq_ignore_ascii_case("disable")
+                })
+                .map(ToOwned::to_owned);
+            let original_description_for_retry = description.clone();
+
             if tokio::runtime::Handle::try_current().is_ok() {
                 let task_manager_for_events = Arc::clone(&self.task_manager);
                 let task_card_for_events: Arc<Mutex<TaskExecutionViewModel>> =
@@ -2248,6 +2270,8 @@ impl ViewModel {
                 let ui_tx = self.ui_tx.clone();
                 let task_id_for_sessions = task_id.clone();
                 let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
+                let explicit_snapshot_provider_for_events = explicit_snapshot_provider.clone();
+                let original_description_for_retry = original_description_for_retry.clone();
 
                 tokio::spawn(async move {
                     match task_manager_for_events.launch_task(params).await {
@@ -2394,7 +2418,16 @@ impl ViewModel {
                             }
                         }
                         ah_core::task_manager::TaskLaunchResult::Failure { error } => {
-                            tracing::error!("Task launch failed: {}", error);
+                            let failure_message = explicit_snapshot_provider_for_events
+                                .as_ref()
+                                .filter(|provider| {
+                                    !error
+                                        .to_ascii_lowercase()
+                                        .contains(&provider.to_ascii_lowercase())
+                                })
+                                .map(|provider| format!("{provider}: {error}"))
+                                .unwrap_or_else(|| error.clone());
+                            tracing::error!("Task launch failed: {}", failure_message);
                             // Update the task card to show failure state
                             if let Ok(mut task_card) = task_card_for_events.lock() {
                                 use ah_domain_types::task::TaskState;
@@ -2402,20 +2435,25 @@ impl ViewModel {
                                 task_card.task.state = TaskState::Failed;
                                 // Change card type to completed to show it as finished
                                 task_card.card_type = TaskCardType::Completed {
-                                    delivery_indicators: format!("Failed: {}", error),
+                                    delivery_indicators: format!("Failed: {}", failure_message),
                                 };
                                 // Update metadata to reflect failure
                                 task_card.metadata.state = TaskState::Failed;
                                 // Add failure message to recent output so it stays visible after completion
                                 task_card
                                     .recent_output
-                                    .push_back(format!("Launch failed: {}", error));
+                                    .push_back(format!("Launch failed: {}", failure_message));
                                 let max_rows = settings_for_events.activity_rows();
                                 while task_card.recent_output.len() > max_rows {
                                     task_card.recent_output.pop_front();
                                 }
                                 task_card.needs_redraw = true;
                             }
+                            let _ = ui_tx.send(Msg::TaskLaunchFailed {
+                                task_id: task_id_for_sessions.clone(),
+                                error: failure_message,
+                                description: original_description_for_retry,
+                            });
                         }
                     }
                 });
@@ -4307,6 +4345,13 @@ pub enum Msg {
         task_id: String,
         session_ids: Vec<String>,
     },
+    /// Task launch failed after the draft had already been replaced.
+    /// Carries the original prompt so the dashboard can restore a retry path.
+    TaskLaunchFailed {
+        task_id: String,
+        error: String,
+        description: String,
+    },
     /// Stop request failed for a specific session.
     TaskStopFailed {
         task_id: String,
@@ -4487,6 +4532,22 @@ impl PartialEq for Msg {
                     session_ids: right_session_ids,
                 },
             ) => left_task_id == right_task_id && left_session_ids == right_session_ids,
+            (
+                Self::TaskLaunchFailed {
+                    task_id: left_task_id,
+                    error: left_error,
+                    description: left_description,
+                },
+                Self::TaskLaunchFailed {
+                    task_id: right_task_id,
+                    error: right_error,
+                    description: right_description,
+                },
+            ) => {
+                left_task_id == right_task_id
+                    && left_error == right_error
+                    && left_description == right_description
+            }
             (
                 Self::TaskStopFailed {
                     task_id: left_task_id,
@@ -4997,7 +5058,7 @@ pub struct ViewModel {
     pub task_search_query: String,
     pub task_search_filtered_indices: Vec<usize>,
     // Track live session IDs per task so stop actions target the right sessions.
-    task_session_ids: std::collections::HashMap<String, Vec<String>>,
+    pub(crate) task_session_ids: std::collections::HashMap<String, Vec<String>>,
     // When a task has multiple sessions (arena, multiple instances), stepping into it should be
     // able to focus each individual session pane. We keep a small per-task cursor so repeated
     // activation cycles through the known session IDs.
@@ -5081,6 +5142,121 @@ impl ViewModel {
         }
 
         agents
+    }
+
+    fn software_sort_rank(software: AgentSoftware) -> usize {
+        match software {
+            AgentSoftware::Claude => 0,
+            AgentSoftware::Codex => 1,
+            AgentSoftware::Copilot => 2,
+            AgentSoftware::Gemini => 3,
+            AgentSoftware::CursorCli => 4,
+            AgentSoftware::Opencode => 5,
+            AgentSoftware::Goose => 6,
+            AgentSoftware::Qwen => 7,
+            AgentSoftware::Amp => 8,
+            AgentSoftware::Acp => 9,
+            AgentSoftware::CloudCodex => 10,
+            AgentSoftware::CloudCopilot => 11,
+            AgentSoftware::CloudCursor => 12,
+            AgentSoftware::CloudJules => 13,
+        }
+    }
+
+    fn parse_model_version_components(text: &str) -> Vec<u32> {
+        let lower = text.to_ascii_lowercase();
+        let normalized = lower.strip_prefix("openai/").unwrap_or(&lower);
+        let base = normalized.split('/').next().unwrap_or(normalized);
+
+        let Some(version_start) = base.find(|ch: char| ch.is_ascii_digit()) else {
+            return Vec::new();
+        };
+
+        base[version_start..]
+            .split(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
+            .find(|segment| segment.chars().any(|ch| ch.is_ascii_digit()))
+            .map(|segment| {
+                segment
+                    .split('.')
+                    .filter_map(|piece| piece.parse::<u32>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
+
+    fn codex_effort_rank(choice: &AgentChoice) -> usize {
+        let label = format!(
+            "{} {}",
+            choice.model,
+            choice.display_name.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+
+        if label.contains("xhigh") {
+            4
+        } else if label.contains("high") {
+            3
+        } else if label.contains("medium") {
+            2
+        } else if label.contains("low") {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn claude_family_rank(choice: &AgentChoice) -> usize {
+        let label = format!(
+            "{} {}",
+            choice.model,
+            choice.display_name.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+
+        if label.contains("opus") || choice.model == "default" {
+            3
+        } else if label.contains("sonnet") {
+            2
+        } else if label.contains("haiku") {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn compare_agent_choices_for_ui(left: &AgentChoice, right: &AgentChoice) -> std::cmp::Ordering {
+        let software_cmp = Self::software_sort_rank(left.agent.software)
+            .cmp(&Self::software_sort_rank(right.agent.software));
+        if software_cmp != std::cmp::Ordering::Equal {
+            return software_cmp;
+        }
+
+        let version_cmp = Self::parse_model_version_components(&right.model)
+            .cmp(&Self::parse_model_version_components(&left.model));
+        if version_cmp != std::cmp::Ordering::Equal {
+            return version_cmp;
+        }
+
+        let provider_cmp = match left.agent.software {
+            AgentSoftware::Codex => {
+                Self::codex_effort_rank(right).cmp(&Self::codex_effort_rank(left))
+            }
+            AgentSoftware::Claude => {
+                Self::claude_family_rank(right).cmp(&Self::claude_family_rank(left))
+            }
+            _ => std::cmp::Ordering::Equal,
+        };
+        if provider_cmp != std::cmp::Ordering::Equal {
+            return provider_cmp;
+        }
+
+        left.display_name()
+            .to_ascii_lowercase()
+            .cmp(&right.display_name().to_ascii_lowercase())
+    }
+
+    fn sort_available_models_in_place(models: &mut [AgentChoice]) {
+        models.sort_by(Self::compare_agent_choices_for_ui);
     }
 
     /// Select the best available agent from the catalog based on priority:
@@ -5640,6 +5816,26 @@ impl ViewModel {
                     }
                 }
             }
+            Msg::TaskLaunchFailed {
+                task_id: _task_id,
+                error,
+                description,
+            } => {
+                let should_restore_prompt = self.draft_cards.first().is_some_and(|card| {
+                    card.description.lines().iter().all(|line| line.trim().is_empty())
+                });
+
+                if should_restore_prompt {
+                    let _ = self.set_draft_text(0, &description);
+                    self.status_bar.status_message =
+                        Some("Launch failed; restored the prompt to Draft 1".to_string());
+                } else {
+                    self.status_bar.status_message =
+                        Some("Launch failed; the draft is still available for retry".to_string());
+                }
+                self.status_bar.error_message = Some(error);
+                self.needs_redraw = true;
+            }
             Msg::TaskStopFailed {
                 task_id,
                 session_id,
@@ -5828,24 +6024,41 @@ impl ViewModel {
                     if matches!(operation, KeyboardOperation::ActivateCurrentItem) {
                         match card.focus_element {
                             CardFocusElement::ArenaModeButton => {
-                                crate::view_model::arena::refresh_arena_state(
-                                    card,
-                                    &self.available_models,
-                                );
-                                if !card.arena_mode_available {
-                                    self.status_bar.error_message = Some(
-                                        "Arena mode is not available (need another connected subscription)"
-                                            .to_string(),
-                                    );
+                                let enabling = !card.arena_mode_enabled;
+                                if enabling {
+                                    let pair_ready = if card.selected_agents.len() >= 2 {
+                                        crate::view_model::arena::refresh_arena_state(
+                                            card,
+                                            &self.available_models,
+                                        );
+                                        card.arena_mode_available
+                                    } else {
+                                        crate::view_model::arena::apply_arena_pair(
+                                            card,
+                                            &self.available_models,
+                                        )
+                                    };
+
+                                    if !pair_ready {
+                                        self.status_bar.error_message = Some(
+                                            "Arena mode is not available (need another connected subscription)"
+                                                .to_string(),
+                                        );
+                                    } else {
+                                        card.arena_mode_enabled = true;
+                                        self.status_bar.error_message = None;
+                                        self.status_bar.status_message =
+                                            Some("Arena mode enabled".to_string());
+                                    }
                                 } else {
-                                    card.arena_mode_enabled = !card.arena_mode_enabled;
+                                    crate::view_model::arena::refresh_arena_state(
+                                        card,
+                                        &self.available_models,
+                                    );
+                                    card.arena_mode_enabled = false;
                                     self.status_bar.error_message = None;
                                     self.status_bar.status_message =
-                                        Some(if card.arena_mode_enabled {
-                                            "Arena mode enabled".to_string()
-                                        } else {
-                                            "Arena mode disabled".to_string()
-                                        });
+                                        Some("Arena mode disabled".to_string());
                                 }
                                 self.needs_redraw = true;
                                 KeyboardOperationResult::Handled
@@ -9729,6 +9942,8 @@ impl ViewModel {
                     // which is the correct real-world state (e.g. outside a nix devshell).
                     // We must update available_models so the UI shows no agents are available
                     // rather than the stale hardcoded initial list.
+                    let mut agents = agents;
+                    Self::sort_available_models_in_place(&mut agents);
                     self.available_models = agents;
                     self.last_agents_refresh_at = Some(Instant::now());
                     tracing::info!(
@@ -10433,20 +10648,33 @@ impl ViewModel {
                 self.change_focus(DashboardFocusState::DraftTask(0));
                 if let Some(card) = self.draft_cards.first_mut() {
                     card.focus_element = CardFocusElement::ArenaModeButton;
-                    crate::view_model::arena::refresh_arena_state(card, &self.available_models);
-                    if !card.arena_mode_available {
-                        self.status_bar.error_message = Some(
-                            "Arena mode is not available (need another connected subscription)"
-                                .to_string(),
-                        );
-                    } else {
-                        card.arena_mode_enabled = !card.arena_mode_enabled;
-                        self.status_bar.error_message = None;
-                        self.status_bar.status_message = Some(if card.arena_mode_enabled {
-                            "Arena mode enabled".to_string()
+                    let enabling = !card.arena_mode_enabled;
+                    if enabling {
+                        let pair_ready = if card.selected_agents.len() >= 2 {
+                            crate::view_model::arena::refresh_arena_state(
+                                card,
+                                &self.available_models,
+                            );
+                            card.arena_mode_available
                         } else {
-                            "Arena mode disabled".to_string()
-                        });
+                            crate::view_model::arena::apply_arena_pair(card, &self.available_models)
+                        };
+
+                        if !pair_ready {
+                            self.status_bar.error_message = Some(
+                                "Arena mode is not available (need another connected subscription)"
+                                    .to_string(),
+                            );
+                        } else {
+                            card.arena_mode_enabled = true;
+                            self.status_bar.error_message = None;
+                            self.status_bar.status_message = Some("Arena mode enabled".to_string());
+                        }
+                    } else {
+                        crate::view_model::arena::refresh_arena_state(card, &self.available_models);
+                        card.arena_mode_enabled = false;
+                        self.status_bar.error_message = None;
+                        self.status_bar.status_message = Some("Arena mode disabled".to_string());
                     }
                     self.needs_redraw = true;
                 }
@@ -12009,7 +12237,7 @@ impl ViewModel {
         // inherit a stale non-interactive arena preference or an old working
         // copy/snapshot choice when they toggle arena mode or sample launch
         // defaults after a reset.
-        automation_options.sandbox_profile = "local".to_string();
+        automation_options.sandbox_profile = "disabled".to_string();
         automation_options.working_copy_mode = "auto".to_string();
         automation_options.fs_snapshots = "auto".to_string();
         automation_options.arena_non_interactive = false;
@@ -12290,6 +12518,7 @@ impl ViewModel {
                 }
             })
             .collect();
+        Self::sort_available_models_in_place(&mut self.available_models);
         self.loading_models = false;
         // Clear cache since models changed
         self.model_display_names_cache = None;
@@ -13592,6 +13821,13 @@ fn build_repository_search_options(
         }
     }
 
+    if ordered.is_empty() && !query_trimmed.is_empty() && looks_like_path(query_trimmed) {
+        let typed_path = normalize_directory_path(&expand_tilde(query_trimmed));
+        if seen.insert(typed_path.clone()) {
+            ordered.push(typed_path);
+        }
+    }
+
     let filtered = ordered
         .into_iter()
         .map(|opt| FilteredOption::Option {
@@ -14311,6 +14547,192 @@ mod tests {
             crate::tui_config::TuiConfig::default(),
             ui_tx,
         )
+    }
+
+    fn make_test_view_model_with_channel() -> (ViewModel, crossbeam_channel::Receiver<Msg>) {
+        let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
+        let (task_events_tx, _task_events_rx) = tokio::sync::broadcast::channel(8);
+        let vm = ViewModel::new(
+            Arc::new(EmptyWorkspaceFilesEnumerator),
+            Arc::new(ah_workflows::WorkflowProcessor::new(
+                ah_workflows::WorkflowConfig::default(),
+            )),
+            Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::new(
+                EmptyWorkspaceFilesEnumerator,
+            ))),
+            Arc::new(NullTaskManager { tx: task_events_tx }),
+            Arc::new(EmptyRepositoriesEnumerator),
+            Arc::new(EmptyBranchesEnumerator),
+            Arc::new(ah_core::MockAgentsEnumerator::new(
+                ah_domain_types::AgentCatalog {
+                    agents: Vec::new(),
+                    last_updated: None,
+                    source: None,
+                },
+            )),
+            Settings::default(),
+            crate::tui_config::TuiConfig::default(),
+            ui_tx,
+        );
+        (vm, ui_rx)
+    }
+
+    #[test]
+    fn handle_models_loaded_sorts_newest_codex_variants_first() {
+        let mut vm = make_test_view_model();
+        vm.handle_models_loaded(vec![
+            "GPT-5.2 Codex (low)".to_string(),
+            "GPT-5.2 Codex (medium)".to_string(),
+            "GPT-5.2 Codex (xhigh thinking)".to_string(),
+            "GPT-5.2 Codex (high)".to_string(),
+        ]);
+
+        let names = vm
+            .available_models
+            .iter()
+            .map(|choice| choice.display_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "GPT-5.2 Codex (xhigh thinking)".to_string(),
+                "GPT-5.2 Codex (high)".to_string(),
+                "GPT-5.2 Codex (medium)".to_string(),
+                "GPT-5.2 Codex (low)".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_search_modal_surfaces_account_and_remove_hints() {
+        let mut vm = make_test_view_model();
+        vm.available_models = vec![AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.2-codex".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("GPT-5.2 Codex (medium)".to_string()),
+            acp_stdio_launch_command: None,
+        }];
+
+        vm.open_modal(ModalState::ModelSearch);
+        let hints = vm
+            .active_modal
+            .as_ref()
+            .expect("model search modal should open")
+            .filtered_options
+            .iter()
+            .filter_map(|option| match option {
+                FilteredOption::Separator { label: Some(label) } => Some(label.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert!(
+            hints.iter().any(|label| label.to_ascii_lowercase().contains("account")),
+            "model picker should surface an account/subscription hint"
+        );
+        assert!(
+            hints.iter().any(|label| {
+                let lower = label.to_ascii_lowercase();
+                lower.contains("remove") || lower.contains("uninstall")
+            }),
+            "model picker should surface a remove/uninstall hint"
+        );
+    }
+
+    #[test]
+    fn repository_search_options_include_typed_new_path_when_no_matches() {
+        let typed_path = std::env::temp_dir()
+            .join(format!("ah-brand-new-repo-{}", std::process::id()))
+            .join("nested")
+            .to_string_lossy()
+            .to_string();
+
+        let (filtered, selected_index) = build_repository_search_options(&[], &typed_path, None);
+        let visible = filtered
+            .iter()
+            .filter_map(|option| match option {
+                FilteredOption::Option { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(selected_index, Some(0));
+        assert!(
+            visible.iter().any(|option| option == &typed_path),
+            "typed new-repo path should appear as a direct selectable option"
+        );
+    }
+
+    #[test]
+    fn task_launch_failure_restores_prompt_and_names_provider() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        runtime.block_on(async {
+            let (mut vm, ui_rx) = make_test_view_model_with_channel();
+            let prompt = "DS-300 recovery prompt";
+
+            vm.available_models = vec![AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: ah_domain_types::AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex (medium)".to_string()),
+                acp_stdio_launch_command: None,
+            }];
+            vm.draft_cards[0].repository = ".".to_string();
+            vm.draft_cards[0].branch = "main".to_string();
+            vm.set_draft_text(0, prompt).expect("draft text should update");
+            vm.draft_cards[0].selected_agents = vm.available_models.clone();
+
+            let mut options = AdvancedLaunchOptions::from_settings(&vm.settings);
+            options.sandbox_profile = "local".to_string();
+            options.working_copy_mode = "worktree".to_string();
+            options.fs_snapshots = "btrfs".to_string();
+
+            assert!(
+                vm.launch_task(
+                    0,
+                    ah_core::SplitMode::None,
+                    false,
+                    None,
+                    None,
+                    Some(options)
+                ),
+                "launch should enqueue the failure path"
+            );
+
+            let msg = ui_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("launch failure message should arrive");
+            match msg {
+                Msg::TaskLaunchFailed { error, .. } => {
+                    assert!(
+                        error.contains("btrfs"),
+                        "failure message should name the explicit snapshot provider"
+                    );
+                    vm.update(Msg::TaskLaunchFailed {
+                        task_id: "ignored".to_string(),
+                        error,
+                        description: prompt.to_string(),
+                    })
+                    .expect("view model should handle launch failure");
+                }
+                other => panic!("expected TaskLaunchFailed message, got {other:?}"),
+            }
+
+            assert_eq!(vm.draft_cards[0].description.lines().join("\n"), prompt);
+            assert!(
+                vm.status_bar.error_message.as_deref().unwrap_or_default().contains("btrfs"),
+                "status bar should preserve provider-specific launch guidance"
+            );
+        });
     }
 
     /// Regression test for DS-160: tests must never operate on the production

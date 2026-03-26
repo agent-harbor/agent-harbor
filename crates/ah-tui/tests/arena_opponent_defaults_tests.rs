@@ -269,3 +269,53 @@ fn arena_opponent_selection_rejects_same_provider_as_primary() {
         log_hint
     );
 }
+
+#[test]
+fn arena_toggle_rotates_distinct_pairs_across_reinitializations() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_toggle_rotates_distinct_pairs_across_reinitializations");
+
+    let mut vm = common::build_view_model();
+    let codex = make_choice(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
+    let claude = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
+    let copilot = make_choice(
+        AgentSoftware::Copilot,
+        "gpt-5.1",
+        "GitHub Copilot (GPT-5.1)",
+    );
+    vm.available_models = vec![claude.clone(), codex.clone(), copilot.clone()];
+
+    let mut seen_pairs = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        vm.draft_cards[0].arena_mode_enabled = false;
+        vm.draft_cards[0].selected_agents = vec![codex.clone()];
+        vm.draft_cards[0].focus_element = CardFocusElement::ArenaModeButton;
+
+        let handled = vm.handle_keyboard_operation(
+            KeyboardOperation::ActivateCurrentItem,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(handled, "arena toggle should be handled");
+        assert!(
+            vm.draft_cards[0].arena_mode_enabled,
+            "arena mode should be enabled"
+        );
+
+        let primary = vm.draft_cards[0].selected_agents[0].display_name();
+        let opponent = vm.draft_cards[0]
+            .arena_opponent
+            .as_ref()
+            .expect("arena opponent should exist")
+            .display_name();
+        writeln!(log, "pair={primary} vs {opponent}").expect("write log");
+        seen_pairs.insert(format!("{primary} vs {opponent}"));
+    }
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(
+        seen_pairs.len() > 1,
+        "arena defaults should vary the visible pair across fresh initializations (log: {})",
+        log_hint
+    );
+}

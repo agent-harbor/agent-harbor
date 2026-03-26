@@ -1345,6 +1345,7 @@ const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
 const TMUX_TASKS_HISTORY_LIMIT: &str = "200000";
 const TMUX_TERM_BCE_FRIENDLY: &str = "screen-256color-bce";
 const TMUX_SHARED_TASKS_MAX_PANES: usize = 12;
+const TMUX_WINDOW_TITLE_MAX_CHARS: usize = 80;
 
 /// Create a `Command` targeting the correct Agent Harbor tmux socket.
 ///
@@ -1406,13 +1407,38 @@ fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
 /// Sanitize a name for use as a tmux window title.
 ///
 /// Replaces characters that tmux disallows or that interfere with tmux
-/// target parsing (`.` and `:`) with underscores, and truncates to 40
+/// target parsing (`.` and `:`) with underscores, and truncates to 80
 /// characters to keep `Ctrl+B w` listings readable.
 fn sanitize_tmux_window_name(name: &str) -> String {
     name.chars()
         .map(|c| if c == '.' || c == ':' { '_' } else { c })
-        .take(40)
+        .take(TMUX_WINDOW_TITLE_MAX_CHARS)
         .collect()
+}
+
+fn tmux_task_window_title(params: &TaskLaunchParams, session_id: &str) -> String {
+    let suffix = &session_id[session_id.len().saturating_sub(4)..];
+    let repo_name = Path::new(params.repository())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .trim();
+    let branch = params.branch().trim();
+    let summary = params.title().map(str::trim).filter(|title| !title.is_empty());
+
+    let mut parts = vec![format!("ah-task-{suffix}")];
+    if !repo_name.is_empty() {
+        parts.push(repo_name.to_string());
+    }
+    if !branch.is_empty() {
+        parts.push(branch.to_string());
+    }
+    parts.push("F1".to_string());
+    if let Some(summary) = summary {
+        parts.push(summary.to_string());
+    }
+
+    parts.join(" | ")
 }
 
 /// Rename a tmux window to a human-readable task title.
@@ -3382,15 +3408,7 @@ where
                             // Rename the window to the human-readable task title so that
                             // `Ctrl+B w` (tmux window list) shows meaningful descriptions
                             // instead of generic "ah-task-..." identifiers.
-                            let window_title = params
-                                .title()
-                                .map(|t| {
-                                    // Append short task ID suffix for uniqueness when
-                                    // multiple tasks have similar descriptions.
-                                    let suffix = &session_id[session_id.len().saturating_sub(4)..];
-                                    format!("{} [{}]", t, suffix)
-                                })
-                                .unwrap_or_else(|| format!("ah-task-{}", session_id));
+                            let window_title = tmux_task_window_title(&params, &session_id);
                             best_effort_rename_tmux_window(&layout_handle.window_id, &window_title);
                             // Keep blank rows visually consistent with rendered rows in agent TUIs.
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
@@ -8527,10 +8545,10 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_tmux_window_name_truncates_to_40_chars() {
-        let long_name = "a".repeat(60);
+    fn sanitize_tmux_window_name_truncates_to_80_chars() {
+        let long_name = "a".repeat(120);
         let sanitized = super::sanitize_tmux_window_name(&long_name);
-        assert_eq!(sanitized.len(), 40);
+        assert_eq!(sanitized.len(), 80);
     }
 
     #[test]
@@ -8544,6 +8562,42 @@ mod tests {
     #[test]
     fn sanitize_tmux_window_name_empty_input() {
         assert_eq!(super::sanitize_tmux_window_name(""), "");
+    }
+
+    #[test]
+    fn tmux_task_window_title_includes_repo_branch_and_f1_hint() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|path| path.join(".git").exists())
+            .expect("workspace root should exist");
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .task_id("tmux-task-title-test".to_string())
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: workspace_root.display().to_string(),
+                branch: "main".to_string(),
+            })
+            .description("fix the failing test".to_string())
+            .agents(vec![ah_domain_types::AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: ah_domain_types::AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex".to_string()),
+                acp_stdio_launch_command: None,
+            }])
+            .agent_type(ah_domain_types::AgentSoftware::Codex)
+            .title("Fix failing test".to_string())
+            .build()
+            .expect("task launch params should build");
+
+        let title = super::tmux_task_window_title(&params, "session-1234");
+        assert!(title.starts_with("ah-task-1234"));
+        assert!(title.contains("agent-harbor-2"));
+        assert!(title.contains("main"));
+        assert!(title.contains("F1"));
     }
 
     /// DS-114: Broadcast channel capacity prevents `Lagged` errors.

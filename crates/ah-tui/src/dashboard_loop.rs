@@ -1281,6 +1281,8 @@ fn build_automation_inspect_payload(
         .iter()
         .filter_map(|task_index| {
             let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            let session_ids =
+                view_model.task_session_ids.get(&card.id).cloned().unwrap_or_default();
             let actions = task_actions
                 .get(&card.id)
                 .map(|actions| actions.iter().cloned().collect::<Vec<_>>())
@@ -1291,6 +1293,8 @@ fn build_automation_inspect_payload(
                 "status": task_state_name(card.metadata.state),
                 "repository": card.metadata.repository,
                 "branch": card.metadata.branch,
+                "session_ids": session_ids,
+                "session_count": session_ids.len(),
                 "target_id": format!("task-card:{}", card.id),
                 "actions": actions,
             }))
