@@ -1673,6 +1673,86 @@ async fn test_symlink_edge_ops(#[case] transport: Transport) {
     });
 }
 
+/// Test advanced open(2) flag combinations (O_EXCL, O_TRUNC, O_DIRECTORY, O_NOFOLLOW, umask, O_RDWR).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_open_flags_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_open_flags_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_open_flags_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("open-flags-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "open-flags-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test timestamp manipulation (mtime on create, write, utimes, chmod, rename).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_timestamp_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_timestamp_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_timestamp_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("timestamp-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "timestamp-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
 // Note: test_fopen is excluded because the interpose shim does not yet implement
 // fopen() interposition (it returns ENOSYS).
 

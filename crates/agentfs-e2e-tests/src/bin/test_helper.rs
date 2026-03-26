@@ -64,6 +64,8 @@ fn main() {
         "large-dir-ops" => special::test_large_dir_ops(test_args),
         "atomic-rename-ops" => special::test_atomic_rename_ops(test_args),
         "symlink-edge-ops" => special::test_symlink_edge_ops(test_args),
+        "open-flags-ops" => special::test_open_flags_ops(test_args),
+        "timestamp-ops" => special::test_timestamp_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -123,6 +125,12 @@ fn print_usage(program: &str) {
     eprintln!("  atomic-rename-ops  - Test rename atomicity and edge case properties");
     eprintln!(
         "  symlink-edge-ops   - Test symlink edge cases (dangling, chains, write-through, EEXIST)"
+    );
+    eprintln!(
+        "  open-flags-ops     - Test advanced open(2) flag combinations (O_EXCL, O_TRUNC, O_DIRECTORY, O_NOFOLLOW, umask, O_RDWR)"
+    );
+    eprintln!(
+        "  timestamp-ops      - Test timestamp manipulation (mtime on create/write/utimes/chmod/rename)"
     );
     #[cfg(target_os = "macos")]
     {

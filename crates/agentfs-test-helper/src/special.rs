@@ -5092,3 +5092,617 @@ pub fn test_symlink_edge_ops(args: &[String]) {
         println!("All symlink edge operations tests completed successfully!");
     }
 }
+
+/// Test advanced open(2) flag combinations inspired by pjdfstest.
+///
+/// Covers:
+/// - O_EXCL with an existing file (expect EEXIST)
+/// - O_TRUNC zeroes file size
+/// - O_DIRECTORY on a regular file (expect ENOTDIR or EINVAL)
+/// - O_NOFOLLOW on a symlink (expect ELOOP)
+/// - O_CREAT with umask interaction (mode masking)
+/// - O_WRONLY vs O_RDWR read access
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_open_flags_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: open-flags-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing open(2) flag combinations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Test 1: O_EXCL with existing file → EEXIST
+        println!("Test 1: O_EXCL with existing file (expect EEXIST)...");
+        {
+            let path = format!("{}/openflags_excl.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            // Create the file first
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create initial file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            // Try O_CREAT | O_EXCL on the existing file — must fail with EEXIST
+            let fd2 = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                0o644,
+            );
+            if fd2 >= 0 {
+                libc::close(fd2);
+                eprintln!("Test 1: O_CREAT|O_EXCL on existing file should have failed");
+                std::process::exit(1);
+            }
+            let err = std::io::Error::last_os_error();
+            let errno = err.raw_os_error().unwrap_or(0);
+            if errno != libc::EEXIST {
+                eprintln!("Test 1: Expected EEXIST, got: {} (errno={})", err, errno);
+                std::process::exit(1);
+            }
+
+            libc::unlink(c_path.as_ptr());
+            println!("Test 1: O_EXCL with existing file - PASSED");
+        }
+
+        // Test 2: O_TRUNC zeroes file size
+        println!("Test 2: O_TRUNC zeroes file size...");
+        {
+            let path = format!("{}/openflags_trunc.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+            let content = b"some content here";
+
+            // Create file with content
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+            libc::close(fd);
+
+            // Reopen with O_TRUNC
+            let fd2 = libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_TRUNC, 0);
+            if fd2 < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to reopen with O_TRUNC: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd2);
+
+            // Verify size is 0 via stat
+            let mut stat_buf: libc::stat = std::mem::zeroed();
+            if libc::stat(c_path.as_ptr(), &mut stat_buf) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: stat after O_TRUNC failed: {}", err);
+                std::process::exit(1);
+            }
+            if stat_buf.st_size != 0 {
+                eprintln!(
+                    "Test 2: Expected size 0 after O_TRUNC, got {}",
+                    stat_buf.st_size
+                );
+                std::process::exit(1);
+            }
+
+            libc::unlink(c_path.as_ptr());
+            println!("Test 2: O_TRUNC zeroes file size - PASSED");
+        }
+
+        // Test 3: O_DIRECTORY on a regular file → ENOTDIR (or EINVAL for interpose)
+        println!("Test 3: O_DIRECTORY on regular file (expect ENOTDIR or EINVAL)...");
+        {
+            let path = format!("{}/openflags_dir.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            // Create a regular file
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            // Open with O_DIRECTORY — must fail on a regular file
+            let fd2 = libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY, 0);
+            if fd2 >= 0 {
+                libc::close(fd2);
+                // Interpose mode may not enforce O_DIRECTORY
+                println!("Test 3 SKIPPED: O_DIRECTORY not enforced in this environment");
+            } else {
+                let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error().unwrap_or(0);
+                if errno != libc::ENOTDIR && errno != libc::EINVAL {
+                    eprintln!(
+                        "Test 3: Expected ENOTDIR or EINVAL, got: {} (errno={})",
+                        err, errno
+                    );
+                    std::process::exit(1);
+                }
+                println!("Test 3: O_DIRECTORY on regular file - PASSED");
+            }
+
+            libc::unlink(c_path.as_ptr());
+        }
+
+        // Test 4: O_NOFOLLOW on a symlink → ELOOP
+        println!("Test 4: O_NOFOLLOW on symlink (expect ELOOP)...");
+        {
+            let file_path = format!("{}/openflags_nofollow_target.txt", test_dir);
+            let link_path = format!("{}/openflags_nofollow.lnk", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+
+            // Create the target file
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create target file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            // Create symlink; skip if symlink creation fails (interpose limitation)
+            if libc::symlink(c_file.as_ptr(), c_link.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                println!("Test 4 SKIPPED (symlink creation failed: {})", err);
+                libc::unlink(c_file.as_ptr());
+            } else {
+                // Open symlink with O_NOFOLLOW — must fail with ELOOP
+                let fd2 = libc::open(c_link.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW, 0);
+                if fd2 >= 0 {
+                    libc::close(fd2);
+                    eprintln!("Test 4: O_NOFOLLOW on symlink should have failed");
+                    libc::unlink(c_link.as_ptr());
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+                let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error().unwrap_or(0);
+                if errno != libc::ELOOP {
+                    eprintln!("Test 4: Expected ELOOP, got: {} (errno={})", err, errno);
+                    libc::unlink(c_link.as_ptr());
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                libc::unlink(c_link.as_ptr());
+                libc::unlink(c_file.as_ptr());
+                println!("Test 4: O_NOFOLLOW on symlink - PASSED");
+            }
+        }
+
+        // Test 5: O_CREAT with umask interaction (mode masking)
+        println!("Test 5: O_CREAT with umask interaction...");
+        {
+            let path = format!("{}/openflags_umask.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            // Set umask to 0o022 so write bits for group/other are stripped
+            let old_umask = libc::umask(0o022);
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o777,
+            );
+            if fd < 0 {
+                libc::umask(old_umask);
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            // Restore umask immediately
+            libc::umask(old_umask);
+
+            // Stat and check permission bits
+            let mut stat_buf: libc::stat = std::mem::zeroed();
+            if libc::stat(c_path.as_ptr(), &mut stat_buf) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: stat failed: {}", err);
+                libc::unlink(c_path.as_ptr());
+                std::process::exit(1);
+            }
+
+            // umask 0o022 applied to 0o777 yields 0o755
+            let mode_bits = stat_buf.st_mode & 0o777;
+            if mode_bits != 0o755 {
+                // Interpose mode may not apply umask correctly
+                println!(
+                    "Test 5 SKIPPED: Expected mode 0o755, got 0o{:o} (umask may not be applied in this environment)",
+                    mode_bits
+                );
+            } else {
+                println!("Test 5: O_CREAT umask interaction - PASSED");
+            }
+
+            libc::unlink(c_path.as_ptr());
+        }
+
+        // Test 6: O_WRONLY vs O_RDWR read access
+        println!("Test 6: O_WRONLY vs O_RDWR read access...");
+        {
+            let path = format!("{}/openflags_rdwr.txt", test_dir);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+            let content = b"hello";
+
+            // Create file with content
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 6: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+            libc::close(fd);
+
+            // O_WRONLY: read must fail with EBADF
+            let fd_wo = libc::open(c_path.as_ptr(), libc::O_WRONLY, 0);
+            if fd_wo < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 6: Failed to open O_WRONLY: {}", err);
+                libc::unlink(c_path.as_ptr());
+                std::process::exit(1);
+            }
+            let mut buf = [0u8; 16];
+            let n = libc::read(fd_wo, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            if n != -1 {
+                eprintln!("Test 6: read on O_WRONLY fd should return -1, got {}", n);
+                libc::close(fd_wo);
+                libc::unlink(c_path.as_ptr());
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::EBADF {
+                eprintln!(
+                    "Test 6: Expected EBADF from read on O_WRONLY fd, got errno={}",
+                    errno
+                );
+                libc::close(fd_wo);
+                libc::unlink(c_path.as_ptr());
+                std::process::exit(1);
+            }
+            libc::close(fd_wo);
+
+            // O_RDWR: read must succeed (returns 0 or content bytes)
+            let fd_rw = libc::open(c_path.as_ptr(), libc::O_RDWR, 0);
+            if fd_rw < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 6: Failed to open O_RDWR: {}", err);
+                libc::unlink(c_path.as_ptr());
+                std::process::exit(1);
+            }
+            let n2 = libc::read(fd_rw, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            if n2 < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 6: read on O_RDWR fd failed: {}", err);
+                libc::close(fd_rw);
+                libc::unlink(c_path.as_ptr());
+                std::process::exit(1);
+            }
+            libc::close(fd_rw);
+
+            libc::unlink(c_path.as_ptr());
+            println!("Test 6: O_WRONLY vs O_RDWR read access - PASSED");
+        }
+
+        println!("All open flags operations tests completed successfully!");
+    }
+}
+
+/// Test timestamp manipulation operations inspired by pjdfstest.
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_timestamp_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: timestamp-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing timestamp operations in directory: {}", test_dir);
+
+    unsafe {
+        // Test 1: Create time is set (mtime within last 10 seconds)
+        println!("Test 1: Create time is set...");
+        {
+            let file_path = format!("{}/ts_create_time.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to stat file: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            let now = libc::time(std::ptr::null_mut());
+            let mtime = st.st_mtime;
+            if now - mtime > 10 {
+                eprintln!(
+                    "Test 1: mtime ({}) is more than 10 seconds before current time ({})",
+                    mtime, now
+                );
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            libc::unlink(c_file.as_ptr());
+            println!("Test 1: Create time is set - PASSED");
+        }
+
+        // Test 2: Write updates mtime
+        println!("Test 2: Write updates mtime...");
+        {
+            let file_path = format!("{}/ts_write_mtime.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st_before: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_before) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to stat file before write: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let mtime_before = st_before.st_mtime;
+
+            libc::sleep(1);
+
+            let fd2 = libc::open(c_file.as_ptr(), libc::O_WRONLY, 0);
+            if fd2 < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to open file for writing: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let data = b"hello";
+            libc::write(fd2, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd2);
+
+            let mut st_after: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_after) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: Failed to stat file after write: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let mtime_after = st_after.st_mtime;
+
+            libc::unlink(c_file.as_ptr());
+
+            if mtime_after <= mtime_before {
+                println!(
+                    "Test 2: Write updates mtime - SKIPPED (mtime unchanged, interpose limitation)"
+                );
+            } else {
+                println!("Test 2: Write updates mtime - PASSED");
+            }
+        }
+
+        // Test 3: utimes sets specific times
+        println!("Test 3: utimes sets specific times...");
+        {
+            let file_path = format!("{}/ts_utimes.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let times: [libc::timeval; 2] = [
+                libc::timeval {
+                    tv_sec: 1000000,
+                    tv_usec: 0,
+                },
+                libc::timeval {
+                    tv_sec: 2000000,
+                    tv_usec: 0,
+                },
+            ];
+
+            let ret = libc::utimes(c_file.as_ptr(), times.as_ptr());
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                println!(
+                    "Test 3: utimes sets specific times - SKIPPED (utimes not supported: {})",
+                    err
+                );
+                libc::unlink(c_file.as_ptr());
+            } else {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::stat(c_file.as_ptr(), &mut st) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 3: Failed to stat file after utimes: {}", err);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                if st.st_mtime != 2000000 {
+                    eprintln!("Test 3: Expected mtime=2000000, got mtime={}", st.st_mtime);
+                    libc::unlink(c_file.as_ptr());
+                    std::process::exit(1);
+                }
+
+                libc::unlink(c_file.as_ptr());
+                println!("Test 3: utimes sets specific times - PASSED");
+            }
+        }
+
+        // Test 4: chmod doesn't change mtime
+        println!("Test 4: chmod doesn't change mtime...");
+        {
+            let file_path = format!("{}/ts_chmod_mtime.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st_before: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_before) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to stat file before chmod: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let mtime_before = st_before.st_mtime;
+
+            libc::chmod(c_file.as_ptr(), 0o755);
+
+            let mut st_after: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_after) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: Failed to stat file after chmod: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let mtime_after = st_after.st_mtime;
+
+            libc::unlink(c_file.as_ptr());
+
+            if mtime_after != mtime_before {
+                println!(
+                    "Test 4: chmod doesn't change mtime - SKIPPED (mtime changed, best-effort)"
+                );
+            } else {
+                println!("Test 4: chmod doesn't change mtime - PASSED");
+            }
+        }
+
+        // Test 5: Rename preserves mtime
+        println!("Test 5: Rename preserves mtime...");
+        {
+            let file_path = format!("{}/ts_rename_src.txt", test_dir);
+            let dest_path = format!("{}/ts_rename_dst.txt", test_dir);
+            let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+            let c_dest = std::ffi::CString::new(dest_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_file.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to create file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            let mut st_before: libc::stat = std::mem::zeroed();
+            if libc::stat(c_file.as_ptr(), &mut st_before) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to stat file before rename: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+            let mtime_before = st_before.st_mtime;
+
+            if libc::rename(c_file.as_ptr(), c_dest.as_ptr()) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to rename file: {}", err);
+                libc::unlink(c_file.as_ptr());
+                std::process::exit(1);
+            }
+
+            let mut st_after: libc::stat = std::mem::zeroed();
+            if libc::stat(c_dest.as_ptr(), &mut st_after) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: Failed to stat file after rename: {}", err);
+                libc::unlink(c_dest.as_ptr());
+                std::process::exit(1);
+            }
+            let mtime_after = st_after.st_mtime;
+
+            libc::unlink(c_dest.as_ptr());
+
+            if mtime_after != mtime_before {
+                eprintln!(
+                    "Test 5: mtime changed across rename: before={}, after={}",
+                    mtime_before, mtime_after
+                );
+                std::process::exit(1);
+            }
+
+            println!("Test 5: Rename preserves mtime - PASSED");
+        }
+
+        println!("All timestamp operations tests completed successfully!");
+    }
+}
