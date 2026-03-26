@@ -120,6 +120,11 @@ fn main() {
         "truncate-perm-ops" => special::test_truncate_perm_ops(test_args),
         "open-many-ops" => special::test_open_many_ops(test_args),
         "mtime-update-ops" => special::test_mtime_update_ops(test_args),
+        "chmod-error-ops" => special::test_chmod_error_ops(test_args),
+        "truncate-follow-ops" => special::test_truncate_follow_ops(test_args),
+        "lchown-ops" => special::test_lchown_ops(test_args),
+        "hardlink-unlink-ops" => special::test_hardlink_unlink_ops(test_args),
+        "file-hole-ops" => special::test_file_hole_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
