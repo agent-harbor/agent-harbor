@@ -17,3 +17,13 @@ open_creat_*
 rename_ow_*
 ftrunc_err_*
 chown_suid_*
+fchmod_fd_*
+dup2_*
+pread_err_*
+odir_*
+close_reuse_*
+mkdir_err_*
+symlink_err_*
+stat_sym_*
+opendir_err_*
+creat_sem_*

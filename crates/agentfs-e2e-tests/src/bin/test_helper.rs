@@ -100,6 +100,16 @@ fn main() {
         "rename-overwrite-ops" => special::test_rename_overwrite_ops(test_args),
         "ftruncate-error-ops" => special::test_ftruncate_error_ops(test_args),
         "chown-suid-clear-ops" => special::test_chown_suid_clear_ops(test_args),
+        "fchmod-fd-ops" => special::test_fchmod_fd_ops(test_args),
+        "dup2-replace-ops" => special::test_dup2_replace_ops(test_args),
+        "pread-error-ops" => special::test_pread_error_ops(test_args),
+        "o-directory-ops" => special::test_o_directory_ops(test_args),
+        "close-reuse-ops" => special::test_close_reuse_ops(test_args),
+        "mkdir-error-ops" => special::test_mkdir_error_ops(test_args),
+        "symlink-error-ops" => special::test_symlink_error_ops(test_args),
+        "stat-symlink-ops" => special::test_stat_symlink_ops(test_args),
+        "open-dir-error-ops" => special::test_open_dir_error_ops(test_args),
+        "creat-semantics-ops" => special::test_creat_semantics_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
