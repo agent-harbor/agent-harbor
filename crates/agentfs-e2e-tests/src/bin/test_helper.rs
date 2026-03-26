@@ -68,6 +68,8 @@ fn main() {
         "timestamp-ops" => special::test_timestamp_ops(test_args),
         "nlink-count-ops" => special::test_nlink_count_ops(test_args),
         "access-check-ops" => special::test_access_check_ops(test_args),
+        "rename-edge-ops" => special::test_rename_edge_ops(test_args),
+        "scatter-gather-ops" => special::test_scatter_gather_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -139,6 +141,9 @@ fn print_usage(program: &str) {
     );
     eprintln!(
         "  access-check-ops   - Test access(2) F_OK/R_OK/W_OK/X_OK checks (pjdfstest inspired)"
+    );
+    eprintln!(
+        "  scatter-gather-ops - Test pread/pwrite and readv/writev scatter/gather I/O (pjdfstest inspired)"
     );
     #[cfg(target_os = "macos")]
     {

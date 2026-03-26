@@ -1840,6 +1840,93 @@ async fn test_access_check_ops(#[case] transport: Transport) {
     });
 }
 
+/// Test scatter/gather I/O operations (pread, pwrite, readv, writev) inspired by pjdfstest.
+///
+/// Verifies that pwrite at a given offset creates a sparse hole of zeros, pread reads from
+/// the correct offset, pwrite preserves the caller's file position, and that writev/readv
+/// scatter/gather across multiple iovecs round-trip correctly.
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_scatter_gather_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_scatter_gather_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_scatter_gather_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("scatter-gather-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "scatter-gather-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test rename edge cases inspired by pjdfstest (directory-over-directory semantics,
+/// rename into own subdirectory, parent directory entry updates).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_rename_edge_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_rename_edge_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_rename_edge_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("rename-edge-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "rename-edge-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
 // Note: test_fopen is excluded because the interpose shim does not yet implement
 // fopen() interposition (it returns ENOSYS).
 
