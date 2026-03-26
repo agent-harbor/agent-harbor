@@ -39,6 +39,24 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- Started the first dedicated real tmux-client Rust regression for
+  `DS-309` (`Open -> F1 -> first mouse click`) in
+  `crates/ah-tui/tests/dashboard_tmux_integration_tests.rs`.
+- That new test immediately exposed two harness-level false negatives that are
+  now fixed in the in-progress branch state:
+  - the tmux click helper was locating `OPTIONS` by UTF-8 byte offset instead
+    of terminal display-cell width, so it could click the wrong column on
+    emoji-heavy dashboard rows
+  - the original synthetic handoff hook tried to seed suspension at dashboard
+    startup, which does not faithfully model the real `task pane -> F1 return`
+    timing and can clear itself before the attached tmux client ever leaves the
+    dashboard
+- The remaining `DS-309` gap is therefore narrowed to one issue: finish a
+  realistic tmux-client handoff trigger so the Rust test covers the real
+  `Open -> F1 -> first click` path instead of a startup approximation.
+- All stale live dashboards, attached live-run shells, and leftover
+  `qa-dev-loop-*` tmux/dashboard processes were explicitly stopped on
+  2026-03-26 so this checkpoint is not carrying background QA state forward.
 - The current live-QA docs now distinguish between full-pane text/json captures
   and literal pixel screenshots. The attached runner has been producing
   per-scenario pane captures under the run `traces/` directory, but it does not
@@ -322,6 +340,8 @@ now tracked as master-list scenarios/gaps rather than undocumented chat notes.
 - Next-run verification/test plan:
   - cover the new `Open -> F1 -> first mouse click` scenario during the next
     live dashboard run
+  - finish the Rust-side real tmux-client regression for `DS-309` before
+    expanding the next full live verification wave again
   - use that same run to identify missing Rust regression tests and add them so
     the master list trends toward one automated regression per scenario
 

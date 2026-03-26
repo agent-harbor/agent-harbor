@@ -106,6 +106,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Start background loading of workspace data
     view_model.start_background_loading();
 
+    // Test-only hook for real tmux-client integration coverage: seed the
+    // dashboard into the same suspended post-handoff state that users return
+    // to after focusing a task pane. This lets the tmux E2E tests cover the
+    // real F1-return and first-mouse-click path without relying on additional
+    // dashboard navigation setup in the mock dashboard binary.
+    if std::env::var_os("AH_TUI_TEST_SUSPEND_DASHBOARD_HANDOFF").is_some() {
+        view_model.set_dashboard_mouse_handoff_suspended(true);
+        view_model.settings.mouse_enabled = Some(false);
+        view_model.status_bar.status_message =
+            Some("Focused task pane • draft mouse actions suspended (F2 to re-enable)".to_string());
+        view_model.needs_redraw = true;
+    }
+
     // Spawn the control socket server so the CLI can communicate with this
     // running TUI instance. The server shares the same TaskManager as the
     // ViewModel and sends a refresh notification through `tx_ui` (via a
@@ -514,6 +527,27 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 }
             }
             recv(rx_tick) -> _ => {
+                if let Some(trigger_path) = std::env::var_os("AH_TUI_TEST_SUSPEND_DASHBOARD_HANDOFF_TRIGGER")
+                    .map(std::path::PathBuf::from)
+                {
+                    if trigger_path.exists() {
+                        let _ = std::fs::remove_file(&trigger_path);
+                        view_model.set_dashboard_mouse_handoff_suspended(true);
+                        view_model.settings.mouse_enabled = Some(false);
+                        view_model.status_bar.status_message = Some(
+                            "Focused task pane • draft mouse actions suspended (F2 to re-enable)"
+                                .to_string(),
+                        );
+                        view_model.needs_redraw = true;
+                        if let Err(error) = sync_mouse_capture_setting(
+                            &mut applied_mouse_capture,
+                            view_model.settings.mouse_enabled(),
+                        ) {
+                            error!("Failed to apply test handoff suspension: {}", error);
+                        }
+                    }
+                }
+
                 // If we handed off mouse to tmux for an agent pane, proactively re-enable
                 // mouse capture once the pane is active again OR after a short timeout.
                 if view_model.is_dashboard_mouse_handoff_suspended()
