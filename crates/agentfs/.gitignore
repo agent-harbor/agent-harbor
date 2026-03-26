@@ -86,3 +86,8 @@ unlink_eid_*
 readdir_cmp_*
 rename_ne_*
 link_nf_*
+mkfifo_*
+flock_*
+fsync_*
+open_pedge_*
+dir_perm_*

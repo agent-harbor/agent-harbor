@@ -125,6 +125,11 @@ fn main() {
         "lchown-ops" => special::test_lchown_ops(test_args),
         "hardlink-unlink-ops" => special::test_hardlink_unlink_ops(test_args),
         "file-hole-ops" => special::test_file_hole_ops(test_args),
+        "mkfifo-ops" => special::test_mkfifo_ops(test_args),
+        "flock-ops" => special::test_flock_ops(test_args),
+        "fsync-ops" => special::test_fsync_ops(test_args),
+        "open-path-edge-ops" => special::test_open_path_edge_ops(test_args),
+        "dir-perm-enforce-ops" => special::test_dir_perm_enforce_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
