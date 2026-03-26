@@ -1,0 +1,10 @@
+# Test artifacts leaked by interpose-mode tests (which run in the workspace directory)
+*.txt
+*.bin
+dir_*/
+level1/
+nonempty_dir/
+perm_dir_test/
+rename_*/
+rmdir_*/
+atomic_dir_*/
