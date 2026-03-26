@@ -1156,8 +1156,8 @@ This dual approach ensures the TUI works correctly both as a user interface (Str
 - ✅ Winner selection via "Keep Left"/"Keep Right" clickable hit zones
 - ✅ Arena collapse: winner-to-single-card conversion with metrics preservation
 - ✅ Force-collapse for immediate cleanup scenarios
-- ✅ Non-interactive arena mode (default): agents run to completion on single prompt, both panes persist
-- ✅ Interactive arena mode: repromptable agents, winner selection kills loser and collapses arena
+- ✅ Interactive arena mode (default): repromptable agents, winner selection kills loser and collapses arena
+- ✅ Non-interactive arena mode (optional): agents run to completion on single prompt, both panes persist
 - ✅ `arena-non-interactive` configuration key in `[agent]` section with Settings dialog integration
 - ✅ Non-interactive arena forces `AgentUiStyle::Native` for visible terminal output
 - ✅ Battle-complete detection: `⚔` prefix, primary border on terminal arena cards
