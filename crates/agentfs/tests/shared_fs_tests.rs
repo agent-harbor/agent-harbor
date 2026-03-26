@@ -1188,6 +1188,124 @@ async fn test_fd_ops(#[case] transport: Transport) {
 }
 
 // =============================================================================
+// pjdfstest-inspired extended tests (append, readlink, unlink-open-fd)
+// =============================================================================
+
+/// Test O_APPEND write semantics (writes always go to end of file).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_append_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_append_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_append_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("append-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| panic!("append-ops test failed for {} transport: {}", transport, e));
+}
+
+/// Test readlink and symlink target verification (lstat shows S_IFLNK, stat follows).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_readlink_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_readlink_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_readlink_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup.run_command("readlink-ops", &[setup.working_dir.to_str().unwrap()]).await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "readlink-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+/// Test open-unlink-read pattern (fd survives unlink, read/write still work).
+#[rstest]
+#[case::interpose(Transport::Interpose)]
+#[case::fuse(Transport::Fuse)]
+#[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
+#[tokio::test]
+#[serial(agentfs_shared)]
+async fn test_unlink_open_fd_ops(#[case] transport: Transport) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "test_unlink_open_fd_ops for {} transport: infrastructure not available",
+            transport
+        ));
+    }
+
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+        Ok(s) => s,
+        Err(e) => {
+            skip_void!(&format!(
+                "test_unlink_open_fd_ops for {} transport: setup failed: {}",
+                transport, e
+            ));
+        }
+    };
+
+    let result = setup
+        .run_command("unlink-open-fd-ops", &[setup.working_dir.to_str().unwrap()])
+        .await;
+    setup.teardown().await;
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "unlink-open-fd-ops test failed for {} transport: {}",
+            transport, e
+        )
+    });
+}
+
+// =============================================================================
 // FSKit-specific backstore tests
 // =============================================================================
 //

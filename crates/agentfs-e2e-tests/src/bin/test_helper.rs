@@ -54,6 +54,9 @@ fn main() {
         "rename-cross-dir-ops" => special::test_rename_cross_dir_ops(test_args),
         "deep-tree-ops" => special::test_deep_tree_ops(test_args),
         "fd-ops" => special::test_fd_ops(test_args),
+        "append-ops" => special::test_append_ops(test_args),
+        "readlink-ops" => special::test_readlink_ops(test_args),
+        "unlink-open-fd-ops" => special::test_unlink_open_fd_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -102,6 +105,9 @@ fn print_usage(program: &str) {
     eprintln!("  rename-cross-dir-ops - Test cross-directory rename and atomic replace");
     eprintln!("  deep-tree-ops   - Test nested directory tree operations");
     eprintln!("  fd-ops          - Test file descriptor operations (dup, multi-fd)");
+    eprintln!("  append-ops      - Test O_APPEND write semantics");
+    eprintln!("  readlink-ops    - Test readlink and symlink target verification");
+    eprintln!("  unlink-open-fd-ops - Test open-unlink-read pattern (fd survives unlink)");
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");

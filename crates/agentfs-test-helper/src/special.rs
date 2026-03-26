@@ -2456,3 +2456,373 @@ pub fn test_fd_ops(args: &[String]) {
         println!("All file descriptor operations tests completed successfully!");
     }
 }
+
+/// Test O_APPEND semantics (pjdfstest open suite inspired).
+///
+/// Tests:
+/// - O_APPEND writes always go to end of file regardless of seek position
+/// - Multiple O_APPEND writes concatenate correctly
+/// - O_APPEND with O_RDWR: read from beginning, write appends to end
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_append_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: append-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing O_APPEND operations in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/append_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Create file with initial content
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let initial = b"AAAA";
+        libc::write(fd, initial.as_ptr() as *const libc::c_void, initial.len());
+        libc::close(fd);
+
+        // Test 1: O_APPEND write goes to end regardless of seek
+        println!("Test 1: O_APPEND ignores seek position...");
+        let fd2 = libc::open(c_file.as_ptr(), libc::O_WRONLY | libc::O_APPEND, 0);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open for append: {}", err);
+            std::process::exit(1);
+        }
+        // Seek to beginning - O_APPEND should ignore this for writes
+        libc::lseek(fd2, 0, libc::SEEK_SET);
+        let append1 = b"BBBB";
+        libc::write(fd2, append1.as_ptr() as *const libc::c_void, append1.len());
+        libc::close(fd2);
+
+        // Verify: should be "AAAABBBB", not "BBBBAAAA" or overwritten
+        let fd3 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+        if fd3 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open for read: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd3, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        libc::close(fd3);
+        if n != 8 || &buf[..8] != b"AAAABBBB" {
+            eprintln!(
+                "O_APPEND write went to wrong position: got {:?}",
+                std::str::from_utf8(&buf[..n as usize]).unwrap_or("<invalid>"),
+            );
+            std::process::exit(1);
+        }
+        println!("O_APPEND correctly appended despite seek to beginning");
+
+        // Test 2: Multiple O_APPEND writes concatenate
+        println!("Test 2: Multiple appends concatenate...");
+        let fd4 = libc::open(c_file.as_ptr(), libc::O_WRONLY | libc::O_APPEND, 0);
+        if fd4 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open for append: {}", err);
+            std::process::exit(1);
+        }
+        let append2 = b"CC";
+        let append3 = b"DD";
+        libc::write(fd4, append2.as_ptr() as *const libc::c_void, append2.len());
+        libc::write(fd4, append3.as_ptr() as *const libc::c_void, append3.len());
+        libc::close(fd4);
+
+        let fd5 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+        let mut buf2 = [0u8; 64];
+        let n2 = libc::read(fd5, buf2.as_mut_ptr() as *mut libc::c_void, buf2.len());
+        libc::close(fd5);
+        if n2 != 12 || &buf2[..12] != b"AAAABBBBCCDD" {
+            eprintln!(
+                "Multiple appends failed: got {:?}",
+                std::str::from_utf8(&buf2[..n2 as usize]).unwrap_or("<invalid>"),
+            );
+            std::process::exit(1);
+        }
+        println!("Multiple appends concatenated correctly");
+
+        // Test 3: O_RDWR|O_APPEND: read from anywhere, write always appends
+        println!("Test 3: O_RDWR|O_APPEND...");
+        let fd6 = libc::open(c_file.as_ptr(), libc::O_RDWR | libc::O_APPEND, 0);
+        if fd6 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open O_RDWR|O_APPEND: {}", err);
+            std::process::exit(1);
+        }
+        // Read from beginning
+        let mut buf3 = [0u8; 4];
+        let n3 = libc::read(fd6, buf3.as_mut_ptr() as *mut libc::c_void, 4);
+        if n3 != 4 || &buf3 != b"AAAA" {
+            eprintln!("O_RDWR|O_APPEND read failed");
+            libc::close(fd6);
+            std::process::exit(1);
+        }
+        // Write should append despite file position being at offset 4
+        let append4 = b"EE";
+        libc::write(fd6, append4.as_ptr() as *const libc::c_void, append4.len());
+        libc::close(fd6);
+
+        let fd7 = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+        let mut buf4 = [0u8; 64];
+        let n4 = libc::read(fd7, buf4.as_mut_ptr() as *mut libc::c_void, buf4.len());
+        libc::close(fd7);
+        if n4 != 14 || &buf4[..14] != b"AAAABBBBCCDDEE" {
+            eprintln!(
+                "O_RDWR|O_APPEND write failed: got {:?}",
+                std::str::from_utf8(&buf4[..n4 as usize]).unwrap_or("<invalid>"),
+            );
+            std::process::exit(1);
+        }
+        println!("O_RDWR|O_APPEND correctly reads from position and appends writes");
+
+        libc::unlink(c_file.as_ptr());
+        println!("All O_APPEND operations tests completed successfully!");
+    }
+}
+
+/// Test readlink and symlink target verification (pjdfstest symlink suite inspired).
+///
+/// Tests:
+/// - Create symlink, verify readlink returns exact target string
+/// - Relative symlink targets
+/// - Symlink to directory
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_readlink_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: readlink-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing readlink operations in directory: {}", test_dir);
+
+    unsafe {
+        // Create a target file
+        let target_file = format!("{}/readlink_target.txt", test_dir);
+        let c_target_file = std::ffi::CString::new(target_file.as_str()).unwrap();
+        let fd = libc::open(
+            c_target_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create target file: {}", err);
+            std::process::exit(1);
+        }
+        libc::write(fd, b"target content".as_ptr() as *const libc::c_void, 14);
+        libc::close(fd);
+
+        // Test 1: Relative symlink and readlink
+        println!("Test 1: Relative symlink...");
+        let link_path = format!("{}/readlink_link.txt", test_dir);
+        let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+        let c_target = std::ffi::CString::new("readlink_target.txt").unwrap();
+        if libc::symlink(c_target.as_ptr(), c_link.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("symlink failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // readlink should return exact target string
+        let mut link_buf = [0u8; 256];
+        let len = libc::readlink(
+            c_link.as_ptr(),
+            link_buf.as_mut_ptr() as *mut libc::c_char,
+            link_buf.len(),
+        );
+        if len < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("readlink failed: {}", err);
+            std::process::exit(1);
+        }
+        let link_target = std::str::from_utf8(&link_buf[..len as usize]).unwrap_or("<invalid>");
+        if link_target != "readlink_target.txt" {
+            eprintln!(
+                "readlink mismatch: expected 'readlink_target.txt', got '{}'",
+                link_target
+            );
+            std::process::exit(1);
+        }
+        println!("readlink correctly returns '{}'", link_target);
+
+        // Test 2: lstat on symlink should show S_IFLNK
+        println!("Test 2: lstat on symlink...");
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::lstat(c_link.as_ptr(), &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("lstat on symlink failed: {}", err);
+            std::process::exit(1);
+        }
+        if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+            eprintln!(
+                "lstat mode is not S_IFLNK: got {:#o}",
+                stat_buf.st_mode & libc::S_IFMT
+            );
+            std::process::exit(1);
+        }
+        println!("lstat correctly shows S_IFLNK");
+
+        // Test 3: stat on symlink should follow to target (S_IFREG)
+        println!("Test 3: stat follows symlink...");
+        let mut stat_buf2: libc::stat = std::mem::zeroed();
+        if libc::stat(c_link.as_ptr(), &mut stat_buf2) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat on symlink failed: {}", err);
+            std::process::exit(1);
+        }
+        if (stat_buf2.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            eprintln!(
+                "stat through symlink should show S_IFREG: got {:#o}",
+                stat_buf2.st_mode & libc::S_IFMT
+            );
+            std::process::exit(1);
+        }
+        println!("stat through symlink correctly shows S_IFREG");
+
+        // Test 4: Symlink to directory
+        println!("Test 4: Symlink to directory...");
+        let dir_path = format!("{}/readlink_dir", test_dir);
+        let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+        if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+        let dir_link = format!("{}/readlink_dir_link", test_dir);
+        let c_dir_link = std::ffi::CString::new(dir_link.as_str()).unwrap();
+        let c_dir_target = std::ffi::CString::new("readlink_dir").unwrap();
+        if libc::symlink(c_dir_target.as_ptr(), c_dir_link.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("symlink to directory failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut link_buf2 = [0u8; 256];
+        let len2 = libc::readlink(
+            c_dir_link.as_ptr(),
+            link_buf2.as_mut_ptr() as *mut libc::c_char,
+            link_buf2.len(),
+        );
+        if len2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("readlink on dir symlink failed: {}", err);
+            std::process::exit(1);
+        }
+        let dir_target = std::str::from_utf8(&link_buf2[..len2 as usize]).unwrap_or("<invalid>");
+        if dir_target != "readlink_dir" {
+            eprintln!(
+                "readlink dir mismatch: expected 'readlink_dir', got '{}'",
+                dir_target
+            );
+            std::process::exit(1);
+        }
+        println!("readlink on directory symlink returns '{}'", dir_target);
+
+        // Clean up
+        libc::unlink(c_link.as_ptr());
+        libc::unlink(c_dir_link.as_ptr());
+        libc::rmdir(c_dir.as_ptr());
+        libc::unlink(c_target_file.as_ptr());
+
+        println!("All readlink operations tests completed successfully!");
+    }
+}
+
+/// Test open-unlink-read pattern (pjdfstest unlink suite inspired).
+///
+/// Tests:
+/// - Open file, unlink it, verify fd still works for read/write
+/// - File content accessible after unlink via existing fd
+/// - stat on unlinked path returns ENOENT
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_unlink_open_fd_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: unlink-open-fd-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing open-unlink-read pattern in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        let file_path = format!("{}/unlink_fd_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Create and open file
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"content before unlink";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+
+        // Unlink while fd is still open
+        println!("Unlinking file while fd is open...");
+        if libc::unlink(c_file.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("unlink failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify stat on path returns ENOENT
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::stat(c_file.as_ptr(), &mut stat_buf) == 0 {
+            eprintln!("stat on unlinked path should have failed");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("stat on unlinked path correctly returns error");
+
+        // Read via existing fd should still work
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        if n != content.len() as isize || &buf[..n as usize] != content {
+            eprintln!("Read via fd after unlink failed or content mismatch");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("Read via fd after unlink succeeded with correct content");
+
+        // Write via existing fd should still work
+        let extra = b" + extra";
+        libc::lseek(fd, 0, libc::SEEK_END);
+        let w = libc::write(fd, extra.as_ptr() as *const libc::c_void, extra.len());
+        if w != extra.len() as isize {
+            eprintln!("Write via fd after unlink failed");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("Write via fd after unlink succeeded");
+
+        libc::close(fd);
+        println!("All open-unlink-read pattern tests completed successfully!");
+    }
+}
