@@ -49,6 +49,11 @@ fn main() {
         "ftruncate-ops" => special::test_ftruncate_ops(test_args),
         "rmdir-ops" => special::test_rmdir_ops(test_args),
         "mkdir-ops" => special::test_mkdir_ops(test_args),
+        "link-ops" => special::test_link_ops(test_args),
+        "write-read-ops" => special::test_write_read_ops(test_args),
+        "rename-cross-dir-ops" => special::test_rename_cross_dir_ops(test_args),
+        "deep-tree-ops" => special::test_deep_tree_ops(test_args),
+        "fd-ops" => special::test_fd_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -92,6 +97,11 @@ fn print_usage(program: &str) {
     eprintln!("  ftruncate-ops   - Test ftruncate via file descriptor");
     eprintln!("  rmdir-ops       - Test rmdir with edge cases");
     eprintln!("  mkdir-ops       - Test mkdir with mode preservation");
+    eprintln!("  link-ops        - Test hard link operations (nlink, inode sharing)");
+    eprintln!("  write-read-ops  - Test write/read patterns (pwrite, seek, multi-write)");
+    eprintln!("  rename-cross-dir-ops - Test cross-directory rename and atomic replace");
+    eprintln!("  deep-tree-ops   - Test nested directory tree operations");
+    eprintln!("  fd-ops          - Test file descriptor operations (dup, multi-fd)");
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");

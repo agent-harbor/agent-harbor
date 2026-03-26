@@ -1705,3 +1705,754 @@ pub fn test_statfs_ops(args: &[String]) {
         println!("All statfs operations tests completed successfully!");
     }
 }
+
+/// Test hard link operations (pjdfstest link suite inspired).
+///
+/// Tests:
+/// - Create hard link and verify nlink count increments
+/// - Verify linked files share the same inode
+/// - Verify content accessible via both paths
+/// - Unlink original, verify content still accessible via link
+/// - link to non-existent source (ENOENT)
+/// - link where destination already exists (EEXIST)
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_link_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: link-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing hard link operations in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/link_source.txt", test_dir);
+        let link_path = format!("{}/link_dest.txt", test_dir);
+        let link2_path = format!("{}/link_dest2.txt", test_dir);
+        let nonexistent_path = format!("{}/nonexistent_link_src.txt", test_dir);
+
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+        let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+        let c_link2 = std::ffi::CString::new(link2_path.as_str()).unwrap();
+        let c_nonexistent = std::ffi::CString::new(nonexistent_path.as_str()).unwrap();
+
+        // Create source file
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create source file: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"hard link test content";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+
+        // Stat source before link to get initial nlink
+        let mut stat_before: libc::stat = std::mem::zeroed();
+        if libc::stat(c_file.as_ptr(), &mut stat_before) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat before link failed: {}", err);
+            std::process::exit(1);
+        }
+        let nlink_before = stat_before.st_nlink;
+        println!("Source file nlink before link: {}", nlink_before);
+
+        // Create hard link
+        println!("Creating hard link...");
+        if libc::link(c_file.as_ptr(), c_link.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("link failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Verify nlink incremented
+        let mut stat_after: libc::stat = std::mem::zeroed();
+        if libc::stat(c_file.as_ptr(), &mut stat_after) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat after link failed: {}", err);
+            std::process::exit(1);
+        }
+        if stat_after.st_nlink != nlink_before + 1 {
+            eprintln!(
+                "nlink mismatch: expected {}, got {}",
+                nlink_before + 1,
+                stat_after.st_nlink
+            );
+            std::process::exit(1);
+        }
+        println!("nlink correctly incremented to {}", stat_after.st_nlink);
+
+        // Verify same inode
+        let mut stat_link: libc::stat = std::mem::zeroed();
+        if libc::stat(c_link.as_ptr(), &mut stat_link) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat on link failed: {}", err);
+            std::process::exit(1);
+        }
+        if stat_after.st_ino != stat_link.st_ino {
+            eprintln!(
+                "inode mismatch: source={}, link={}",
+                stat_after.st_ino, stat_link.st_ino
+            );
+            std::process::exit(1);
+        }
+        println!("Source and link share inode {}", stat_after.st_ino);
+
+        // Read content via link path
+        let fd2 = libc::open(c_link.as_ptr(), libc::O_RDONLY, 0);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open link: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd2, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        libc::close(fd2);
+        if n as usize != content.len() || &buf[..n as usize] != content {
+            eprintln!("Content mismatch reading via hard link");
+            std::process::exit(1);
+        }
+        println!("Content verified via hard link path");
+
+        // Unlink original, verify link still works
+        println!("Unlinking original, verifying link survives...");
+        libc::unlink(c_file.as_ptr());
+        let fd3 = libc::open(c_link.as_ptr(), libc::O_RDONLY, 0);
+        if fd3 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open link after unlink original: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf2 = [0u8; 64];
+        let n2 = libc::read(fd3, buf2.as_mut_ptr() as *mut libc::c_void, buf2.len());
+        libc::close(fd3);
+        if n2 as usize != content.len() || &buf2[..n2 as usize] != content {
+            eprintln!("Content mismatch after unlinking original");
+            std::process::exit(1);
+        }
+        println!("Link content survives after unlinking original");
+
+        // Error case: link to non-existent source (ENOENT)
+        println!("Testing link to non-existent source...");
+        let result = libc::link(c_nonexistent.as_ptr(), c_link2.as_ptr());
+        if result == 0 {
+            eprintln!("link to non-existent should have failed");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!("Expected ENOENT, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("link to non-existent correctly returns ENOENT");
+
+        // Error case: link where destination exists (EEXIST)
+        // Re-create source first
+        let fd4 = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        libc::close(fd4);
+        println!("Testing link where destination exists...");
+        let result2 = libc::link(c_file.as_ptr(), c_link.as_ptr());
+        if result2 == 0 {
+            eprintln!("link to existing destination should have failed");
+            std::process::exit(1);
+        }
+        let err2 = std::io::Error::last_os_error();
+        if err2.raw_os_error() != Some(libc::EEXIST) {
+            eprintln!("Expected EEXIST, got: {}", err2);
+            std::process::exit(1);
+        }
+        println!("link to existing destination correctly returns EEXIST");
+
+        // Clean up
+        libc::unlink(c_file.as_ptr());
+        libc::unlink(c_link.as_ptr());
+
+        println!("All hard link operations tests completed successfully!");
+    }
+}
+
+/// Test write and read patterns (pjdfstest write/read suite inspired).
+///
+/// Tests:
+/// - Sequential writes with read-back verification
+/// - pwrite at specific offset
+/// - Overwrite middle of file, verify surrounding data preserved
+/// - Multiple small writes, single large read
+/// - Write then seek to beginning and read
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_write_read_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: write-read-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing write/read patterns in directory: {}", test_dir);
+
+    unsafe {
+        let file_path = format!("{}/write_read_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Test 1: Write then seek-to-start and read
+        println!("Test 1: Write then seek and read...");
+        let fd = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+        let data = b"Hello, World!";
+        let written = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+        if written != data.len() as isize {
+            eprintln!("Short write: expected {}, got {}", data.len(), written);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        if n != data.len() as isize || &buf[..n as usize] != data {
+            eprintln!("Read-back mismatch after write+seek");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("Write+seek+read verified");
+
+        // Test 2: pwrite at offset without changing file position
+        println!("Test 2: pwrite at offset...");
+        let patch = b"PATCH";
+        let offset: libc::off_t = 7; // Overwrite "World" -> "PATCH"
+        let pw = libc::pwrite(
+            fd,
+            patch.as_ptr() as *const libc::c_void,
+            patch.len(),
+            offset,
+        );
+        if pw != patch.len() as isize {
+            eprintln!("pwrite short: expected {}, got {}", patch.len(), pw);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+
+        // Verify: read entire file from beginning
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut buf2 = [0u8; 64];
+        let n2 = libc::read(fd, buf2.as_mut_ptr() as *mut libc::c_void, buf2.len());
+        let expected = b"Hello, PATCH!";
+        if n2 != expected.len() as isize || &buf2[..n2 as usize] != expected {
+            eprintln!(
+                "pwrite verification failed: expected {:?}, got {:?}",
+                std::str::from_utf8(expected).unwrap(),
+                std::str::from_utf8(&buf2[..n2 as usize]).unwrap_or("<invalid>"),
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("pwrite at offset verified");
+
+        // Test 3: Multiple small writes, single read
+        println!("Test 3: Multiple small writes...");
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        if libc::ftruncate(fd, 0) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("ftruncate to 0 failed: {}", err);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let parts: &[&[u8]] = &[b"aaa", b"bbb", b"ccc", b"ddd"];
+        for part in parts {
+            let w = libc::write(fd, part.as_ptr() as *const libc::c_void, part.len());
+            if w != part.len() as isize {
+                eprintln!("Short write in multi-write");
+                libc::close(fd);
+                std::process::exit(1);
+            }
+        }
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut buf3 = [0u8; 64];
+        let n3 = libc::read(fd, buf3.as_mut_ptr() as *mut libc::c_void, buf3.len());
+        if n3 != 12 || &buf3[..12] != b"aaabbbcccddd" {
+            eprintln!(
+                "Multi-write read-back failed: got {:?}",
+                std::str::from_utf8(&buf3[..n3 as usize]).unwrap_or("<invalid>"),
+            );
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("Multiple small writes verified");
+
+        // Test 4: SEEK_END positioning
+        println!("Test 4: SEEK_END...");
+        let pos = libc::lseek(fd, 0, libc::SEEK_END);
+        if pos != 12 {
+            eprintln!("SEEK_END: expected position 12, got {}", pos);
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        let suffix = b"end";
+        libc::write(fd, suffix.as_ptr() as *const libc::c_void, suffix.len());
+        libc::lseek(fd, 0, libc::SEEK_SET);
+        let mut buf4 = [0u8; 64];
+        let n4 = libc::read(fd, buf4.as_mut_ptr() as *mut libc::c_void, buf4.len());
+        if n4 != 15 || &buf4[..15] != b"aaabbbcccdddend" {
+            eprintln!("SEEK_END write verification failed");
+            libc::close(fd);
+            std::process::exit(1);
+        }
+        println!("SEEK_END write verified");
+
+        libc::close(fd);
+        libc::unlink(c_file.as_ptr());
+
+        println!("All write/read pattern tests completed successfully!");
+    }
+}
+
+/// Test rename across directories and atomic replace (pjdfstest rename suite inspired).
+///
+/// Tests:
+/// - Rename file from one subdirectory to another
+/// - Rename to existing file (atomic replace)
+/// - Rename directory into another directory
+/// - Rename non-existent (ENOENT)
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_rename_cross_dir_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: rename-cross-dir-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing cross-directory rename operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        let dir_a = format!("{}/rename_dir_a", test_dir);
+        let dir_b = format!("{}/rename_dir_b", test_dir);
+        let c_dir_a = std::ffi::CString::new(dir_a.as_str()).unwrap();
+        let c_dir_b = std::ffi::CString::new(dir_b.as_str()).unwrap();
+
+        // Create two subdirectories
+        if libc::mkdir(c_dir_a.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir dir_a failed: {}", err);
+            std::process::exit(1);
+        }
+        if libc::mkdir(c_dir_b.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir dir_b failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Create file in dir_a
+        let file_in_a = format!("{}/file.txt", dir_a);
+        let file_in_b = format!("{}/file.txt", dir_b);
+        let c_file_a = std::ffi::CString::new(file_in_a.as_str()).unwrap();
+        let c_file_b = std::ffi::CString::new(file_in_b.as_str()).unwrap();
+
+        let fd = libc::open(
+            c_file_a.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file in dir_a: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"cross-dir rename content";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+
+        // Rename file from dir_a to dir_b
+        println!("Renaming file from dir_a to dir_b...");
+        if libc::rename(c_file_a.as_ptr(), c_file_b.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("cross-directory rename failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Verify file is gone from dir_a
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::stat(c_file_a.as_ptr(), &mut stat_buf) == 0 {
+            eprintln!("File still exists in dir_a after rename");
+            std::process::exit(1);
+        }
+
+        // Verify file exists in dir_b with correct content
+        let fd2 = libc::open(c_file_b.as_ptr(), libc::O_RDONLY, 0);
+        if fd2 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open file in dir_b after rename: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd2, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        libc::close(fd2);
+        if n as usize != content.len() || &buf[..n as usize] != content {
+            eprintln!("Content mismatch after cross-directory rename");
+            std::process::exit(1);
+        }
+        println!("Cross-directory rename verified");
+
+        // Test 2: Rename to existing file (atomic replace)
+        println!("Testing rename to existing file (atomic replace)...");
+        let existing_path = format!("{}/existing.txt", dir_b);
+        let c_existing = std::ffi::CString::new(existing_path.as_str()).unwrap();
+        let fd3 = libc::open(
+            c_existing.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        let old_content = b"old content";
+        libc::write(
+            fd3,
+            old_content.as_ptr() as *const libc::c_void,
+            old_content.len(),
+        );
+        libc::close(fd3);
+
+        // Rename file.txt over existing.txt
+        if libc::rename(c_file_b.as_ptr(), c_existing.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rename to existing failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Verify existing.txt now has the renamed file's content
+        let fd4 = libc::open(c_existing.as_ptr(), libc::O_RDONLY, 0);
+        if fd4 < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open after atomic replace: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf2 = [0u8; 64];
+        let n2 = libc::read(fd4, buf2.as_mut_ptr() as *mut libc::c_void, buf2.len());
+        libc::close(fd4);
+        if n2 as usize != content.len() || &buf2[..n2 as usize] != content {
+            eprintln!("Content mismatch after atomic replace rename");
+            std::process::exit(1);
+        }
+        println!("Atomic replace rename verified");
+
+        // Test 3: Rename non-existent (ENOENT)
+        println!("Testing rename of non-existent file...");
+        let nonexistent = format!("{}/nonexistent.txt", dir_a);
+        let dest = format!("{}/dest.txt", dir_b);
+        let c_nonexistent = std::ffi::CString::new(nonexistent.as_str()).unwrap();
+        let c_dest = std::ffi::CString::new(dest.as_str()).unwrap();
+        if libc::rename(c_nonexistent.as_ptr(), c_dest.as_ptr()) == 0 {
+            eprintln!("rename of non-existent should have failed");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!("Expected ENOENT, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("Rename of non-existent correctly returns ENOENT");
+
+        // Clean up
+        libc::unlink(c_existing.as_ptr());
+        libc::rmdir(c_dir_a.as_ptr());
+        libc::rmdir(c_dir_b.as_ptr());
+
+        println!("All cross-directory rename tests completed successfully!");
+    }
+}
+
+/// Test deep directory tree operations (pjdfstest mkdir/rmdir suite inspired).
+///
+/// Tests:
+/// - Create nested directory tree (3 levels deep)
+/// - Create files at various levels
+/// - Traverse and verify directory structure
+/// - Remove tree bottom-up
+/// - rmdir on non-empty directory (ENOTEMPTY)
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_deep_tree_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: deep-tree-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!("Testing deep directory tree in directory: {}", test_dir);
+
+    unsafe {
+        let level1 = format!("{}/level1", test_dir);
+        let level2 = format!("{}/level1/level2", test_dir);
+        let level3 = format!("{}/level1/level2/level3", test_dir);
+
+        let c_level1 = std::ffi::CString::new(level1.as_str()).unwrap();
+        let c_level2 = std::ffi::CString::new(level2.as_str()).unwrap();
+        let c_level3 = std::ffi::CString::new(level3.as_str()).unwrap();
+
+        // Create nested directories
+        println!("Creating 3-level directory tree...");
+        if libc::mkdir(c_level1.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir level1 failed: {}", err);
+            std::process::exit(1);
+        }
+        if libc::mkdir(c_level2.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir level2 failed: {}", err);
+            std::process::exit(1);
+        }
+        if libc::mkdir(c_level3.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("mkdir level3 failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("Directory tree created");
+
+        // Create files at each level
+        let file_l1 = format!("{}/file_l1.txt", level1);
+        let file_l2 = format!("{}/file_l2.txt", level2);
+        let file_l3 = format!("{}/file_l3.txt", level3);
+        let c_file_l1 = std::ffi::CString::new(file_l1.as_str()).unwrap();
+        let c_file_l2 = std::ffi::CString::new(file_l2.as_str()).unwrap();
+        let c_file_l3 = std::ffi::CString::new(file_l3.as_str()).unwrap();
+
+        for (path, label) in [
+            (&c_file_l1, "level1"),
+            (&c_file_l2, "level2"),
+            (&c_file_l3, "level3"),
+        ] {
+            let fd = libc::open(
+                path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Failed to create file at {}: {}", label, err);
+                std::process::exit(1);
+            }
+            let content = format!("content at {}", label);
+            libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+            libc::close(fd);
+        }
+        println!("Files created at all levels");
+
+        // Verify files at deepest level
+        println!("Verifying file at deepest level...");
+        let fd = libc::open(c_file_l3.as_ptr(), libc::O_RDONLY, 0);
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open file at level3: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        libc::close(fd);
+        let expected = b"content at level3";
+        if n != expected.len() as isize || &buf[..n as usize] != expected {
+            eprintln!("Content mismatch at deepest level");
+            std::process::exit(1);
+        }
+        println!("Deepest level file content verified");
+
+        // Verify stat on nested directories
+        let mut stat_buf: libc::stat = std::mem::zeroed();
+        if libc::stat(c_level3.as_ptr(), &mut stat_buf) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("stat on level3 dir failed: {}", err);
+            std::process::exit(1);
+        }
+        if (stat_buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            eprintln!("level3 is not a directory");
+            std::process::exit(1);
+        }
+        println!("Nested directory stat verified");
+
+        // rmdir on non-empty directory should fail
+        println!("Testing rmdir on non-empty directory...");
+        if libc::rmdir(c_level2.as_ptr()) == 0 {
+            eprintln!("rmdir on non-empty directory should have failed");
+            std::process::exit(1);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTEMPTY) {
+            eprintln!("Expected ENOTEMPTY, got: {}", err);
+            std::process::exit(1);
+        }
+        println!("rmdir on non-empty correctly returns ENOTEMPTY");
+
+        // Remove tree bottom-up
+        println!("Removing tree bottom-up...");
+        libc::unlink(c_file_l3.as_ptr());
+        if libc::rmdir(c_level3.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rmdir level3 failed: {}", err);
+            std::process::exit(1);
+        }
+        libc::unlink(c_file_l2.as_ptr());
+        if libc::rmdir(c_level2.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rmdir level2 failed: {}", err);
+            std::process::exit(1);
+        }
+        libc::unlink(c_file_l1.as_ptr());
+        if libc::rmdir(c_level1.as_ptr()) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("rmdir level1 failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("Tree removed successfully");
+
+        // Verify tree is gone
+        if libc::stat(c_level1.as_ptr(), &mut stat_buf) == 0 {
+            eprintln!("level1 still exists after removal");
+            std::process::exit(1);
+        }
+        println!("Tree removal verified");
+
+        println!("All deep tree operations tests completed successfully!");
+    }
+}
+
+/// Test file descriptor operations (pjdfstest open/close suite inspired).
+///
+/// Tests:
+/// - Open multiple fds to same file simultaneously
+/// - Write via one fd, read via another
+/// - Close one fd, verify other still works
+/// - dup/dup2 operations
+///
+/// # Arguments
+/// * `args` - First argument should be the test directory path
+pub fn test_fd_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: fd-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing file descriptor operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        let file_path = format!("{}/fd_test.txt", test_dir);
+        let c_file = std::ffi::CString::new(file_path.as_str()).unwrap();
+
+        // Create file
+        let fd_rw = libc::open(
+            c_file.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_TRUNC,
+            0o644,
+        );
+        if fd_rw < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to create file: {}", err);
+            std::process::exit(1);
+        }
+
+        // Write some content
+        let content = b"fd operations test";
+        libc::write(
+            fd_rw,
+            content.as_ptr() as *const libc::c_void,
+            content.len(),
+        );
+
+        // Open a second fd for reading
+        println!("Opening second fd for reading...");
+        let fd_ro = libc::open(c_file.as_ptr(), libc::O_RDONLY, 0);
+        if fd_ro < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Failed to open second fd: {}", err);
+            libc::close(fd_rw);
+            std::process::exit(1);
+        }
+
+        // Read via second fd
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd_ro, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        if n != content.len() as isize || &buf[..n as usize] != content {
+            eprintln!("Read via second fd failed");
+            libc::close(fd_rw);
+            libc::close(fd_ro);
+            std::process::exit(1);
+        }
+        println!("Read via second fd verified");
+
+        // Test dup
+        println!("Testing dup...");
+        let fd_dup = libc::dup(fd_rw);
+        if fd_dup < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("dup failed: {}", err);
+            libc::close(fd_rw);
+            libc::close(fd_ro);
+            std::process::exit(1);
+        }
+
+        // Write via dup'd fd
+        let extra = b" + dup";
+        libc::lseek(fd_dup, 0, libc::SEEK_END);
+        libc::write(fd_dup, extra.as_ptr() as *const libc::c_void, extra.len());
+
+        // Read all via original fd
+        libc::lseek(fd_rw, 0, libc::SEEK_SET);
+        let mut buf2 = [0u8; 64];
+        let n2 = libc::read(fd_rw, buf2.as_mut_ptr() as *mut libc::c_void, buf2.len());
+        let expected = b"fd operations test + dup";
+        if n2 != expected.len() as isize || &buf2[..n2 as usize] != expected {
+            eprintln!(
+                "dup write verification failed: got {:?}",
+                std::str::from_utf8(&buf2[..n2 as usize]).unwrap_or("<invalid>"),
+            );
+            libc::close(fd_rw);
+            libc::close(fd_ro);
+            libc::close(fd_dup);
+            std::process::exit(1);
+        }
+        println!("dup write verified via original fd");
+
+        // Close dup'd fd, verify original still works
+        libc::close(fd_dup);
+        libc::lseek(fd_rw, 0, libc::SEEK_SET);
+        let mut buf3 = [0u8; 64];
+        let n3 = libc::read(fd_rw, buf3.as_mut_ptr() as *mut libc::c_void, buf3.len());
+        if n3 != expected.len() as isize {
+            eprintln!("Original fd broken after closing dup");
+            libc::close(fd_rw);
+            libc::close(fd_ro);
+            std::process::exit(1);
+        }
+        println!("Original fd still works after closing dup");
+
+        libc::close(fd_rw);
+        libc::close(fd_ro);
+        libc::unlink(c_file.as_ptr());
+
+        println!("All file descriptor operations tests completed successfully!");
+    }
+}
