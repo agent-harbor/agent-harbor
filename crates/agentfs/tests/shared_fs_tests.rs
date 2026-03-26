@@ -368,28 +368,29 @@ async fn setup_mode_with_backstore(
 
 /// Test basic file open/read/write operations.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_basic_open(#[case] transport: Transport) {
+async fn test_basic_open(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_basic_open for {} transport: infrastructure not available",
-            transport
+            "test_basic_open for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_basic_open for {} transport: setup failed: {}",
-                transport, e
+                "test_basic_open for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -398,7 +399,12 @@ async fn test_basic_open(#[case] transport: Transport) {
     let result = setup.run_command("basic-open", &[test_file.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("basic-open test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "basic-open test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 // Note: test_large_file and test_multiple_files are excluded because they require
@@ -407,28 +413,29 @@ async fn test_basic_open(#[case] transport: Transport) {
 
 /// Test directory operations.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_directory_ops(#[case] transport: Transport) {
+async fn test_directory_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_directory_ops for {} transport: infrastructure not available",
-            transport
+            "test_directory_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_directory_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_directory_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -438,8 +445,8 @@ async fn test_directory_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "directory-ops test failed for {} transport: {}",
-            transport, e
+            "directory-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -449,17 +456,18 @@ async fn test_directory_ops(#[case] transport: Transport) {
 /// FSKit is skipped due to known metadata limitations (lstat size discrepancy).
 /// See decomposed tests below for FSKit-compatible metadata coverage.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_metadata_ops(#[case] transport: Transport) {
+async fn test_metadata_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_metadata_ops for {} transport: infrastructure not available",
-            transport
+            "test_metadata_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
@@ -470,12 +478,12 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_metadata_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_metadata_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -485,8 +493,8 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "metadata-ops test failed for {} transport: {}",
-            transport, e
+            "metadata-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -496,17 +504,18 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 /// FSKit is skipped because it doesn't support hard links (ENOTSUP).
 /// See decomposed tests below for FSKit-compatible namespace coverage.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_namespace_ops(#[case] transport: Transport) {
+async fn test_namespace_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_namespace_ops for {} transport: infrastructure not available",
-            transport
+            "test_namespace_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
@@ -517,12 +526,12 @@ async fn test_namespace_ops(#[case] transport: Transport) {
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_namespace_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_namespace_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -532,8 +541,8 @@ async fn test_namespace_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "namespace-ops test failed for {} transport: {}",
-            transport, e
+            "namespace-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -547,28 +556,29 @@ async fn test_namespace_ops(#[case] transport: Transport) {
 
 /// Test symlink operations (create, read via symlink, readlink, remove).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_symlink_ops(#[case] transport: Transport) {
+async fn test_symlink_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_symlink_ops for {} transport: infrastructure not available",
-            transport
+            "test_symlink_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_symlink_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_symlink_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -576,33 +586,39 @@ async fn test_symlink_ops(#[case] transport: Transport) {
     let result = setup.run_command("symlink-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("symlink-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "symlink-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test rename operations (file rename, directory rename, content verification).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_rename_ops(#[case] transport: Transport) {
+async fn test_rename_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_rename_ops for {} transport: infrastructure not available",
-            transport
+            "test_rename_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_rename_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_rename_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -610,7 +626,12 @@ async fn test_rename_ops(#[case] transport: Transport) {
     let result = setup.run_command("rename-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("rename-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "rename-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test unlink operations (create, unlink, verify ENOENT).
@@ -618,28 +639,29 @@ async fn test_rename_ops(#[case] transport: Transport) {
 /// FSKit is skipped: unlink succeeds but stat still finds the file
 /// (directory entry cache not invalidated).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_unlink_ops(#[case] transport: Transport) {
+async fn test_unlink_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_unlink_ops for {} transport: infrastructure not available",
-            transport
+            "test_unlink_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_unlink_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_unlink_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -647,33 +669,39 @@ async fn test_unlink_ops(#[case] transport: Transport) {
     let result = setup.run_command("unlink-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("unlink-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "unlink-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test truncate operations (truncate to smaller size, truncate to 0).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_truncate_ops(#[case] transport: Transport) {
+async fn test_truncate_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_truncate_ops for {} transport: infrastructure not available",
-            transport
+            "test_truncate_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_truncate_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_truncate_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -683,8 +711,8 @@ async fn test_truncate_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "truncate-ops test failed for {} transport: {}",
-            transport, e
+            "truncate-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -698,28 +726,29 @@ async fn test_truncate_ops(#[case] transport: Transport) {
 
 /// Test chmod/fchmod operations with verification via stat.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_chmod_ops(#[case] transport: Transport) {
+async fn test_chmod_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_chmod_ops for {} transport: infrastructure not available",
-            transport
+            "test_chmod_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_chmod_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_chmod_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -727,33 +756,39 @@ async fn test_chmod_ops(#[case] transport: Transport) {
     let result = setup.run_command("chmod-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("chmod-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "chmod-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test utimes/futimes operations with verification via stat.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_time_ops(#[case] transport: Transport) {
+async fn test_time_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_time_ops for {} transport: infrastructure not available",
-            transport
+            "test_time_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_time_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_time_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -761,33 +796,39 @@ async fn test_time_ops(#[case] transport: Transport) {
     let result = setup.run_command("time-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("time-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "time-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test statfs/fstatfs operations.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_statfs_ops(#[case] transport: Transport) {
+async fn test_statfs_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_statfs_ops for {} transport: infrastructure not available",
-            transport
+            "test_statfs_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_statfs_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_statfs_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -795,7 +836,12 @@ async fn test_statfs_ops(#[case] transport: Transport) {
     let result = setup.run_command("statfs-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("statfs-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "statfs-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 // =============================================================================
@@ -804,28 +850,29 @@ async fn test_statfs_ops(#[case] transport: Transport) {
 
 /// Test chown/fchown operations with verification via stat.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_chown_ops(#[case] transport: Transport) {
+async fn test_chown_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_chown_ops for {} transport: infrastructure not available",
-            transport
+            "test_chown_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_chown_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_chown_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -833,33 +880,39 @@ async fn test_chown_ops(#[case] transport: Transport) {
     let result = setup.run_command("chown-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("chown-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "chown-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test open flag combinations (O_CREAT|O_EXCL, O_APPEND, O_TRUNC, ENOENT).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_open_modes_ops(#[case] transport: Transport) {
+async fn test_open_modes_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_open_modes_ops for {} transport: infrastructure not available",
-            transport
+            "test_open_modes_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_open_modes_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_open_modes_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -871,36 +924,37 @@ async fn test_open_modes_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "open-modes-ops test failed for {} transport: {}",
-            transport, e
+            "open-modes-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test ftruncate operations via file descriptor (shrink, zero, grow).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_ftruncate_ops(#[case] transport: Transport) {
+async fn test_ftruncate_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_ftruncate_ops for {} transport: infrastructure not available",
-            transport
+            "test_ftruncate_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_ftruncate_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_ftruncate_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -910,36 +964,37 @@ async fn test_ftruncate_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "ftruncate-ops test failed for {} transport: {}",
-            transport, e
+            "ftruncate-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test rmdir operations (empty dir, non-empty dir, ENOENT, ENOTDIR).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_rmdir_ops(#[case] transport: Transport) {
+async fn test_rmdir_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_rmdir_ops for {} transport: infrastructure not available",
-            transport
+            "test_rmdir_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_rmdir_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_rmdir_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -947,33 +1002,39 @@ async fn test_rmdir_ops(#[case] transport: Transport) {
     let result = setup.run_command("rmdir-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("rmdir-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "rmdir-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test mkdir operations (mode preservation, EEXIST, ENOENT).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_mkdir_ops(#[case] transport: Transport) {
+async fn test_mkdir_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_mkdir_ops for {} transport: infrastructure not available",
-            transport
+            "test_mkdir_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_mkdir_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_mkdir_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -981,7 +1042,12 @@ async fn test_mkdir_ops(#[case] transport: Transport) {
     let result = setup.run_command("mkdir-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("mkdir-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "mkdir-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 // =============================================================================
@@ -992,17 +1058,18 @@ async fn test_mkdir_ops(#[case] transport: Transport) {
 ///
 /// FSKit is skipped: hard links not supported (ENOTSUP).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_link_ops(#[case] transport: Transport) {
+async fn test_link_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_link_ops for {} transport: infrastructure not available",
-            transport
+            "test_link_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
@@ -1013,12 +1080,12 @@ async fn test_link_ops(#[case] transport: Transport) {
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_link_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_link_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1026,33 +1093,39 @@ async fn test_link_ops(#[case] transport: Transport) {
     let result = setup.run_command("link-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("link-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "link-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test write/read patterns (pwrite, seek, multi-write, content verification).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_write_read_ops(#[case] transport: Transport) {
+async fn test_write_read_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_write_read_ops for {} transport: infrastructure not available",
-            transport
+            "test_write_read_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_write_read_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_write_read_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1064,36 +1137,40 @@ async fn test_write_read_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "write-read-ops test failed for {} transport: {}",
-            transport, e
+            "write-read-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test cross-directory rename and atomic replace.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_rename_cross_dir_ops(#[case] transport: Transport) {
+async fn test_rename_cross_dir_ops(
+    #[case] transport: Transport,
+    #[case] backstore: BackstoreConfig,
+) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_rename_cross_dir_ops for {} transport: infrastructure not available",
-            transport
+            "test_rename_cross_dir_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_rename_cross_dir_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_rename_cross_dir_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1108,36 +1185,37 @@ async fn test_rename_cross_dir_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "rename-cross-dir-ops test failed for {} transport: {}",
-            transport, e
+            "rename-cross-dir-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test deep directory tree operations (nested mkdir, files at depth, bottom-up removal).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_deep_tree_ops(#[case] transport: Transport) {
+async fn test_deep_tree_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_deep_tree_ops for {} transport: infrastructure not available",
-            transport
+            "test_deep_tree_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_deep_tree_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_deep_tree_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1147,36 +1225,37 @@ async fn test_deep_tree_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "deep-tree-ops test failed for {} transport: {}",
-            transport, e
+            "deep-tree-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test file descriptor operations (dup, multiple fds to same file, write via one read via another).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_fd_ops(#[case] transport: Transport) {
+async fn test_fd_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_fd_ops for {} transport: infrastructure not available",
-            transport
+            "test_fd_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_fd_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_fd_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1184,7 +1263,12 @@ async fn test_fd_ops(#[case] transport: Transport) {
     let result = setup.run_command("fd-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("fd-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "fd-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 // =============================================================================
@@ -1193,28 +1277,29 @@ async fn test_fd_ops(#[case] transport: Transport) {
 
 /// Test O_APPEND write semantics (writes always go to end of file).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_append_ops(#[case] transport: Transport) {
+async fn test_append_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_append_ops for {} transport: infrastructure not available",
-            transport
+            "test_append_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_append_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_append_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1222,33 +1307,39 @@ async fn test_append_ops(#[case] transport: Transport) {
     let result = setup.run_command("append-ops", &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
 
-    result.unwrap_or_else(|e| panic!("append-ops test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "append-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 /// Test readlink and symlink target verification (lstat shows S_IFLNK, stat follows).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_readlink_ops(#[case] transport: Transport) {
+async fn test_readlink_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_readlink_ops for {} transport: infrastructure not available",
-            transport
+            "test_readlink_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_readlink_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_readlink_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1258,36 +1349,37 @@ async fn test_readlink_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "readlink-ops test failed for {} transport: {}",
-            transport, e
+            "readlink-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test open-unlink-read pattern (fd survives unlink, read/write still work).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_unlink_open_fd_ops(#[case] transport: Transport) {
+async fn test_unlink_open_fd_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_unlink_open_fd_ops for {} transport: infrastructure not available",
-            transport
+            "test_unlink_open_fd_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_unlink_open_fd_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_unlink_open_fd_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1299,36 +1391,37 @@ async fn test_unlink_open_fd_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "unlink-open-fd-ops test failed for {} transport: {}",
-            transport, e
+            "unlink-open-fd-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test POSIX error conditions for path operations (ENAMETOOLONG, ENOTDIR, etc.).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_error_path_ops(#[case] transport: Transport) {
+async fn test_error_path_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_error_path_ops for {} transport: infrastructure not available",
-            transport
+            "test_error_path_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_error_path_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_error_path_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1340,36 +1433,37 @@ async fn test_error_path_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "error-path-ops test failed for {} transport: {}",
-            transport, e
+            "error-path-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test file descriptor lifecycle edge cases (dup2, shared positions, independent fds).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_fd_lifecycle_ops(#[case] transport: Transport) {
+async fn test_fd_lifecycle_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_fd_lifecycle_ops for {} transport: infrastructure not available",
-            transport
+            "test_fd_lifecycle_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_fd_lifecycle_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_fd_lifecycle_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1381,36 +1475,37 @@ async fn test_fd_lifecycle_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "fd-lifecycle-ops test failed for {} transport: {}",
-            transport, e
+            "fd-lifecycle-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test sparse file and truncation edge cases (ftruncate extend, seek holes, truncate+extend).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_sparse_file_ops(#[case] transport: Transport) {
+async fn test_sparse_file_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_sparse_file_ops for {} transport: infrastructure not available",
-            transport
+            "test_sparse_file_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_sparse_file_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_sparse_file_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1422,36 +1517,37 @@ async fn test_sparse_file_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "sparse-file-ops test failed for {} transport: {}",
-            transport, e
+            "sparse-file-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test chmod permission bits actually affect file access (EACCES, mode preservation, symlink target).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_chmod_perm_ops(#[case] transport: Transport) {
+async fn test_chmod_perm_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_chmod_perm_ops for {} transport: infrastructure not available",
-            transport
+            "test_chmod_perm_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_chmod_perm_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_chmod_perm_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1463,118 +1559,37 @@ async fn test_chmod_perm_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "chmod-perm-ops test failed for {} transport: {}",
-            transport, e
-        )
-    });
-}
-
-// =============================================================================
-// FSKit-specific backstore tests
-// =============================================================================
-//
-// These test FSKit with different backstore configurations. The pre-existing
-// mount is InMemory-based, so BumpAllocator always creates a fresh mount.
-
-/// Test basic-open with different FSKit backstore configurations.
-#[rstest]
-#[case::fskit_inmemory(BackstoreConfig::InMemory)]
-#[case::fskit_bump(BackstoreConfig::BumpAllocator)]
-#[tokio::test]
-#[serial(agentfs_shared)]
-async fn test_fskit_basic_open_backstores(#[case] backstore: BackstoreConfig) {
-    if !transport_available(Transport::FSKit) {
-        skip_void!(&format!(
-            "test_fskit_basic_open_backstores ({:?}): FSKit infrastructure not available",
-            backstore
-        ));
-    }
-
-    require_test_helper!();
-
-    let setup = match TestSetup::new(Transport::FSKit, backstore).await {
-        Ok(s) => s,
-        Err(e) => {
-            skip_void!(&format!(
-                "test_fskit_basic_open_backstores ({:?}): setup failed: {}",
-                backstore, e
-            ));
-        }
-    };
-
-    let test_file = setup.working_dir.join("basic_open_test.txt");
-    let result = setup.run_command("basic-open", &[test_file.to_str().unwrap()]).await;
-    setup.teardown().await;
-
-    result.unwrap_or_else(|e| {
-        panic!(
-            "basic-open test failed for FSKit ({:?}) backstore: {}",
-            backstore, e
-        )
-    });
-}
-
-/// Test directory-ops with different FSKit backstore configurations.
-#[rstest]
-#[case::fskit_inmemory(BackstoreConfig::InMemory)]
-#[case::fskit_bump(BackstoreConfig::BumpAllocator)]
-#[tokio::test]
-#[serial(agentfs_shared)]
-async fn test_fskit_directory_ops_backstores(#[case] backstore: BackstoreConfig) {
-    if !transport_available(Transport::FSKit) {
-        skip_void!(&format!(
-            "test_fskit_directory_ops_backstores ({:?}): FSKit infrastructure not available",
-            backstore
-        ));
-    }
-
-    require_test_helper!();
-
-    let setup = match TestSetup::new(Transport::FSKit, backstore).await {
-        Ok(s) => s,
-        Err(e) => {
-            skip_void!(&format!(
-                "test_fskit_directory_ops_backstores ({:?}): setup failed: {}",
-                backstore, e
-            ));
-        }
-    };
-
-    let result = setup.run_command("directory-ops", &[setup.working_dir.to_str().unwrap()]).await;
-    setup.teardown().await;
-
-    result.unwrap_or_else(|e| {
-        panic!(
-            "directory-ops test failed for FSKit ({:?}) backstore: {}",
-            backstore, e
+            "chmod-perm-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test large directory operations (100 files, readdir, partial delete, nested dirs).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_large_dir_ops(#[case] transport: Transport) {
+async fn test_large_dir_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_large_dir_ops for {} transport: infrastructure not available",
-            transport
+            "test_large_dir_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_large_dir_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_large_dir_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1584,8 +1599,8 @@ async fn test_large_dir_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "large-dir-ops test failed for {} transport: {}",
-            transport, e
+            "large-dir-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -1593,28 +1608,29 @@ async fn test_large_dir_ops(#[case] transport: Transport) {
 /// Test atomic rename operations and edge cases (content preservation, atomic replace,
 /// inode preservation, directory rename, same-path no-op, ENOENT, file-over-dir error).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_atomic_rename_ops(#[case] transport: Transport) {
+async fn test_atomic_rename_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_atomic_rename_ops for {} transport: infrastructure not available",
-            transport
+            "test_atomic_rename_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_atomic_rename_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_atomic_rename_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1626,36 +1642,37 @@ async fn test_atomic_rename_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "atomic-rename-ops test failed for {} transport: {}",
-            transport, e
+            "atomic-rename-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test symlink edge cases (dangling, chains, write-through, permissions, EEXIST).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_symlink_edge_ops(#[case] transport: Transport) {
+async fn test_symlink_edge_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_symlink_edge_ops for {} transport: infrastructure not available",
-            transport
+            "test_symlink_edge_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_symlink_edge_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_symlink_edge_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1667,36 +1684,37 @@ async fn test_symlink_edge_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "symlink-edge-ops test failed for {} transport: {}",
-            transport, e
+            "symlink-edge-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test advanced open(2) flag combinations (O_EXCL, O_TRUNC, O_DIRECTORY, O_NOFOLLOW, umask, O_RDWR).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_open_flags_ops(#[case] transport: Transport) {
+async fn test_open_flags_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_open_flags_ops for {} transport: infrastructure not available",
-            transport
+            "test_open_flags_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_open_flags_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_open_flags_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1708,36 +1726,37 @@ async fn test_open_flags_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "open-flags-ops test failed for {} transport: {}",
-            transport, e
+            "open-flags-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
 
 /// Test timestamp manipulation (mtime on create, write, utimes, chmod, rename).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_timestamp_ops(#[case] transport: Transport) {
+async fn test_timestamp_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_timestamp_ops for {} transport: infrastructure not available",
-            transport
+            "test_timestamp_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_timestamp_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_timestamp_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1747,8 +1766,8 @@ async fn test_timestamp_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "timestamp-ops test failed for {} transport: {}",
-            transport, e
+            "timestamp-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -1757,28 +1776,29 @@ async fn test_timestamp_ops(#[case] transport: Transport) {
 ///
 /// Uses best-effort / SKIP semantics for nlink tracking where interpose may not update counts.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_nlink_count_ops(#[case] transport: Transport) {
+async fn test_nlink_count_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_nlink_count_ops for {} transport: infrastructure not available",
-            transport
+            "test_nlink_count_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_nlink_count_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_nlink_count_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1790,8 +1810,8 @@ async fn test_nlink_count_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "nlink-count-ops test failed for {} transport: {}",
-            transport, e
+            "nlink-count-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -1801,28 +1821,29 @@ async fn test_nlink_count_ops(#[case] transport: Transport) {
 /// Permission-sensitive sub-tests use SKIP semantics when running as root or in a
 /// permissive environment.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_access_check_ops(#[case] transport: Transport) {
+async fn test_access_check_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_access_check_ops for {} transport: infrastructure not available",
-            transport
+            "test_access_check_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_access_check_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_access_check_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1834,8 +1855,8 @@ async fn test_access_check_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "access-check-ops test failed for {} transport: {}",
-            transport, e
+            "access-check-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -1846,28 +1867,29 @@ async fn test_access_check_ops(#[case] transport: Transport) {
 /// the correct offset, pwrite preserves the caller's file position, and that writev/readv
 /// scatter/gather across multiple iovecs round-trip correctly.
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_scatter_gather_ops(#[case] transport: Transport) {
+async fn test_scatter_gather_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_scatter_gather_ops for {} transport: infrastructure not available",
-            transport
+            "test_scatter_gather_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_scatter_gather_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_scatter_gather_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1879,8 +1901,8 @@ async fn test_scatter_gather_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "scatter-gather-ops test failed for {} transport: {}",
-            transport, e
+            "scatter-gather-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
@@ -1888,28 +1910,29 @@ async fn test_scatter_gather_ops(#[case] transport: Transport) {
 /// Test rename edge cases inspired by pjdfstest (directory-over-directory semantics,
 /// rename into own subdirectory, parent directory entry updates).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
 #[serial(agentfs_shared)]
-async fn test_rename_edge_ops(#[case] transport: Transport) {
+async fn test_rename_edge_ops(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_rename_edge_ops for {} transport: infrastructure not available",
-            transport
+            "test_rename_edge_ops for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
         ));
     }
 
     require_test_helper!();
 
-    let setup = match TestSetup::new(transport, BackstoreConfig::InMemory).await {
+    let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_rename_edge_ops for {} transport: setup failed: {}",
-                transport, e
+                "test_rename_edge_ops for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
             ));
         }
     };
@@ -1921,8 +1944,8 @@ async fn test_rename_edge_ops(#[case] transport: Transport) {
 
     result.unwrap_or_else(|e| {
         panic!(
-            "rename-edge-ops test failed for {} transport: {}",
-            transport, e
+            "rename-edge-ops test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
         )
     });
 }
