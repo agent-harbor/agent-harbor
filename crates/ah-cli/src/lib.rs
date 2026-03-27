@@ -140,6 +140,8 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum AgentCommands {
+    /// Interactive branch management (create, enter, list, delete)
+    Branch(agent::branch::BranchArgs),
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentFsCommands,

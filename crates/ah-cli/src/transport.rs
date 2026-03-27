@@ -49,6 +49,12 @@ pub fn build_branch_list_request() -> agentfs_proto::Request {
 }
 
 #[cfg(feature = "agentfs")]
+/// Build a branch delete request
+pub fn build_branch_delete_request(branch: String, force: bool) -> agentfs_proto::Request {
+    agentfs_proto::Request::branch_delete(branch, force)
+}
+
+#[cfg(feature = "agentfs")]
 /// Build an interpose get request
 pub fn build_interpose_get_request(key: String) -> agentfs_proto::Request {
     agentfs_proto::Request::interpose_setget(key, None)

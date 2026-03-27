@@ -3083,6 +3083,175 @@ NOTES
   - Browser executable option supports Chromium-based browsers: Chromium, Chrome, Edge
 ```
 
+#### ah agent branch
+
+```text
+ah agent branch [SUBCOMMAND] [OPTIONS]
+
+DESCRIPTION
+  Interactive branch management for AgentFS filesystem branches. Creates,
+  enters, lists, and deletes branches. When invoked without a subcommand,
+  opens an interactive fuzzy selector to choose and enter an existing branch.
+
+  Branches provide isolated filesystem views (copy-on-write overlays) for
+  agent coding sessions. They are stackable with `ah agent sandbox` — enter
+  a branch first, then launch a sandbox inside the branch shell for full
+  process + filesystem isolation.
+
+SUBCOMMANDS
+  create    Create a new branch and optionally enter it
+  enter     Enter an existing branch (fuzzy select if no ID given)
+  list      List active branches
+  delete    Delete a branch and reclaim its storage
+
+GLOBAL OPTIONS
+  --mount <PATH>     AgentFS mount point (default: $XDG_RUNTIME_DIR/agentfs)
+```
+
+##### ah agent branch create
+
+```text
+ah agent branch create [SNAPSHOT_ID] [OPTIONS]
+
+DESCRIPTION
+  Create a new AgentFS branch, optionally from a specific snapshot. If no
+  snapshot ID is given, the most recent snapshot is used. By default, enters
+  the branch by spawning the user's $SHELL.
+
+OPTIONS
+  --name <NAME>              Human-readable name for the branch
+  --command <CMD...>         Command to run inside the branch (default: $SHELL)
+  --fs-snapshots <TYPE>      Filesystem snapshot provider override (for --dry-run)
+  --dry-run                  Report what kind of snapshot would be created without
+                             actually creating anything (provider, score, CoW support)
+  --no-enter                 Create the branch but don't enter it
+
+ARGUMENTS
+  SNAPSHOT_ID                Snapshot ID to branch from (default: most recent)
+```
+
+Examples:
+
+```bash
+# Create a branch from the latest snapshot and enter it
+ah agent branch create --name my-feature
+
+# Dry-run: see which provider would be used
+ah agent branch create --dry-run
+
+# Create a branch without entering it
+ah agent branch create --no-enter --name experiment
+```
+
+Exit codes:
+
+- 0 success (or dry-run report); non-zero on creation errors or missing snapshots.
+
+##### ah agent branch enter
+
+```text
+ah agent branch enter [BRANCH] [--] [COMMAND...]
+
+DESCRIPTION
+  Enter an existing AgentFS branch. If no branch ID or name is given, opens
+  an interactive fuzzy selector. Spawns $SHELL by default, or the specified
+  command. Sets the AH_BRANCH_ID environment variable in the spawned process
+  for integration with `ah agent sandbox`.
+
+ARGUMENTS
+  BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
+  COMMAND                    Command to run (default: $SHELL)
+```
+
+Examples:
+
+```bash
+# Interactive fuzzy-select a branch
+ah agent branch enter
+
+# Enter a specific branch by ID
+ah agent branch enter 0000000000000042
+
+# Enter a branch and run a specific command
+ah agent branch enter my-feature -- bash -c "make test"
+```
+
+Exit codes:
+
+- 0 success; non-zero on branch lookup failure or command exit code propagation.
+
+##### ah agent branch list
+
+```text
+ah agent branch list [OPTIONS]
+
+DESCRIPTION
+  List all active AgentFS branches.
+
+OPTIONS
+  --json                     Emit machine-readable JSON output
+```
+
+Examples:
+
+```bash
+ah agent branch list
+ah agent branch list --json
+```
+
+Exit codes:
+
+- 0 success; non-zero on communication errors with the AgentFS daemon.
+
+##### ah agent branch delete
+
+```text
+ah agent branch delete [BRANCH] [OPTIONS]
+
+DESCRIPTION
+  Delete an AgentFS branch and reclaim its storage. If no branch ID or name
+  is given, opens an interactive fuzzy selector. Prompts for confirmation
+  unless --yes is given.
+
+OPTIONS
+  -f, --force                Force deletion even if branch has bound processes
+  -y, --yes                  Skip confirmation prompt
+
+ARGUMENTS
+  BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
+```
+
+Examples:
+
+```bash
+# Interactive deletion with confirmation
+ah agent branch delete
+
+# Force-delete a specific branch
+ah agent branch delete my-feature --force --yes
+```
+
+Exit codes:
+
+- 0 success; non-zero on deletion errors.
+
+##### Stacking with ah agent sandbox
+
+Branches and sandboxes are designed to be stackable. The recommended workflow is:
+
+1. Enter a branch (provides filesystem isolation via CoW overlay):
+
+   ```bash
+   ah agent branch enter my-feature
+   ```
+
+2. Inside the branch shell, add process isolation:
+   ```bash
+   ah agent sandbox -- bash
+   ```
+
+The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
+
 - Filesystem (AgentFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.
   - `ah agent fs snapshot [--recorder-socket <PATH>]` — Create a snapshot of the enclosing repository session.

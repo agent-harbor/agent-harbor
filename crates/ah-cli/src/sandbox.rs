@@ -503,6 +503,9 @@ impl SandboxRunArgs {
             ..
         } = self;
 
+        // Auto-detect branch ID from environment (set by `ah agent branch enter`)
+        let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
+
         if sandbox_type != "local" {
             return Err(anyhow::anyhow!(
                 "Only 'local' sandbox type is currently supported"

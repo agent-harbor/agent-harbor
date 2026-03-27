@@ -128,6 +128,7 @@ async fn main() -> Result<()> {
             subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
         }
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+            AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
             AgentCommands::Fs {
                 subcommand: ref cmd,
             } => cmd.clone().run().await,
