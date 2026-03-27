@@ -643,6 +643,8 @@ control_reset_drafts() {
 }
 
 reset_attached_dashboard_drafts_to_baseline() {
+  [[ "$ATTACH_MODE" == "true" ]] || return 0
+
   local primary_agent
   primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
 
@@ -660,6 +662,7 @@ reset_attached_dashboard_drafts_to_baseline() {
 }
 
 control_inspect_json() {
+  [[ "$ATTACH_MODE" == "true" ]] || return 1
   "${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json
 }
 
@@ -2764,6 +2767,8 @@ apply_attached_launch_options() {
 }
 
 clear_visible_tasks_in_attached_dashboard() {
+  [[ "$ATTACH_MODE" == "true" ]] || return 0
+
   local attempts=0
   local inspect_json task_id task_status clear_target stop_target
 
@@ -6873,7 +6878,8 @@ run_section_an() {
       launch_task_for_current_agent "$(scenario_prompt "DS-296" "tokens" "$iter")" "$iter" || true
       local quick_timeout
       quick_timeout="$(quick_task_timeout_for_current_agent)"
-      wait_for_status "Completed|Idle|Paused" "$quick_timeout" 2 || true
+      wait_for_pattern 'token.?out|output tokens|tokens out|↓[[:space:]]*[0-9]+(\.[0-9]+)?[KMB]?|total out' "$quick_timeout" 2 ||
+        wait_for_quick_task_completion_signal "Completed|Idle|Paused" "$quick_timeout" 2 || true
       save_trace "DS-296" "token_visibility_iter${iter}"
       if capture_pane | grep -qiE 'token.?out|output tokens|tokens out|↓[[:space:]]*[0-9]+(\.[0-9]+)?[KMB]?|total out'; then
         record_result "DS-296" "PASS" "Default-width card exposed token-out metadata without a resize (iter $iter)"

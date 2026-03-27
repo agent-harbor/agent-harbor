@@ -769,7 +769,8 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
         .expect("reset_attached_dashboard_drafts_to_baseline() should exist");
 
     assert!(
-        reset_fn.contains("restore_attached_primary_draft_launch_defaults")
+        reset_fn.contains("[[ \"$ATTACH_MODE\" == \"true\" ]] || return 0")
+            && reset_fn.contains("restore_attached_primary_draft_launch_defaults")
             && reset_fn.contains("primary_agent=\"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\"")
             && reset_fn.contains("set_attached_dashboard_agents \"$primary_agent\"")
             && reset_fn.contains(
@@ -778,7 +779,7 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
             && reset_fn.contains("wait_for_attached_draft_primary_agent_family 10")
             && reset_fn.contains("clear_visible_tasks_in_attached_dashboard")
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
-        "attached baseline reset should explicitly restore the exact primary agent, reapply launch defaults, clear leftover task cards, and wait for the draft to settle"
+        "attached baseline reset should no-op outside attach mode, explicitly restore the exact primary agent, reapply launch defaults, clear leftover task cards, and wait for the draft to settle"
     );
     assert!(
         !reset_fn.contains("normalize_attached_primary_draft_state || true")
@@ -2907,6 +2908,34 @@ fn qa_script_ds296_accepts_compact_token_metadata_forms() {
 }
 
 #[test]
+fn qa_script_ds296_does_not_block_on_completion_after_token_metadata_appears() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds296_does_not_block_on_completion_after_token_metadata_appears",
+    );
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_an.contains(
+            "wait_for_pattern 'token.?out|output tokens|tokens out|↓[[:space:]]*[0-9]+(\\.[0-9]+)?[KMB]?|total out' \"$quick_timeout\" 2 ||"
+        ) && section_an.contains(
+            "wait_for_quick_task_completion_signal \"Completed|Idle|Paused\" \"$quick_timeout\" 2 || true"
+        ),
+        "DS-296 should treat visible token metadata as the primary success signal and only fall back to quick completion states"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-296 prioritizes visible token metadata before completion fallback"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_ds300_accepts_restored_draft_with_failed_task_feedback() {
     let (mut log, _log_path) =
         common::create_test_log("qa_script_ds300_accepts_restored_draft_with_failed_task_feedback");
@@ -2993,6 +3022,39 @@ fn qa_script_launch_options_save_clicks_accept_and_clears_stale_modal() {
     writeln!(
         log,
         "PASS: attached launch-options saves use the accept button and clear stale modals"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_cleanup_helpers_noop_outside_attach_mode() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_cleanup_helpers_noop_outside_attach_mode");
+
+    let source = read_qa_script();
+    let inspect_fn = source
+        .split("control_inspect_json() {")
+        .nth(1)
+        .expect("control_inspect_json() should exist");
+    let clear_fn = source
+        .split("clear_visible_tasks_in_attached_dashboard() {")
+        .nth(1)
+        .expect("clear_visible_tasks_in_attached_dashboard() should exist");
+    let reset_fn = source
+        .split("reset_attached_dashboard_drafts_to_baseline() {")
+        .nth(1)
+        .expect("reset_attached_dashboard_drafts_to_baseline() should exist");
+
+    assert!(
+        inspect_fn.contains("[[ \"$ATTACH_MODE\" == \"true\" ]] || return 1")
+            && clear_fn.contains("[[ \"$ATTACH_MODE\" == \"true\" ]] || return 0")
+            && reset_fn.contains("[[ \"$ATTACH_MODE\" == \"true\" ]] || return 0"),
+        "Attached inspect and cleanup helpers should bail out cleanly during fresh non-attached reruns instead of invoking ah tui --name with an empty instance"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached cleanup helpers bail out cleanly outside attach mode"
     )
     .unwrap();
 }
