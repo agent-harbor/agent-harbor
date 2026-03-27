@@ -23,19 +23,14 @@ if [ ! -x "$CLI_BIN" ]; then
   exit 1
 fi
 
-# Get the socket path using daemonctl (handles worktree isolation)
-if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
-  SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
-else
-  SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
-fi
+# Compute the worktree-specific socket path.
+# IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
+# that env var may point to the system-wide (systemd socket-activated) daemon.
+# These dev scripts must only target the worktree-specific dev daemon.
+SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
 
 # Print the centralized log directory so developers know where to look
-if [ -n "${AH_FS_SNAPSHOTS_LOG_DIR:-}" ]; then
-  LOG_DIR="$AH_FS_SNAPSHOTS_LOG_DIR"
-else
-  LOG_DIR="$("$CLI_BIN" print-log-dir)"
-fi
+LOG_DIR="$(env -u AH_FS_SNAPSHOTS_LOG_DIR "$CLI_BIN" print-log-dir)"
 echo "Log dir: $LOG_DIR"
 
 # Check if daemon is responding

@@ -113,11 +113,14 @@ if [ ! -x "$DAEMON_BIN" ]; then
 fi
 
 # ── Worktree-isolated paths (computed BEFORE sudo) ───────────────────────────
-if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
-  SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
-else
-  SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
-fi
+# Worktree isolation: compute the socket path BEFORE running sudo.
+# The daemon runs as root and can't detect the git worktree properly,
+# so we use daemonctl (running as the user) to compute the correct path.
+#
+# IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
+# that env var may point to the system-wide (systemd socket-activated) daemon.
+# These dev scripts must only target the worktree-specific dev daemon.
+SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
 
 if [ -n "${AGENTFS_FUSE_RUNTIME_DIR:-}" ]; then
   FUSE_RUNTIME_DIR="$AGENTFS_FUSE_RUNTIME_DIR"

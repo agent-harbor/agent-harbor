@@ -13,11 +13,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 
-# Get the socket path using daemonctl (handles worktree isolation)
-if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
-  SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
-elif [ -x "$CLI_BIN" ]; then
-  SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
+# Compute the worktree-specific socket path.
+# IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
+# that env var may point to the system-wide (systemd socket-activated) daemon.
+# These dev scripts must only target the worktree-specific dev daemon.
+if [ -x "$CLI_BIN" ]; then
+  SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
 else
   # Fallback if binary not built
   OS_NAME="$(uname -s)"
@@ -85,6 +86,17 @@ if [ -z "$DAEMON_PID" ]; then
 fi
 
 echo "Found daemon PID: $DAEMON_PID"
+
+# Safety guard: never kill PID 1 (systemd) or other low system PIDs.
+# If fuser/lsof returns PID 1, it means the socket is owned by systemd
+# (socket activation), not a dev daemon. Killing PID 1 with SIGINT reboots
+# the machine.
+if [ "$DAEMON_PID" -lt 100 ] 2>/dev/null; then
+  echo "ERROR: Refusing to kill PID $DAEMON_PID (system process)."
+  echo "The socket at $SOCKET_PATH appears to be managed by systemd, not a dev daemon."
+  echo "Use 'systemctl stop ah-fs-snapshots-daemon' to manage the system-wide daemon."
+  exit 1
+fi
 
 # Graceful stop (SIGINT)
 sudo kill -INT "$DAEMON_PID" 2>/dev/null || true
