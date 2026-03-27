@@ -564,3 +564,8 @@ fs_test!(test_rename_dir_ops, "rename-dir-ops");
 fs_test!(test_chmod_symlink_ops, "chmod-symlink-ops");
 fs_test!(test_stat_nlink_file_ops, "stat-nlink-file-ops");
 fs_test!(test_open_trunc_append_ops, "open-trunc-append-ops");
+fs_test!(test_rename_file_over_file_ops, "rename-file-over-file-ops");
+fs_test!(test_unlink_nlink_zero_ops, "unlink-nlink-zero-ops");
+fs_test!(test_mkdir_nlink_ops, "mkdir-nlink-ops");
+fs_test!(test_open_rdonly_write_ops, "open-rdonly-write-ops");
+fs_test!(test_stat_dev_ino_ops, "stat-dev-ino-ops");

@@ -140,6 +140,11 @@ fn main() {
         "chmod-symlink-ops" => special::test_chmod_symlink_ops(test_args),
         "stat-nlink-file-ops" => special::test_stat_nlink_file_ops(test_args),
         "open-trunc-append-ops" => special::test_open_trunc_append_ops(test_args),
+        "rename-file-over-file-ops" => special::test_rename_file_over_file_ops(test_args),
+        "unlink-nlink-zero-ops" => special::test_unlink_nlink_zero_ops(test_args),
+        "mkdir-nlink-ops" => special::test_mkdir_nlink_ops(test_args),
+        "open-rdonly-write-ops" => special::test_open_rdonly_write_ops(test_args),
+        "stat-dev-ino-ops" => special::test_stat_dev_ino_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
