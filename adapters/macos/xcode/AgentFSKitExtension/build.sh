@@ -158,7 +158,14 @@ else
   cp "$BINARY_PATH" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS/"
 fi
 
-# Copy Info.plist from the source tree (single source of truth)
-cp "$SCRIPT_DIR/AgentFSKitExtension/Info.plist" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist"
+# Copy Info.plist from the source tree and resolve Xcode build variables.
+# The source plist uses $(VARIABLE) placeholders that Xcode resolves at build
+# time. Since we build with SwiftPM, we resolve them here.
+sed -e 's/$(DEVELOPMENT_LANGUAGE)/en/g' \
+  -e 's/$(EXECUTABLE_NAME)/AgentFSKitExtension/g' \
+  -e 's/$(PRODUCT_NAME)/AgentFSKitExtension/g' \
+  -e 's/$(PRODUCT_MODULE_NAME)/AgentFSKitExtension/g' \
+  "$SCRIPT_DIR/AgentFSKitExtension/Info.plist" \
+  >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist"
 
 echo "Extension build complete. Bundle created at: $SCRIPT_DIR/AgentFSKitExtension.appex"
