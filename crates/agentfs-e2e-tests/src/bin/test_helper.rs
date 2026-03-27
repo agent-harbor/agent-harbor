@@ -151,6 +151,15 @@ fn main() {
         "fcntl-flags-ops" => special::test_fcntl_flags_ops(test_args),
         "fcntl-dupfd-ops" => special::test_fcntl_dupfd_ops(test_args),
         "fstatat-ops" => special::test_fstatat_ops(test_args),
+        "fchown-fd-ops" => special::test_fchown_fd_ops(test_args),
+        "rename-file-over-dir-ops" => special::test_rename_file_over_dir_ops(test_args),
+        "multi-fd-seek-ops" => special::test_multi_fd_seek_ops(test_args),
+        "truncate-extend-ops" => special::test_truncate_extend_ops(test_args),
+        "rmdir-error-ops" => special::test_rmdir_error_ops(test_args),
+        "mmap-rw-ops" => special::test_mmap_rw_ops(test_args),
+        "link-perm-error-ops" => special::test_link_perm_error_ops(test_args),
+        "symlink-target-ops" => special::test_symlink_target_ops(test_args),
+        "chdir-getcwd-ops" => special::test_chdir_getcwd_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

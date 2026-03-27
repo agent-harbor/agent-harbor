@@ -112,3 +112,12 @@ atfam_*
 fctl_*
 fdupfd_*
 fstat_at_*
+fchown_fd_*
+rfof_*
+mfds_*
+trext_*
+rmde_*
+mmap_rw_*
+lnke_*
+symt_*
+chdir_*
