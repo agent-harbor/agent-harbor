@@ -113,7 +113,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // dashboard navigation setup in the mock dashboard binary.
     if std::env::var_os("AH_TUI_TEST_SUSPEND_DASHBOARD_HANDOFF").is_some() {
         view_model.set_dashboard_mouse_handoff_suspended(true);
-        view_model.settings.mouse_enabled = Some(false);
         view_model.status_bar.status_message =
             Some("Focused task pane • draft mouse actions suspended (F2 to re-enable)".to_string());
         view_model.needs_redraw = true;
@@ -151,6 +150,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     view_cache.logo_protocol = logo_protocol;
     let mut hit_registry: HitTestRegistry<MouseAction> = HitTestRegistry::new();
     let mut applied_mouse_capture = terminal::mouse_capture_enabled();
+    // Treat the initial observed client count as "not yet applied" so the very
+    // first attached dashboard client also receives a fresh mouse-capture
+    // enable on the next tick. Named dashboards started via `ah tui --name`
+    // often begin with an already-attached tmux client, so initializing this to
+    // the live count would skip the first reapply entirely and leave the
+    // dashboard's first real mouse click inert.
+    let mut current_tmux_pane_client_count = 0;
+    let mut startup_mouse_capture_reapply_ticks_remaining = 300usize;
 
     // Load initial tasks to populate the UI
     view_model.load_initial_tasks().await?;
@@ -269,7 +276,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         // the dashboard — clear immediately so buttons are clickable again.
                         if view_model.is_dashboard_mouse_handoff_suspended() {
                             view_model.clear_dashboard_mouse_handoff_suspension();
-                            if let Err(err) = sync_mouse_capture_setting(
+                            if let Err(err) = reapply_mouse_capture_setting(
                                 &mut applied_mouse_capture,
                                 view_model.settings.mouse_enabled(),
                             ) {
@@ -296,7 +303,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 // Immediately re-enable crossterm mouse capture (clear sets
                                 // mouse_enabled = true; apply it now so the user doesn't have
                                 // to wait for the next tick).
-                                if let Err(err) = sync_mouse_capture_setting(
+                                if let Err(err) = reapply_mouse_capture_setting(
                                     &mut applied_mouse_capture,
                                     view_model.settings.mouse_enabled(),
                                 ) {
@@ -376,7 +383,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         if handoff_suspended
                             && view_model.clear_dashboard_mouse_handoff_suspension()
                         {
-                            if let Err(err) = sync_mouse_capture_setting(
+                            if let Err(err) = reapply_mouse_capture_setting(
                                 &mut applied_mouse_capture,
                                 view_model.settings.mouse_enabled(),
                             ) {
@@ -527,13 +534,39 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 }
             }
             recv(rx_tick) -> _ => {
+                let latest_tmux_pane_client_count = ViewModel::current_tmux_pane_client_count();
+
+                if startup_mouse_capture_reapply_ticks_remaining > 0 {
+                    if !view_model.is_dashboard_mouse_handoff_suspended()
+                        && view_model.settings.mouse_enabled()
+                        && latest_tmux_pane_client_count > 0
+                    {
+                        if let Err(err) = reapply_mouse_capture_setting(
+                            &mut applied_mouse_capture,
+                            view_model.settings.mouse_enabled(),
+                        ) {
+                            error!("Failed to reapply startup mouse capture: {err}");
+                        }
+                        view_model.needs_redraw = true;
+                        refresh_ui(
+                            &mut view_model,
+                            &mut terminal,
+                            &mut view_cache,
+                            &mut hit_registry,
+                            &theme,
+                            &automation_snapshot,
+                        )?;
+                    }
+                    startup_mouse_capture_reapply_ticks_remaining =
+                        startup_mouse_capture_reapply_ticks_remaining.saturating_sub(1);
+                }
+
                 if let Some(trigger_path) = std::env::var_os("AH_TUI_TEST_SUSPEND_DASHBOARD_HANDOFF_TRIGGER")
                     .map(std::path::PathBuf::from)
                 {
                     if trigger_path.exists() {
                         let _ = std::fs::remove_file(&trigger_path);
                         view_model.set_dashboard_mouse_handoff_suspended(true);
-                        view_model.settings.mouse_enabled = Some(false);
                         view_model.status_bar.status_message = Some(
                             "Focused task pane • draft mouse actions suspended (F2 to re-enable)"
                                 .to_string(),
@@ -548,14 +581,44 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     }
                 }
 
+                // If the dashboard started detached, the first tmux client that later
+                // attaches to this pane needs a fresh mouse-capture enable on its own
+                // terminal. Reapply exactly on the 0 -> >0 client transition so later
+                // attaches inherit clickable dashboard controls without the per-tick
+                // redraw churn that made the tmux integration harness flaky.
+                if !view_model.is_dashboard_mouse_handoff_suspended()
+                    && view_model.settings.mouse_enabled()
+                    && current_tmux_pane_client_count == 0
+                    && latest_tmux_pane_client_count > 0
+                {
+                    if let Err(err) = reapply_mouse_capture_setting(
+                        &mut applied_mouse_capture,
+                        view_model.settings.mouse_enabled(),
+                    ) {
+                        error!("Failed to reapply mouse capture after tmux client attach: {err}");
+                    }
+                    view_model.needs_redraw = true;
+                    refresh_ui(
+                        &mut view_model,
+                        &mut terminal,
+                        &mut view_cache,
+                        &mut hit_registry,
+                        &theme,
+                        &automation_snapshot,
+                    )?;
+                    current_tmux_pane_client_count = latest_tmux_pane_client_count;
+                    continue;
+                }
+
                 // If we handed off mouse to tmux for an agent pane, proactively re-enable
-                // mouse capture once the pane is active again OR after a short timeout.
+                // mouse capture once a tmux client has actually returned to the dashboard
+                // pane. Re-enabling earlier while the client is still focused on the task
+                // window drops the first real post-F1 click.
                 if view_model.is_dashboard_mouse_handoff_suspended()
-                    && (ViewModel::is_current_tmux_pane_active()
-                        || view_model.dashboard_mouse_handoff_elapsed(std::time::Duration::from_millis(150)))
+                    && latest_tmux_pane_client_count > 0
                     && view_model.clear_dashboard_mouse_handoff_suspension()
                 {
-                    if let Err(err) = sync_mouse_capture_setting(
+                    if let Err(err) = reapply_mouse_capture_setting(
                         &mut applied_mouse_capture,
                         view_model.settings.mouse_enabled(),
                     ) {
@@ -571,6 +634,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         &theme,
                         &automation_snapshot,
                     )?;
+                    current_tmux_pane_client_count = latest_tmux_pane_client_count;
                     continue;
                 }
 
@@ -583,6 +647,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 ) {
                     error!("Failed to sync mouse capture setting: {}", error);
                 }
+                current_tmux_pane_client_count = latest_tmux_pane_client_count;
 
                 if view_model.take_exit_request() {
                     break;
@@ -1706,7 +1771,7 @@ fn describe_dashboard_focus(view_model: &ViewModel) -> serde_json::Value {
 fn current_tmux_metadata() -> serde_json::Value {
     let socket_name = std::env::var("AH_TMUX_SOCKET")
         .unwrap_or_else(|_| ah_mux::tmux::DEFAULT_TMUX_SOCKET.to_string());
-    let pane_id = std::env::var("TMUX_PANE").ok();
+    let pane_id = ViewModel::current_tmux_pane_id();
     let mut session_name = None;
     let mut window_index = None;
 
@@ -1770,6 +1835,15 @@ fn sync_mouse_capture_setting(
         return Ok(());
     }
 
+    terminal::set_mouse_capture_enabled(desired_mouse_capture)?;
+    *applied_mouse_capture = desired_mouse_capture;
+    Ok(())
+}
+
+fn reapply_mouse_capture_setting(
+    applied_mouse_capture: &mut bool,
+    desired_mouse_capture: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     terminal::set_mouse_capture_enabled(desired_mouse_capture)?;
     *applied_mouse_capture = desired_mouse_capture;
     Ok(())

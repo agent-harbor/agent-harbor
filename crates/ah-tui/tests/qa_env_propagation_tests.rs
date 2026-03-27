@@ -1750,12 +1750,37 @@ fn qa_script_late_pack_sections_honor_should_run_for_targeted_reruns() {
         .split("run_section_aj() {")
         .nth(1)
         .expect("run_section_aj() should exist");
+    let section_r = source.split("run_section_r() {").nth(1).expect("run_section_r() should exist");
 
     assert!(
-        section_s.contains("if should_run \"DS-249\"; then")
-            && section_s.contains("if should_run \"DS-250\"; then")
-            && section_s.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-249\" || \"$ONLY_SCENARIO\" == \"DS-250\" ]]; then"),
-        "Section S should isolate DS-249/250 targeted reruns before leaking into later help/launch-option checks"
+        source.contains("scenario_section_for_id() {")
+            && source
+                .contains("scenario_section=\"$(scenario_section_for_id \"$ONLY_SCENARIO\")\"")
+            && source.contains("attached_client_name() {")
+            && source.contains("switch_attached_client_to_window() {")
+            && source.contains("DS-270 | DS-271)")
+            && source.contains("echo \"AJ\"")
+            && source.contains("DS-274 | DS-275 | DS-276 | DS-277 | DS-281 | DS-284)")
+            && source.contains("echo \"S\"")
+            && source.contains("DS-282 | DS-283)")
+            && source.contains("echo \"R\"")
+            && source.contains("DS-305 | DS-306 | DS-307 | DS-308 | DS-309)")
+            && source.contains("echo \"AO\""),
+        "Late-pack only-scenario reruns should route directly to their owning section instead of walking unrelated early sections"
+    );
+    assert!(
+        section_s.contains("local run_ds249=false")
+            && section_s.contains("local run_ds284=false")
+            && section_s.contains("local run_ds281=false")
+            && section_s.contains(
+                "if [[ \"$run_ds249\" == \"true\" || \"$run_ds250\" == \"true\" ]]; then"
+            )
+            && section_s.contains("if [[ \"$run_ds284\" == \"true\" ]]; then")
+            && section_s.contains("if [[ \"$run_ds264\" == \"true\" ]]; then")
+            && section_s.contains("if [[ \"$run_ds277\" == \"true\" ]]; then")
+            && section_s.contains("if [[ \"$run_ds281\" == \"true\" ]]")
+            && section_s.contains("if [[ \"$run_ds284\" != \"true\" && \"$run_ds264\" != \"true\""),
+        "Section S should isolate targeted reruns for DS-249/250/264/274-281/284 instead of leaking unrelated launch-matrix checks"
     );
     assert!(
         section_ag.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-251\" ]]; then"),
@@ -1772,14 +1797,68 @@ fn qa_script_late_pack_sections_honor_should_run_for_targeted_reruns() {
     assert!(
         section_aj.contains("local run_ds265=false")
             && section_aj.contains("local run_ds268=false")
+            && section_aj.contains("local run_ds270=false")
+            && section_aj.contains("local run_ds271=false")
             && section_aj.contains("if [[ \"$run_ds268\" == \"true\" ]]")
+            && section_aj.contains("if [[ \"$run_ds270\" == \"true\" ]]; then")
+            && section_aj.contains("if [[ \"$run_ds271\" == \"true\" ]]; then")
+            && section_aj.contains("if [[ \"$run_ds270\" == \"true\" ]]; then\n      local capture_out capture_meta")
+            && section_aj.contains("if [[ \"$run_ds271\" == \"true\" ]]; then\n      local ambiguous_rc=0")
+            && section_aj.contains("ensure_attached_tmux_client 0 || true")
+            && section_aj.contains("wait_for_window_pattern \"ah-task\" \"$AGENT_START_TIMEOUT\"")
+            && section_aj.contains("open_target=\"$(wait_for_visible_task_action_target open 8 || true)\"")
+            && section_aj.contains("control_click_target \"$open_target\" || true")
+            && section_aj.contains("while ((capture_attempt < 10)); do")
+            && section_aj.contains("switch_attached_client_to_window \"$agent_win\" || true")
+            && section_aj.contains("wait_for_attached_client_window_switch 5 || true")
             && section_aj.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-265\" || \"$ONLY_SCENARIO\" == \"DS-266\" || \"$ONLY_SCENARIO\" == \"DS-267\" || \"$ONLY_SCENARIO\" == \"DS-268\" || \"$ONLY_SCENARIO\" == \"DS-269\" ]]; then"),
-        "Section AJ should isolate targeted DS-265..269 reruns instead of leaking into DS-270/271"
+        "Section AJ should isolate targeted DS-265..271 reruns instead of dropping DS-270/271 behind the earlier run-flag gate"
+    );
+    assert!(
+        section_r.contains("local run_ds282=false")
+            && section_r.contains("local run_ds283=false")
+            && section_r.contains("if [[ \"$run_ds282\" == \"true\" ]]; then")
+            && section_r.contains("if [[ \"$run_ds283\" == \"true\" ]]; then")
+            && section_r.contains("focus_draft_textarea || true"),
+        "Section R should isolate DS-282/283 reruns and tolerate refocus misses instead of exiting before the targeted worktree matrix"
     );
 
     writeln!(
         log,
         "PASS: late focused-pack sections honor targeted reruns without leaking unrelated scenarios"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_targeted_live_sections_preserve_startup_isolation_and_fresh_boot_timeout() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_targeted_live_sections_preserve_startup_isolation");
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        source.contains("DASHBOARD_START_TIMEOUT=\"${QA_DASHBOARD_START_TIMEOUT:-45}\"")
+            && source
+                .contains("wait_for_pattern \"New Task|ARENA|GO\" \"$DASHBOARD_START_TIMEOUT\"")
+            && section_al.contains("if should_run \"DS-285\"; then")
+            && section_al.contains("if should_run \"DS-288\"; then")
+            && section_an.contains("if should_run \"DS-295\"; then")
+            && section_an.contains("if should_run \"DS-297\"; then"),
+        "Fresh live reruns should allow slower dashboard boots and startup failures must stay scoped to the targeted DS-288/297 sections"
+    );
+
+    writeln!(
+        log,
+        "PASS: targeted live sections keep startup failures isolated and allow slower fresh boots"
     )
     .unwrap();
 }
@@ -2095,6 +2174,11 @@ fn qa_script_ds297_uses_shift_enter_for_live_agent_multiline_input() {
         .split("run_section_an() {")
         .nth(1)
         .expect("run_section_an() should exist");
+    let ds297 = section_an
+        .split("if should_run \"DS-297\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-298\"; then").next())
+        .expect("DS-297 block should exist");
 
     assert!(
         section_an.contains("send_keys_active Shift-Enter")
@@ -2106,10 +2190,114 @@ fn qa_script_ds297_uses_shift_enter_for_live_agent_multiline_input() {
         !section_an.contains("send_keys_active C-j"),
         "DS-297 should no longer rely on Ctrl+J for the live agent-window multiline verification"
     );
+    assert!(
+        !ds297.contains("wait_for_visible_task_action_target open")
+            && !ds297.contains("control_click_target \"$open_target\""),
+        "DS-297 should switch directly to the live task window instead of double-clicking the dashboard task card into Task Information"
+    );
 
     writeln!(
         log,
         "PASS: DS-297 uses literal Shift+Enter for live agent multiline verification"
+    )
+    .unwrap();
+}
+
+/// Attached task-window scenarios should verify that the live tmux client
+/// actually moved before sending active-pane input or capturing the active
+/// viewport; otherwise the runner can silently type into the dashboard draft.
+#[test]
+fn qa_script_verifies_attached_client_task_window_switches_before_active_actions() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_verifies_attached_client_task_window_switches_before_active_actions",
+    );
+
+    let source = read_qa_script();
+    let switch_fn = source
+        .split("switch_attached_client_to_window() {")
+        .nth(1)
+        .expect("switch_attached_client_to_window() should exist");
+    let active_route_fn = source
+        .split("wait_for_attached_active_agent_routing() {")
+        .nth(1)
+        .expect("wait_for_attached_active_agent_routing() should exist");
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+    let section_ao = source
+        .split("run_section_ao() {")
+        .nth(1)
+        .expect("run_section_ao() should exist");
+
+    assert!(
+        switch_fn.contains("ensure_attached_tmux_client \"$window_index\" || true")
+            && switch_fn.contains("for attempt in $(seq 1 20); do")
+            && switch_fn.contains("attached_client_window_index \"$client_name\" || true")
+            && switch_fn.contains("if [[ \"$client_window\" == \"$window_index\" ]]; then")
+            && switch_fn.contains("return 1"),
+        "Attached client window switching should provision a client, retry the switch, and verify the client landed on the requested task window"
+    );
+    assert!(
+        active_route_fn.contains("switch_attached_client_to_window \"$window_index\" || true")
+            && active_route_fn.contains("capture_json=\"$(capture_attached_active_plain_json)\"")
+            && active_route_fn.contains("body=\"$(echo \"$capture_json\" | jq -r '.body // \"\"'")
+            && active_route_fn.contains("grep -qE \"^› |^❯ |OpenAI Codex|Claude Code\""),
+        "Attached active-pane routing should be verified through the same live capture path used by send-keys/capture active"
+    );
+    assert!(
+        section_an.contains(
+            "record_result \"DS-297\" \"FAIL\" \"Attached tmux client did not switch into the live agent window before multiline input verification (iter $iter)\""
+        ) && section_an.contains(
+            "record_result \"DS-297\" \"FAIL\" \"Attached active-pane routing did not settle on the live agent window before multiline input verification (iter $iter)\""
+        ) && section_an.contains("wait_for_attached_active_agent_routing \"$agent_window\" 20"),
+        "DS-297 should fail fast when either the client switch or the active-pane routing never reaches the live agent window"
+    );
+    assert!(
+        section_ao.contains(
+            "record_result \"DS-308\" \"FAIL\" \"Attached tmux client did not switch into the live agent window before viewport capture verification (iter $iter)\""
+        ) && section_ao.contains(
+            "record_result \"DS-308\" \"FAIL\" \"Attached active-pane routing did not settle on the live agent window before viewport capture verification (iter $iter)\""
+        ) && section_ao.contains(
+            "record_result \"DS-309\" \"FAIL\" \"Attached tmux client did not switch into the live agent window before the F1 handoff check (iter $iter)\""
+        ) && section_ao.contains(
+            "record_result \"DS-309\" \"FAIL\" \"Attached active-pane routing did not settle on the live agent window before the F1 handoff check (iter $iter)\""
+        ) && section_ao.contains("wait_for_attached_active_agent_routing \"$agent_window\" 20"),
+        "DS-308 and DS-309 should fail on a missed client-window or active-pane handoff instead of proceeding with stale routing"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached client task-window handoffs are verified before active actions"
+    )
+    .unwrap();
+}
+
+/// Attached single-iteration reruns should still have a second-choice profile
+/// so Claude can fall back from Opus to Sonnet and Codex can fall back from
+/// GPT-5.4 to the xhigh Codex profile when the preferred launch stalls.
+#[test]
+fn qa_script_live_launches_fall_back_to_the_next_profile_choice() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_live_launches_fall_back_to_the_next_profile_choice");
+
+    let source = read_qa_script();
+    let launch_fn = source
+        .split("launch_task_for_current_agent() {")
+        .nth(1)
+        .expect("launch_task_for_current_agent() should exist");
+
+    assert!(
+        launch_fn.contains("secondary_profile=\"$CURRENT_AGENT_LABEL\"")
+            && launch_fn.contains("secondary_profile=\"$(section_profile_for_iteration \"$((iter + 1))\")\"")
+            && launch_fn.contains("launch_task_for_profile \"$prompt\" \"$secondary_profile\" && return 0")
+            && launch_fn.contains("if [[ \"$fallback_profile\" != \"$preferred_profile\" && \"$fallback_profile\" != \"$secondary_profile\" ]]; then"),
+        "Attached launch retries should fall back to the next per-section profile before giving up on the current agent label"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached live launches fall back to the next profile choice"
     )
     .unwrap();
 }
@@ -2401,6 +2589,224 @@ fn qa_script_ds289_accepts_session_count_as_multi_agent_success() {
     );
 
     writeln!(log, "PASS: DS-289 accepts multi-session launches").unwrap();
+}
+
+#[test]
+fn qa_script_ds288_uses_keyboard_navigation_for_hidden_arena_mode_toggle() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds288_uses_keyboard_navigation_for_hidden_arena_mode_toggle",
+    );
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let ds288 = section_al
+        .split("if should_run \"DS-288\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-289\"; then").next())
+        .filter(|block| block.contains("capture_window_pane_body \"$arena_window\" 0"))
+        .or_else(|| {
+            section_al
+                .split("if should_run \"DS-288\"; then")
+                .nth(2)
+                .and_then(|tail| tail.split("if should_run \"DS-289\"; then").next())
+        })
+        .expect("DS-288 block should exist");
+
+    assert!(
+        source.contains("launch_options_focus_index() {")
+            && source.contains("for i in $(seq 1 30); do")
+            && source.contains("send_keys Up")
+            && source.contains("send_keys Down")
+            && source.contains("set_attached_dashboard_arena_non_interactive() {")
+            && source.contains("launch_options_focus_index 16")
+            && source.contains("set_attached_dashboard_arena_non_interactive false || return 1")
+            && ds288.contains("if set_attached_dashboard_arena_non_interactive true; then"),
+        "DS-288 and draft normalization should drive the hidden arena-mode option via keyboard navigation inside the launch-options modal"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-288 uses keyboard navigation for the hidden arena mode toggle"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds288_checks_both_arena_panes_for_non_interactive_progress() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds288_checks_both_arena_panes_for_non_interactive_progress",
+    );
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let ds288 = section_al
+        .split("if should_run \"DS-288\"; then")
+        .nth(2)
+        .and_then(|tail| tail.split("if should_run \"DS-289\"; then").next())
+        .expect("DS-288 block should exist");
+
+    assert!(
+        source.contains("capture_window_pane_index() {")
+            && source.contains("capture_window_pane_body() {")
+            && ds288.contains("capture_window_pane_body \"$arena_window\" 0")
+            && ds288.contains("capture_window_pane_body \"$arena_window\" 1")
+            && ds288.contains("--- pane split ---")
+            && ds288.contains("for progress_wait in $(seq 1 15); do")
+            && !ds288.contains("sleep 8"),
+        "DS-288 should compare both arena panes and poll through the slower live startup window instead of sampling only pane 0 after a fixed 8-second delay"
+    );
+
+    writeln!(log, "PASS: DS-288 checks both arena panes for progress").unwrap();
+}
+
+#[test]
+fn qa_script_ds288_sets_the_full_arena_pair_before_toggling_arena_mode() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds288_sets_the_full_arena_pair_before_toggling_arena_mode",
+    );
+
+    let source = read_qa_script();
+    let section_al = source
+        .split("run_section_al() {")
+        .nth(1)
+        .expect("run_section_al() should exist");
+    let ds288 = section_al
+        .split("if should_run \"DS-288\"; then")
+        .nth(2)
+        .and_then(|tail| tail.split("if should_run \"DS-289\"; then").next())
+        .expect("DS-288 block should exist");
+
+    let pair_set = ds288
+        .find("set_attached_dashboard_agents \"Claude Opus 4.6\" \"GPT-5.2 Codex (medium)\"")
+        .expect("DS-288 should set the full arena pair through the control socket");
+    let arena_toggle = ds288
+        .find("control_click_target \"draft-action:arena\"")
+        .expect("DS-288 should toggle arena mode after selecting the pair");
+
+    assert!(
+        pair_set < arena_toggle,
+        "DS-288 should seed the full Claude-vs-Codex pair before enabling arena mode so the flaky opponent-selector modal is not on the critical path"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-288 seeds the full arena pair before toggling arena mode"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_agent_replacement_retries_until_live_catalogs_finish_loading() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_attached_agent_replacement_retries_until_live_catalogs_finish_loading",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("set_attached_dashboard_agents() {")
+        .nth(1)
+        .and_then(|tail| tail.split("attached_draft_agents_match() {").next())
+        .expect("set_attached_dashboard_agents() should exist");
+
+    assert!(
+        helper.contains("local max_attempts=12")
+            && helper.contains("while ((attempts < max_attempts)); do")
+            && helper.contains(
+                "if [[ \"$error_output\" == *\"Unknown dashboard agent display name\"* ]]; then"
+            )
+            && helper.contains("max_attempts=80")
+            && helper.contains("sleep_ms 500"),
+        "Attached draft-agent replacement should keep retrying after the initial unknown-display-name error so fresh dashboards can finish loading provider catalogs"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached draft-agent replacement retries while live catalogs load"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds308_captures_full_dashboard_and_active_viewports() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds308_captures_full_dashboard_and_active_viewports");
+
+    let source = read_qa_script();
+    let section_ao = source
+        .split("run_section_ao() {")
+        .nth(1)
+        .expect("run_section_ao() should exist");
+    let ds308 = section_ao
+        .split("if should_run \"DS-308\"; then")
+        .nth(2)
+        .and_then(|tail| tail.split("if should_run \"DS-309\"; then").next())
+        .expect("DS-308 block should exist");
+    let artifact_helper = source
+        .split("scenario_capture_artifacts() {")
+        .nth(1)
+        .expect("scenario_capture_artifacts() should exist");
+
+    assert!(
+        source.contains("capture_attached_live_frame() {")
+            && source
+                .contains("capture --target \"$target\" --format ansi --output \"$output_path\"")
+            && artifact_helper.contains("capture_attached_live_frame \"dashboard\"")
+            && artifact_helper.contains("capture_attached_live_frame \"active\"")
+            && ds308.contains("capture_attached_live_frame \"dashboard\" \"$dashboard_capture\"")
+            && ds308.contains("capture_attached_live_frame \"active\" \"$active_capture\"")
+            && ds308.contains("grep -qE \"OPTIONS|New Task\" \"$dashboard_capture\"")
+            && ds308.contains("grep -qE \"^› |OpenAI Codex|Claude Code\" \"$active_capture\""),
+        "DS-308 should save full ANSI dashboard and active-pane viewport captures to disk and validate both artifacts"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-308 captures full dashboard and active ANSI viewports"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds309_uses_attached_client_click_after_f1_return() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds309_uses_attached_client_click_after_f1_return");
+
+    let source = read_qa_script();
+    let section_ao = source
+        .split("run_section_ao() {")
+        .nth(1)
+        .expect("run_section_ao() should exist");
+    let ds309 = section_ao
+        .split("if should_run \"DS-309\"; then")
+        .nth(2)
+        .and_then(|tail| tail.split("stop_dashboard").next())
+        .expect("DS-309 block should exist");
+
+    assert!(
+        source.contains("click_attached_target_id() {")
+            && source.contains("inject_client_mouse_click")
+            && source.contains("wait_for_attached_modal_kind() {")
+            && ds309.contains("send_keys_active F1")
+            && ds309.contains("attached_non_dashboard_client_window")
+            && ds309.contains("click_attached_target_id \"draft-action:advanced\"")
+            && ds309.matches("wait_for_attached_modal_kind \"launch_options\" 3").count() >= 2
+            && !source.contains("click_row=$((row > 0 ? row - 1 : 0))")
+            && !source.contains("click_col=$((col > 0 ? col - 1 : 0))")
+            && !ds309.contains("click_dashboard_text \"OPTIONS\""),
+        "DS-309 should click the live advanced-options target through the attached tmux client and wait for the launch-options modal to appear after both the baseline and post-F1 clicks"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-309 uses attached-client mouse injection after F1"
+    )
+    .unwrap();
 }
 
 #[test]

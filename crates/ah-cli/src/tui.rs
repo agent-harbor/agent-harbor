@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -248,6 +248,7 @@ pub struct TuiArgs {
     /// the default one.
     #[arg(
         long,
+        value_parser = parse_instance_name_arg,
         help = "Named instance for running multiple isolated dashboards (e.g. --name dev)"
     )]
     pub(crate) name: Option<String>,
@@ -292,7 +293,7 @@ pub enum TuiSubcommands {
         /// When set, `AH_TMUX_SOCKET` and `AH_INSTANCE_NAME` are injected into the
         /// environment so that log files and tmux socket resolution honour the instance
         /// name even when the dashboard subcommand is invoked directly.
-        #[arg(long, help = "Named instance for multi-dashboard isolation")]
+        #[arg(long, value_parser = parse_instance_name_arg, help = "Named instance for multi-dashboard isolation")]
         name: Option<String>,
     },
     /// Run the ACP client TUI that wraps an external ACP binary
@@ -415,6 +416,27 @@ impl MouseButtonArg {
             MouseButtonArg::Right => "right",
             MouseButtonArg::Middle => "middle",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveClickRoute {
+    TtyMouse,
+    TmuxSynthetic,
+    DashboardControlSocket,
+}
+
+fn resolve_active_click_route(
+    active_pane: &str,
+    dashboard_pane: &str,
+    has_explicit_coords: bool,
+) -> ActiveClickRoute {
+    if has_explicit_coords {
+        ActiveClickRoute::TtyMouse
+    } else if active_pane != dashboard_pane {
+        ActiveClickRoute::TmuxSynthetic
+    } else {
+        ActiveClickRoute::DashboardControlSocket
     }
 }
 
@@ -981,39 +1003,40 @@ impl ClickArgs {
                 resolve_active_pane_target(&socket, &session_name)?
             };
             let dashboard_pane = resolve_dashboard_pane_target(&snapshot)?;
-            if active_pane != dashboard_pane {
-                let button = self.button.clone();
-                if let (Some(col), Some(row)) = (self.col, self.row) {
-                    let tty_path = active_client
-                        .as_ref()
-                        .and_then(|client| client.tty_path.clone())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "No attached tmux client TTY is available for active-pane mouse injection"
-                            )
-                        })?;
-                    let geometry = resolve_pane_geometry(&socket, &active_pane)?;
-                    let (absolute_col, absolute_row) = geometry.absolute_mouse_cell(col, row)?;
-                    inject_terminal_mouse_click(
-                        &tty_path,
+            let active_route = resolve_active_click_route(
+                &active_pane,
+                &dashboard_pane,
+                self.col.is_some() && self.row.is_some(),
+            );
+            match active_route {
+                ActiveClickRoute::TtyMouse => {
+                    let button = self.button.clone();
+                    let (col, row) = (
+                        self.col.expect("validated col"),
+                        self.row.expect("validated row"),
+                    );
+                    let injected_col = col.saturating_add(1);
+                    let injected_row = row.saturating_add(1);
+                    dispatch_tmux_mouse_click(
+                        &socket,
+                        &active_pane,
                         button.clone(),
                         self.count,
-                        absolute_col,
-                        absolute_row,
+                        injected_col,
+                        injected_row,
                     )?;
                     let result = serde_json::json!({
-                        "clicked": true,
-                        "route": "tty_mouse",
-                        "target": "active",
-                        "tmux_target": active_pane,
-                        "client_tty": tty_path.display().to_string(),
-                        "synthetic": false,
-                        "button": button.as_str(),
-                        "count": self.count,
-                        "col": col,
-                        "row": row,
-                        "absolute_col": absolute_col,
-                        "absolute_row": absolute_row,
+                    "clicked": true,
+                    "route": "tty_mouse",
+                    "target": "active",
+                    "tmux_target": active_pane,
+                    "synthetic": false,
+                    "button": button.as_str(),
+                    "count": self.count,
+                    "col": col,
+                    "row": row,
+                    "injected_col": injected_col,
+                    "injected_row": injected_row,
                     });
                     if self.json {
                         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -1022,23 +1045,31 @@ impl ClickArgs {
                     }
                     return Ok(());
                 }
-
-                dispatch_tmux_active_pane_click(&socket, &active_pane, button.clone(), self.count)?;
-                let result = serde_json::json!({
-                    "clicked": true,
-                    "route": "tmux",
-                    "target": "active",
-                    "tmux_target": active_pane,
-                    "synthetic": true,
-                    "button": button.as_str(),
-                    "count": self.count,
-                });
-                if self.json {
-                    println!("{}", serde_json::to_string_pretty(&result)?);
-                } else {
-                    println!("Dispatched synthetic tmux click to active pane");
+                ActiveClickRoute::TmuxSynthetic => {
+                    let button = self.button.clone();
+                    dispatch_tmux_active_pane_click(
+                        &socket,
+                        &active_pane,
+                        button.clone(),
+                        self.count,
+                    )?;
+                    let result = serde_json::json!({
+                        "clicked": true,
+                        "route": "tmux",
+                        "target": "active",
+                        "tmux_target": active_pane,
+                        "synthetic": true,
+                        "button": button.as_str(),
+                        "count": self.count,
+                    });
+                    if self.json {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    } else {
+                        println!("Dispatched synthetic tmux click to active pane");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                ActiveClickRoute::DashboardControlSocket => {}
             }
         }
 
@@ -1379,6 +1410,12 @@ pub fn validate_instance_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_instance_name_arg(value: &str) -> std::result::Result<String, String> {
+    validate_instance_name(value)
+        .map(|_| value.to_string())
+        .map_err(|err| err.to_string())
+}
+
 /// Derive the tmux socket name for a given instance name.
 ///
 /// Returns `agent-harbor-<name>` when a name is provided, or the default
@@ -1432,6 +1469,9 @@ impl TuiArgs {
         let tui_config = config.tui().clone();
         let repositories_config = config.repositories().cloned();
         let instance_name = self.name.clone();
+        if let Some(ref instance_name) = instance_name {
+            validate_instance_name(instance_name)?;
+        }
         match self.subcommand {
             Some(TuiSubcommands::Dashboard {
                 ref remote_server,
@@ -3641,11 +3681,13 @@ struct ActiveClientTarget {
     pane_id: String,
     tty_path: Option<PathBuf>,
     activity: u64,
+    focused: bool,
     line_idx: usize,
     session_name: String,
     client_name: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TmuxPaneGeometry {
     left: u16,
@@ -3654,6 +3696,7 @@ struct TmuxPaneGeometry {
     height: u16,
 }
 
+#[cfg(test)]
 impl TmuxPaneGeometry {
     fn absolute_mouse_cell(self, col: u16, row: u16) -> anyhow::Result<(u16, u16)> {
         if self.width == 0 || self.height == 0 {
@@ -3763,11 +3806,16 @@ fn select_active_client_target(
             .map(PathBuf::from);
 
         let client_name = fields.get(4).map(|value| value.trim().to_string()).unwrap_or_default();
+        let focused = fields
+            .get(5)
+            .map(|value| value.split(',').any(|flag| flag.trim() == "focused"))
+            .unwrap_or(false);
 
         let candidate = ActiveClientTarget {
             pane_id: pane_id.to_string(),
             tty_path,
             activity,
+            focused,
             line_idx,
             session_name,
             client_name,
@@ -3779,9 +3827,11 @@ fn select_active_client_target(
                 let candidate_matches = candidate.session_name == preferred_session;
                 candidate_matches && !current_matches
                     || (candidate_matches == current_matches
-                        && (candidate.activity > current.activity
-                            || (candidate.activity == current.activity
-                                && candidate.line_idx < current.line_idx)))
+                        && ((candidate.focused && !current.focused)
+                            || (candidate.focused == current.focused
+                                && (candidate.activity > current.activity
+                                    || (candidate.activity == current.activity
+                                        && candidate.line_idx < current.line_idx)))))
             }
             None => true,
         };
@@ -3802,7 +3852,7 @@ fn resolve_active_client_target(
         .args([
             "list-clients",
             "-F",
-            "#{client_activity}\t#{session_name}\t#{pane_id}\t#{client_tty}\t#{client_name}",
+            "#{client_activity}\t#{session_name}\t#{pane_id}\t#{client_tty}\t#{client_name}\t#{client_flags}",
         ])
         .output()
         .context("Failed to list tmux clients while resolving the active pane target")?;
@@ -3845,37 +3895,6 @@ fn resolve_active_pane_target(socket: &str, session_name: &str) -> anyhow::Resul
     }
 
     anyhow::bail!("No active pane was found in tmux session '{session_name}'");
-}
-
-fn resolve_pane_geometry(socket: &str, target: &str) -> anyhow::Result<TmuxPaneGeometry> {
-    let output = tmux_command_for_socket(socket)
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            target,
-            "#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}",
-        ])
-        .output()
-        .with_context(|| format!("Failed to query tmux pane geometry for target '{target}'"))?;
-
-    ensure_tmux_success(
-        &output,
-        &format!("display-message for tmux target '{target}'"),
-    )?;
-
-    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let fields = line.split('\t').collect::<Vec<_>>();
-    if fields.len() < 4 {
-        anyhow::bail!("Invalid tmux pane geometry response for target '{target}': {line}");
-    }
-
-    Ok(TmuxPaneGeometry {
-        left: fields[0].trim().parse().context("Invalid pane_left in tmux geometry")?,
-        top: fields[1].trim().parse().context("Invalid pane_top in tmux geometry")?,
-        width: fields[2].trim().parse().context("Invalid pane_width in tmux geometry")?,
-        height: fields[3].trim().parse().context("Invalid pane_height in tmux geometry")?,
-    })
 }
 
 async fn resolve_session_pane_target(socket: &str, session_id: &str) -> anyhow::Result<String> {
@@ -3953,6 +3972,11 @@ fn send_tmux_keys(
     if let Some(text) = literal {
         command.arg("-l");
         command.arg(text);
+    } else if matches!(keys, [key] if key.eq_ignore_ascii_case("Shift-Enter")) {
+        // tmux does not reliably synthesize Shift-Enter across terminals, but
+        // the live dashboard contract uses it as newline insertion inside the
+        // active agent prompt.
+        command.arg("C-j");
     } else {
         command.args(keys);
     }
@@ -3983,7 +4007,24 @@ fn switch_tmux_client_to_target(
             client_name, target
         )
     })?;
-    ensure_tmux_success(&output, &format!("switch-client to tmux target '{target}'"))
+    ensure_tmux_success(&output, &format!("switch-client to tmux target '{target}'"))?;
+
+    let mut refresh = tmux_command_for_socket(socket);
+    refresh.arg("refresh-client");
+    if !client_name.trim().is_empty() {
+        refresh.args(["-t", client_name]);
+    }
+
+    let refresh_output = refresh.output().with_context(|| {
+        format!(
+            "Failed to refresh tmux client '{}' after switching to '{}'",
+            client_name, target
+        )
+    })?;
+    ensure_tmux_success(
+        &refresh_output,
+        &format!("refresh-client after switching to tmux target '{target}'"),
+    )
 }
 
 fn keys_match_dashboard_shortcut(literal: Option<&str>, keys: &[String]) -> bool {
@@ -4022,6 +4063,7 @@ fn sgr_mouse_button_code(button: MouseButtonArg) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn build_sgr_mouse_click_bytes(
     button: MouseButtonArg,
     count: u8,
@@ -4045,22 +4087,39 @@ fn build_sgr_mouse_click_bytes(
     Ok(bytes)
 }
 
-fn inject_terminal_mouse_click(
-    tty_path: &Path,
+fn dispatch_tmux_mouse_click(
+    socket: &str,
+    target: &str,
     button: MouseButtonArg,
     count: u8,
     absolute_col: u16,
     absolute_row: u16,
 ) -> anyhow::Result<()> {
-    let bytes = build_sgr_mouse_click_bytes(button, count, absolute_col, absolute_row)?;
-    let mut tty = OpenOptions::new()
-        .write(true)
-        .open(tty_path)
-        .with_context(|| format!("Failed to open tmux client tty '{}'", tty_path.display()))?;
-    tty.write_all(&bytes)
-        .with_context(|| format!("Failed to write mouse input to '{}'", tty_path.display()))?;
-    tty.flush()
-        .with_context(|| format!("Failed to flush mouse input to '{}'", tty_path.display()))
+    if count == 0 || count > 2 {
+        anyhow::bail!("Active-pane mouse injection supports only single and double clicks");
+    }
+
+    let button_code = sgr_mouse_button_code(button);
+    let press = format!("\x1b[<{};{};{}M", button_code, absolute_col, absolute_row);
+    let release = format!("\x1b[<{};{};{}m", button_code, absolute_col, absolute_row);
+
+    for _ in 0..count {
+        for literal in [&press, &release] {
+            let output = tmux_command_for_socket(socket)
+                .args(["send-keys", "-t", target, "-l", literal])
+                .output()
+                .with_context(|| {
+                    format!("Failed to inject mouse input into tmux target '{target}'")
+                })?;
+            ensure_tmux_success(
+                &output,
+                &format!("send-keys mouse input to tmux target '{target}'"),
+            )?;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    Ok(())
 }
 
 fn capture_tmux_pane(
@@ -4360,6 +4419,23 @@ mod tests {
     }
 
     #[test]
+    fn select_active_client_target_prefers_focused_matching_client() {
+        let output = "\
+88\tagent-harbor-qa\t%0\t/dev/pts/1\tclient-a\tattached,UTF-8\n\
+12\tagent-harbor-qa\t%3\t/dev/pts/2\tclient-b\tattached,focused,UTF-8\n";
+
+        let selected =
+            select_active_client_target(output, "agent-harbor-qa").expect("selected client");
+        assert_eq!(selected.pane_id, "%3");
+        assert_eq!(selected.client_name, "client-b");
+        assert!(selected.focused);
+        assert_eq!(
+            selected.tty_path.as_deref(),
+            Some(std::path::Path::new("/dev/pts/2"))
+        );
+    }
+
+    #[test]
     fn switch_tmux_client_to_target_uses_explicit_client_name() {
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
@@ -4380,6 +4456,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    #[test]
+    fn send_tmux_keys_maps_shift_enter_to_ctrl_j() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+
+        let result = send_tmux_keys("qa-dev-loop", "%42", None, &[String::from("Shift-Enter")]);
+        assert!(
+            result.is_ok(),
+            "expected send_tmux_keys to succeed: {result:?}"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("-L qa-dev-loop send-keys -t %42 C-j"),
+            "expected Shift-Enter to map to C-j for tmux send-keys (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    #[test]
+    fn resolve_active_click_route_prefers_tty_mouse_when_dashboard_has_coords() {
+        assert_eq!(
+            resolve_active_click_route("%0", "%0", true),
+            ActiveClickRoute::TtyMouse
+        );
+        assert_eq!(
+            resolve_active_click_route("%7", "%0", false),
+            ActiveClickRoute::TmuxSynthetic
+        );
+        assert_eq!(
+            resolve_active_click_route("%0", "%0", false),
+            ActiveClickRoute::DashboardControlSocket
+        );
     }
 
     /// Tests CLI parsing for `ah tui inspect --scope all --json`.
@@ -4651,28 +4766,28 @@ exit 0
     }
 
     #[test]
-    fn inject_terminal_mouse_click_writes_sgr_bytes_to_target_path() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid system time")
-            .as_nanos();
-        let tty_path = std::env::temp_dir().join(format!(
-            "ah-cli-tty-capture-{}-{}",
-            std::process::id(),
-            unique
-        ));
-        std::fs::write(&tty_path, []).expect("create fake tty target");
+    fn inject_terminal_mouse_click_sends_literal_sgr_bytes_through_tmux() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
-        inject_terminal_mouse_click(&tty_path, MouseButtonArg::Left, 2, 61, 23)
+        dispatch_tmux_mouse_click("qa-dev-loop", "%42", MouseButtonArg::Left, 2, 61, 23)
             .expect("inject terminal mouse click");
 
-        let written = std::fs::read(&tty_path).expect("read captured tty bytes");
-        assert_eq!(
-            String::from_utf8(written).expect("utf8"),
-            "\u{1b}[<0;61;23M\u{1b}[<0;61;23m\u{1b}[<0;61;23M\u{1b}[<0;61;23m"
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("send-keys -t %42 -l"),
+            "mouse injection should use tmux send-keys -l against the active pane (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.matches("\u{1b}[<0;61;23M").count() == 2
+                && tmux_log.matches("\u{1b}[<0;61;23m").count() == 2,
+            "mouse injection should preserve the literal SGR press/release bytes across both clicks (log: {log_hint})"
         );
 
-        let _ = std::fs::remove_file(&tty_path);
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     #[test]
@@ -5193,6 +5308,39 @@ exit 0
                 "expected char rejection for '{bad}', got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn tui_subcommands_reject_invalid_instance_names_at_parse_time() {
+        use clap::Parser;
+
+        let empty_err =
+            crate::Cli::try_parse_from(["ah", "tui", "--name", "", "inspect", "--json"])
+                .err()
+                .expect("empty --name should fail to parse");
+        assert!(
+            empty_err.to_string().contains("must not be empty"),
+            "expected empty --name rejection, got: {empty_err}"
+        );
+
+        let invalid_err =
+            crate::Cli::try_parse_from(["ah", "tui", "--name", "bad*name", "inspect", "--json"])
+                .err()
+                .expect("invalid --name should fail to parse");
+        assert!(
+            invalid_err.to_string().contains("alphanumeric"),
+            "expected invalid-char rejection, got: {invalid_err}"
+        );
+
+        let long_name = "x".repeat(MAX_INSTANCE_NAME_LEN + 1);
+        let too_long_err =
+            crate::Cli::try_parse_from(["ah", "tui", "--name", &long_name, "inspect", "--json"])
+                .err()
+                .expect("overlong --name should fail to parse");
+        assert!(
+            too_long_err.to_string().contains("at most"),
+            "expected length rejection, got: {too_long_err}"
+        );
     }
 
     // -- derive_instance_socket tests -------------------------------------------

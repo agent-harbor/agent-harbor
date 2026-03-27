@@ -2083,10 +2083,16 @@ impl ViewModel {
             // Convert string options to AgentOutputConfig
             let is_non_interactive_arena = card_arena_mode_enabled && options.arena_non_interactive;
             let output_config = ah_domain_types::AgentOutputConfig {
-                output_format: options.output_format.parse().unwrap_or_default(),
-                // Force native UI for non-interactive arena so agents produce visible
-                // terminal output. ACP mode's JSON-RPC protocol handler generates no
-                // display output, making agent panes invisible.
+                // Force basic-text output for non-interactive arena so native
+                // agent CLIs stream line-oriented output into the dashboard
+                // instead of holding full-screen frames until much later.
+                output_format: if is_non_interactive_arena {
+                    ah_domain_types::OutputFormat::BasicText
+                } else {
+                    options.output_format.parse().unwrap_or_default()
+                },
+                // Keep native agent execution for non-interactive arena so the
+                // streamed basic-text output comes from the real agent CLI.
                 agent_ui_style: if is_non_interactive_arena {
                     ah_domain_types::AgentUiStyle::Native
                 } else {
@@ -3455,10 +3461,11 @@ impl ViewModel {
     fn suspend_dashboard_mouse_input_for_tmux_focus(&mut self) -> bool {
         if !self.dashboard_mouse_handoff_suspended {
             self.dashboard_mouse_handoff_suspended = true;
-            // Disable crossterm mouse capture so tmux receives mouse events directly in the
-            // agent pane. The dashboard loop's `sync_mouse_capture_setting` picks up this
-            // change on the next tick/event and calls `DisableMouseCapture`.
-            self.settings.mouse_enabled = Some(false);
+            // Keep dashboard mouse capture enabled. Once tmux switches the
+            // client to an agent window, the dashboard pane is no longer
+            // visible, so its capture state does not interfere with task-pane
+            // interaction. Keeping capture enabled avoids dropping the first
+            // post-F1 click when the client returns to the dashboard.
             true
         } else {
             false
@@ -3480,30 +3487,121 @@ impl ViewModel {
         ah_mux::tmux::tmux_command()
     }
 
-    /// Returns true if this dashboard pane is currently active in tmux.
-    ///
-    /// When returning focus from an agent pane (F1), tmux does not emit a crossterm
-    /// event, so the dashboard can't rely on input to detect focus regain. We
-    /// use this helper on the dashboard loop tick to proactively re-enable mouse
-    /// capture as soon as the pane becomes active again.
-    pub(crate) fn is_current_tmux_pane_active() -> bool {
-        // Outside tmux, always treat the pane as active.
-        if std::env::var_os("TMUX").is_none() {
-            return true;
+    fn current_tmux_pane_client_count_from_list_clients(
+        list_clients_stdout: &str,
+        pane_id: &str,
+    ) -> usize {
+        list_clients_stdout.lines().filter(|line| line.trim() == pane_id).count()
+    }
+
+    fn current_tmux_pane_id_from_list_panes(
+        list_panes_stdout: &str,
+        pane_tty: Option<&str>,
+        current_pid: u32,
+    ) -> Option<String> {
+        let pane_tty = pane_tty.map(str::trim).filter(|tty| !tty.is_empty());
+        let mut pid_match: Option<String> = None;
+
+        for line in list_panes_stdout.lines() {
+            let mut fields = line.splitn(3, '\t');
+            let pane_id = fields.next().unwrap_or("").trim();
+            let pane_pid = fields.next().unwrap_or("").trim();
+            let listed_tty = fields.next().unwrap_or("").trim();
+
+            if pane_id.is_empty() {
+                continue;
+            }
+
+            if pane_tty.is_some_and(|tty| listed_tty == tty) {
+                return Some(pane_id.to_string());
+            }
+
+            if pid_match.is_none() && pane_pid.parse::<u32>().ok() == Some(current_pid) {
+                pid_match = Some(pane_id.to_string());
+            }
         }
 
-        let pane_id = match std::env::var("TMUX_PANE") {
-            Ok(id) => id,
-            Err(_) => return true,
-        };
+        pid_match
+    }
+
+    fn current_process_tty_path() -> Option<String> {
+        use std::os::fd::AsRawFd;
+
+        fn tty_path_for_fd(fd: std::os::fd::RawFd) -> Option<String> {
+            let mut buffer = vec![0u8; 256];
+
+            loop {
+                let status = unsafe {
+                    libc::ttyname_r(fd, buffer.as_mut_ptr().cast::<libc::c_char>(), buffer.len())
+                };
+                if status == 0 {
+                    let len = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+                    return Some(String::from_utf8_lossy(&buffer[..len]).into_owned());
+                }
+                if status != libc::ERANGE {
+                    return None;
+                }
+                buffer.resize(buffer.len().saturating_mul(2), 0);
+            }
+        }
+
+        tty_path_for_fd(std::io::stdout().as_raw_fd())
+            .or_else(|| tty_path_for_fd(std::io::stdin().as_raw_fd()))
+            .or_else(|| tty_path_for_fd(std::io::stderr().as_raw_fd()))
+    }
+
+    pub(crate) fn current_tmux_pane_id() -> Option<String> {
+        if let Ok(pane_id) = std::env::var("TMUX_PANE") {
+            let pane_id = pane_id.trim();
+            if !pane_id.is_empty() {
+                return Some(pane_id.to_string());
+            }
+        }
 
         let output = Self::tmux_command()
-            .args(["display-message", "-pt", &pane_id, "#{pane_active}"])
-            .output();
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}\t#{pane_pid}\t#{pane_tty}",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+
+        Self::current_tmux_pane_id_from_list_panes(
+            &String::from_utf8_lossy(&output.stdout),
+            Self::current_process_tty_path().as_deref(),
+            std::process::id(),
+        )
+    }
+
+    /// Returns the number of tmux clients currently focused on this dashboard pane.
+    ///
+    /// `pane_active` only reports whether this pane is the active pane inside
+    /// its own tmux window; it stays true even while the client is looking at a
+    /// different task window. For the post-F1 mouse handoff recovery path we
+    /// need the stronger signal that a client has actually returned to the
+    /// dashboard pane, otherwise mouse capture gets re-enabled too early and
+    /// the first real click is lost.
+    pub(crate) fn current_tmux_pane_client_count() -> usize {
+        let pane_id = match Self::current_tmux_pane_id() {
+            Some(id) => id,
+            None => return 1, // Outside tmux, always treat the pane as active.
+        };
+
+        let output = Self::tmux_command().args(["list-clients", "-F", "#{pane_id}"]).output();
 
         match output {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "1",
-            _ => true, // best-effort fallback
+            Ok(out) if out.status.success() => {
+                Self::current_tmux_pane_client_count_from_list_clients(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &pane_id,
+                )
+            }
+            _ => 1, // best-effort fallback
         }
     }
 
@@ -12797,6 +12895,11 @@ fn normalize_dashboard_mouse_handoff_restore_focus(
         Some(DashboardFocusState::DraftTask(idx)) if idx < draft_count => {
             DashboardFocusState::DraftTask(idx)
         }
+        Some(DashboardFocusState::ExistingTask(_idx) | DashboardFocusState::TaskCard(_idx))
+            if draft_count > 0 =>
+        {
+            DashboardFocusState::DraftTask(0)
+        }
         Some(DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx))
             if idx < task_count =>
         {
@@ -15002,6 +15105,63 @@ mod tests {
     }
 
     #[test]
+    fn current_tmux_pane_client_count_counts_only_matching_clients() {
+        let output = "\
+%17\n\
+%3\n\
+%17\n";
+
+        assert_eq!(
+            ViewModel::current_tmux_pane_client_count_from_list_clients(output, "%17"),
+            2,
+            "only tmux clients focused on the current pane should count toward mouse-capture reapply"
+        );
+    }
+
+    #[test]
+    fn current_tmux_pane_client_count_ignores_non_matching_lines() {
+        let output = "\
+\n\
+%2\n\
+ %3 \n\
+";
+
+        assert_eq!(
+            ViewModel::current_tmux_pane_client_count_from_list_clients(output, "%9"),
+            0,
+            "unrelated tmux clients must not look like a dashboard-pane focus return"
+        );
+    }
+
+    #[test]
+    fn current_tmux_pane_id_prefers_matching_pane_tty() {
+        let output = "\
+%2\t4000\t/dev/pts/18\n\
+%9\t4010\t/dev/pts/42\n\
+%11\t4020\t/dev/pts/9\n";
+
+        assert_eq!(
+            ViewModel::current_tmux_pane_id_from_list_panes(output, Some("/dev/pts/42"), 9999),
+            Some("%9".to_string()),
+            "pane discovery should lock onto the pane whose tty matches the running dashboard process"
+        );
+    }
+
+    #[test]
+    fn current_tmux_pane_id_falls_back_to_matching_process_pid() {
+        let output = "\
+%2\t4000\t/dev/pts/18\n\
+%9\t4010\t/dev/pts/42\n\
+%11\t4020\t/dev/pts/9\n";
+
+        assert_eq!(
+            ViewModel::current_tmux_pane_id_from_list_panes(output, None, 4020),
+            Some("%11".to_string()),
+            "pane discovery should fall back to pane_pid when tty matching is unavailable"
+        );
+    }
+
+    #[test]
     fn draft_card_textarea_enables_word_wrap() {
         let textarea = create_draft_card_textarea(
             "This is a long line that should wrap inside the new task textarea widget.",
@@ -15247,10 +15407,21 @@ mod tests {
     }
 
     #[test]
-    fn normalize_dashboard_mouse_handoff_restore_focus_prefers_last_task_focus() {
+    fn normalize_dashboard_mouse_handoff_restore_focus_prefers_draft_focus_when_available() {
         let focus = normalize_dashboard_mouse_handoff_restore_focus(
             Some(DashboardFocusState::ExistingTask(2)),
             1,
+            3,
+        );
+        assert_eq!(focus, DashboardFocusState::DraftTask(0));
+        assert_eq!(selected_card_for_focus(focus), Some(0));
+    }
+
+    #[test]
+    fn normalize_dashboard_mouse_handoff_restore_focus_keeps_task_focus_without_drafts() {
+        let focus = normalize_dashboard_mouse_handoff_restore_focus(
+            Some(DashboardFocusState::ExistingTask(2)),
+            0,
             3,
         );
         assert_eq!(focus, DashboardFocusState::ExistingTask(2));

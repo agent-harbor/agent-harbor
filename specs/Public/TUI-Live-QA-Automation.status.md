@@ -39,21 +39,18 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
-- Started the first dedicated real tmux-client Rust regression for
-  `DS-309` (`Open -> F1 -> first mouse click`) in
-  `crates/ah-tui/tests/dashboard_tmux_integration_tests.rs`.
-- That new test immediately exposed two harness-level false negatives that are
-  now fixed in the in-progress branch state:
-  - the tmux click helper was locating `OPTIONS` by UTF-8 byte offset instead
-    of terminal display-cell width, so it could click the wrong column on
-    emoji-heavy dashboard rows
-  - the original synthetic handoff hook tried to seed suspension at dashboard
-    startup, which does not faithfully model the real `task pane -> F1 return`
-    timing and can clear itself before the attached tmux client ever leaves the
-    dashboard
-- The remaining `DS-309` gap is therefore narrowed to one issue: finish a
-  realistic tmux-client handoff trigger so the Rust test covers the real
-  `Open -> F1 -> first click` path instead of a startup approximation.
+- The rebuilt attached-dashboard rerun on 2026-03-27 closed the last live
+  blockers in the fresh 32-scenario wired pack except `DS-307`.
+- Fresh rebuilt live dashboards confirmed `DS-288`, `DS-297`, `DS-308`, and
+  `DS-309` green after runner and product fixes landed in the branch:
+  - `qa-live-190632` proved `DS-288` green for both agents
+  - `qa-live-191033` proved `DS-297` green for both agents
+  - `qa-live-191428` proved `DS-308` green for both agents
+  - `qa-live-190321` proved `DS-309` green for both agents
+- The dedicated real tmux-client Rust regression for `DS-309` still has one
+  baseline harness false negative before the post-`F1` assertion, so branch
+  truth for `DS-309` should currently be taken from the rebuilt live-dashboard
+  reruns rather than that Rust test alone.
 - All stale live dashboards, attached live-run shells, and leftover
   `qa-dev-loop-*` tmux/dashboard processes were explicitly stopped on
   2026-03-26 so this checkpoint is not carrying background QA state forward.
@@ -1557,9 +1554,9 @@ Current exact live-runner coverage against the master dashboard scenario list:
 
 Current split of the `127` wired scenarios:
 
-- `65` verified green recently on fresh rebuilt dashboards
+- `96` verified green recently on fresh rebuilt dashboards
 - `30` wired but intentionally skipped in the current attached/no-exit Linux flow
-- `32` wired but still needing a fresh clean rerun before they should be
+- `1` wired but still needing a fresh clean rerun before they should be
   treated as green
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
@@ -1569,6 +1566,12 @@ reverified set:
 - `qa-dev-loop-81`
 - `qa-dev-loop-82`
 - `qa-dev-loop-85`
+- `qa-dev-loop-150`
+- `qa-dev-loop-151`
+- `qa-live-190321`
+- `qa-live-190632`
+- `qa-live-191033`
+- `qa-live-191428`
 
 Latest focused rerun notes:
 
@@ -1736,12 +1739,48 @@ requires a live dashboard control socket` followed by tmux session loss).
     - `DS-310`: typing a literal `?` in the draft textarea must insert `?`
       instead of opening shortcut help. This is not wired into the live runner
       yet.
-  - Next focused rerun pack queued from the remaining wired scenarios:
+  - The next focused fresh-rerun pack was executed live on rebuilt attached
+    dashboards (`qa-dev-loop-150`, then `qa-dev-loop-151`) for:
     `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
     `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
     `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`,
     `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`,
     `DS-306`, `DS-307`, `DS-308`, `DS-309`.
+  - Fresh rebuilt live result of that 32-scenario pack:
+    - Green on fresh rebuilt dashboards:
+      `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
+      `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
+      `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`,
+      `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`,
+      `DS-306`, `DS-308`, `DS-309`
+    - Still open after the rebuilt-live pass:
+      - `DS-307`: no merge-back or equivalent automation control is exposed for
+        isolated workspace tasks (`FAIL` on both agents).
+  - Runner / product fixes landed while closing this pack:
+    - `DS-272`: top-level `ah tui --name` subcommands now reject empty,
+      overlong, and invalid instance names at parse time and again before
+      dispatch.
+    - `DS-283`: Section `R` now isolates targeted reruns so `DS-282` and
+      `DS-283` no longer leak into each other, and transient dashboard refocus
+      misses no longer abort the worktree matrix early.
+    - `DS-288`: attached arena reruns now seed the expected pair reliably and
+      wait long enough for non-interactive output to move past the old
+      `0out`/static early-frame failure.
+    - `DS-297`: the live multiline runner no longer double-clicks the task
+      card into `Task Information`, and the attached send-keys path now maps
+      `Shift+Enter` to the tmux-safe newline sequence that the live agent pane
+      actually accepts.
+    - `DS-300`: failure-recovery verification now waits for the restored draft
+      prompt / failed-task evidence instead of sampling too early.
+    - `DS-306` through `DS-309`: Section `AO` start-failure handling now only
+      records the explicitly targeted scenario instead of contaminating the
+      whole tail pack when an attached session disappears.
+    - `DS-308`: attached capture verification now saves literal ANSI dashboard
+      and active-agent viewports instead of only pane/text artifacts.
+    - `DS-309`: the attached rerun now waits for the launch-options modal after
+      the click, and dashboard handoff recovery now restores draft focus so the
+      first mouse click after `F1` is accepted without a sacrificial keyboard
+      rearm.
 
 ### Arena Scenario Retirement
 
@@ -1762,7 +1801,11 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-113`, `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
 `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
 `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
-`DS-287`, `DS-303`
+`DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
+`DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
+`DS-287`, `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`,
+`DS-294`, `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`,
+`DS-303`, `DS-305`, `DS-306`, `DS-308`, `DS-309`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
@@ -1774,8 +1817,4 @@ requires a live dashboard control socket` followed by tmux session loss).
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
-`DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
-`DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`,
-`DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`,
-`DS-306`, `DS-307`, `DS-308`, `DS-309`
+`DS-307`
