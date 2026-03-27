@@ -290,7 +290,7 @@ scenario_prompt() {
       "${scenario_id} multi-task window demo: reply ONLY TASK-EPSILON"
     )
     ;;
-  DS-117:arena | DS-118:arena | DS-210:arena)
+  DS-117:arena | DS-210:arena)
     prompts=(
       "${scenario_id} arena interactive demo: reply READY then wait"
       "${scenario_id} arena interactive demo: reply SET then wait"
@@ -667,6 +667,22 @@ wait_for_attached_modal_option_text() {
   return 1
 }
 
+wait_for_attached_modal_option_count_at_least() {
+  local minimum="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if [[ "$(attached_modal_option_count)" -ge "$minimum" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 attached_draft_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0
 }
@@ -789,6 +805,7 @@ set_attached_dashboard_agents() {
   local attempts=0
   local error_output=""
   local selector_fallback_hint=false
+  local verify_attempts=0
 
   while ((attempts < 12)); do
     if attached_draft_agents_match "$expected_json"; then
@@ -796,7 +813,14 @@ set_attached_dashboard_agents() {
     fi
 
     if error_output="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" set-draft-agents --draft-index 0 "${args[@]}" 2>&1 >/dev/null)"; then
-      return 0
+      verify_attempts=0
+      while ((verify_attempts < 12)); do
+        if attached_draft_agents_match "$expected_json"; then
+          return 0
+        fi
+        sleep_ms 250
+        verify_attempts=$((verify_attempts + 1))
+      done
     fi
 
     if attached_draft_agents_match "$expected_json"; then
@@ -1998,6 +2022,9 @@ open_branch_modal() {
 }
 
 clear_modal_text_input() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    ensure_attached_tmux_client 0 || true
+  fi
   # Fuzzy selector input uses line-editing semantics (Ctrl+A is "start-of-line",
   # not "select-all"). Clear by sending repeated backspaces at end-of-line.
   tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" End
@@ -2008,6 +2035,10 @@ clear_modal_text_input() {
 replace_modal_text_input_exact() {
   local text="$1"
   local attempts=0
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    ensure_attached_tmux_client 0 || true
+  fi
 
   while ((attempts < 3)); do
     clear_modal_text_input
@@ -2630,8 +2661,8 @@ start_dashboard() {
 
 stop_dashboard() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
-    info "Resetting attached dashboard '${ATTACH_NAME}' without stopping it"
-    prepare_attached_dashboard || true
+    stop_ephemeral_attached_tmux_client
+    info "Leaving attached dashboard '${ATTACH_NAME}' running; the next start_dashboard call will re-prepare it"
     return 0
   fi
 
@@ -4724,8 +4755,12 @@ run_section_d() {
     local repo_grandparent
     repo_grandparent="$(dirname "$repo_parent")"
     local repo_prefix="${repo_grandparent}/"
-    local repo_selection_prefix
-    repo_selection_prefix="$(dirname "$repo_grandparent")/co"
+    local repo_selection_prefix_source
+    repo_selection_prefix_source="$(basename "$repo_grandparent")"
+    local repo_selection_prefix="${repo_selection_prefix_source:0:2}"
+    if [[ ${#repo_selection_prefix} -lt 2 ]]; then
+      repo_selection_prefix="$(basename "$repo_parent")"
+    fi
     local expected_repo_option="$repo_parent"
     local missing_path="${repo_grandparent}/definitely-missing-${iter}-${RANDOM}"
 
@@ -4795,15 +4830,13 @@ run_section_d() {
       fi
     fi
 
-    if should_run "DS-157" || should_run "DS-158"; then
-      # DS-157/158: partial prefix + suggestion selection with arrow/mouse.
+    if should_run "DS-157"; then
+      # DS-157: partial prefix + suggestion selection with arrow + Enter.
       local arrow_target_text=""
       local arrow_target_index=0
       if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
-        if should_run "DS-157"; then
-          record_result "DS-157" "FAIL" "Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
-          save_trace "DS-157" "input_fail_iter${iter}"
-        fi
+        record_result "DS-157" "FAIL" "Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
+        save_trace "DS-157" "input_fail_iter${iter}"
       else
         arrow_target_text="$(attached_modal_option_text_by_index 1)"
         if [[ -n "$arrow_target_text" ]]; then
@@ -4833,47 +4866,47 @@ run_section_d() {
       fi
       pane=$(capture_pane)
       save_trace "DS-157" "arrow_accept_iter${iter}"
-      if should_run "DS-157"; then
-        if [[ -n "$arrow_target_text" ]] &&
-          ! repo_modal_is_open "$pane" &&
-          [[ "$(attached_primary_draft_field repository)" == "$arrow_target_text" ]]; then
-          record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
-        else
-          record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
-        fi
+      if [[ -n "$arrow_target_text" ]] &&
+        ! repo_modal_is_open "$pane" &&
+        [[ "$(attached_primary_draft_field repository)" == "$arrow_target_text" ]]; then
+        record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
+      else
+        record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
       fi
+    fi
 
+    if should_run "DS-158"; then
       # DS-158: reopen modal and click a suggestion to accept it.
-      if should_run "DS-158"; then
-        if open_repository_modal; then
-          if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
-            record_result "DS-158" "FAIL" "Repository selector did not retain the selection prefix for click acceptance (iter $iter)"
-            save_trace "DS-158" "input_fail_iter${iter}"
-            close_visible_modal_if_any
-          fi
-          local suggestion_target
-          local click_target_text
+      close_visible_modal_if_any
+      sleep_ms 300
+      if open_repository_modal; then
+        local suggestion_target
+        local click_target_text
+        replace_modal_text_input_exact "${repo_selection_prefix}" || true
+        if wait_for_attached_modal_option_count_at_least 1 5; then
           click_target_text="$(attached_modal_option_text_by_index 0)"
-          suggestion_target="$(attached_modal_option_id_by_text "$click_target_text")"
-          if [[ -n "$suggestion_target" && "$suggestion_target" != "null" ]]; then
-            control_click_target "$suggestion_target"
-            sleep 1
-            pane=$(capture_pane)
-            if ! repo_modal_is_open "$pane" &&
-              [[ "$(attached_primary_draft_field repository)" == "$click_target_text" ]]; then
-              record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
-            else
-              record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
-              save_trace "DS-158" "mouse_accept_fail_iter${iter}"
-            fi
+        else
+          click_target_text=""
+        fi
+        suggestion_target="$(attached_modal_option_id_by_text "$click_target_text")"
+        if [[ -n "$suggestion_target" && "$suggestion_target" != "null" ]]; then
+          control_click_target "$suggestion_target"
+          sleep 1
+          pane=$(capture_pane)
+          if ! repo_modal_is_open "$pane" &&
+            [[ "$(attached_primary_draft_field repository)" == "$click_target_text" ]]; then
+            record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
           else
-            record_result "DS-158" "FAIL" "Could not locate clickable repository suggestion (iter $iter)"
-            save_trace "DS-158" "missing_suggestion_iter${iter}"
+            record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
+            save_trace "DS-158" "mouse_accept_fail_iter${iter}"
           fi
         else
-          record_result "DS-158" "FAIL" "Repository modal failed to reopen for click test (iter $iter)"
-          save_trace "DS-158" "modal_reopen_fail_iter${iter}"
+          record_result "DS-158" "FAIL" "Could not locate clickable repository suggestion (iter $iter)"
+          save_trace "DS-158" "missing_suggestion_iter${iter}"
         fi
+      else
+        record_result "DS-158" "FAIL" "Repository modal failed to reopen for click test (iter $iter)"
+        save_trace "DS-158" "modal_reopen_fail_iter${iter}"
       fi
     fi
 
@@ -6466,37 +6499,52 @@ run_section_p() {
 
   local primary_label opponent_label primary_profile opponent_profile launch_scenario
 
-  case "$CURRENT_AGENT_LABEL" in
-  Claude)
-    primary_label="Claude"
-    opponent_label="Codex"
-    primary_profile="Claude Opus 4.6"
-    opponent_profile="GPT-5.2 Codex (medium)"
-    launch_scenario="DS-117"
-    ;;
-  *)
-    primary_label="Codex"
-    opponent_label="Claude"
-    primary_profile="GPT-5.2 Codex (xhigh thinking)"
-    opponent_profile="Claude Opus 4.6"
-    launch_scenario="DS-118"
-    ;;
-  esac
-
   for iter in $(seq "$ITERATIONS"); do
+    local run_ds117=false
+    local run_ds210=false
+
+    should_run "DS-117" && run_ds117=true || true
+    should_run "DS-210" && run_ds210=true || true
+
+    if [[ "$run_ds117" != "true" && "$run_ds210" != "true" ]]; then
+      continue
+    fi
+
+    if [[ "$run_ds117" == "true" ]]; then
+      primary_label="Claude"
+      opponent_label="Codex"
+      primary_profile="$(default_display_profile_for_agent_label "Claude")"
+      opponent_profile="$(default_display_profile_for_agent_label "Codex")"
+      launch_scenario="DS-117"
+    else
+      primary_label="Claude"
+      opponent_label="Codex"
+      primary_profile="$(default_display_profile_for_agent_label "Claude")"
+      opponent_profile="$(default_display_profile_for_agent_label "Codex")"
+      launch_scenario="DS-117"
+    fi
+
     info "--- Section P iteration $iter/$ITERATIONS [$primary_label vs $opponent_label] ---"
 
     start_dashboard || {
-      record_result "DS-210" "FAIL" "Dashboard failed to prepare for arena run (iter $iter)"
-      record_result "$launch_scenario" "FAIL" "Dashboard failed to prepare for arena run (iter $iter)"
+      if [[ "$run_ds210" == "true" ]]; then
+        record_result "DS-210" "FAIL" "Dashboard failed to prepare for arena run (iter $iter)"
+      fi
+      if [[ "$run_ds117" == "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Dashboard failed to prepare for arena run (iter $iter)"
+      fi
       continue
     }
 
     if [[ "$ATTACH_MODE" == "true" ]]; then
       if ! set_attached_dashboard_agents "$primary_profile" &&
         ! select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_profile"; then
-        record_result "DS-210" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
-        record_result "$launch_scenario" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
+        if [[ "$run_ds210" == "true" ]]; then
+          record_result "DS-210" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
+        fi
+        if [[ "$run_ds117" == "true" ]]; then
+          record_result "$launch_scenario" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
+        fi
         stop_dashboard
         continue
       fi
@@ -6506,20 +6554,36 @@ run_section_p() {
     sleep 1
 
     if [[ "$ATTACH_MODE" == "true" ]]; then
-      select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$opponent_profile" || true
+      if ! set_attached_dashboard_agents "$primary_profile" "$opponent_profile"; then
+        select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_profile" || true
+        select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$opponent_profile" || true
+      fi
     fi
 
-    local inspect_json
+    local inspect_json expected_arena_agents_json
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    save_trace "DS-210" "arena_enabled_iter${iter}"
+    if [[ "$run_ds117" == "true" ]]; then
+      expected_arena_agents_json="$(printf '%s\n%s\n' "$primary_profile" "$opponent_profile" | jq -R . | jq -s .)"
+      if ! attached_draft_agents_match "$expected_arena_agents_json"; then
+        record_result "$launch_scenario" "FAIL" "Arena participants did not settle on ${primary_profile} vs ${opponent_profile} before launch (iter $iter)"
+        save_trace "$launch_scenario" "arena_participants_iter${iter}"
+        stop_dashboard
+        continue
+      fi
+    fi
+    if [[ "$run_ds210" == "true" ]]; then
+      save_trace "DS-210" "arena_enabled_iter${iter}"
+    fi
 
-    if echo "$inspect_json" | jq -e '
-      (.dashboard.drafts[0].arena_mode_enabled // false) == true
-      and ((.dashboard.drafts[0].arena_non_interactive // false) == false)
-    ' >/dev/null 2>&1; then
-      record_result "DS-210" "PASS" "Arena draft defaults to interactive mode when enabled (iter $iter)"
-    else
-      record_result "DS-210" "FAIL" "Arena draft was not interactive by default (iter $iter)"
+    if [[ "$run_ds210" == "true" ]]; then
+      if echo "$inspect_json" | jq -e '
+        (.dashboard.drafts[0].arena_mode_enabled // false) == true
+        and ((.dashboard.drafts[0].arena_non_interactive // false) == false)
+      ' >/dev/null 2>&1; then
+        record_result "DS-210" "PASS" "Arena draft defaults to interactive mode when enabled (iter $iter)"
+      else
+        record_result "DS-210" "FAIL" "Arena draft was not interactive by default (iter $iter)"
+      fi
     fi
 
     local working_copy_mode fs_snapshots
@@ -6532,15 +6596,21 @@ run_section_p() {
     fi
 
     if ! apply_attached_launch_options "local" "$working_copy_mode" "$fs_snapshots" "branch"; then
-      record_result "DS-210" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
-      record_result "$launch_scenario" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
+      if [[ "$run_ds210" == "true" ]]; then
+        record_result "DS-210" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
+      fi
+      if [[ "$run_ds117" == "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
+      fi
       stop_dashboard
       continue
     fi
 
     open_launch_options_modal || true
     inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    save_trace "DS-210" "arena_launch_options_iter${iter}"
+    if [[ "$run_ds210" == "true" ]]; then
+      save_trace "DS-210" "arena_launch_options_iter${iter}"
+    fi
     if echo "$inspect_json" | jq -e '
       (.dashboard.active_modal.kind // "") == "launch_options"
       and any(.dashboard.targets[]?; .id == "modal-field:launch_options:1:sandbox-profile")
@@ -6552,6 +6622,11 @@ run_section_p() {
       warn "Arena launch options did not expose expected environment fields (iter $iter)"
     fi
     close_visible_modal_if_any
+
+    if [[ "$run_ds117" != "true" ]]; then
+      stop_dashboard
+      continue
+    fi
 
     control_send_replace "$(scenario_prompt "DS-210" "arena" "$iter")"
     send_keys Enter

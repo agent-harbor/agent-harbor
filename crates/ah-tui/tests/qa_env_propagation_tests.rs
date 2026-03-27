@@ -957,9 +957,10 @@ fn qa_script_section_d_honors_should_run_for_targeted_repository_reruns() {
     );
     assert!(
         section_d.contains("if should_run \"DS-035\" || should_run \"DS-036\"; then")
-            && section_d.contains("if should_run \"DS-157\" || should_run \"DS-158\"; then")
+            && section_d.contains("if should_run \"DS-157\"; then")
+            && section_d.contains("if should_run \"DS-158\"; then")
             && section_d.contains("if should_run \"DS-032\" || should_run \"DS-033\"; then"),
-        "Section D should isolate the prefix, arrow/click acceptance, and missing-path blocks so targeted reruns do not disturb each other"
+        "Section D should isolate the prefix, DS-157 arrow acceptance, DS-158 click acceptance, and missing-path blocks so targeted reruns do not disturb each other"
     );
 
     writeln!(
@@ -1286,12 +1287,14 @@ fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
     assert!(
         fn_body.contains("attached_draft_agents_match \"$expected_json\"")
             && fn_body.contains("while ((attempts < 12))")
+            && fn_body.contains("verify_attempts=0")
+            && fn_body.contains("while ((verify_attempts < 12))")
             && fn_body.contains(
                 "if [[ \"$error_output\" == *\"Unknown dashboard agent display name\"* ]]"
             )
             && fn_body.contains("while ((attempts < 40))")
             && fn_body.contains("sleep_ms 250"),
-        "direct attached draft-agent restore should check current selection first, retry while the catalog settles, and suppress transient unknown-display-name startup errors once the desired selection appears"
+        "direct attached draft-agent restore should check current selection first, verify that successful set-draft-agents calls actually applied, retry while the catalog settles, and suppress transient unknown-display-name startup errors once the desired selection appears"
     );
 
     writeln!(
@@ -1585,6 +1588,101 @@ fn qa_script_section_o_honors_should_run_for_ds110_and_ds113() {
     .unwrap();
 }
 
+#[test]
+fn qa_script_section_p_honors_should_run_for_ds117_and_ds210() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_p_honors_should_run_for_ds117_and_ds210",
+    );
+
+    let source = read_qa_script();
+    let section_p = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
+
+    assert!(
+        section_p.contains("local run_ds117=false")
+            && section_p.contains("local run_ds210=false")
+            && section_p.contains("should_run \"DS-117\" && run_ds117=true || true")
+            && section_p.contains("should_run \"DS-210\" && run_ds210=true || true")
+            && section_p.contains("default_display_profile_for_agent_label \"Codex\"")
+            && section_p.contains("default_display_profile_for_agent_label \"Claude\"")
+            && section_p.contains(
+                "if [[ \"$run_ds117\" != \"true\" && \"$run_ds210\" != \"true\" ]]; then"
+            )
+            && section_p.contains("if [[ \"$run_ds117\" == \"true\" ]]; then")
+            && section_p.contains(
+                "expected_arena_agents_json=\"$(printf '%s\\n%s\\n' \"$primary_profile\" \"$opponent_profile\" | jq -R . | jq -s .)\""
+            )
+            && section_p.contains("attached_draft_agents_match \"$expected_arena_agents_json\"")
+            && section_p.contains("Arena participants did not settle on ${primary_profile} vs ${opponent_profile} before launch")
+            && section_p.contains("if [[ \"$run_ds117\" != \"true\" ]]; then"),
+        "Section P should isolate DS-117 and DS-210 so targeted reruns do not force an obsolete deterministic arena launch path"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section P honors should_run for DS-117 and DS-210"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard");
+
+    let source = read_qa_script();
+    let stop_fn = source
+        .split("stop_dashboard() {")
+        .nth(1)
+        .expect("stop_dashboard() should exist");
+
+    assert!(
+        stop_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && stop_fn.contains("stop_ephemeral_attached_tmux_client")
+            && stop_fn.contains("Leaving attached dashboard '${ATTACH_NAME}' running; the next start_dashboard call will re-prepare it")
+            && !stop_fn.contains("prepare_attached_dashboard || true"),
+        "Attached stop_dashboard should tear down any ephemeral client and return immediately instead of running another full prepare/reset cycle"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached stop_dashboard returns immediately without a second prepare"
+    )
+    .unwrap();
+}
+
+/// Attached modal typing must provision a real tmux client before sending raw
+/// keystrokes, otherwise selector inputs never receive the text on a headless
+/// named dashboard.
+#[test]
+fn qa_script_attached_modal_typing_ensures_ephemeral_client() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_modal_typing_ensures_ephemeral_client");
+
+    let source = read_qa_script();
+    let clear_fn = source
+        .split("clear_modal_text_input() {")
+        .nth(1)
+        .expect("clear_modal_text_input() should exist");
+    let replace_fn = source
+        .split("replace_modal_text_input_exact() {")
+        .nth(1)
+        .expect("replace_modal_text_input_exact() should exist");
+
+    assert!(
+        clear_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && clear_fn.contains("ensure_attached_tmux_client 0 || true")
+            && replace_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && replace_fn.contains("ensure_attached_tmux_client 0 || true"),
+        "Attached modal clear/replace helpers should provision an ephemeral tmux client before sending raw modal keystrokes"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached modal typing helpers ensure an ephemeral tmux client"
+    )
+    .unwrap();
+}
+
 /// The live agent-pane copy/highlight demo must dismiss trust prompts and wait
 /// for a usable active pane before entering copy-mode, otherwise it ends up
 /// selecting an uninitialized startup prompt instead of visible agent text.
@@ -1706,9 +1804,10 @@ fn qa_script_attached_modal_openers_reuse_open_modal_and_refocus_draft() {
     .unwrap();
 }
 
-/// The attached repository-selector checks should wait for exact modal input
-/// values and verify accepted suggestions against inspect-backed option texts
-/// instead of a brittle hard-coded path label.
+/// The attached repository-selector checks should use exact modal input waits
+/// where the scenario contract requires it, then verify accepted suggestions
+/// against inspect-backed option texts instead of a brittle hard-coded path
+/// label.
 #[test]
 fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_texts() {
     let (mut log, _log_path) =
@@ -1719,7 +1818,8 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
     assert!(
         source.contains("wait_for_attached_modal_input_value()")
             && source.contains("attached_modal_option_text_by_index()")
-            && source.contains("replace_modal_text_input_exact()"),
+            && source.contains("replace_modal_text_input_exact()")
+            && source.contains("wait_for_attached_modal_option_count_at_least()"),
         "QA script should define exact modal-input and option-text helpers for attached selector checks"
     );
 
@@ -1733,11 +1833,13 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
             && section_d.contains(
                 "[[ \"$(attached_primary_draft_field repository)\" == \"$arrow_target_text\" ]]"
             )
+            && section_d.contains("replace_modal_text_input_exact \"${repo_selection_prefix}\" || true")
+            && section_d.contains("wait_for_attached_modal_option_count_at_least 1 5")
             && section_d.contains("click_target_text=\"$(attached_modal_option_text_by_index 0)\"")
             && section_d.contains(
                 "[[ \"$(attached_primary_draft_field repository)\" == \"$click_target_text\" ]]"
             ),
-        "Section D should wait for the exact typed modal input, use live modal option texts for arrow/click selection, and verify the accepted repository through inspect-backed draft state"
+        "Section D should keep the exact-input checks for the prefix/arrow scenarios, use live modal option texts for click acceptance, and verify the accepted repository through inspect-backed draft state"
     );
 
     writeln!(

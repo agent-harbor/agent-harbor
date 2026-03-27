@@ -1678,9 +1678,37 @@ requires a live dashboard control socket` followed by tmux session loss).
   - No new product bug was confirmed in this pack. The failures were runner
     issues around completion detection and targeted-rerun isolation.
   - Next focused rerun pack queued from the remaining wired scenarios:
-    `DS-113`, `DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`,
+    `DS-113`, `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-210`,
     `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
-    `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`.
+    `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`.
+  - Fresh attached reruns started for that pack after retiring `DS-118`.
+    - Runner fixes:
+      - `set_attached_dashboard_agents()` now waits for the requested agent set
+        to actually appear before treating the control-socket update as
+        successful.
+      - attach-mode modal text replacement now provisions an ephemeral tmux
+        client before sending raw keystrokes, and attach-mode stop tears that
+        client down cleanly.
+      - `DS-158` now filters with a short stable prefix and waits for visible
+        repository options instead of treating exact long-path retention as the
+        verification contract.
+    - Fresh named-dashboard reruns now pass for:
+      - `qa-dev-loop-107`: `DS-117`
+      - `qa-dev-loop-107`: `DS-210`
+      - `qa-dev-loop-106`: `DS-132`
+      - `qa-dev-loop-106`: `DS-157`
+      - `qa-dev-loop-114`: `DS-158`
+      - `qa-dev-loop-103`: `DS-113`
+    - The rest of the `DS-249` through `DS-269` pack still needs a fresh clean
+      rerun after the attach-mode control-path stabilization above.
+
+### Arena Scenario Retirement
+
+- `DS-118` is retired from the live runner and master list.
+  - Reason: the older deterministic “Codex primary + Claude opponent” launch
+    contract conflicts with `DS-286`, which now requires arena participants to
+    be chosen from the authenticated agent set with distinct visible pairings
+    rather than a fixed reversed-order launch target.
 
 ### Wired And Verified Green Recently
 
@@ -1690,7 +1718,8 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-039`, `DS-049`, `DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`,
 `DS-071`, `DS-073`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
 `DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-105`, `DS-108`, `DS-110`,
-`DS-161`, `DS-287`, `DS-303`
+`DS-113`, `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
+`DS-287`, `DS-303`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
@@ -1702,7 +1731,6 @@ requires a live dashboard control socket` followed by tmux session loss).
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-113`, `DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`,
 `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
 `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
 `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,

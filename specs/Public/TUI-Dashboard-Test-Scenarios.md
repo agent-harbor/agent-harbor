@@ -634,13 +634,9 @@ Legend:
   Test: `arena_launch_claude_primary_codex_opponent_both_running` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Select Claude as primary model, toggle ⚔ ARENA, verify Codex auto-selected as opponent, launch task. Both left and right panes show Running status.
   Focus: Arena launch + status initialization.
-- `DS-118` Arena launch with Codex primary + Claude opponent — both agents start Running. `AUTO-PASS`
-  Test: `arena_launch_codex_primary_claude_opponent_both_running` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
-  Scenario: Select Codex as primary model, toggle ⚔ ARENA, verify Claude (Opus) auto-selected as opponent, launch task. Both panes show Running.
-  Focus: Arena launch + status initialization (reversed agent order).
 - `DS-119` Both arena agents transition Running→Idle independently. `AUTO-PASS`
   Test: `arena_both_agents_transition_running_to_idle_independently` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
-  Scenario: After DS-117 or DS-118, wait for each agent to complete its turn. Each side should transition from Running to Idle (Paused) independently — the other side's status must not affect it.
+  Scenario: After an arena launch, wait for each agent to complete its turn. Each side should transition from Running to Idle (Paused) independently — the other side's status must not affect it.
   Focus: Per-side status independence, combined_arena_state logic.
 - `DS-120` Reprompt left agent while right is Idle — left goes Running, right stays Idle. `AUTO-PASS`
   Test: `arena_reprompt_left_while_right_idle` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
