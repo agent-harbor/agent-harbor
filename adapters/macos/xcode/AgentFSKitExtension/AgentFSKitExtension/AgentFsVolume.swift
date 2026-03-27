@@ -181,18 +181,36 @@ final class AgentFsVolume: FSVolume {
         switch result {
         case 0: // AfOk - success, no error
             return nil
+        case 1: // AfErrPerm -> EPERM
+            return fs_errorForPOSIXError(POSIXError.EPERM.rawValue)
         case 2: // AfErrNotFound -> ENOENT
             return fs_errorForPOSIXError(POSIXError.ENOENT.rawValue)
-        case 17: // AfErrExists -> EEXIST
-            return fs_errorForPOSIXError(POSIXError.EEXIST.rawValue)
+        case 9: // AfErrBadf -> EBADF
+            return fs_errorForPOSIXError(POSIXError.EBADF.rawValue)
         case 13: // AfErrAcces -> EACCES
             return fs_errorForPOSIXError(POSIXError.EACCES.rawValue)
-        case 28: // AfErrNospc -> ENOSPC
-            return fs_errorForPOSIXError(POSIXError.ENOSPC.rawValue)
-        case 22: // AfErrInval -> EINVAL
-            return fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
         case 16: // AfErrBusy -> EBUSY
             return fs_errorForPOSIXError(POSIXError.EBUSY.rawValue)
+        case 17: // AfErrExists -> EEXIST
+            return fs_errorForPOSIXError(POSIXError.EEXIST.rawValue)
+        case 20: // AfErrNotDir -> ENOTDIR
+            return fs_errorForPOSIXError(POSIXError.ENOTDIR.rawValue)
+        case 21: // AfErrIsDir -> EISDIR
+            return fs_errorForPOSIXError(POSIXError.EISDIR.rawValue)
+        case 22: // AfErrInval -> EINVAL
+            return fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+        case 24: // AfErrMfile -> EMFILE
+            return fs_errorForPOSIXError(POSIXError.EMFILE.rawValue)
+        case 28: // AfErrNospc -> ENOSPC
+            return fs_errorForPOSIXError(POSIXError.ENOSPC.rawValue)
+        case 30: // AfErrRofs -> EROFS
+            return fs_errorForPOSIXError(POSIXError.EROFS.rawValue)
+        case 62: // AfErrLoop -> ELOOP
+            return fs_errorForPOSIXError(POSIXError.ELOOP.rawValue)
+        case 63: // AfErrNameTooLong -> ENAMETOOLONG
+            return fs_errorForPOSIXError(POSIXError.ENAMETOOLONG.rawValue)
+        case 66: // AfErrNotEmpty -> ENOTEMPTY
+            return fs_errorForPOSIXError(POSIXError.ENOTEMPTY.rawValue)
         case 95: // AfErrUnsupported -> ENOTSUP
             return fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
         default:
@@ -1926,144 +1944,18 @@ extension AgentFsVolume: FSVolume.XattrOperations {
 
 // MARK: - Kernel Offloaded I/O
 
-@available(macOS 15.4, *)
-extension AgentFsVolume: FSVolumeKernelOffloadedIOOperations {
-
-    // MARK: - Branch path resolution helper
-
-    /// Parse a mount-relative path (e.g. "/branches/00000001/foo.txt") into
-    /// a branch-ID hex string and the path within that branch ("/foo.txt").
-    /// For paths that are not under /branches/<hex>/, returns ("default", fullPath).
-    private func parseBranchPath(_ pathBytes: Data) -> (branchHex: String, subpath: String) {
-        let fullPath = String(decoding: pathBytes, as: UTF8.self)
-        let trimmed = fullPath.hasPrefix("/") ? String(fullPath.dropFirst()) : fullPath
-
-        guard trimmed.hasPrefix("branches/") else {
-            // Regular path — belongs to the default branch
-            return ("default", fullPath)
-        }
-
-        let rest = String(trimmed.dropFirst("branches/".count))
-        if let slashIdx = rest.firstIndex(of: "/") {
-            let hexId = String(rest[rest.startIndex..<slashIdx])
-            let subpath = String(rest[slashIdx...])
-            return (hexId, subpath)
-        } else {
-            // Path is exactly /branches/<hex> — this is the branch root
-            return (rest, "/")
-        }
-    }
-
-    // MARK: - blockmapFile
-
-    func blockmapFile(
-        _ file: FSItem,
-        offset: off_t,
-        length: Int,
-        flags: FSBlockmapFlags,
-        operationID: FSOperationID,
-        packer: FSExtentPacker
-    ) async throws {
-        guard let agentItem = file as? AgentFsItem else {
-            throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
-        }
-
-        guard let blockResource = blockDeviceResource else {
-            throw fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
-        }
-
-        let (branchHex, subpath) = parseBranchPath(agentItem.pathBytes)
-
-        var extents = [AfBlockExtent](repeating: AfBlockExtent(device_offset: 0, length: 0), count: 16)
-        var count: UInt32 = 0
-
-        let result: Int32 = coreQueue.sync {
-            branchHex.withCString { branchCStr in
-                subpath.withCString { pathCStr in
-                    af_get_file_extents(
-                        fsHandle,
-                        branchCStr,
-                        pathCStr,
-                        UInt64(offset),
-                        UInt64(length),
-                        &extents,
-                        16,
-                        &count
-                    )
-                }
-            }
-        }
-
-        if result != 0 {
-            if let error = afResultToFSKitError(result) {
-                throw error
-            }
-            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
-        }
-
-        if count == 0 {
-            // No physical extents available — the backend doesn't support extent mapping
-            throw fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
-        }
-
-        // Pack each extent for the kernel.
-        // Each extent returned by FFI has an absolute device_offset and a length.
-        // The logicalOffset for each extent is computed relative to the requested offset.
-        var logicalPos = Int64(offset)
-        for i in 0..<Int(count) {
-            let canPackMore = packer.packExtent(
-                resource: blockResource,
-                type: .data,
-                logicalOffset: logicalPos,
-                physicalOffset: Int64(extents[i].device_offset),
-                length: Int(extents[i].length)
-            )
-            logicalPos += Int64(extents[i].length)
-            if !canPackMore {
-                break
-            }
-        }
-    }
-
-    // MARK: - completeIO
-
-    func completeIO(
-        for file: FSItem,
-        offset: off_t,
-        length: Int,
-        status: any Error,
-        flags: FSCompleteIOFlags,
-        operationID: FSOperationID
-    ) async throws {
-        // No cleanup needed for the bump allocator — data is persistent
-        // and the extent mapping remains valid for the lifetime of the mount.
-        //
-        // For write completions, we could refresh the file size, but the kernel
-        // already tracks EOF updates through the extent mapping.
-    }
-
-    // MARK: - createFile (extent-supplying variant)
-
-    func createFile(
-        name: FSFileName,
-        in directory: FSItem,
-        attributes: FSItem.SetAttributesRequest,
-        packer: FSExtentPacker
-    ) async throws -> (FSItem, FSFileName) {
-        // Delegate to the standard createItem and don't pack extents opportunistically.
-        // The kernel will call blockmapFile when it needs the extent mapping.
-        return try await createItem(named: name, type: .file, inDirectory: directory, attributes: attributes)
-    }
-
-    // MARK: - lookupItem (extent-supplying variant)
-
-    func lookupItem(
-        name: FSFileName,
-        in directory: FSItem,
-        packer: FSExtentPacker
-    ) async throws -> (FSItem, FSFileName) {
-        // Delegate to the standard lookupItem and don't pack extents opportunistically.
-        // The kernel will call blockmapFile when it needs the extent mapping.
-        return try await lookupItem(named: name, inDirectory: directory)
-    }
-}
+// MARK: - FSVolumeKernelOffloadedIOOperations (DISABLED)
+//
+// Kernel-offloaded I/O (blockmapFile) is disabled because it requires ALL
+// file I/O to provide physical block extents. The InMemory backstore cannot
+// provide these, so blockmapFile fails with EINVAL, breaking all read/write/
+// close operations. Until we can conditionally enable this (e.g. only for
+// BumpAllocator mode), all I/O goes through FSVolume.ReadWriteOperations.
+//
+// To re-enable: uncomment the extension below and add
+// FSVolumeKernelOffloadedIOOperations conformance back. Also ensure
+// parseBranchPath handles "default" → non-branch path resolution correctly
+// (the current FFI af_get_file_extents rejects "default" as a BranchId).
+//
+// @available(macOS 15.4, *)
+// extension AgentFsVolume: FSVolumeKernelOffloadedIOOperations { ... }
