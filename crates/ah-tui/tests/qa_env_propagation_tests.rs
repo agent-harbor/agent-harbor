@@ -393,13 +393,16 @@ fn qa_script_selects_response_body_before_copying_agent_text() {
         .expect("exercise_active_agent_window_visuals() should exist");
 
     assert!(
-        helper_fn.contains("-X cursor-up") && helper_fn.contains("-X select-line"),
-        "agent-pane copy helper should move into the response body and select lines before copying"
+        helper_fn.contains("-X cursor-up")
+            && helper_fn.contains("target_col")
+            && helper_fn.contains("-X begin-selection")
+            && helper_fn.contains("-X cursor-right"),
+        "agent-pane copy helper should move into the response body, align to the matched text column, and select visible text before copying"
     );
 
     writeln!(
         log,
-        "PASS: agent-pane copy helper navigates into response lines before copying"
+        "PASS: agent-pane copy helper aligns to visible response text before copying"
     )
     .unwrap();
 }
@@ -1758,6 +1761,8 @@ fn qa_script_late_pack_sections_honor_should_run_for_targeted_reruns() {
                 .contains("scenario_section=\"$(scenario_section_for_id \"$ONLY_SCENARIO\")\"")
             && source.contains("attached_client_name() {")
             && source.contains("switch_attached_client_to_window() {")
+            && source.contains("DS-295 | DS-296 | DS-297 | DS-298 | DS-299 | DS-300 | DS-301 | DS-302 | DS-303)")
+            && source.contains("echo \"AN\"")
             && source.contains("DS-270 | DS-271)")
             && source.contains("echo \"AJ\"")
             && source.contains("DS-274 | DS-275 | DS-276 | DS-277 | DS-281 | DS-284)")
@@ -1934,6 +1939,35 @@ fn qa_script_attached_reset_drafts_ensures_client_and_timeout() {
     writeln!(
         log,
         "PASS: attached reset-drafts now ensures a client and timeout"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_reset_drafts_retries_until_baseline_settles() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_attached_reset_drafts_retries_until_baseline_settles",
+    );
+
+    let source = read_qa_script();
+    let reset_fn = source
+        .split("control_reset_drafts() {")
+        .nth(1)
+        .expect("control_reset_drafts() should exist");
+
+    assert!(
+        source.contains("attached_draft_reset_state_matches() {")
+            && source.contains("wait_for_attached_draft_reset_state() {")
+            && reset_fn.contains("while ((attempts < 3)); do")
+            && reset_fn.contains("reset_err=\"$(timeout 10 \"${args[@]}\" 2>&1 >/dev/null)\"")
+            && reset_fn
+                .contains("wait_for_attached_draft_reset_state \"$keep\" \"$clear_text\" 3"),
+        "Attached reset-drafts should retry through transient control-socket timeouts and accept the reset once the dashboard reaches the requested draft baseline"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached reset-drafts retries until the requested draft baseline settles"
     )
     .unwrap();
 }
@@ -2409,7 +2443,11 @@ fn qa_script_captures_task_window_for_agent_chrome_and_copy_mode_checks() {
             "save_trace_window \"DS-301\" \"agent_window_footer_iter${iter}\" \"$task_window\""
         ) && section_an.contains(
             "save_trace_window \"DS-303\" \"copy_mode_exit_iter${iter}\" \"$agent_window\""
-        ) && section_an.contains("active_pane=\"$(window_active_pane_index \"$agent_window\")\""),
+        ) && section_an.contains("active_pane=\"$(window_active_pane_index \"$agent_window\")\"")
+            && source.contains("resolve_live_agent_window_pane_index() {")
+            && section_an.contains(
+                "active_pane=\"$(resolve_live_agent_window_pane_index \"$agent_window\" \"$active_pane\" || true)\""
+            ),
         "DS-301 and DS-303 should save task-window traces and use the active pane index rather than dashboard window 0"
     );
 
@@ -2550,23 +2588,62 @@ fn qa_script_ds303_uses_visible_text_selection_before_click_exit() {
         .nth(1)
         .expect("prepare_copy_mode_selection_for_click_exit() should exist");
     let ds303 = section_an
-        .split("if should_run \"DS-303\"; then")
-        .nth(1)
+        .rsplit("if should_run \"DS-303\"; then")
+        .next()
         .and_then(|tail| tail.split("stop_dashboard").next())
         .expect("DS-303 block should exist");
 
     assert!(
         helper.contains(
             "for needle in \"directory:\" \"OpenAI Codex\" \"Claude Code\" \"model:\" \"› \"; do"
-        ) && helper.contains("copy-selection")
+        ) && helper.contains("target_col")
+            && helper.contains("begin-selection")
+            && helper.contains("copy-selection-no-clear")
+            && source.contains("pane_contains_live_agent_text() {")
+            && source.contains("resolve_live_agent_window_pane_index() {")
             && ds303.contains("prepare_copy_mode_selection_for_click_exit")
+            && ds303.contains("switch_attached_client_to_window \"$agent_window\"")
+            && ds303.contains("wait_for_attached_active_agent_routing \"$agent_window\" 20")
+            && ds303.contains(
+                "active_pane=\"$(resolve_live_agent_window_pane_index \"$agent_window\" \"$active_pane\" || true)\""
+            )
             && !ds303.contains("for _ in $(seq 1 12); do"),
-        "DS-303 should use visible non-empty text selection before the click-exit assertion instead of a fixed cursor-up count"
+        "DS-303 should use visible non-empty text selection anchored to the matched text column before the click-exit assertion instead of a fixed cursor-up count"
     );
 
     writeln!(
         log,
-        "PASS: DS-303 uses robust visible-text selection before click exit"
+        "PASS: DS-303 uses matched-text anchored selection before click exit"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_find_text_position_reads_captured_pane_text_without_stdin_conflict() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_find_text_position_reads_captured_pane_text_without_stdin_conflict",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("find_text_position_in_window() {")
+        .nth(1)
+        .and_then(|tail| tail.split("tasks_divider_line() {").next())
+        .expect("find_text_position_in_window() should exist");
+
+    assert!(
+        helper.contains("local pane_text")
+            && helper.contains("pane_text=\"$(capture_window_pane \"$window_index\")\"")
+            && helper.contains("PANE_TEXT=\"$pane_text\" python3 - \"$needle\" <<'PY'")
+            && helper.contains("pane_text = os.environ.get(\"PANE_TEXT\", \"\")")
+            && helper.contains("for row, line in enumerate(pane_text.splitlines(), start=1):")
+            && !helper.contains("capture_window_pane \"$window_index\" | python3 - \"$needle\""),
+        "find_text_position_in_window should pass captured pane text to Python without feeding the interpreter script and the pane snapshot through the same stdin stream"
+    );
+
+    writeln!(
+        log,
+        "PASS: find_text_position_in_window uses env-backed pane text instead of a broken pipe-to-stdin pattern"
     )
     .unwrap();
 }
@@ -2871,15 +2948,51 @@ fn qa_script_ds305_replaces_repository_modal_input_and_waits_for_exact_path() {
         section_ao.contains("replace_modal_text_input_exact \"${new_repo_path}\"")
             && section_ao.contains("wait_for_attached_modal_input_value \"${new_repo_path}\" 5")
             && section_ao.contains("($path | startswith(.text))")
+            && section_ao.contains("(.dashboard.active_modal.title // \"\") == (\"Select Branch — \" + $path)")
             && section_ao.contains("(.dashboard.status_bar.status_message // \"\") | test(\"type any directory path and press Enter to use it\"; \"i\")")
             && section_ao.contains("repo_modal_snapshot")
+            && section_ao.contains("\"Select Branch — ${new_repo_path}\"")
             && section_ao.contains("Tip: type any directory path and press Enter to use it"),
-        "DS-305 should replace the modal input with the full path and accept the live direct-entry affordance even when the repository selector truncates the displayed input to a visible prefix"
+        "DS-305 should replace the modal input with the full path and accept either the live direct-entry affordance or the immediate branch-selector handoff for that new repository path"
     );
 
     writeln!(
         log,
-        "PASS: DS-305 waits for the full path and checks the direct-entry affordance"
+        "PASS: DS-305 waits for the full path and checks both the direct-entry and branch-handoff affordances"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_launch_options_save_clicks_accept_and_clears_stale_modal() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_launch_options_save_clicks_accept_and_clears_stale_modal",
+    );
+
+    let source = read_qa_script();
+    let save_fn = source
+        .split("save_launch_options_modal() {")
+        .nth(1)
+        .expect("save_launch_options_modal() should exist");
+    let reset_fn = source
+        .split("reset_attached_dashboard_drafts_to_baseline() {")
+        .nth(1)
+        .expect("reset_attached_dashboard_drafts_to_baseline() should exist");
+
+    assert!(
+        save_fn.contains(
+            "control_click_target \"modal-button:launch_options:accept\" || send_keys Enter"
+        ) && save_fn.contains("wait_for_attached_modal_kind \"\" 5 && return 0")
+            && save_fn.contains("close_visible_modal_if_any || true")
+            && reset_fn.contains(
+                "[[ -z \"$(attached_modal_kind)\" ]] || close_visible_modal_if_any || true"
+            ),
+        "Attached launch-options saves should click the explicit accept target and baseline resets should clear any leftover modal before the next scenario runs"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached launch-options saves use the accept button and clear stale modals"
     )
     .unwrap();
 }

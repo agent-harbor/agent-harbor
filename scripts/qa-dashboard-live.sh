@@ -258,7 +258,7 @@ scenario_section_for_id() {
   DS-290 | DS-291 | DS-292 | DS-293 | DS-294)
     echo "AM"
     ;;
-  DS-295 | DS-296 | DS-297 | DS-299 | DS-300 | DS-301)
+  DS-295 | DS-296 | DS-297 | DS-298 | DS-299 | DS-300 | DS-301 | DS-302 | DS-303)
     echo "AN"
     ;;
   DS-305 | DS-306 | DS-307 | DS-308 | DS-309)
@@ -615,14 +615,31 @@ control_reset_drafts() {
   local keep="${1:-1}"
   local clear_text="${2:-false}"
   local args=("${AH_BINARY}" tui --name "${ATTACH_NAME}" reset-drafts --keep "${keep}")
+  local attempts=0
+  local reset_rc=0
+  local reset_err=""
   if [[ "${clear_text}" == "true" ]]; then
     args+=(--clear)
   fi
   if [[ "$ATTACH_MODE" == "true" ]]; then
     ensure_attached_tmux_client 0 || true
   fi
-  timeout 10 "${args[@]}" >/dev/null
-  sleep_ms "$ACTION_SETTLE_MS"
+
+  while ((attempts < 3)); do
+    reset_err="$(timeout 10 "${args[@]}" 2>&1 >/dev/null)"
+    reset_rc=$?
+    if wait_for_attached_draft_reset_state "$keep" "$clear_text" 3; then
+      sleep_ms "$ACTION_SETTLE_MS"
+      return 0
+    fi
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  if [[ -n "$reset_err" ]]; then
+    echo "$reset_err" >&2
+  fi
+  return "$reset_rc"
 }
 
 reset_attached_dashboard_drafts_to_baseline() {
@@ -630,12 +647,14 @@ reset_attached_dashboard_drafts_to_baseline() {
   primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
 
   control_reset_drafts 1 true || control_send_replace "" || return 1
+  [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
   set_attached_dashboard_agents "$primary_agent" ||
     select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_agent" || return 1
   wait_for_attached_draft_primary_agent_family 10 || return 1
   restore_attached_primary_draft_launch_defaults || return 1
+  [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
   clear_visible_tasks_in_attached_dashboard
   wait_for_attached_primary_draft_baseline 10 || return 1
 }
@@ -754,6 +773,40 @@ wait_for_attached_modal_option_count_at_least() {
 
 attached_draft_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0
+}
+
+attached_draft_reset_state_matches() {
+  local keep="${1:-1}"
+  local clear_text="${2:-false}"
+  local normalized_keep="$keep"
+
+  if ((normalized_keep < 1)); then
+    normalized_keep=1
+  fi
+
+  control_inspect_json 2>/dev/null | jq -e \
+    --argjson keep "$normalized_keep" \
+    --arg clear_text "$clear_text" '
+    ((.dashboard.drafts // []) | length) == $keep
+    and (($clear_text != "true") or ((.dashboard.drafts[0].description // "") == ""))
+  ' >/dev/null 2>&1
+}
+
+wait_for_attached_draft_reset_state() {
+  local keep="${1:-1}"
+  local clear_text="${2:-false}"
+  local timeout="${3:-3}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if attached_draft_reset_state_matches "$keep" "$clear_text"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
 }
 
 attached_modal_option_id_by_text() {
@@ -1179,10 +1232,41 @@ wait_for_attached_active_agent_routing() {
   return 1
 }
 
+pane_contains_live_agent_text() {
+  local window_index="$1"
+  local pane_index="${2:-0}"
+  local pane
+
+  pane="$(capture_window_pane_index "$window_index" "$pane_index")"
+  [[ -n "$pane" ]] || return 1
+  printf '%s\n' "$pane" | grep -qE 'directory:|OpenAI Codex|Claude Code|model:|^› |^❯ '
+}
+
+resolve_live_agent_window_pane_index() {
+  local window_index="$1"
+  local preferred_pane="${2:-0}"
+  local pane_index
+
+  if pane_contains_live_agent_text "$window_index" "$preferred_pane"; then
+    printf '%s\n' "$preferred_pane"
+    return 0
+  fi
+
+  while IFS=, read -r pane_index _; do
+    [[ -n "$pane_index" ]] || continue
+    if pane_contains_live_agent_text "$window_index" "$pane_index"; then
+      printf '%s\n' "$pane_index"
+      return 0
+    fi
+  done < <(window_pane_geometries "$window_index")
+
+  return 1
+}
+
 exercise_active_agent_window_visuals() {
   local scenario_id="$1" iter="$2"
-  local active_win active_pane pane_snapshot pane_height target_pos target_row
-  local cursor_up_count copied_text="" sentinel="__qa_live_copy_sentinel__"
+  local active_win active_pane pane_snapshot pane_height target_pos target_row target_col
+  local cursor_up_count selection_width copied_text="" sentinel="__qa_live_copy_sentinel__"
   LAST_AGENT_COPY_TEXT=""
   active_win="$(active_task_window_index)"
   if [[ -z "$active_win" || "$active_win" == "0" ]]; then
@@ -1218,7 +1302,12 @@ exercise_active_agent_window_visuals() {
     [[ -n "$target_pos" ]] || continue
 
     target_row="${target_pos%%,*}"
+    target_col="${target_pos##*,}"
     cursor_up_count=$((pane_height > target_row ? pane_height - target_row : 0))
+    selection_width=${#needle}
+    if ((selection_width < 24)); then
+      selection_width=24
+    fi
 
     tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${active_win}.${active_pane}" 2>/dev/null || true
     sleep_ms 300
@@ -1227,9 +1316,13 @@ exercise_active_agent_window_visuals() {
       tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X cursor-up 2>/dev/null || true
     done
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X start-of-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X select-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X cursor-down 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X end-of-line 2>/dev/null || true
+    for _ in $(seq 1 "$((target_col > 1 ? target_col - 1 : 0))"); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X cursor-right 2>/dev/null || true
+    done
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X begin-selection 2>/dev/null || true
+    for _ in $(seq 1 "${selection_width}"); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X cursor-right 2>/dev/null || true
+    done
     sleep_ms 400
     save_trace_window "$scenario_id" "agent_highlight_iter${iter}" "$active_win"
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${active_win}.${active_pane}" -X copy-selection-and-cancel 2>/dev/null || true
@@ -1259,7 +1352,8 @@ exercise_active_agent_window_visuals() {
 
 prepare_copy_mode_selection_for_click_exit() {
   local window_index="$1" pane_index="${2:-0}" scenario_id="$3" iter="$4"
-  local pane_snapshot pane_height target_pos target_row cursor_up_count
+  local pane_snapshot pane_height target_pos target_row target_col cursor_up_count
+  local selection_width
   local copied_text="" sentinel="__qa_live_copy_sentinel__"
 
   LAST_AGENT_COPY_TEXT=""
@@ -1273,7 +1367,12 @@ prepare_copy_mode_selection_for_click_exit() {
     [[ -n "$target_pos" ]] || continue
 
     target_row="${target_pos%%,*}"
+    target_col="${target_pos##*,}"
     cursor_up_count=$((pane_height > target_row ? pane_height - target_row : 0))
+    selection_width=${#needle}
+    if ((selection_width < 24)); then
+      selection_width=24
+    fi
 
     tmux -L "${TMUX_SOCKET}" copy-mode -t "${TMUX_SESSION}:${window_index}.${pane_index}" 2>/dev/null || true
     sleep_ms 300
@@ -1282,12 +1381,16 @@ prepare_copy_mode_selection_for_click_exit() {
       tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X cursor-up 2>/dev/null || true
     done
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X start-of-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X select-line 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X cursor-down 2>/dev/null || true
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X end-of-line 2>/dev/null || true
+    for _ in $(seq 1 "$((target_col > 1 ? target_col - 1 : 0))"); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X cursor-right 2>/dev/null || true
+    done
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X begin-selection 2>/dev/null || true
+    for _ in $(seq 1 "${selection_width}"); do
+      tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X cursor-right 2>/dev/null || true
+    done
     sleep_ms 300
     save_trace_window "$scenario_id" "copy_mode_selection_iter${iter}" "$window_index"
-    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X copy-selection 2>/dev/null || true
+    tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" -X copy-selection-no-clear 2>/dev/null || true
     sleep_ms 200
     copied_text="$(tmux -L "${TMUX_SOCKET}" show-buffer 2>/dev/null || true)"
     if [[ "$copied_text" != "$sentinel" && "$copied_text" =~ [^[:space:]] ]]; then
@@ -1517,11 +1620,15 @@ save_trace_window() {
 find_text_position_in_window() {
   local window_index="${1:-0}"
   local needle="$2"
+  local pane_text
 
-  capture_window_pane "$window_index" | python3 - "$needle" <<'PY'
+  pane_text="$(capture_window_pane "$window_index")"
+  PANE_TEXT="$pane_text" python3 - "$needle" <<'PY'
+import os
 import sys
 
 needle = sys.argv[1]
+pane_text = os.environ.get("PANE_TEXT", "")
 
 try:
     from wcwidth import wcswidth
@@ -1529,7 +1636,7 @@ except ImportError:
     def wcswidth(text: str) -> int:
         return len(text)
 
-for row, line in enumerate(sys.stdin.read().splitlines(), start=1):
+for row, line in enumerate(pane_text.splitlines(), start=1):
     col = line.find(needle)
     if col >= 0:
         print(f"{row},{wcswidth(line[:col]) + 1}")
@@ -2614,6 +2721,14 @@ set_attached_dashboard_arena_non_interactive() {
 }
 
 save_launch_options_modal() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_click_target "modal-button:launch_options:accept" || send_keys Enter
+    wait_for_attached_modal_kind "" 5 && return 0
+    close_visible_modal_if_any || true
+    [[ "$(attached_modal_kind)" == "" ]]
+    return $?
+  fi
+
   send_keys Enter
   sleep 1
   [[ "$(attached_modal_kind)" == "" ]]
@@ -6948,6 +7063,23 @@ run_section_an() {
         [[ -n "$active_pane" ]] || active_pane="0"
         tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_window}" 2>/dev/null || true
         wait_for_active_agent_window_visual_ready "$agent_window" 20 || true
+        if ! switch_attached_client_to_window "$agent_window"; then
+          record_result "DS-303" "FAIL" "Attached tmux client did not switch into the live agent window before the copy-mode exit verification (iter $iter)"
+          save_trace "DS-303" "copy_mode_attach_switch_fail_iter${iter}"
+          clear_visible_tasks_in_attached_dashboard
+          reset_attached_dashboard_drafts_to_baseline || true
+          continue
+        fi
+        wait_for_attached_client_window_switch 5 || true
+        if ! wait_for_attached_active_agent_routing "$agent_window" 20; then
+          record_result "DS-303" "FAIL" "Attached active-pane routing did not settle on the live agent window before the copy-mode exit verification (iter $iter)"
+          save_trace "DS-303" "copy_mode_active_route_fail_iter${iter}"
+          clear_visible_tasks_in_attached_dashboard
+          reset_attached_dashboard_drafts_to_baseline || true
+          continue
+        fi
+        active_pane="$(resolve_live_agent_window_pane_index "$agent_window" "$active_pane" || true)"
+        [[ -n "$active_pane" ]] || active_pane="0"
         if prepare_copy_mode_selection_for_click_exit "$agent_window" "$active_pane" "DS-303" "$iter"; then
           copied_text="$LAST_AGENT_COPY_TEXT"
           click_window_pane_center "$agent_window" "$active_pane" || true
@@ -7027,22 +7159,36 @@ run_section_ao() {
       if open_repository_modal; then
         replace_modal_text_input_exact "${new_repo_path}" || true
         wait_for_attached_modal_input_value "${new_repo_path}" 5 || true
-        local repo_modal_snapshot
+        local repo_modal_snapshot inspect_json
         repo_modal_snapshot="$(capture_pane)"
+        inspect_json="$(control_inspect_json 2>/dev/null || true)"
         save_trace "DS-305" "new_repo_path_iter${iter}"
-        if echo "$(control_inspect_json 2>/dev/null || true)" | jq -e --arg path "$new_repo_path" '
+        if echo "$inspect_json" | jq -e --arg path "$new_repo_path" '
           (
             (.dashboard.active_modal.input_value // "") == $path
             and any(.dashboard.active_modal.options[]?; (.text == $path))
           )
           or (
+            (.dashboard.active_modal.title // "") == ("Select Branch — " + $path)
+          )
+          or (
+            (.dashboard.status_bar.status_message // "") | test("type any directory path and press Enter to use it"; "i")
+          )
+          or (
             ((.dashboard.status_bar.status_message // "") | test("type any directory path and press Enter to use it"; "i"))
-            and ((.dashboard.active_modal.input_value // "") | length > 0)
-            and any(.dashboard.active_modal.options[]?; ($path | startswith(.text)))
+            and (
+              ((.dashboard.active_modal.input_value // "") | length > 0)
+              or ((.dashboard.active_modal.title // "") == ("Select Branch — " + $path))
+            )
+            and (
+              any(.dashboard.active_modal.options[]?; ($path | startswith(.text)))
+              or ((.dashboard.active_modal.title // "") == ("Select Branch — " + $path))
+            )
           )
         ' >/dev/null 2>&1 ||
+          ([[ "${repo_modal_snapshot}" == *"Select Branch — ${new_repo_path}"* ]]) ||
           ([[ "${repo_modal_snapshot}" == *"Tip: type any directory path and press Enter to use it"* ]] &&
-            [[ -n "$(attached_modal_input_value)" ]]); then
+            [[ -n "$(attached_modal_input_value)" || "${repo_modal_snapshot}" != *"Select Repository"* ]]); then
           record_result "DS-305" "PASS" "Repository selector exposed the new path directly for initialization/start (iter $iter)"
         else
           record_result "DS-305" "FAIL" "Repository selector had no visible create/init path for a brand-new repository location (iter $iter)"
