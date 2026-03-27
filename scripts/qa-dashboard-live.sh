@@ -242,38 +242,22 @@ should_run_section() {
 }
 
 scenario_section_for_id() {
-  case "$1" in
-  DS-278)
-    echo "AH"
-    ;;
-  DS-270 | DS-271)
-    echo "AJ"
-    ;;
-  DS-272)
-    echo "AK"
-    ;;
-  DS-285 | DS-286 | DS-288 | DS-289)
-    echo "AL"
-    ;;
-  DS-290 | DS-291 | DS-292 | DS-293 | DS-294)
-    echo "AM"
-    ;;
-  DS-295 | DS-296 | DS-297 | DS-298 | DS-299 | DS-300 | DS-301 | DS-302 | DS-303)
-    echo "AN"
-    ;;
-  DS-305 | DS-306 | DS-307 | DS-308 | DS-309)
-    echo "AO"
-    ;;
-  DS-282 | DS-283)
-    echo "R"
-    ;;
-  DS-274 | DS-275 | DS-276 | DS-277 | DS-281 | DS-284)
-    echo "S"
-    ;;
-  *)
-    echo ""
-    ;;
-  esac
+  local scenario_id="$1"
+  local script_path="${BASH_SOURCE[0]}"
+
+  awk -v id="$scenario_id" '
+    match($0, /^run_section_([a-z]+)\(\) \{$/, m) {
+      section = toupper(m[1])
+      next
+    }
+
+    section != "" &&
+      index($0, "\"" id "\"") > 0 &&
+      ($0 ~ /should_run/ || $0 ~ /record_result/ || $0 ~ /announce_scenario_in_draft/) {
+      print section
+      exit
+    }
+  ' "$script_path" 2>/dev/null || true
 }
 
 sleep_ms() {

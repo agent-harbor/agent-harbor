@@ -45,6 +45,34 @@ fn read_qa_script() -> String {
     })
 }
 
+fn derive_targeted_section(source: &str, scenario_id: &str) -> Option<String> {
+    let mut current_section: Option<String> = None;
+    let quoted_id = format!("\"{scenario_id}\"");
+
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(section_suffix) = trimmed
+            .strip_prefix("run_section_")
+            .and_then(|rest| rest.strip_suffix("() {"))
+        {
+            current_section = Some(section_suffix.to_ascii_uppercase());
+            continue;
+        }
+
+        if let Some(section) = &current_section {
+            if line.contains(&quoted_id)
+                && (line.contains("should_run")
+                    || line.contains("record_result")
+                    || line.contains("announce_scenario_in_draft"))
+            {
+                return Some(section.clone());
+            }
+        }
+    }
+
+    None
+}
+
 /// DS-139: The `forward_vars` array in `start_dashboard()` must include
 /// the critical auth variables that agents need to authenticate.
 #[test]
@@ -1760,19 +1788,18 @@ fn qa_script_late_pack_sections_honor_should_run_for_targeted_reruns() {
         source.contains("scenario_section_for_id() {")
             && source
                 .contains("scenario_section=\"$(scenario_section_for_id \"$ONLY_SCENARIO\")\"")
+            && source.contains("match($0, /^run_section_([a-z]+)\\(\\) \\{$/, m)")
+            && source.contains("index($0, \"\\\"\" id \"\\\"\") > 0")
             && source.contains("attached_client_name() {")
             && source.contains("switch_attached_client_to_window() {")
-            && source.contains("DS-295 | DS-296 | DS-297 | DS-298 | DS-299 | DS-300 | DS-301 | DS-302 | DS-303)")
-            && source.contains("echo \"AN\"")
-            && source.contains("DS-270 | DS-271)")
-            && source.contains("echo \"AJ\"")
-            && source.contains("DS-274 | DS-275 | DS-276 | DS-277 | DS-281 | DS-284)")
-            && source.contains("echo \"S\"")
-            && source.contains("DS-282 | DS-283)")
-            && source.contains("echo \"R\"")
-            && source.contains("DS-305 | DS-306 | DS-307 | DS-308 | DS-309)")
-            && source.contains("echo \"AO\""),
-        "Late-pack only-scenario reruns should route directly to their owning section instead of walking unrelated early sections"
+            && derive_targeted_section(&source, "DS-001").as_deref() == Some("A")
+            && derive_targeted_section(&source, "DS-052").as_deref() == Some("F")
+            && derive_targeted_section(&source, "DS-113").as_deref() == Some("O")
+            && derive_targeted_section(&source, "DS-249").as_deref() == Some("S")
+            && derive_targeted_section(&source, "DS-270").as_deref() == Some("AJ")
+            && derive_targeted_section(&source, "DS-295").as_deref() == Some("AN")
+            && derive_targeted_section(&source, "DS-305").as_deref() == Some("AO"),
+        "Only-scenario reruns should derive their owning section from the script body so early and late packs route directly instead of walking unrelated sections"
     );
     assert!(
         section_s.contains("local run_ds249=false")
