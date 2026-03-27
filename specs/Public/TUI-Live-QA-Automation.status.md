@@ -1736,6 +1736,10 @@ requires a live dashboard control socket` followed by tmux session loss).
     - `DS-310`: typing a literal `?` in the draft textarea must insert `?`
       instead of opening shortcut help. This is not wired into the live runner
       yet.
+  - Next focused rerun pack queued from the remaining wired scenarios:
+    `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
+    `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
+    `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`.
 
 ### Arena Scenario Retirement
 
