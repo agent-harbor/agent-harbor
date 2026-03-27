@@ -559,3 +559,8 @@ fs_test!(test_open_excl_ops, "open-excl-ops");
 fs_test!(test_ctime_update_ops, "ctime-update-ops");
 fs_test!(test_rename_open_fd_ops, "rename-open-fd-ops");
 fs_test!(test_nlink_rename_ops, "nlink-rename-ops");
+fs_test!(test_writev_readv_ops, "writev-readv-ops");
+fs_test!(test_rename_dir_ops, "rename-dir-ops");
+fs_test!(test_chmod_symlink_ops, "chmod-symlink-ops");
+fs_test!(test_stat_nlink_file_ops, "stat-nlink-file-ops");
+fs_test!(test_open_trunc_append_ops, "open-trunc-append-ops");

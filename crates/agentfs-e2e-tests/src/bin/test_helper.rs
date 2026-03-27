@@ -135,6 +135,11 @@ fn main() {
         "ctime-update-ops" => special::test_ctime_update_ops(test_args),
         "rename-open-fd-ops" => special::test_rename_open_fd_ops(test_args),
         "nlink-rename-ops" => special::test_nlink_rename_ops(test_args),
+        "writev-readv-ops" => special::test_writev_readv_ops(test_args),
+        "rename-dir-ops" => special::test_rename_dir_ops(test_args),
+        "chmod-symlink-ops" => special::test_chmod_symlink_ops(test_args),
+        "stat-nlink-file-ops" => special::test_stat_nlink_file_ops(test_args),
+        "open-trunc-append-ops" => special::test_open_trunc_append_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
