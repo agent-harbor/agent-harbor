@@ -1,7 +1,7 @@
 ---
 title: TUI Live QA Automation - Implementation Plan and Status
 started: 2026-03-24
-last_updated: 2026-03-26
+last_updated: 2026-03-27
 ---
 
 # TUI Live QA Automation - Implementation Plan and Status
@@ -1552,14 +1552,14 @@ Interpretation:
 Current exact live-runner coverage against the master dashboard scenario list:
 
 - master-list scenarios: `307`
-- live-runner wired scenarios: `128`
-- not yet wired into the live runner: `179`
+- live-runner wired scenarios: `127`
+- not yet wired into the live runner: `180`
 
-Current split of the `128` wired scenarios:
+Current split of the `127` wired scenarios:
 
-- `45` verified green recently on fresh rebuilt dashboards
+- `65` verified green recently on fresh rebuilt dashboards
 - `30` wired but intentionally skipped in the current attached/no-exit Linux flow
-- `39` wired but still needing a fresh clean rerun before they should be
+- `32` wired but still needing a fresh clean rerun before they should be
   treated as green
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
@@ -1739,7 +1739,9 @@ requires a live dashboard control socket` followed by tmux session loss).
   - Next focused rerun pack queued from the remaining wired scenarios:
     `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
     `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
-    `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`.
+    `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`,
+    `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`,
+    `DS-306`, `DS-307`, `DS-308`, `DS-309`.
 
 ### Arena Scenario Retirement
 
