@@ -1677,6 +1677,10 @@ requires a live dashboard control socket` followed by tmux session loss).
       skipped during the `DS-108`-only rerun.
   - No new product bug was confirmed in this pack. The failures were runner
     issues around completion detection and targeted-rerun isolation.
+  - Next focused rerun pack queued from the remaining wired scenarios:
+    `DS-113`, `DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`,
+    `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
+    `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`.
 
 ### Wired And Verified Green Recently
 
