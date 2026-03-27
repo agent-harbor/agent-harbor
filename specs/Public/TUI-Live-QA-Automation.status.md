@@ -1600,20 +1600,27 @@ Latest focused rerun notes:
   - `qa-dev-loop-89` verified `DS-027`, `DS-028`, `DS-029`, and `DS-030`
     live after runner fixes for the current Codex profile labels and
     active-family filtering in the discovered profile list.
-  - `DS-032` and `DS-033` exposed a real product bug in repository-path
-    acceptance: the repository selector could accept an unrelated highlighted
-    suggestion for a nonexistent typed path instead of rejecting the missing
-    directory and keeping the modal open.
+  - `qa-dev-loop-90` exposed a real product/spec mismatch for `DS-033`: the
+    repository modal reinserted a nonexistent typed path as a selectable row
+    instead of leaving the list empty with hint/error feedback.
+  - Fix: repository search no longer synthesizes the typed missing path as a
+    fake selectable option when there are no real repository matches. The
+    repository selector now keeps the list empty, preserves the missing-path
+    error, and continues to reject unrelated highlighted suggestions.
   - The live runner also needed targeted-rerun isolation fixes so Section `C`
     honors `should_run` for `DS-022`, and Section `D` honors `should_run` for
-    `DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-157`, and `DS-158` before the
-    final fresh rerun of `DS-031`, `DS-032`, and `DS-033`.
+    `DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-157`, and `DS-158`.
+  - `qa-dev-loop-91` reran the full focused pack on the rebuilt binary and all
+    target scenarios passed live:
+    `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`, `DS-030`, `DS-031`,
+    `DS-032`, `DS-033`.
 
 ### Wired And Verified Green Recently
 
 `DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`, `DS-007`,
-`DS-011`, `DS-012`, `DS-085`, `DS-089`, `DS-091`, `DS-105`, `DS-161`,
-`DS-287`, `DS-303`
+`DS-011`, `DS-012`, `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`,
+`DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-085`, `DS-089`, `DS-091`,
+`DS-105`, `DS-161`, `DS-287`, `DS-303`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
@@ -1625,15 +1632,14 @@ Latest focused rerun notes:
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`, `DS-030`, `DS-031`,
-`DS-032`, `DS-033`, `DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-049`,
-`DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`, `DS-071`, `DS-073`,
-`DS-076`, `DS-086`, `DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-108`,
-`DS-110`, `DS-113`, `DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`,
-`DS-210`, `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`,
-`DS-260`, `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`,
-`DS-269`, `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`,
-`DS-277`, `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`,
-`DS-286`, `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`,
-`DS-294`, `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`,
-`DS-305`, `DS-306`, `DS-307`, `DS-308`, `DS-309`
+`DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-049`, `DS-052`, `DS-057`,
+`DS-058`, `DS-063`, `DS-070`, `DS-071`, `DS-073`, `DS-076`, `DS-086`,
+`DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-108`, `DS-110`, `DS-113`,
+`DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`, `DS-249`,
+`DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`, `DS-263`,
+`DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`, `DS-270`,
+`DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`, `DS-278`,
+`DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`, `DS-288`,
+`DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`, `DS-295`,
+`DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`, `DS-306`,
+`DS-307`, `DS-308`, `DS-309`

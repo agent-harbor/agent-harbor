@@ -13873,13 +13873,6 @@ fn build_repository_search_options(
         }
     }
 
-    if ordered.is_empty() && !query_trimmed.is_empty() && looks_like_path(query_trimmed) {
-        let typed_path = normalize_directory_path(&expand_tilde(query_trimmed));
-        if seen.insert(typed_path.clone()) {
-            ordered.push(typed_path);
-        }
-    }
-
     let filtered = ordered
         .into_iter()
         .map(|opt| FilteredOption::Option {
