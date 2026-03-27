@@ -1022,6 +1022,30 @@ fn qa_script_section_h_honors_should_run_for_ds070_and_ds071() {
 }
 
 #[test]
+fn qa_script_section_h_uses_quick_completion_helper_for_ds071() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_h_uses_quick_completion_helper_for_ds071");
+
+    let source = read_qa_script();
+    let section_h = source.split("run_section_h() {").nth(1).expect("run_section_h() should exist");
+
+    assert!(
+        section_h.contains("wait_for_quick_task_completion_signal \"Idle|Paused|Completed\"")
+            && section_h.contains("case \"$QUICK_TASK_COMPLETION_SIGNAL\" in")
+            && section_h.contains("codex_idle_prompt")
+            && section_h.contains("status)")
+            && section_h.contains("Unexpected quick completion signal"),
+        "DS-071 should use the quick completion helper so Codex prompt-visible completion does not false-fail the lifecycle check"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section H now uses the quick completion helper for DS-071"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift() {
     let (mut log, _log_path) = common::create_test_log(
         "qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift",
@@ -1453,6 +1477,110 @@ fn qa_script_cleanup_scenarios_use_action_targets() {
     writeln!(
         log,
         "PASS: cleanup scenarios use inspect-driven action targets"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_k_records_ds086_from_live_tmux_bindings() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_k_records_ds086_from_live_tmux_bindings");
+
+    let source = read_qa_script();
+    let section_k = source.split("run_section_k() {").nth(1).expect("run_section_k() should exist");
+
+    assert!(
+        section_k.contains("record_result \"DS-086\" \"PASS\"")
+            && section_k.contains("grep -F \"WheelUpPane\"")
+            && section_k.contains("grep -F \"WheelDownPane\"")
+            && section_k.contains("\"#{&&:#{alternate_on},#{?#{pane_dead},0,1}}\"")
+            && section_k.contains("send-keys C-Up")
+            && section_k.contains("send-keys C-Down"),
+        "Section K should emit DS-086 by checking the live tmux wheel bindings installed on the fresh dashboard server"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section K records DS-086 from live tmux wheel bindings"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_m_records_ds104_for_live_codex_viewer_runs() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_m_records_ds104_for_live_codex_viewer_runs");
+
+    let source = read_qa_script();
+    let section_m = source.split("run_section_m() {").nth(1).expect("run_section_m() should exist");
+
+    assert!(
+        section_m.contains("record_result \"DS-104\" \"PASS\"")
+            && section_m.contains("CURRENT_AGENT_LABEL")
+            && section_m.contains("synchronized-output frame-boundary detection remains covered by the automated regression"),
+        "Section M should emit DS-104 when the live session viewer is running against a Codex task"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section M records DS-104 for live Codex viewer runs"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_n_honors_should_run_for_ds108_and_ds109() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_n_honors_should_run_for_ds108_and_ds109");
+
+    let source = read_qa_script();
+    let section_n = source.split("run_section_n() {").nth(1).expect("run_section_n() should exist");
+
+    assert!(
+        section_n.contains("local run_ds108=false")
+            && section_n.contains("local run_ds109=false")
+            && section_n.contains("should_run \"DS-108\" && run_ds108=true || true")
+            && section_n.contains("should_run \"DS-109\" && run_ds109=true || true")
+            && section_n.contains(
+                "if [[ \"$run_ds108\" != \"true\" && \"$run_ds109\" != \"true\" ]]; then"
+            )
+            && section_n.contains("if [[ \"$run_ds108\" == \"true\" ]]; then")
+            && section_n.contains("if [[ \"$run_ds109\" == \"true\" ]]; then"),
+        "Section N should isolate DS-108 and DS-109 so targeted reruns do not accidentally tear down the dashboard"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section N honors should_run for DS-108 and DS-109"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_o_honors_should_run_for_ds110_and_ds113() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_o_honors_should_run_for_ds110_and_ds113");
+
+    let source = read_qa_script();
+    let section_o = source.split("run_section_o() {").nth(1).expect("run_section_o() should exist");
+
+    assert!(
+        section_o.contains("local run_ds110=false")
+            && section_o.contains("local run_ds113=false")
+            && section_o.contains("should_run \"DS-110\" && run_ds110=true || true")
+            && section_o.contains("should_run \"DS-113\" && run_ds113=true || true")
+            && section_o.contains(
+                "if [[ \"$run_ds110\" != \"true\" && \"$run_ds113\" != \"true\" ]]; then"
+            )
+            && section_o.contains("elif [[ \"$run_ds110\" == \"true\" ]]; then")
+            && section_o.contains("if [[ \"$run_ds113\" == \"true\" ]]; then")
+            && section_o.contains("if [[ \"$run_ds110\" == \"true\" ]]; then"),
+        "Section O should isolate DS-110 and DS-113 so targeted reruns do not launch extra tasks or require the split-window path"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section O honors should_run for DS-110 and DS-113"
     )
     .unwrap();
 }

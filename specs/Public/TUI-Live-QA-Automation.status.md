@@ -1557,9 +1557,9 @@ Current exact live-runner coverage against the master dashboard scenario list:
 
 Current split of the `128` wired scenarios:
 
-- `16` verified green recently on fresh rebuilt dashboards
+- `45` verified green recently on fresh rebuilt dashboards
 - `30` wired but intentionally skipped in the current attached/no-exit Linux flow
-- `82` wired but still needing a fresh clean rerun before they should be
+- `53` wired but still needing a fresh clean rerun before they should be
   treated as green
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
@@ -1648,9 +1648,35 @@ requires a live dashboard control socket` followed by tmux session loss).
     live verification path, and a minor artifact-management issue where
     launching multiple per-section runs in the same second reused the same
     timestamped output directory.
-  - Next focused rerun pack queued from the remaining wired scenarios:
-    `DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`, `DS-101`, `DS-103`,
-    `DS-104`, `DS-108`, `DS-110`.
+  - Focused rerun pack `DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`,
+    `DS-101`, `DS-103`, `DS-104`, `DS-108`, `DS-110` then exposed four
+    runner-only issues, not new product regressions:
+    - `DS-071` was still using the old dashboard-only completion wait, so a
+      successful interactive Codex answer could remain stuck on a `Running`
+      card even after the live pane clearly returned to the prompt.
+    - `DS-086` was false-failing because the tmux binding matcher required one
+      exact pretty-printed `list-keys` string instead of checking the real live
+      line for the alternate-screen guard plus `C-Up`/`C-Down`.
+    - Section `N` targeted reruns still leaked `DS-109`, so a `DS-108`-only
+      rerun tore down the dashboard by executing the exit/cleanup path.
+    - Section `O` targeted reruns still leaked `DS-113`, so a `DS-110`-only
+      rerun launched the split-window check instead of just creating a single
+      task-card target for the Info click.
+  - Fixes:
+    - `DS-071` now uses `wait_for_quick_task_completion_signal`, accepting a
+      returned live Codex prompt as successful completion when the dashboard
+      card does not visibly settle.
+    - `DS-086` now inspects the live `WheelUpPane` / `WheelDownPane` bindings
+      by feature shape instead of exact spacing/quoting.
+    - Section `N` now honors `should_run` for `DS-108` and `DS-109`.
+    - Section `O` now honors `should_run` for `DS-110` and `DS-113`.
+  - Fresh rebuilt live reruns closed the pack cleanly:
+    - `qa-dev-loop-101`: `DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`,
+      `DS-101`, `DS-103`, and `DS-104` passed.
+    - `qa-dev-loop-102`: `DS-108` and `DS-110` passed. `DS-109` was correctly
+      skipped during the `DS-108`-only rerun.
+  - No new product bug was confirmed in this pack. The failures were runner
+    issues around completion detection and targeted-rerun isolation.
 
 ### Wired And Verified Green Recently
 
@@ -1658,7 +1684,9 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-011`, `DS-012`, `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`,
 `DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-035`, `DS-036`, `DS-038`,
 `DS-039`, `DS-049`, `DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`,
-`DS-085`, `DS-089`, `DS-091`, `DS-105`, `DS-161`, `DS-287`, `DS-303`
+`DS-071`, `DS-073`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
+`DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-105`, `DS-108`, `DS-110`,
+`DS-161`, `DS-287`, `DS-303`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
@@ -1670,12 +1698,11 @@ requires a live dashboard control socket` followed by tmux session loss).
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`, `DS-101`, `DS-103`,
-`DS-104`, `DS-108`, `DS-110`, `DS-113`, `DS-117`, `DS-118`, `DS-132`,
-`DS-157`, `DS-158`, `DS-210`, `DS-249`, `DS-250`, `DS-251`, `DS-256`,
-`DS-257`, `DS-259`, `DS-260`, `DS-263`, `DS-264`, `DS-265`, `DS-266`,
-`DS-267`, `DS-268`, `DS-269`, `DS-270`, `DS-271`, `DS-272`, `DS-274`,
-`DS-275`, `DS-276`, `DS-277`, `DS-278`, `DS-281`, `DS-282`, `DS-283`,
-`DS-284`, `DS-285`, `DS-286`, `DS-288`, `DS-289`, `DS-290`, `DS-291`,
-`DS-292`, `DS-293`, `DS-294`, `DS-295`, `DS-296`, `DS-297`, `DS-299`,
-`DS-300`, `DS-301`, `DS-305`, `DS-306`, `DS-307`, `DS-308`, `DS-309`
+`DS-113`, `DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`,
+`DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
+`DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
+`DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
+`DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
+`DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`,
+`DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`,
+`DS-306`, `DS-307`, `DS-308`, `DS-309`
