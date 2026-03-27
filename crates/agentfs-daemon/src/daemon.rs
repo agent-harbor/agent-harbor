@@ -3205,6 +3205,18 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             send_response(&mut stream, &response);
                         }
                     }
+                    Request::SnapshotList(_version) => {
+                        match daemon.lock().unwrap().handle_snapshot_list() {
+                            Ok(snapshots) => {
+                                let response = Response::snapshot_list(snapshots);
+                                send_response(&mut stream, &response);
+                            }
+                            Err(err) => {
+                                let response = Response::error(err, Some(5));
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
                     Request::BranchCreate((_version, branch_req)) => {
                         let snapshot_id = match parse_snapshot_id_bytes(&branch_req.from) {
                             Ok(id) => id,
