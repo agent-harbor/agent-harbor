@@ -121,7 +121,7 @@ private struct ProcessIdentity {
 }
 
 @available(macOS 15.4, *)
-final class AgentFsVolume: FSVolume {
+class AgentFsVolume: FSVolume {
 
     // MARK: - Byte helpers
 
@@ -177,7 +177,7 @@ final class AgentFsVolume: FSVolume {
 
     /// Convert AfResult error codes to FSKit errors
     /// Returns nil for success (AfOk = 0), or an Error for actual errors
-    private func afResultToFSKitError(_ result: Int32) -> Error? {
+    fileprivate func afResultToFSKitError(_ result: Int32) -> Error? {
         switch result {
         case 0: // AfOk - success, no error
             return nil
@@ -306,12 +306,12 @@ final class AgentFsVolume: FSVolume {
         }
     }
 
-    private let resource: FSResource
+    fileprivate let resource: FSResource
     /// The block device resource, if the volume was loaded from one.
     /// Used by `FSVolumeKernelOffloadedIOOperations` to pack extents.
-    private(set) var blockDeviceResource: FSBlockDeviceResource?
-    private let coreHandle: UnsafeMutableRawPointer?
-    private let coreQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.core")
+    fileprivate var blockDeviceResource: FSBlockDeviceResource?
+    fileprivate let coreHandle: UnsafeMutableRawPointer?
+    fileprivate let coreQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.core")
 
     /// Generate unique item IDs using the shared generator
     private static func generateItemID() -> UInt64 {
@@ -333,7 +333,7 @@ final class AgentFsVolume: FSVolume {
     private static let selEuid = NSSelectorFromString("euid")
     private static let selEgid = NSSelectorFromString("egid")
 
-    private var fsHandle: UInt64 {
+    fileprivate var fsHandle: UInt64 {
         guard let ptr = coreHandle else { return 0 }
         return UInt64(UInt(bitPattern: ptr))
     }
@@ -423,7 +423,7 @@ final class AgentFsVolume: FSVolume {
     }
 
     /// Get the calling process PID, registering it if necessary.
-    private func getCallingPid() -> UInt32 {
+    fileprivate func getCallingPid() -> UInt32 {
         let identity = getCallingProcessIdentity()
         return getRegisteredPid(for: identity)
     }
@@ -1944,18 +1944,137 @@ extension AgentFsVolume: FSVolume.XattrOperations {
 
 // MARK: - Kernel Offloaded I/O
 
-// MARK: - FSVolumeKernelOffloadedIOOperations (DISABLED)
-//
-// Kernel-offloaded I/O (blockmapFile) is disabled because it requires ALL
-// file I/O to provide physical block extents. The InMemory backstore cannot
-// provide these, so blockmapFile fails with EINVAL, breaking all read/write/
-// close operations. Until we can conditionally enable this (e.g. only for
-// BumpAllocator mode), all I/O goes through FSVolume.ReadWriteOperations.
-//
-// To re-enable: uncomment the extension below and add
-// FSVolumeKernelOffloadedIOOperations conformance back. Also ensure
-// parseBranchPath handles "default" → non-branch path resolution correctly
-// (the current FFI af_get_file_extents rejects "default" as a BranchId).
-//
-// @available(macOS 15.4, *)
-// extension AgentFsVolume: FSVolumeKernelOffloadedIOOperations { ... }
+/// Subclass of `AgentFsVolume` that additionally conforms to
+/// `FSVolumeKernelOffloadedIOOperations`. When FSKit sees this conformance it
+/// routes **all** file I/O through `blockmapFile()` — the kernel reads/writes
+/// the backing block device directly without user-space data copies.
+///
+/// `AgentFsUnary.loadResource()` instantiates this class when the resource is
+/// an `FSBlockDeviceResource` (i.e. a backing sparse file was attached for the
+/// BumpAllocator backstore). Otherwise the plain `AgentFsVolume` is used and
+/// I/O goes through the user-space `ReadWriteOperations` path.
+@available(macOS 15.4, *)
+final class AgentFsVolumeOffloaded: AgentFsVolume {}
+
+@available(macOS 15.4, *)
+extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
+
+    /// Parse a mount-relative path (e.g. "/branches/00000001/foo.txt") into
+    /// a branch-ID hex string and the path within that branch ("/foo.txt").
+    /// For paths that are not under /branches/<hex>/, returns ("default", fullPath).
+    private func parseBranchPath(_ pathBytes: Data) -> (branchHex: String, subpath: String) {
+        let fullPath = String(decoding: pathBytes, as: UTF8.self)
+        let trimmed = fullPath.hasPrefix("/") ? String(fullPath.dropFirst()) : fullPath
+
+        guard trimmed.hasPrefix("branches/") else {
+            return ("default", fullPath)
+        }
+
+        let rest = String(trimmed.dropFirst("branches/".count))
+        if let slashIdx = rest.firstIndex(of: "/") {
+            let hexId = String(rest[rest.startIndex..<slashIdx])
+            let subpath = String(rest[slashIdx...])
+            return (hexId, subpath)
+        } else {
+            return (rest, "/")
+        }
+    }
+
+    func blockmapFile(
+        _ file: FSItem,
+        offset: off_t,
+        length: Int,
+        flags: FSBlockmapFlags,
+        operationID: FSOperationID,
+        packer: FSExtentPacker
+    ) async throws {
+        guard let agentItem = file as? AgentFsItem else {
+            throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+        }
+
+        guard let blockResource = blockDeviceResource else {
+            throw fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
+        }
+
+        let (branchHex, subpath) = parseBranchPath(agentItem.pathBytes)
+
+        var extents = [AfBlockExtent](repeating: AfBlockExtent(device_offset: 0, length: 0), count: 16)
+        var count: UInt32 = 0
+
+        let result: Int32 = coreQueue.sync {
+            branchHex.withCString { branchCStr in
+                subpath.withCString { pathCStr in
+                    af_get_file_extents(
+                        fsHandle,
+                        branchCStr,
+                        pathCStr,
+                        UInt64(offset),
+                        UInt64(length),
+                        &extents,
+                        16,
+                        &count
+                    )
+                }
+            }
+        }
+
+        if result != 0 {
+            if let error = afResultToFSKitError(result) {
+                throw error
+            }
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
+
+        if count == 0 {
+            throw fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
+        }
+
+        var logicalPos = Int64(offset)
+        for i in 0..<Int(count) {
+            let canPackMore = packer.packExtent(
+                resource: blockResource,
+                type: .data,
+                logicalOffset: logicalPos,
+                physicalOffset: Int64(extents[i].device_offset),
+                length: Int(extents[i].length)
+            )
+            logicalPos += Int64(extents[i].length)
+            if !canPackMore {
+                break
+            }
+        }
+    }
+
+    func completeIO(
+        for file: FSItem,
+        offset: off_t,
+        length: Int,
+        status: any Error,
+        flags: FSCompleteIOFlags,
+        operationID: FSOperationID
+    ) async throws {
+        // No cleanup needed — bump allocator data is persistent and the extent
+        // mapping remains valid for the lifetime of the mount.
+    }
+
+    func createFile(
+        name: FSFileName,
+        in directory: FSItem,
+        attributes: FSItem.SetAttributesRequest,
+        packer: FSExtentPacker
+    ) async throws -> (FSItem, FSFileName) {
+        // Delegate to the standard createItem; the kernel will call
+        // blockmapFile when it needs the extent mapping.
+        return try await createItem(named: name, type: .file, inDirectory: directory, attributes: attributes)
+    }
+
+    func lookupItem(
+        name: FSFileName,
+        in directory: FSItem,
+        packer: FSExtentPacker
+    ) async throws -> (FSItem, FSFileName) {
+        // Delegate to the standard lookupItem; the kernel will call
+        // blockmapFile when it needs the extent mapping.
+        return try await lookupItem(named: name, inDirectory: directory)
+    }
+}

@@ -66,8 +66,17 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
         logger.info("AgentFS core initialized successfully")
 
-        // Create volume (synchronous for now)
-        let volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
+        // Choose volume class based on resource type:
+        // - FSBlockDeviceResource → kernel-offloaded I/O (BumpAllocator backstore)
+        // - anything else → user-space I/O (InMemory backstore)
+        let volume: AgentFsVolume
+        if resource is FSBlockDeviceResource {
+            logger.info("Block device resource detected — using kernel-offloaded I/O volume")
+            volume = AgentFsVolumeOffloaded(resource: resource, coreHandle: coreHandle)
+        } else {
+            logger.info("Non-block-device resource — using user-space I/O volume")
+            volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
+        }
         replyHandler(volume, nil)
     }
 
