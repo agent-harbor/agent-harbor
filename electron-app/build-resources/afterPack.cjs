@@ -116,6 +116,7 @@ exports.default = async function afterPack(context) {
   execFileSync(
     'codesign',
     [
+      '--deep',
       '--force',
       '--sign',
       identity,
