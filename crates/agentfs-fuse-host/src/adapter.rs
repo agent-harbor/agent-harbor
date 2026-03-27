@@ -549,10 +549,14 @@ fn errno_from_fs_error(err: &FsError) -> i32 {
         FsError::NotADirectory => ENOTDIR,
         FsError::NotFound => ENOENT,
         FsError::Busy => libc::EBUSY,
+        FsError::DirectoryNotEmpty => libc::ENOTEMPTY,
         FsError::TooManyOpenFiles => libc::EMFILE,
         FsError::NoSpace => libc::ENOSPC,
         FsError::InvalidName => ENAMETOOLONG,
         FsError::Unsupported => ENOTSUP,
+        FsError::BadFileDescriptor => libc::EBADF,
+        FsError::ReadOnlyFilesystem => libc::EROFS,
+        FsError::TooManySymlinks => libc::ELOOP,
         _ => EIO,
     }
 }
@@ -3842,6 +3846,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 reply.ok();
             }
             Err(FsError::NotFound) => reply.error(ENOENT),
+            Err(FsError::DirectoryNotEmpty) => reply.error(ENOTEMPTY),
             Err(FsError::Busy) => reply.error(ENOTEMPTY),
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
@@ -3970,6 +3975,7 @@ impl fuser::Filesystem for AgentFsFuse {
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
             Err(FsError::IsADirectory) => reply.error(EISDIR),
+            Err(FsError::DirectoryNotEmpty) => reply.error(ENOTEMPTY),
             Err(FsError::Busy) => reply.error(ENOTEMPTY),
             Err(FsError::InvalidArgument) => reply.error(EINVAL),
             Err(_) => reply.error(EIO),

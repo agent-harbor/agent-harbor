@@ -58,11 +58,19 @@ pub enum AfResult {
     AfOk = 0,
     AfErrPerm = 1,         // EPERM
     AfErrNotFound = 2,     // ENOENT
-    AfErrExists = 17,      // EEXIST
+    AfErrBadf = 9,         // EBADF
     AfErrAcces = 13,       // EACCES
-    AfErrNospc = 28,       // ENOSPC
-    AfErrInval = 22,       // EINVAL
     AfErrBusy = 16,        // EBUSY
+    AfErrExists = 17,      // EEXIST
+    AfErrNotDir = 20,      // ENOTDIR
+    AfErrIsDir = 21,       // EISDIR
+    AfErrInval = 22,       // EINVAL
+    AfErrMfile = 24,       // EMFILE
+    AfErrNospc = 28,       // ENOSPC
+    AfErrRofs = 30,        // EROFS
+    AfErrNameTooLong = 63, // ENAMETOOLONG
+    AfErrNotEmpty = 66,    // ENOTEMPTY
+    AfErrLoop = 62,        // ELOOP
     AfErrUnsupported = 95, // ENOTSUP
 }
 
@@ -393,7 +401,7 @@ fn write_attrs_to_buffer(
     AfResult::AfOk
 }
 
-/// Convert FsError to AfResult
+/// Convert FsError to AfResult (POSIX errno values)
 fn fs_error_to_af_result(err: &agentfs_core::FsError) -> AfResult {
     match err {
         agentfs_core::FsError::NotFound => AfResult::AfErrNotFound,
@@ -404,6 +412,14 @@ fn fs_error_to_af_result(err: &agentfs_core::FsError) -> AfResult {
         agentfs_core::FsError::Busy => AfResult::AfErrBusy,
         agentfs_core::FsError::NoSpace => AfResult::AfErrNospc,
         agentfs_core::FsError::Unsupported => AfResult::AfErrUnsupported,
+        agentfs_core::FsError::DirectoryNotEmpty => AfResult::AfErrNotEmpty,
+        agentfs_core::FsError::IsADirectory => AfResult::AfErrIsDir,
+        agentfs_core::FsError::NotADirectory => AfResult::AfErrNotDir,
+        agentfs_core::FsError::InvalidName => AfResult::AfErrNameTooLong,
+        agentfs_core::FsError::BadFileDescriptor => AfResult::AfErrBadf,
+        agentfs_core::FsError::ReadOnlyFilesystem => AfResult::AfErrRofs,
+        agentfs_core::FsError::TooManySymlinks => AfResult::AfErrLoop,
+        agentfs_core::FsError::TooManyOpenFiles => AfResult::AfErrMfile,
         _ => AfResult::AfErrInval,
     }
 }
