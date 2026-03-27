@@ -158,57 +158,7 @@ else
   cp "$BINARY_PATH" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS/"
 fi
 
-# Create Info.plist for the extension
-cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
-	<key>CFBundleExecutable</key>
-	<string>AgentFSKitExtension</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.agentharbor.AgentHarbor.AgentHarborFS</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>AgentFSKitExtension</string>
-	<key>CFBundlePackageType</key>
-	<string>XPC!</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>EXAppExtensionAttributes</key>
-	<dict>
-		<key>EXExtensionPointIdentifier</key>
-		<string>com.apple.fskit.fsmodule</string>
-		<key>EXExtensionPrincipalClass</key>
-		<string>AgentFSKitExtension.AgentFSKitExtension</string>
-		<key>FSShortName</key>
-		<string>AgentHarborFS</string>
-		<key>FSSupportsBlockResources</key>
-		<false/>
-		<key>FSSupportsPathURLs</key>
-		<true/>
-		<key>FSActivateOptionSyntax</key>
-		<dict/>
-		<key>FSPersonalities</key>
-		<dict>
-			<key>AgentHarborFSPersonality</key>
-			<dict>
-				<key>FSName</key>
-				<string>AgentHarborFS</string>
-				<key>FSMountExecutable</key>
-				<string>mount_AgentHarborFS</string>
-				<key>FSMountArguments</key>
-				<string></string>
-			</dict>
-		</dict>
-	</dict>
-</dict>
-</plist>
-EOF
+# Copy Info.plist from the source tree (single source of truth)
+cp "$SCRIPT_DIR/AgentFSKitExtension/Info.plist" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist"
 
 echo "Extension build complete. Bundle created at: $SCRIPT_DIR/AgentFSKitExtension.appex"
