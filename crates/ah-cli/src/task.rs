@@ -3053,6 +3053,7 @@ exit {}
         let mut cmd = Command::new(&binary_path);
         cmd.args(["task", "create", branch])
             .current_dir(repo_path)
+            .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "echo")

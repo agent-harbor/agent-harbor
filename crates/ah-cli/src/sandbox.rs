@@ -3907,6 +3907,7 @@ mod tests {
 
         // Test 1: Basic sandbox command parsing and execution attempt
         let mut cmd = Command::new(&binary_path);
+        cmd.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         cmd.args([
             "agent",
             "sandbox",
@@ -3963,6 +3964,7 @@ mod tests {
 
         // Test 2: Invalid sandbox type rejection
         let mut cmd_invalid = Command::new(&binary_path);
+        cmd_invalid.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         cmd_invalid.args([
             "agent",
             "sandbox",
