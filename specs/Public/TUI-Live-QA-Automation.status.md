@@ -1557,9 +1557,9 @@ Current exact live-runner coverage against the master dashboard scenario list:
 
 Current split of the `128` wired scenarios:
 
-- `7` verified green recently on fresh rebuilt dashboards
-- `28` wired but intentionally skipped in the current attached/no-exit Linux flow
-- `93` wired but still needing a fresh clean rerun before they should be
+- `16` verified green recently on fresh rebuilt dashboards
+- `29` wired but intentionally skipped in the current attached/no-exit Linux flow
+- `83` wired but still needing a fresh clean rerun before they should be
   treated as green
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
@@ -1568,31 +1568,57 @@ reverified set:
 - `qa-dev-loop-80`
 - `qa-dev-loop-81`
 - `qa-dev-loop-82`
+- `qa-dev-loop-85`
+
+Latest focused rerun notes:
+
+- `qa-dev-loop-84` first-pack live rerun (`DS-001`, `DS-002`, `DS-003`,
+  `DS-004`, `DS-005`, `DS-006`, `DS-007`, `DS-011`, `DS-012`) exposed one real
+  product/spec mismatch:
+  - `DS-002` failed live because the dashboard task grid was still hard-capped
+    at `2` columns on a `200x50` viewport.
+  - Root cause: `crates/ah-tui/src/view/dashboard_view.rs` had
+    `const MAX_COLUMNS: u16 = 2;`.
+  - Fix: increase the live dashboard task grid cap to `3` columns and tighten
+    the live runner so `DS-001` uses a truly narrow `80x24` viewport while
+    `DS-002` uses `200x50`.
+- The same Section A work also uncovered a runner issue:
+  - shared task-card prep for `DS-001`/`DS-002`/`DS-005`/`DS-006`/`DS-007`
+    could fail before the draft showed the current scenario announcement.
+  - Fix: Section A now announces the active scenario before shared prep and
+    again before recording any shared-prep failure.
+- `qa-dev-loop-85` reran the same Section A pack on the rebuilt binary and all
+  nine scenarios passed live:
+  - `DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`, `DS-007`,
+    `DS-011`, `DS-012`
+- `DS-014` is temporarily moved into the live skip list for this rerun wave at
+  user request while the team focuses on the layout/focus/hit-zone pack.
 
 ### Wired And Verified Green Recently
 
-`DS-085`, `DS-089`, `DS-091`, `DS-105`, `DS-161`, `DS-287`, `DS-303`
+`DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`, `DS-007`,
+`DS-011`, `DS-012`, `DS-085`, `DS-089`, `DS-091`, `DS-105`, `DS-161`,
+`DS-287`, `DS-303`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
-`DS-022`, `DS-041`, `DS-043`, `DS-044`, `DS-045`, `DS-065`, `DS-092`,
-`DS-093`, `DS-094`, `DS-095`, `DS-096`, `DS-097`, `DS-098`, `DS-099`,
-`DS-109`, `DS-252`, `DS-253`, `DS-254`, `DS-255`, `DS-258`, `DS-261`,
-`DS-262`, `DS-273`, `DS-279`, `DS-280`, `DS-298`, `DS-302`, `DS-304`
+`DS-014`, `DS-022`, `DS-041`, `DS-043`, `DS-044`, `DS-045`, `DS-065`,
+`DS-092`, `DS-093`, `DS-094`, `DS-095`, `DS-096`, `DS-097`, `DS-098`,
+`DS-099`, `DS-109`, `DS-252`, `DS-253`, `DS-254`, `DS-255`, `DS-258`,
+`DS-261`, `DS-262`, `DS-273`, `DS-279`, `DS-280`, `DS-298`, `DS-302`,
+`DS-304`
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`, `DS-007`,
-`DS-011`, `DS-012`, `DS-014`, `DS-015`, `DS-018`, `DS-019`, `DS-027`,
-`DS-028`, `DS-029`, `DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-035`,
-`DS-036`, `DS-038`, `DS-039`, `DS-049`, `DS-052`, `DS-057`, `DS-058`,
-`DS-063`, `DS-070`, `DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`,
-`DS-101`, `DS-103`, `DS-104`, `DS-108`, `DS-110`, `DS-113`, `DS-117`,
-`DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`, `DS-249`, `DS-250`,
-`DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`, `DS-263`, `DS-264`,
-`DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`, `DS-270`, `DS-271`,
-`DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`, `DS-278`, `DS-281`,
-`DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`, `DS-288`, `DS-289`,
-`DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`, `DS-295`, `DS-296`,
-`DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`, `DS-306`, `DS-307`,
-`DS-308`, `DS-309`
+`DS-015`, `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`, `DS-030`,
+`DS-031`, `DS-032`, `DS-033`, `DS-035`, `DS-036`, `DS-038`, `DS-039`,
+`DS-049`, `DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`, `DS-071`,
+`DS-073`, `DS-076`, `DS-086`, `DS-100`, `DS-101`, `DS-103`, `DS-104`,
+`DS-108`, `DS-110`, `DS-113`, `DS-117`, `DS-118`, `DS-132`, `DS-157`,
+`DS-158`, `DS-210`, `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`,
+`DS-259`, `DS-260`, `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`,
+`DS-268`, `DS-269`, `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`,
+`DS-276`, `DS-277`, `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`,
+`DS-285`, `DS-286`, `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`,
+`DS-293`, `DS-294`, `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`,
+`DS-301`, `DS-305`, `DS-306`, `DS-307`, `DS-308`, `DS-309`

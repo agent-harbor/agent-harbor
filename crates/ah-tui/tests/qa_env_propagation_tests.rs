@@ -960,6 +960,86 @@ fn qa_script_refocuses_textarea_before_ds011_newline_demo() {
     .unwrap();
 }
 
+/// The live Section A pack should emit dedicated results for the first master
+/// layout/hit-zone/newline scenarios instead of collapsing them into a smaller
+/// subset of checks.
+#[test]
+fn qa_script_section_a_covers_first_dashboard_pack_explicitly() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_a_covers_first_dashboard_pack_explicitly");
+
+    let source = read_qa_script();
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+
+    assert!(
+        section_a.contains("record_result \"DS-002\"")
+            && section_a.contains("record_result \"DS-006\"")
+            && section_a.contains("record_result \"DS-007\"")
+            && section_a.contains("record_result \"DS-012\"")
+            && section_a.contains(
+                "if should_run \"DS-001\"; then\n        announce_scenario_in_draft \"DS-001\""
+            )
+            && section_a.contains(
+                "elif should_run \"DS-002\"; then\n        announce_scenario_in_draft \"DS-002\""
+            )
+            && section_a.contains(
+                "elif should_run \"DS-005\"; then\n        announce_scenario_in_draft \"DS-005\""
+            )
+            && section_a.contains(
+                "elif should_run \"DS-006\"; then\n        announce_scenario_in_draft \"DS-006\""
+            )
+            && section_a.contains(
+                "elif should_run \"DS-007\"; then\n        announce_scenario_in_draft \"DS-007\""
+            )
+            && section_a.contains("wait_for_visible_task_action_target info 8")
+            && section_a.contains("wait_for_visible_task_action_target open 8")
+            && section_a.contains("max_label_hits_per_line")
+            && section_a.contains("resize_dashboard_window 80 24")
+            && section_a.contains("resize_dashboard_window 200 50")
+            && section_a.contains("send-keys --target dashboard Shift-Enter"),
+        "Section A should explicitly cover DS-002, DS-006, DS-007, and DS-012 with live grid, task-card action, newline checks, and preflight scenario announcements before shared task-card prep"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section A explicitly covers the first dashboard layout/hit-zone/newline pack"
+    )
+    .unwrap();
+}
+
+/// Targeted reruns should be able to isolate the early dashboard packs without
+/// unintentionally executing unrelated scenarios from the same section.
+#[test]
+fn qa_script_sections_a_and_b_honor_should_run_for_targeted_reruns() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_sections_a_and_b_honor_should_run_for_targeted_reruns");
+
+    let source = read_qa_script();
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+    let section_b = source.split("run_section_b() {").nth(1).expect("run_section_b() should exist");
+
+    assert!(
+        section_a.contains("if should_run \"DS-001\"")
+            && section_a.contains("if should_run \"DS-002\"")
+            && section_a.contains("if should_run \"DS-005\"")
+            && section_a.contains("if should_run \"DS-006\"")
+            && section_a.contains("if should_run \"DS-007\"")
+            && section_a.contains("if should_run \"DS-011\"")
+            && section_a.contains("if should_run \"DS-012\"")
+            && section_b.contains(
+                "if should_run \"DS-019\" || should_run \"DS-018\" || should_run \"DS-014\""
+            )
+            && section_b.contains("if should_run \"DS-014\""),
+        "Sections A and B should honor should_run() so targeted reruns can isolate DS-001..DS-014 without unrelated scenario leakage"
+    );
+
+    writeln!(
+        log,
+        "PASS: Sections A and B honor should_run() for targeted reruns"
+    )
+    .unwrap();
+}
+
 /// The direct attached draft-agent setter should tolerate the attached catalog
 /// loading slightly after the runner starts by short-circuiting when the
 /// desired selection is already present and retrying set-draft-agents while the

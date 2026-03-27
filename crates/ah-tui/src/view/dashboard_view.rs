@@ -362,9 +362,9 @@ struct GridGeometry {
     v_gap: u16,
 }
 
-// UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
-// Scrolling/paging shows additional tasks beyond the visible page.
-const MAX_COLUMNS: u16 = 2;
+// UX: narrow terminals keep the dense 2×4 fallback, while wide dashboards can
+// expand to a third task column before scrolling.
+const MAX_COLUMNS: u16 = 3;
 const DEFAULT_MAX_ROWS: u16 = 4;
 const MIN_CARD_WIDTH: u16 = 34;
 const MIN_CARD_HEIGHT: u16 = 4;

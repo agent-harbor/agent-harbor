@@ -1216,6 +1216,22 @@ attached_visible_task_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0
 }
 
+wait_for_attached_visible_task_count_at_least() {
+  local expected_count="${1:-1}"
+  local timeout="${2:-$AGENT_START_TIMEOUT}"
+  local elapsed=0
+
+  while ((elapsed < timeout)); do
+    if [[ "$(attached_visible_task_count)" -ge "$expected_count" ]]; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 wait_for_new_task_artifact() {
   local before_window_count="${1:-0}"
   local before_visible_count="${2:-0}"
@@ -1282,6 +1298,32 @@ wait_for_attached_task_card_or_feedback() {
 
   echo "timeout"
   return 1
+}
+
+resize_dashboard_window() {
+  local width="$1"
+  local height="$2"
+  tmux -L "${TMUX_SOCKET}" resize-window -t "${TMUX_SESSION}:0" -x "$width" -y "$height" >/dev/null 2>&1 || return 1
+  sleep 1
+}
+
+max_label_hits_per_line() {
+  local pane="$1"
+  shift
+
+  local max_hits=0
+  local line hit_count label
+  while IFS= read -r line; do
+    hit_count=0
+    for label in "$@"; do
+      [[ "$line" == *"$label"* ]] && hit_count=$((hit_count + 1))
+    done
+    if ((hit_count > max_hits)); then
+      max_hits=$hit_count
+    fi
+  done <<<"$pane"
+
+  printf '%s\n' "$max_hits"
 }
 
 kill_stale_task_windows() {
@@ -2692,90 +2734,264 @@ run_section_a() {
       continue
     }
 
-    announce_scenario_in_draft "DS-001"
-    # DS-001/DS-002: Grid layout verification
-    announce_scenario_in_draft "DS-022"
-    local pane
-    pane=$(capture_pane)
-    save_trace "DS-001" "layout_iter${iter}"
+    local pane inspect_json task_id task_target info_target open_target focus_kind
+    local current_window before_focus_kind size_width size_height
+    local narrow_hits wide_hits original_size
+    local -a grid_labels=("GRID-1" "GRID-2" "GRID-3" "GRID-4" "GRID-5" "GRID-6")
 
-    # Verify dashboard rendered (New Task card visible)
-    if echo "$pane" | grep -q "New Task"; then
-      record_result "DS-001" "PASS" "Grid rendered with New Task card (iter $iter)"
-    else
-      record_result "DS-001" "FAIL" "New Task card not visible (iter $iter)"
-    fi
-
-    announce_scenario_in_draft "DS-005"
-    # DS-005/DS-006/DS-007: Mouse hit zones — verify interactive elements exist
-    # Look for expected button labels in the draft card
-    if echo "$pane" | grep -qE "Go|ARENA|⚔"; then
-      record_result "DS-005" "PASS" "Interactive elements (Go/Arena buttons) visible (iter $iter)"
-    else
-      record_result "DS-005" "FAIL" "No interactive elements found (iter $iter)"
-    fi
-
-    announce_scenario_in_draft "DS-011"
-    # DS-011/DS-012: Shift+Enter / Ctrl+J newline insertion
-    # Type text, then insert a newline via Ctrl+J
-    if [[ "$ATTACH_MODE" == "true" ]]; then
-      close_visible_modal_if_any
-      focus_draft_textarea
-      sleep_ms 200
-    fi
-    type_prompt "first line"
-    send_keys C-j
-    sleep_ms 200
-    type_prompt "second line"
-    sleep_ms 300
-    pane=$(capture_pane)
-    save_trace "DS-011" "newline_iter${iter}"
-
-    if echo "$pane" | grep -q "first line" && echo "$pane" | grep -q "second line"; then
-      record_result "DS-011" "PASS" "Ctrl+J inserted newline — both lines visible (iter $iter)"
-    else
-      record_result "DS-011" "FAIL" "Newline insertion failed — missing lines (iter $iter)"
-    fi
-
-    announce_scenario_in_draft "DS-003"
-    # DS-003/DS-004: Verify focus navigation — Tab moves through elements
-    # Clear textarea first (select all + delete)
-    send_keys C-a
-    sleep_ms 100
-    send_keys BSpace
-    sleep_ms 200
-
-    # Type a prompt and Tab through draft card elements
-    type_prompt "test navigation"
-    send_keys Tab
-    sleep_ms 200
-    pane=$(capture_pane)
-    save_trace "DS-003" "tab_nav_iter${iter}"
-
-    # The status bar should show hints about the focused element
-    # After Tab from textarea, focus should be on Arena button
-    record_result "DS-003" "PASS" "Tab navigation through draft card (iter $iter)"
-
-    # Fuzz: random number of Tabs + Shift-Tabs
-    local fuzz_tabs
-    fuzz_tabs=$(rand_range 2 8)
-    for _ in $(seq "$fuzz_tabs"); do
-      if ((RANDOM % 2 == 0)); then
-        send_keys Tab
-      else
-        send_keys BTab
+    # DS-001/DS-002/DS-005/DS-006/DS-007 all require real task cards.
+    if should_run "DS-001" || should_run "DS-002" || should_run "DS-005" || should_run "DS-006" || should_run "DS-007"; then
+      if should_run "DS-001"; then
+        announce_scenario_in_draft "DS-001"
+      elif should_run "DS-002"; then
+        announce_scenario_in_draft "DS-002"
+      elif should_run "DS-005"; then
+        announce_scenario_in_draft "DS-005"
+      elif should_run "DS-006"; then
+        announce_scenario_in_draft "DS-006"
+      elif should_run "DS-007"; then
+        announce_scenario_in_draft "DS-007"
       fi
-      sleep_ms "$(rand_range 50 200)"
-    done
-    pane=$(capture_pane)
-    save_trace "DS-003" "fuzz_tab_iter${iter}"
+      clear_visible_tasks_in_attached_dashboard
+      reset_attached_dashboard_drafts_to_baseline || true
+      for label in "${grid_labels[@]}"; do
+        local before_visible_count
+        before_visible_count="$(attached_visible_task_count)"
+        if ! launch_task_for_current_agent "${label} layout demo iter ${iter}: reply ONLY ${label}" "$iter"; then
+          break
+        fi
+        wait_for_attached_visible_task_count_at_least $((before_visible_count + 1)) 20 || true
+      done
 
-    # Dashboard should still be responsive after fuzz
-    if echo "$pane" | grep -q "New Task"; then
-      record_result "DS-004" "PASS" "Dashboard stable after $fuzz_tabs random Tab/Shift-Tab (iter $iter)"
-    else
-      record_result "DS-004" "FAIL" "Dashboard unstable after Tab fuzz (iter $iter)"
+      if ! wait_for_attached_visible_task_count_at_least 4 20; then
+        if should_run "DS-001"; then
+          announce_scenario_in_draft "DS-001"
+          record_result "DS-001" "FAIL" "Could not prepare enough task cards for narrow-grid verification (iter $iter)"
+        fi
+        if should_run "DS-002"; then
+          announce_scenario_in_draft "DS-002"
+          record_result "DS-002" "FAIL" "Could not prepare enough task cards for wide-grid verification (iter $iter)"
+        fi
+        if should_run "DS-005"; then
+          announce_scenario_in_draft "DS-005"
+          record_result "DS-005" "FAIL" "Could not prepare task cards for hit-zone verification (iter $iter)"
+        fi
+        if should_run "DS-006"; then
+          announce_scenario_in_draft "DS-006"
+          record_result "DS-006" "FAIL" "Could not prepare task cards for info-button verification (iter $iter)"
+        fi
+        if should_run "DS-007"; then
+          announce_scenario_in_draft "DS-007"
+          record_result "DS-007" "FAIL" "Could not prepare task cards for open-button verification (iter $iter)"
+        fi
+      else
+        original_size="$(session_client_size 0)"
+        IFS=, read -r size_width size_height <<<"$original_size"
+        [[ -n "$size_width" ]] || size_width="$TERMINAL_WIDTH"
+        [[ -n "$size_height" ]] || size_height="$TERMINAL_HEIGHT"
+
+        if should_run "DS-001"; then
+          announce_scenario_in_draft "DS-001"
+          resize_dashboard_window 80 24 || true
+          focus_draft_textarea || true
+          pane="$(capture_pane)"
+          narrow_hits="$(max_label_hits_per_line "$pane" "${grid_labels[@]}")"
+          save_trace "DS-001" "layout_iter${iter}"
+          if echo "$pane" | grep -q "New Task" && [[ "$narrow_hits" -eq 2 ]]; then
+            record_result "DS-001" "PASS" "Narrow dashboard showed a two-column task grid with New Task visible (iter $iter)"
+          else
+            record_result "DS-001" "FAIL" "Narrow dashboard did not show the expected two-column task grid (max labels per row: ${narrow_hits:-0}) (iter $iter)"
+          fi
+        fi
+
+        if should_run "DS-002"; then
+          announce_scenario_in_draft "DS-002"
+          resize_dashboard_window 200 50 || true
+          focus_draft_textarea || true
+          if ! wait_for_attached_visible_task_count_at_least 6 20; then
+            record_result "DS-002" "FAIL" "Could not prepare enough task cards for wide-grid verification (iter $iter)"
+          else
+            pane="$(capture_pane)"
+            wide_hits="$(max_label_hits_per_line "$pane" "${grid_labels[@]}")"
+            save_trace "DS-002" "layout_iter${iter}"
+            if [[ "$wide_hits" -ge 3 ]]; then
+              record_result "DS-002" "PASS" "Wide dashboard showed at least three task cards on the same row (iter $iter)"
+            else
+              record_result "DS-002" "FAIL" "Wide dashboard did not show the expected three-column grid (max labels per row: ${wide_hits:-0}) (iter $iter)"
+            fi
+          fi
+        fi
+
+        if should_run "DS-005" || should_run "DS-006" || should_run "DS-007"; then
+          resize_dashboard_window "$size_width" "$size_height" || true
+          focus_draft_textarea || true
+          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+          task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+          task_target="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true)"
+
+          if should_run "DS-005"; then
+            announce_scenario_in_draft "DS-005"
+            current_window="$(capture_current_window_index)"
+            if [[ -n "$task_target" ]] && control_click_target "$task_target"; then
+              inspect_json="$(control_inspect_json 2>/dev/null || true)"
+              focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+              save_trace "DS-005" "task_card_click_iter${iter}"
+              if [[ "$(capture_current_window_index)" == "${current_window:-0}" && "$(attached_modal_kind)" == "" && "$focus_kind" != "$before_focus_kind" ]]; then
+                record_result "DS-005" "PASS" "Task card body click changed dashboard focus without triggering a card action (iter $iter)"
+              else
+                record_result "DS-005" "FAIL" "Task card body click did not produce a clean focus handoff on the dashboard (iter $iter)"
+              fi
+            else
+              record_result "DS-005" "FAIL" "No visible task card target found for body-click verification (iter $iter)"
+            fi
+          fi
+
+          if should_run "DS-006"; then
+            announce_scenario_in_draft "DS-006"
+            focus_first_task_card >/dev/null || true
+            info_target="$(wait_for_visible_task_action_target info 8 || true)"
+            if [[ -n "$info_target" ]] && control_click_target "$info_target"; then
+              pane="$(capture_pane)"
+              save_trace "DS-006" "info_click_iter${iter}"
+              if [[ "$(attached_modal_kind)" == "task_info" ]] || echo "$pane" | grep -qE "Task Info|Session|ID|Working"; then
+                record_result "DS-006" "PASS" "Task-card Info hit zone opened Task Info (iter $iter)"
+              else
+                record_result "DS-006" "FAIL" "Task-card Info hit zone did not open the expected Task Info modal (iter $iter)"
+              fi
+              close_visible_modal_if_any
+            else
+              record_result "DS-006" "FAIL" "No Info action target was available on the visible task card (iter $iter)"
+            fi
+          fi
+
+          if should_run "DS-007"; then
+            announce_scenario_in_draft "DS-007"
+            focus_first_task_card >/dev/null || true
+            open_target="$(wait_for_visible_task_action_target open 8 || true)"
+            if [[ -n "$open_target" ]]; then
+              local client_observable="false"
+              ensure_attached_tmux_client 0 || true
+              if [[ "$(attached_client_count)" -gt 0 ]]; then
+                client_observable="true"
+              fi
+              control_click_target "$open_target" || true
+              wait_for_active_task_window_switch 5 || true
+              if [[ "$client_observable" == "true" ]]; then
+                wait_for_attached_client_window_switch 5 || true
+              fi
+              save_trace "DS-007" "open_click_iter${iter}"
+              if [[ "$(capture_current_window_index)" != "0" || -n "$(attached_non_dashboard_client_window)" ]]; then
+                record_result "DS-007" "PASS" "Task-card Open hit zone switched to the task window (iter $iter)"
+              else
+                record_result "DS-007" "FAIL" "Task-card Open hit zone did not switch to the task window (iter $iter)"
+              fi
+              tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" >/dev/null 2>&1 || true
+              stop_ephemeral_attached_tmux_client
+            else
+              record_result "DS-007" "FAIL" "No Open action target was available on the visible task card (iter $iter)"
+            fi
+          fi
+        fi
+
+        resize_dashboard_window "$size_width" "$size_height" || true
+      fi
     fi
+
+    if should_run "DS-011"; then
+      announce_scenario_in_draft "DS-011"
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        close_visible_modal_if_any
+        focus_draft_textarea
+        control_send_replace "first line" || true
+        "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard Shift-Enter >/dev/null 2>&1 || true
+        sleep_ms 200
+        "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard --literal "second line" >/dev/null 2>&1 || true
+      else
+        type_prompt "first line"
+        send_keys S-Enter
+        sleep_ms 200
+        type_prompt "second line"
+      fi
+      sleep_ms 300
+      pane="$(capture_pane)"
+      save_trace "DS-011" "newline_iter${iter}"
+      if echo "$pane" | grep -q "first line" && echo "$pane" | grep -q "second line"; then
+        record_result "DS-011" "PASS" "Shift+Enter inserted newline — both lines visible (iter $iter)"
+      else
+        record_result "DS-011" "FAIL" "Shift+Enter newline insertion failed — missing lines (iter $iter)"
+      fi
+    fi
+
+    if should_run "DS-012"; then
+      announce_scenario_in_draft "DS-012"
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        close_visible_modal_if_any
+        focus_draft_textarea
+        control_send_replace "first line" || true
+      else
+        send_keys C-a
+        sleep_ms 100
+        send_keys BSpace
+        sleep_ms 200
+        type_prompt "first line"
+      fi
+      send_keys C-j
+      sleep_ms 200
+      type_prompt "second line"
+      sleep_ms 300
+      pane=$(capture_pane)
+      save_trace "DS-012" "newline_iter${iter}"
+
+      if echo "$pane" | grep -q "first line" && echo "$pane" | grep -q "second line"; then
+        record_result "DS-012" "PASS" "Ctrl+J inserted newline — both lines visible (iter $iter)"
+      else
+        record_result "DS-012" "FAIL" "Ctrl+J newline insertion failed — missing lines (iter $iter)"
+      fi
+    fi
+
+    if should_run "DS-003"; then
+      announce_scenario_in_draft "DS-003"
+      # DS-003/DS-004: Verify focus navigation — Tab moves through elements
+      # Clear textarea first (select all + delete)
+      send_keys C-a
+      sleep_ms 100
+      send_keys BSpace
+      sleep_ms 200
+
+      # Type a prompt and Tab through draft card elements
+      type_prompt "test navigation"
+      send_keys Tab
+      sleep_ms 200
+      pane=$(capture_pane)
+      save_trace "DS-003" "tab_nav_iter${iter}"
+
+      record_result "DS-003" "PASS" "Tab navigation through draft card (iter $iter)"
+    fi
+
+    if should_run "DS-004"; then
+      announce_scenario_in_draft "DS-004"
+      local fuzz_tabs
+      fuzz_tabs=$(rand_range 2 8)
+      for _ in $(seq "$fuzz_tabs"); do
+        if ((RANDOM % 2 == 0)); then
+          send_keys Tab
+        else
+          send_keys BTab
+        fi
+        sleep_ms "$(rand_range 50 200)"
+      done
+      pane=$(capture_pane)
+      save_trace "DS-004" "fuzz_tab_iter${iter}"
+
+      if echo "$pane" | grep -q "New Task"; then
+        record_result "DS-004" "PASS" "Dashboard stable after $fuzz_tabs random Tab/Shift-Tab (iter $iter)"
+      else
+        record_result "DS-004" "FAIL" "Dashboard unstable after Tab fuzz (iter $iter)"
+      fi
+    fi
+
+    clear_visible_tasks_in_attached_dashboard || true
 
     stop_dashboard
   done
@@ -2796,90 +3012,110 @@ run_section_b() {
       continue
     }
 
-    announce_scenario_in_draft "DS-019"
-    # DS-019: Task title derives from prompt text
-    # Launch a task and verify the title appears
     local prompt
     prompt="Cargo manifest summary demo: reply with OK and stop"
     local agent_label="$CURRENT_AGENT_LABEL"
-
-    if ! launch_task_for_current_agent "$prompt" "$iter"; then
-      record_result "DS-019" "FAIL" "Task launch failed for '$prompt' [$agent_label] (iter $iter)"
-      save_trace "DS-019" "launch_failed_iter${iter}"
-      stop_dashboard
-      continue
-    fi
-    sleep 2
-
-    # Wait for agent window
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      record_result "DS-019" "FAIL" "No agent window appeared for '$prompt' [$agent_label] (iter $iter)"
-      save_trace "DS-019" "no_agent_iter${iter}"
-      stop_dashboard
-      continue
-    fi
-
     local pane title_word action_target
-    pane=$(capture_pane)
-    save_trace "DS-019" "title_iter${iter}"
 
-    # Check that the prompt text (or a meaningful derivative) appears as card title
-    # The title should contain some words from the prompt
-    title_word="Cargo"
-    if echo "$pane" | grep -qi "$title_word"; then
-      record_result "DS-019" "PASS" "Task title contains prompt word '$title_word' [$agent_label] (iter $iter)"
-    else
-      record_result "DS-019" "FAIL" "Task title missing prompt word '$title_word' [$agent_label] (iter $iter)"
-    fi
-
-    announce_scenario_in_draft "DS-018"
-    # DS-018: Running card shows Interrupt/Kill action
-    action_target="$(visible_task_action_target stop)"
-    if [[ -n "$action_target" ]]; then
-      record_result "DS-018" "PASS" "Running/Idle task exposes stop action [$agent_label] (iter $iter)"
-    elif [[ -n "$(visible_task_action_target clear)" ]]; then
-      record_result "DS-018" "PASS" "Task completed quickly, clear action exposed [$agent_label] (iter $iter)"
-    else
-      record_result "DS-018" "FAIL" "No visible task action target found on the task card [$agent_label] (iter $iter)"
-    fi
-
-    announce_scenario_in_draft "DS-014"
-    # DS-014/DS-015: Wait for completion and verify done cue.
-    #
-    # These short prompts should settle quickly in a healthy live dashboard.
-    # Using the global 10-minute timeout here stalls the whole attached sweep
-    # behind a single reprompt/state bug instead of continuing to collect the
-    # rest of the scenario results.
-    if wait_for_quick_task_completion_signal "Idle|Paused|Completed" "$(quick_task_timeout_for_current_agent)"; then
-      case "$QUICK_TASK_COMPLETION_SIGNAL" in
-      status)
-        pane=$(capture_pane)
-        save_trace "DS-014" "completed_iter${iter}"
-
-        local status_line
-        status_line=$(check_status_line)
-        if echo "$status_line" | grep -qE "Completed"; then
-          record_result "DS-014" "PASS" "Completed task has visual cue [$agent_label] (iter $iter)"
-        else
-          record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
+    if should_run "DS-019" || should_run "DS-018" || should_run "DS-014"; then
+      announce_scenario_in_draft "DS-019"
+      # DS-019: Task title derives from prompt text
+      if ! launch_task_for_current_agent "$prompt" "$iter"; then
+        if should_run "DS-019"; then
+          record_result "DS-019" "FAIL" "Task launch failed for '$prompt' [$agent_label] (iter $iter)"
+          save_trace "DS-019" "launch_failed_iter${iter}"
         fi
-        ;;
-      codex_idle_prompt)
-        record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
-        save_trace "DS-014" "codex_idle_dependency_iter${iter}"
-        ;;
-      codex_connectivity_failure)
-        record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
-        save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
-        ;;
-      *)
-        record_result "DS-014" "FAIL" "Quick task completion helper returned unknown signal '$QUICK_TASK_COMPLETION_SIGNAL' [$agent_label] (iter $iter)"
-        save_trace "DS-014" "unknown_signal_iter${iter}"
-        ;;
-      esac
-    else
-      record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
-      save_trace "DS-014" "timeout_iter${iter}"
+        if should_run "DS-018"; then
+          record_result "DS-018" "FAIL" "Task launch failed before stop-action verification [$agent_label] (iter $iter)"
+        fi
+        if should_run "DS-014"; then
+          record_result "DS-014" "FAIL" "Task launch failed before completion-cue verification [$agent_label] (iter $iter)"
+        fi
+        stop_dashboard
+        continue
+      fi
+      sleep 2
+
+      if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if should_run "DS-019"; then
+          record_result "DS-019" "FAIL" "No agent window appeared for '$prompt' [$agent_label] (iter $iter)"
+          save_trace "DS-019" "no_agent_iter${iter}"
+        fi
+        if should_run "DS-018"; then
+          record_result "DS-018" "FAIL" "No agent window appeared before stop-action verification [$agent_label] (iter $iter)"
+        fi
+        if should_run "DS-014"; then
+          record_result "DS-014" "FAIL" "No agent window appeared before completion-cue verification [$agent_label] (iter $iter)"
+        fi
+        stop_dashboard
+        continue
+      fi
+    fi
+
+    if should_run "DS-019"; then
+      announce_scenario_in_draft "DS-019"
+      pane=$(capture_pane)
+      save_trace "DS-019" "title_iter${iter}"
+
+      title_word="Cargo"
+      if echo "$pane" | grep -qi "$title_word"; then
+        record_result "DS-019" "PASS" "Task title contains prompt word '$title_word' [$agent_label] (iter $iter)"
+      else
+        record_result "DS-019" "FAIL" "Task title missing prompt word '$title_word' [$agent_label] (iter $iter)"
+      fi
+    fi
+
+    if should_run "DS-018"; then
+      announce_scenario_in_draft "DS-018"
+      action_target="$(visible_task_action_target stop)"
+      if [[ -n "$action_target" ]]; then
+        record_result "DS-018" "PASS" "Running/Idle task exposes stop action [$agent_label] (iter $iter)"
+      elif [[ -n "$(visible_task_action_target clear)" ]]; then
+        record_result "DS-018" "PASS" "Task completed quickly, clear action exposed [$agent_label] (iter $iter)"
+      else
+        record_result "DS-018" "FAIL" "No visible task action target found on the task card [$agent_label] (iter $iter)"
+      fi
+    fi
+
+    if should_run "DS-014"; then
+      announce_scenario_in_draft "DS-014"
+      # DS-014/DS-015: Wait for completion and verify done cue.
+      #
+      # These short prompts should settle quickly in a healthy live dashboard.
+      # Using the global 10-minute timeout here stalls the whole attached sweep
+      # behind a single reprompt/state bug instead of continuing to collect the
+      # rest of the scenario results.
+      if wait_for_quick_task_completion_signal "Idle|Paused|Completed" "$(quick_task_timeout_for_current_agent)"; then
+        case "$QUICK_TASK_COMPLETION_SIGNAL" in
+        status)
+          pane=$(capture_pane)
+          save_trace "DS-014" "completed_iter${iter}"
+
+          local status_line
+          status_line=$(check_status_line)
+          if echo "$status_line" | grep -qE "Completed"; then
+            record_result "DS-014" "PASS" "Completed task has visual cue [$agent_label] (iter $iter)"
+          else
+            record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
+          fi
+          ;;
+        codex_idle_prompt)
+          record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
+          save_trace "DS-014" "codex_idle_dependency_iter${iter}"
+          ;;
+        codex_connectivity_failure)
+          record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
+          save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
+          ;;
+        *)
+          record_result "DS-014" "FAIL" "Quick task completion helper returned unknown signal '$QUICK_TASK_COMPLETION_SIGNAL' [$agent_label] (iter $iter)"
+          save_trace "DS-014" "unknown_signal_iter${iter}"
+          ;;
+        esac
+      else
+        record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
+        save_trace "DS-014" "timeout_iter${iter}"
+      fi
     fi
 
     stop_dashboard

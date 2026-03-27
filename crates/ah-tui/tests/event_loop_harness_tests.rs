@@ -873,8 +873,8 @@ fn ds002_grid_uses_three_columns_when_wide() {
     x_positions.dedup();
 
     assert!(
-        x_positions.len() >= 2,
-        "Expected at least 2 distinct column positions on 200-wide viewport with 6 cards, \
+        x_positions.len() >= 3,
+        "Expected at least 3 distinct column positions on 200-wide viewport with 6 cards, \
          got {:?}",
         x_positions
     );
