@@ -1379,10 +1379,16 @@ impl ViewModel {
                 let is_non_interactive_arena =
                     card_arena_mode_enabled && options.arena_non_interactive;
                 let output_config = ah_domain_types::AgentOutputConfig {
-                    output_format: options.output_format.parse().unwrap_or_default(),
-                    // Force native UI for non-interactive arena so agents produce visible
-                    // terminal output. ACP mode's JSON-RPC protocol handler generates no
-                    // display output, making agent panes invisible.
+                    // Force basic-text output for non-interactive arena so native
+                    // agent CLIs stream line-oriented output into the dashboard
+                    // instead of holding full-screen frames until much later.
+                    output_format: if is_non_interactive_arena {
+                        ah_domain_types::OutputFormat::BasicText
+                    } else {
+                        options.output_format.parse().unwrap_or_default()
+                    },
+                    // Keep native agent execution for non-interactive arena so the
+                    // streamed basic-text output comes from the real agent CLI.
                     agent_ui_style: if is_non_interactive_arena {
                         ah_domain_types::AgentUiStyle::Native
                     } else {

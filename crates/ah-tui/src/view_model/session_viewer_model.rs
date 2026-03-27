@@ -140,8 +140,10 @@ pub fn build_dashboard_switch_command(socket: &str) -> String {
     //    first client if needed.
     //    Bare `switch-client` (without `-c`) requires implicit context that a
     //    pane child process does not reliably inherit.
-    // 3. Switch the discovered client to the dashboard target.
-    r#"target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then pane_tty="$(tty 2>/dev/null || true)"; client=""; if [ -n "$pane_tty" ]; then client="$(tmux -L AHSOCK list-clients -F '#{pane_tty}:#{client_name}' 2>/dev/null | awk -F: -v pane_tty="$pane_tty" '$1==pane_tty{print $2; exit}')"; fi; if [ -z "$client" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; fi; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
+    // 3. Switch the discovered client to the dashboard target and force a
+    //    client refresh so tmux reapplies the dashboard pane's mouse-reporting
+    //    state immediately on return.
+    r#"target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then pane_tty="$(tty 2>/dev/null || true)"; client=""; if [ -n "$pane_tty" ]; then client="$(tmux -L AHSOCK list-clients -F '#{pane_tty}:#{client_name}' 2>/dev/null | awk -F: -v pane_tty="$pane_tty" '$1==pane_tty{print $2; exit}')"; fi; if [ -z "$client" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; fi; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; tmux -L AHSOCK refresh-client -t "$client" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; tmux -L AHSOCK refresh-client 2>/dev/null; fi; fi"#
         .replace("AHSOCK", socket)
 }
 

@@ -95,12 +95,33 @@ impl TmuxDashboardHarness {
         );
     }
 
-    fn start_dashboard(&self, binary: &str, trace_log: &Path, log: &mut std::fs::File) {
-        let dashboard_cmd = format!(
-            "env -u TMUX -u TMUX_PANE -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor AH_TUI_MINIMAL_TERMINAL=1 AH_TUI_TEST_SUSPEND_DASHBOARD_HANDOFF=1 AH_TUI_TRACE_LOG='{}' '{}' ",
+    fn start_dashboard(
+        &self,
+        binary: &str,
+        trace_log: &Path,
+        handoff_trigger: Option<&Path>,
+        log: &mut std::fs::File,
+    ) {
+        // Real tmux-client coverage needs the normal terminal config so the
+        // dashboard enables mouse reporting for the attached client.
+        let mut dashboard_cmd = String::from(
+            "env -u TMUX -u TMUX_PANE -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor ",
+        );
+        dashboard_cmd.push_str(&format!(
+            "TMUX_TEST_SOCKET='{}' AH_TMUX_SOCKET='{}' ",
+            self.socket, self.socket
+        ));
+        if let Some(trigger_path) = handoff_trigger {
+            dashboard_cmd.push_str(&format!(
+                "AH_TUI_TEST_SUSPEND_DASHBOARD_HANDOFF_TRIGGER='{}' ",
+                trigger_path.display()
+            ));
+        }
+        dashboard_cmd.push_str(&format!(
+            "AH_TUI_TRACE_LOG='{}' '{}' ",
             trace_log.display(),
             binary
-        );
+        ));
         self.tmux_ok(
             &[
                 "new-session",
@@ -188,7 +209,7 @@ impl TmuxDashboardHarness {
             "set @ah_session_id",
         );
 
-        format!("={}:{}", self.session, window_index)
+        format!("{}:{}", self.session, window_index)
     }
 
     fn install_dashboard_binding(&self, log: &mut std::fs::File) {
@@ -212,6 +233,7 @@ impl TmuxDashboardHarness {
     }
 
     fn select_window(&self, target: &str, log: &mut std::fs::File, context: &str) {
+        let window_target = target.strip_prefix('=').unwrap_or(target);
         let _ = self.tmux(
             &[
                 "list-windows",
@@ -222,7 +244,18 @@ impl TmuxDashboardHarness {
             ],
             log,
         );
-        self.tmux_ok(&["select-window", "-t", target], log, context);
+        let clients = self.tmux(
+            &["list-clients", "-t", &self.session, "-F", "#{client_name}"],
+            log,
+        );
+        let has_attached_client = clients.status.success()
+            && !String::from_utf8_lossy(&clients.stdout).trim().is_empty();
+
+        if has_attached_client {
+            self.tmux_ok(&["switch-client", "-t", window_target], log, context);
+        } else {
+            self.tmux_ok(&["select-window", "-t", window_target], log, context);
+        }
     }
 }
 
@@ -251,10 +284,19 @@ async fn ds309_open_f1_first_mouse_click_requires_no_keyboard_rearm() {
     let (mut log, log_path) = common::create_test_log("ds309_open_f1_first_mouse_click");
     let log_hint = common::format_log_hint(&log_path, &mut log);
     let trace_log = PathBuf::from(format!("/tmp/ds309_tmux_trace_{}.log", std::process::id()));
+    let handoff_trigger = PathBuf::from(format!(
+        "/tmp/ds309_tmux_handoff_{}_{}.trigger",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid time")
+            .as_nanos()
+    ));
     let dashboard_bin = require_binary();
 
     let harness = TmuxDashboardHarness::new("ds309_open_f1_first_mouse_click", &mut log);
-    harness.start_dashboard(&dashboard_bin, &trace_log, &mut log);
+    let _ = std::fs::remove_file(&handoff_trigger);
+    harness.start_dashboard(&dashboard_bin, &trace_log, Some(&handoff_trigger), &mut log);
     let task_window_target = harness.create_task_window(
         "Implement user authentication flow",
         "Task window ready",
@@ -287,6 +329,12 @@ async fn ds309_open_f1_first_mouse_click_requires_no_keyboard_rearm() {
         .wait_for_text("New Task", Duration::from_secs(10))
         .await
         .unwrap_or_else(|err| panic!("dashboard did not render on attach ({log_hint}): {err}"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let initial_dashboard = drain_screen(&mut runner).await;
+    let _ = writeln!(
+        log,
+        "dashboard immediately after attach:\n{initial_dashboard}"
+    );
 
     harness.select_window(&task_window_target, &mut log, "select task window");
 
@@ -301,6 +349,18 @@ async fn ds309_open_f1_first_mouse_click_requires_no_keyboard_rearm() {
         .unwrap_or_else(|err| {
             panic!("task window did not render after client switch ({log_hint}): {err}")
         });
+    std::fs::write(&handoff_trigger, b"1")
+        .unwrap_or_else(|err| panic!("failed to arm handoff trigger ({log_hint}): {err}"));
+    for _ in 0..50 {
+        if !handoff_trigger.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !handoff_trigger.exists(),
+        "dashboard did not consume the handoff trigger before F1 ({log_hint})"
+    );
 
     // F1 on xterm-compatible terminals.
     runner
@@ -329,7 +389,8 @@ async fn ds309_open_f1_first_mouse_click_requires_no_keyboard_rearm() {
     );
     let (advanced_col, advanced_row) = find_text_position(&recovered_dashboard, "OPTIONS")
         .unwrap_or_else(|| panic!("failed to locate OPTIONS button after F1 ({log_hint})"));
-    let click_col = advanced_col.saturating_add(3);
+    let click_col =
+        advanced_col.saturating_add(UnicodeWidthStr::width("OPTIONS").saturating_sub(1) as u16);
     let _ = writeln!(
         log,
         "clicking OPTIONS at row={}, col={} (label starts at col={})",

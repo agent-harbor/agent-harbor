@@ -1501,8 +1501,8 @@ async fn session_complete_update_event_stream_renders_stop_to_clear_visual() {
 }
 
 /// When `arena_non_interactive` is true for an arena launch, both agents
-/// should be launched with `output_config.non_interactive = true` so they
-/// exit after their first turn (no reprompting).
+/// should be launched with `output_config.non_interactive = true` and
+/// `output_format = BasicText` so they stream prompt output without reprompting.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)]
 async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
@@ -1591,14 +1591,22 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
 
     writeln!(
         log,
-        "Captured launch params: output_config.non_interactive={}",
-        captured.output_config().non_interactive
+        "Captured launch params: output_config.non_interactive={}, output_config.output_format={:?}, output_config.agent_ui_style={:?}",
+        captured.output_config().non_interactive,
+        captured.output_config().output_format,
+        captured.output_config().agent_ui_style
     )
     .expect("write log");
 
     assert!(
         captured.output_config().non_interactive,
         "expected output_config.non_interactive=true when arena_non_interactive is set (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured.output_config().output_format,
+        ah_domain_types::OutputFormat::BasicText,
+        "expected non-interactive arena launches to force BasicText output for early visible progress (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }
