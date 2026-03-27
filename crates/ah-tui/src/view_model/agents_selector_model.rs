@@ -6376,6 +6376,7 @@ impl ViewModel {
                         if let Some(selected_item) =
                             repo_selector.filtered_repositories.get(repo_selector.selected_index)
                         {
+                            let selected_path = selected_item.full_path.clone();
                             // Get the corresponding display string from repository_display_to_info
                             // The display string is formatted with emoji, name, and branch
                             let display_string = self
@@ -6385,7 +6386,53 @@ impl ViewModel {
                                     *id == selected_item.id || *path == selected_item.full_path
                                 })
                                 .map(|(display, _)| display.clone())
-                                .unwrap_or_else(|| selected_item.full_path.clone());
+                                .unwrap_or_else(|| selected_path.clone());
+
+                            let modal_input = self
+                                .active_modal
+                                .as_ref()
+                                .map(|modal| modal.input_value.clone())
+                                .unwrap_or_default();
+
+                            match resolve_existing_directory_from_modal_input(&modal_input) {
+                                Ok(Some(path)) => {
+                                    self.apply_modal_selection(
+                                        ModalType::Search {
+                                            placeholder: String::new(),
+                                        },
+                                        path,
+                                    );
+                                    return true;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let current_repository = self
+                                        .draft_cards
+                                        .first()
+                                        .map(|card| card.repository.as_str());
+                                    if current_repository != Some(selected_path.as_str())
+                                        && selected_repository_option_matches_input_prefix(
+                                            &selected_path,
+                                            &modal_input,
+                                        )
+                                    {
+                                        self.apply_modal_selection(
+                                            ModalType::Search {
+                                                placeholder: String::new(),
+                                            },
+                                            display_string,
+                                        );
+                                        return true;
+                                    }
+
+                                    if let Some(repo_selector) = self.repository_selector.as_mut() {
+                                        repo_selector.error_message = Some(err.clone());
+                                    }
+                                    self.status_bar.error_message = Some(err);
+                                    self.needs_redraw = true;
+                                    return true;
+                                }
+                            }
 
                             // Apply the selection and close the modal
                             self.apply_modal_selection(
@@ -6908,14 +6955,19 @@ impl ViewModel {
                                     Err(err) => {
                                         // If the highlighted option changed away from the current
                                         // repository (for example via Up/Down navigation over path
-                                        // suggestions), treat Enter as selecting that option rather
-                                        // than rejecting the typed prefix.
+                                        // suggestions), treat Enter as selecting that option only
+                                        // when it still extends the typed path prefix rather than
+                                        // silently accepting an unrelated ambient suggestion.
                                         if let Some(selected_option) = selected_option.clone() {
                                             let current_repository = self
                                                 .draft_cards
                                                 .first()
                                                 .map(|card| card.repository.as_str());
                                             if current_repository != Some(selected_option.as_str())
+                                                && selected_repository_option_matches_input_prefix(
+                                                    &selected_option,
+                                                    &modal.input_value,
+                                                )
                                             {
                                                 let modal_type = modal.modal_type.clone();
                                                 self.apply_modal_selection(
@@ -13984,6 +14036,25 @@ fn has_matching_child_directory(scan_root: &std::path::Path, prefix: &str) -> bo
                 && entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(prefix)
         })
     })
+}
+
+fn selected_repository_option_matches_input_prefix(selected_option: &str, raw_input: &str) -> bool {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() || !looks_like_path(trimmed) {
+        return false;
+    }
+
+    let Some(existing_selection) =
+        resolve_existing_directory_from_modal_input(selected_option).ok().flatten()
+    else {
+        return false;
+    };
+
+    let expanded_input = expand_tilde(trimmed);
+    let input_prefix = expanded_input.to_string_lossy();
+    let selected_path = existing_selection;
+
+    selected_path.starts_with(input_prefix.as_ref())
 }
 
 fn normalize_directory_path(path: &std::path::Path) -> String {

@@ -467,7 +467,7 @@ is_preferred_live_profile_text() {
   local text="$1"
 
   case "$text" in
-  "Claude Opus 4.6" | "Claude Sonnet 4.5" | "GPT-5.2 Codex (medium)" | "GPT-5.2 Codex (xhigh thinking)")
+  "Claude Opus 4.6" | "Claude Sonnet 4.5" | "GPT-5.4" | "GPT-5.2 (xhigh thinking)" | "GPT-5.2 Codex (medium)" | "GPT-5.2 Codex (xhigh thinking)")
     return 0
     ;;
   Google\ Gemini\ gemini-2.5-* | "Gemini 2.5")
@@ -2502,6 +2502,19 @@ discover_attached_dashboard_agent_profiles() {
   sleep_ms 300
 }
 
+profile_matches_current_agent_family() {
+  local profile="$1"
+
+  case "$CURRENT_AGENT_LABEL" in
+  Claude)
+    [[ "$profile" == Claude* ]]
+    ;;
+  *)
+    [[ "$profile" == GPT-* || "$profile" == *Codex* ]]
+    ;;
+  esac
+}
+
 preferred_matrix_profiles() {
   printf '%s\n' \
     "Claude Opus 4.6" \
@@ -3138,18 +3151,20 @@ run_section_c() {
     }
 
     local pane
-    pane=$(capture_pane)
-    save_trace "DS-022" "defaults_iter${iter}"
+    if should_run "DS-022"; then
+      pane=$(capture_pane)
+      save_trace "DS-022" "defaults_iter${iter}"
 
-    # DS-022: Fresh-user draft should have no pre-selected model. An attached
-    # live dashboard reuses the user's persisted settings, so a preselected
-    # agent here is an environment/settings condition, not a product failure.
-    if echo "$pane" | grep -q "AGENTS"; then
-      record_result "DS-022" "PASS" "Fresh draft shows AGENTS placeholder (iter $iter)"
-    elif [[ "$ATTACH_MODE" == "true" ]]; then
-      record_result "DS-022" "SKIP" "Attached live dashboard retains persisted agent selection; fresh-user default not verifiable here (iter $iter)"
-    else
-      record_result "DS-022" "FAIL" "Fresh-user draft did not show AGENTS placeholder (iter $iter)"
+      # DS-022: Fresh-user draft should have no pre-selected model. An attached
+      # live dashboard reuses the user's persisted settings, so a preselected
+      # agent here is an environment/settings condition, not a product failure.
+      if echo "$pane" | grep -q "AGENTS"; then
+        record_result "DS-022" "PASS" "Fresh draft shows AGENTS placeholder (iter $iter)"
+      elif [[ "$ATTACH_MODE" == "true" ]]; then
+        record_result "DS-022" "SKIP" "Attached live dashboard retains persisted agent selection; fresh-user default not verifiable here (iter $iter)"
+      else
+        record_result "DS-022" "FAIL" "Fresh-user draft did not show AGENTS placeholder (iter $iter)"
+      fi
     fi
 
     announce_scenario_in_draft "DS-027"
@@ -3222,11 +3237,29 @@ run_section_c() {
       )
       ;;
     *)
-      profile_cycle=(
-        "GPT-5.2 Codex (medium)"
-        "GPT-5.2 Codex (xhigh thinking)"
-        "GPT-5.4"
-      )
+      local discovered_profiles=()
+      local family_profiles=()
+      mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)
+      if ((${#discovered_profiles[@]} > 0)); then
+        local discovered_profile=""
+        for discovered_profile in "${discovered_profiles[@]}"; do
+          if profile_matches_current_agent_family "$discovered_profile"; then
+            family_profiles+=("$discovered_profile")
+          fi
+        done
+      fi
+      if ((${#family_profiles[@]} > 0)); then
+        profile_cycle=("${family_profiles[@]}")
+      elif ((${#discovered_profiles[@]} > 0)); then
+        profile_cycle=("${discovered_profiles[@]}")
+      else
+        profile_cycle=(
+          "GPT-5.4"
+          "GPT-5.2 (xhigh thinking)"
+          "GPT-5.2 Codex (xhigh thinking)"
+          "GPT-5.2 Codex (medium)"
+        )
+      fi
       ;;
     esac
     local selected_profile="${profile_cycle[$(((iter - 1) % ${#profile_cycle[@]}))]}"
@@ -4532,99 +4565,122 @@ run_section_d() {
     pane=$(capture_pane)
     record_result "DS-031" "PASS" "Repository modal opened (iter $iter)"
 
-    # DS-035/036: type existing directory path prefix and expect suggestions.
-    if ! replace_modal_text_input_exact "${repo_prefix}"; then
-      record_result "DS-035" "FAIL" "Repository modal did not retain the full typed directory prefix (iter $iter)"
-      record_result "DS-036" "FAIL" "Repository modal did not retain the full typed directory prefix (iter $iter)"
-      save_trace "DS-035" "prefix_input_fail_iter${iter}"
-      close_visible_modal_if_any
-      stop_dashboard
-      continue
-    fi
-    pane=$(capture_pane)
-    save_trace "DS-035" "prefix_iter${iter}"
-
-    if wait_for_attached_modal_option_text "$expected_repo_option" 5; then
-      record_result "DS-035" "PASS" "Repository prefix shows child suggestions (iter $iter)"
-      record_result "DS-036" "PASS" "Repository modal lists child directories for typed level (iter $iter)"
-    else
-      record_result "DS-035" "FAIL" "Missing child suggestions for typed prefix (iter $iter)"
-      record_result "DS-036" "FAIL" "Child directory listing incomplete for typed level (iter $iter)"
-    fi
-
-    # DS-157/158: partial prefix + suggestion selection with arrow/mouse.
-    local arrow_target_text=""
-    local arrow_target_index=0
-    if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
-      record_result "DS-157" "FAIL" "Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
-      save_trace "DS-157" "input_fail_iter${iter}"
-    else
-      arrow_target_text="$(attached_modal_option_text_by_index 1)"
-      if [[ -n "$arrow_target_text" ]]; then
-        arrow_target_index=1
-      else
-        arrow_target_text="$(attached_modal_option_text_by_index 0)"
-        arrow_target_index=0
-      fi
-
-      if [[ -n "$arrow_target_text" ]]; then
-        local selected_index
-        selected_index="$(attached_modal_selected_index)"
-        [[ -n "$selected_index" ]] || selected_index=0
-        while ((selected_index < arrow_target_index)); do
-          send_keys Down
-          selected_index=$((selected_index + 1))
-          sleep_ms 100
-        done
-        while ((selected_index > arrow_target_index)); do
-          send_keys Up
-          selected_index=$((selected_index - 1))
-          sleep_ms 100
-        done
-        send_keys Enter
-        sleep 1
-      fi
-    fi
-    pane=$(capture_pane)
-    save_trace "DS-157" "arrow_accept_iter${iter}"
-    if [[ -n "$arrow_target_text" ]] &&
-      ! repo_modal_is_open "$pane" &&
-      [[ "$(attached_primary_draft_field repository)" == "$arrow_target_text" ]]; then
-      record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
-    else
-      record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
-    fi
-
-    # DS-158: reopen modal and click a suggestion to accept it.
-    if open_repository_modal; then
-      if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
-        record_result "DS-158" "FAIL" "Repository selector did not retain the selection prefix for click acceptance (iter $iter)"
-        save_trace "DS-158" "input_fail_iter${iter}"
+    if should_run "DS-035" || should_run "DS-036" || should_run "DS-157" || should_run "DS-158"; then
+      # DS-035/036: type existing directory path prefix and expect suggestions.
+      if ! replace_modal_text_input_exact "${repo_prefix}"; then
+        if should_run "DS-035"; then
+          record_result "DS-035" "FAIL" "Repository modal did not retain the full typed directory prefix (iter $iter)"
+        fi
+        if should_run "DS-036"; then
+          record_result "DS-036" "FAIL" "Repository modal did not retain the full typed directory prefix (iter $iter)"
+        fi
+        save_trace "DS-035" "prefix_input_fail_iter${iter}"
         close_visible_modal_if_any
+        stop_dashboard
+        continue
       fi
-      local suggestion_target
-      local click_target_text
-      click_target_text="$(attached_modal_option_text_by_index 0)"
-      suggestion_target="$(attached_modal_option_id_by_text "$click_target_text")"
-      if [[ -n "$suggestion_target" && "$suggestion_target" != "null" ]]; then
-        control_click_target "$suggestion_target"
-        sleep 1
-        pane=$(capture_pane)
-        if ! repo_modal_is_open "$pane" &&
-          [[ "$(attached_primary_draft_field repository)" == "$click_target_text" ]]; then
-          record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
-        else
-          record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
-          save_trace "DS-158" "mouse_accept_fail_iter${iter}"
+      pane=$(capture_pane)
+      save_trace "DS-035" "prefix_iter${iter}"
+
+      if wait_for_attached_modal_option_text "$expected_repo_option" 5; then
+        if should_run "DS-035"; then
+          record_result "DS-035" "PASS" "Repository prefix shows child suggestions (iter $iter)"
+        fi
+        if should_run "DS-036"; then
+          record_result "DS-036" "PASS" "Repository modal lists child directories for typed level (iter $iter)"
         fi
       else
-        record_result "DS-158" "FAIL" "Could not locate clickable repository suggestion (iter $iter)"
-        save_trace "DS-158" "missing_suggestion_iter${iter}"
+        if should_run "DS-035"; then
+          record_result "DS-035" "FAIL" "Missing child suggestions for typed prefix (iter $iter)"
+        fi
+        if should_run "DS-036"; then
+          record_result "DS-036" "FAIL" "Child directory listing incomplete for typed level (iter $iter)"
+        fi
       fi
-    else
-      record_result "DS-158" "FAIL" "Repository modal failed to reopen for click test (iter $iter)"
-      save_trace "DS-158" "modal_reopen_fail_iter${iter}"
+
+      # DS-157/158: partial prefix + suggestion selection with arrow/mouse.
+      local arrow_target_text=""
+      local arrow_target_index=0
+      if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
+        if should_run "DS-157"; then
+          record_result "DS-157" "FAIL" "Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
+          save_trace "DS-157" "input_fail_iter${iter}"
+        fi
+      else
+        arrow_target_text="$(attached_modal_option_text_by_index 1)"
+        if [[ -n "$arrow_target_text" ]]; then
+          arrow_target_index=1
+        else
+          arrow_target_text="$(attached_modal_option_text_by_index 0)"
+          arrow_target_index=0
+        fi
+
+        if [[ -n "$arrow_target_text" ]]; then
+          local selected_index
+          selected_index="$(attached_modal_selected_index)"
+          [[ -n "$selected_index" ]] || selected_index=0
+          while ((selected_index < arrow_target_index)); do
+            send_keys Down
+            selected_index=$((selected_index + 1))
+            sleep_ms 100
+          done
+          while ((selected_index > arrow_target_index)); do
+            send_keys Up
+            selected_index=$((selected_index - 1))
+            sleep_ms 100
+          done
+          send_keys Enter
+          sleep 1
+        fi
+      fi
+      pane=$(capture_pane)
+      save_trace "DS-157" "arrow_accept_iter${iter}"
+      if should_run "DS-157"; then
+        if [[ -n "$arrow_target_text" ]] &&
+          ! repo_modal_is_open "$pane" &&
+          [[ "$(attached_primary_draft_field repository)" == "$arrow_target_text" ]]; then
+          record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
+        else
+          record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
+        fi
+      fi
+
+      # DS-158: reopen modal and click a suggestion to accept it.
+      if should_run "DS-158"; then
+        if open_repository_modal; then
+          if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
+            record_result "DS-158" "FAIL" "Repository selector did not retain the selection prefix for click acceptance (iter $iter)"
+            save_trace "DS-158" "input_fail_iter${iter}"
+            close_visible_modal_if_any
+          fi
+          local suggestion_target
+          local click_target_text
+          click_target_text="$(attached_modal_option_text_by_index 0)"
+          suggestion_target="$(attached_modal_option_id_by_text "$click_target_text")"
+          if [[ -n "$suggestion_target" && "$suggestion_target" != "null" ]]; then
+            control_click_target "$suggestion_target"
+            sleep 1
+            pane=$(capture_pane)
+            if ! repo_modal_is_open "$pane" &&
+              [[ "$(attached_primary_draft_field repository)" == "$click_target_text" ]]; then
+              record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
+            else
+              record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
+              save_trace "DS-158" "mouse_accept_fail_iter${iter}"
+            fi
+          else
+            record_result "DS-158" "FAIL" "Could not locate clickable repository suggestion (iter $iter)"
+            save_trace "DS-158" "missing_suggestion_iter${iter}"
+          fi
+        else
+          record_result "DS-158" "FAIL" "Repository modal failed to reopen for click test (iter $iter)"
+          save_trace "DS-158" "modal_reopen_fail_iter${iter}"
+        fi
+      fi
     fi
+
+    close_visible_modal_if_any
+    sleep_ms 300
 
     # Reopen repository modal and test missing path rejection/hint.
     if ! open_repository_modal; then
@@ -4634,9 +4690,14 @@ run_section_d() {
       stop_dashboard
       continue
     fi
-    clear_modal_text_input
-    send_literal_slow "${missing_path}"
-    sleep 1
+    if ! replace_modal_text_input_exact "${missing_path}"; then
+      record_result "DS-032" "FAIL" "Repository modal did not retain the full missing path input (iter $iter)"
+      record_result "DS-033" "FAIL" "Repository modal did not retain the full missing path input (iter $iter)"
+      save_trace "DS-032" "missing_input_fail_iter${iter}"
+      close_visible_modal_if_any
+      stop_dashboard
+      continue
+    fi
     send_keys Enter
     sleep 1
     pane=$(capture_pane)
@@ -4668,24 +4729,38 @@ run_section_d() {
     sleep_ms 300
 
     # DS-038/039: Branch modal accepts typed branch and closes.
-    if ! open_branch_modal; then
-      record_result "DS-038" "FAIL" "Branch modal did not open (iter $iter)"
-      record_result "DS-039" "FAIL" "Branch modal did not open (iter $iter)"
-      save_trace "DS-038" "branch_modal_open_fail_iter${iter}"
-      stop_dashboard
-      continue
-    fi
-    send_literal "main"
-    send_keys Enter
-    sleep 1
-    pane=$(capture_pane)
-    save_trace "DS-038" "branch_iter${iter}"
-    if echo "$pane" | grep -qE "main|Branch"; then
-      record_result "DS-038" "PASS" "Branch selector accepted typed branch (iter $iter)"
-      record_result "DS-039" "PASS" "Branch modal populated/closed without error (iter $iter)"
-    else
-      record_result "DS-038" "FAIL" "Typed branch not reflected after modal accept (iter $iter)"
-      record_result "DS-039" "FAIL" "Branch modal interaction failed (iter $iter)"
+    if should_run "DS-038" || should_run "DS-039"; then
+      if ! open_branch_modal; then
+        if should_run "DS-038"; then
+          record_result "DS-038" "FAIL" "Branch modal did not open (iter $iter)"
+        fi
+        if should_run "DS-039"; then
+          record_result "DS-039" "FAIL" "Branch modal did not open (iter $iter)"
+        fi
+        save_trace "DS-038" "branch_modal_open_fail_iter${iter}"
+        stop_dashboard
+        continue
+      fi
+      send_literal "main"
+      send_keys Enter
+      sleep 1
+      pane=$(capture_pane)
+      save_trace "DS-038" "branch_iter${iter}"
+      if echo "$pane" | grep -qE "main|Branch"; then
+        if should_run "DS-038"; then
+          record_result "DS-038" "PASS" "Branch selector accepted typed branch (iter $iter)"
+        fi
+        if should_run "DS-039"; then
+          record_result "DS-039" "PASS" "Branch modal populated/closed without error (iter $iter)"
+        fi
+      else
+        if should_run "DS-038"; then
+          record_result "DS-038" "FAIL" "Typed branch not reflected after modal accept (iter $iter)"
+        fi
+        if should_run "DS-039"; then
+          record_result "DS-039" "FAIL" "Branch modal interaction failed (iter $iter)"
+        fi
+      fi
     fi
 
     stop_dashboard

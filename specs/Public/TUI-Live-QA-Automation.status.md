@@ -1595,6 +1595,19 @@ Latest focused rerun notes:
   user request while the team focuses on the layout/focus/hit-zone pack.
 - `DS-015` is also temporarily moved into the live skip list for the next pack
   at user request, so the next focused rerun group starts at `DS-018`.
+- Focused rerun pack `DS-018` through `DS-033` is in progress:
+  - `qa-dev-loop-87` verified `DS-018` and `DS-019` live.
+  - `qa-dev-loop-89` verified `DS-027`, `DS-028`, `DS-029`, and `DS-030`
+    live after runner fixes for the current Codex profile labels and
+    active-family filtering in the discovered profile list.
+  - `DS-032` and `DS-033` exposed a real product bug in repository-path
+    acceptance: the repository selector could accept an unrelated highlighted
+    suggestion for a nonexistent typed path instead of rejecting the missing
+    directory and keeping the modal open.
+  - The live runner also needed targeted-rerun isolation fixes so Section `C`
+    honors `should_run` for `DS-022`, and Section `D` honors `should_run` for
+    `DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-157`, and `DS-158` before the
+    final fresh rerun of `DS-031`, `DS-032`, and `DS-033`.
 
 ### Wired And Verified Green Recently
 

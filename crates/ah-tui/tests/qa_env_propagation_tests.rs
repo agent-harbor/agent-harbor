@@ -607,6 +607,78 @@ fn qa_script_requires_applied_selection_before_ds028_launch_check() {
     .unwrap();
 }
 
+/// DS-028 should follow the live catalog that is actually visible on fresh
+/// dashboards instead of assuming an older Codex medium label exists. The
+/// runner should prefer currently shipped Codex labels such as GPT-5.4 and the
+/// plain GPT-5.2 xhigh variant, and it should discover live profiles before it
+/// falls back to hard-coded labels.
+#[test]
+fn qa_script_ds028_uses_current_live_codex_profile_labels() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds028_uses_current_live_codex_profile_labels");
+
+    let source = read_qa_script();
+
+    let preferred_matcher = source
+        .split("is_preferred_live_profile_text() {")
+        .nth(1)
+        .expect("is_preferred_live_profile_text() should exist");
+    assert!(
+        preferred_matcher.contains("\"GPT-5.4\"")
+            && preferred_matcher.contains("\"GPT-5.2 (xhigh thinking)\""),
+        "preferred live profile discovery should recognize the current GPT-5.4 and GPT-5.2 xhigh labels"
+    );
+
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+    assert!(
+        section_c.contains(
+            "mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)"
+        ) && section_c.contains("profile_cycle=(\"${discovered_profiles[@]}\")")
+            && section_c.contains("\"GPT-5.4\"")
+            && section_c.contains("\"GPT-5.2 (xhigh thinking)\""),
+        "DS-028 should drive profile selection from the discovered live catalog before falling back to current Codex labels"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-028 follows the current live Codex profile labels instead of assuming a stale medium option"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds028_filters_discovered_profiles_to_the_active_agent_family() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds028_filters_discovered_profiles_to_the_active_agent_family",
+    );
+
+    let source = read_qa_script();
+    let family_matcher = source
+        .split("profile_matches_current_agent_family() {")
+        .nth(1)
+        .expect("profile_matches_current_agent_family() should exist");
+    assert!(
+        family_matcher.contains("[[ \"$profile\" == Claude* ]]")
+            && family_matcher.contains("[[ \"$profile\" == GPT-* || \"$profile\" == *Codex* ]]"),
+        "the runner should classify discovered live profiles by the active agent family before using them in DS-028"
+    );
+
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+    assert!(
+        section_c.contains("local family_profiles=()")
+            && section_c
+                .contains("if profile_matches_current_agent_family \"$discovered_profile\"; then")
+            && section_c.contains("profile_cycle=(\"${family_profiles[@]}\")"),
+        "DS-028 should prefer discovered profiles from the active agent family before it falls back to mixed-family options"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-028 filters discovered profiles to the active agent family before selection"
+    )
+    .unwrap();
+}
+
 /// When the exact modal option target is visible but its click path is a no-op,
 /// the attached selector should still drive the live modal with Up/Down/Enter
 /// using the visible selected index and option index before it gives up.
@@ -814,6 +886,79 @@ fn qa_script_branch_restore_waits_for_base_branch_after_modal_apply() {
     writeln!(
         log,
         "PASS: branch restore waits for the base branch to settle after modal apply"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds032_replaces_missing_repository_path_exactly() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds032_replaces_missing_repository_path_exactly");
+
+    let source = read_qa_script();
+    let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
+
+    assert!(
+        section_d.contains("if ! replace_modal_text_input_exact \"${missing_path}\"; then")
+            && section_d.contains(
+                "record_result \"DS-032\" \"FAIL\" \"Repository modal did not retain the full missing path input (iter $iter)\""
+            )
+            && !section_d.contains("clear_modal_text_input\n    send_literal_slow \"${missing_path}\""),
+        "DS-032 should replace the full missing repository path exactly instead of relying on slow typing that can truncate long live paths"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-032 uses exact modal replacement for the missing path check"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_c_honors_should_run_for_ds022_in_targeted_reruns() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_c_honors_should_run_for_ds022_in_targeted_reruns",
+    );
+
+    let source = read_qa_script();
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+
+    assert!(
+        section_c.contains("if should_run \"DS-022\"; then")
+            && section_c.contains("record_result \"DS-022\""),
+        "Section C should guard the DS-022 block so targeted reruns can exclude it cleanly"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section C honors should_run for DS-022 during targeted reruns"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_d_honors_should_run_for_targeted_repository_reruns() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_d_honors_should_run_for_targeted_repository_reruns",
+    );
+
+    let source = read_qa_script();
+    let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
+
+    assert!(
+        section_d.contains(
+            "if should_run \"DS-035\" || should_run \"DS-036\" || should_run \"DS-157\" || should_run \"DS-158\"; then"
+        ) && section_d.contains("if should_run \"DS-038\" || should_run \"DS-039\"; then"),
+        "Section D should guard the non-target repository and branch checks so DS-031/032/033 can be rerun in isolation"
+    );
+    assert!(
+        section_d.contains("close_visible_modal_if_any\n    sleep_ms 300\n\n    # Reopen repository modal and test missing path rejection/hint."),
+        "Section D should close any leftover repository modal before the DS-032/DS-033 missing-path check"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section D honors should_run for targeted repository reruns and resets the modal before DS-032/DS-033"
     )
     .unwrap();
 }

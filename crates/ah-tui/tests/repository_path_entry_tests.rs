@@ -180,6 +180,68 @@ fn repository_modal_rejects_nonexistent_directory_path_input() {
 }
 
 #[test]
+fn repository_modal_does_not_accept_unrelated_highlighted_suggestion_for_missing_path() {
+    let (mut log, log_path) = common::create_test_log(
+        "repository_modal_does_not_accept_unrelated_highlighted_suggestion_for_missing_path",
+    );
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let existing_parent = root.path().join("existing-parent");
+    std::fs::create_dir_all(&existing_parent).expect("create existing parent");
+    let missing_path = root.path().join("definitely-missing-child").to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    let original_repo = vm.draft_cards[0].repository.clone();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+
+    for ch in missing_path.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    let modal = vm.active_modal.as_ref().expect("repository modal should remain open");
+    let option_texts = modal
+        .filtered_options
+        .iter()
+        .filter_map(|option| match option {
+            FilteredOption::Option { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    writeln!(log, "missing_path={missing_path}").expect("write log");
+    writeln!(log, "option_texts={option_texts:?}").expect("write log");
+
+    let enter_event = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled =
+        vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter_event);
+    writeln!(log, "activate_current_item handled: {}", handled).expect("write log");
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(handled, "expected Enter to be handled (log: {})", log_hint);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::RepositorySearch,
+        "expected missing path to keep the repository modal open even when suggestions exist (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.draft_cards[0].repository, original_repo,
+        "expected repository to remain unchanged for an unrelated missing path (log: {})",
+        log_hint
+    );
+    assert!(
+        vm.status_bar
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Directory does not exist"),
+        "expected missing-path error when highlighted suggestions do not match the typed prefix (log: {})",
+        log_hint
+    );
+}
+
+#[test]
 fn repository_modal_shows_manual_path_hint_and_selected_value_when_list_is_empty() {
     let (mut log, log_path) = common::create_test_log("repository_modal_shows_manual_path_hint");
 
