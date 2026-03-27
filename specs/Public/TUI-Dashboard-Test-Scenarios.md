@@ -1290,6 +1290,10 @@ the best available agent, and showing appropriate placeholder labels.
 - `DS-255` Theme preference persists across restart and rehydrates the dashboard theme. `GAP`
   Scenario: Change the theme in Settings, save it, restart the TUI, and verify the selected theme is active immediately without requiring a second save or manual refresh.
   Gap: `TUI-PRD.md` and `TUI.status.md` describe theme persistence, but the master list does not yet include a dedicated restart verification scenario.
+- `DS-310` Typing a literal `?` in the draft textarea inserts text instead of opening shortcut help. `GAP`
+  Scenario: Focus the draft textarea and type a literal `?` using the normal keyboard path for text entry on the host layout (for example `Shift+/` on macOS and US layouts). The draft should receive a `?` character, and the global shortcut-help overlay must not open from that plain text-editing keystroke.
+  Verification: The draft text now contains `?`, focus stays in the textarea, and shortcut help only opens from the documented non-text dashboard contexts or explicit help binding such as `Ctrl+?`.
+  Gap: Live review identified an ambiguity between text entry and the global help shortcut, but the master list did not yet encode the requirement that plain draft typing wins.
 
 ## AH) Advanced Launch Options and Task Info
 

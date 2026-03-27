@@ -1559,7 +1559,7 @@ Current split of the `128` wired scenarios:
 
 - `45` verified green recently on fresh rebuilt dashboards
 - `30` wired but intentionally skipped in the current attached/no-exit Linux flow
-- `53` wired but still needing a fresh clean rerun before they should be
+- `39` wired but still needing a fresh clean rerun before they should be
   treated as green
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
@@ -1699,8 +1699,43 @@ requires a live dashboard control socket` followed by tmux session loss).
       - `qa-dev-loop-106`: `DS-157`
       - `qa-dev-loop-114`: `DS-158`
       - `qa-dev-loop-103`: `DS-113`
-    - The rest of the `DS-249` through `DS-269` pack still needs a fresh clean
-      rerun after the attach-mode control-path stabilization above.
+    - Fresh rebuilt per-scenario reruns then closed the rest of the pack:
+      - `qa-dev-loop-128`: `DS-249`
+      - `qa-dev-loop-129`: `DS-250`
+      - `qa-dev-loop-130`: `DS-251`
+      - `qa-dev-loop-131`: `DS-256`
+      - `qa-dev-loop-132`: `DS-257`
+      - `qa-dev-loop-136`: `DS-264`
+      - `qa-dev-loop-137`: `DS-265`
+      - `qa-dev-loop-138`: `DS-266`
+      - `qa-dev-loop-139`: `DS-267`
+      - `qa-dev-loop-141`: `DS-269`
+      - `qa-dev-loop-144`: `DS-259`
+      - `qa-dev-loop-145`: `DS-260`
+      - `qa-dev-loop-146`: `DS-263` and `DS-264`
+      - `qa-dev-loop-147`: `DS-268`
+    - The remaining failures in that pack were runner-only, not confirmed
+      product regressions:
+      - `DS-249` initially false-failed because the live runner opened help
+        from a text-editing context. The fix now guarantees a non-text
+        dashboard focus before verifying the global help overlay contract.
+      - `DS-259` initially false-failed because detached pane captures were
+        blank even though `inspect --json` already exposed the Task Info modal
+        fields. The verification now uses inspect-backed modal metadata.
+      - `DS-263` initially false-failed because slow literal modal typing did
+        not provision an attached tmux client, so Enter leaked out of the
+        branch-creation dialog path. `send_literal_slow()` now ensures the
+        ephemeral attached client before typing.
+      - `DS-260` and `DS-268` initially produced unusable/no-result reruns
+        because late-pack targeted reruns still leaked unrelated scenarios in
+        Sections `AH` and `AJ`. Those sections now honor `should_run` for the
+        individual targeted scenarios.
+    - No new product bug was confirmed in the `DS-249` through `DS-269` pack.
+  - Added a new master-list scenario for a spec gap discovered during this
+    pack:
+    - `DS-310`: typing a literal `?` in the draft textarea must insert `?`
+      instead of opening shortcut help. This is not wired into the live runner
+      yet.
 
 ### Arena Scenario Retirement
 
@@ -1719,6 +1754,8 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-071`, `DS-073`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
 `DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-105`, `DS-108`, `DS-110`,
 `DS-113`, `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
+`DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
+`DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
 `DS-287`, `DS-303`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
@@ -1731,8 +1768,6 @@ requires a live dashboard control socket` followed by tmux session loss).
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
-`DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
 `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
 `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
 `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`,

@@ -1057,13 +1057,20 @@ fn qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift() {
         .split("restore_attached_primary_draft_baseline() {")
         .nth(1)
         .expect("restore_attached_primary_draft_baseline() should exist");
+    let wait_index = restore_fn
+        .find("if [[ \"$current_branch\" == \"-\" ]]; then")
+        .expect("placeholder wait should exist");
+    let open_index = restore_fn
+        .find("open_branch_modal || return 1")
+        .expect("open_branch_modal should exist");
 
     assert!(
         restore_fn.contains("if [[ \"$current_branch\" == \"-\" ]]; then")
             && restore_fn.contains("for wait_attempt in $(seq 1 20); do")
             && restore_fn.contains("current_branch=\"$(attached_primary_draft_field branch)\"")
-            && restore_fn.contains("[[ \"$current_branch\" != \"-\" ]] && break"),
-        "attached branch baseline restore should wait out the transient '-' placeholder before treating it as real drift"
+            && restore_fn.contains("[[ \"$current_branch\" != \"-\" ]] && break")
+            && wait_index < open_index,
+        "attached branch baseline restore should wait out the transient '-' placeholder before opening the branch modal or treating it as real drift"
     );
 
     writeln!(
@@ -1590,9 +1597,8 @@ fn qa_script_section_o_honors_should_run_for_ds110_and_ds113() {
 
 #[test]
 fn qa_script_section_p_honors_should_run_for_ds117_and_ds210() {
-    let (mut log, _log_path) = common::create_test_log(
-        "qa_script_section_p_honors_should_run_for_ds117_and_ds210",
-    );
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_p_honors_should_run_for_ds117_and_ds210");
 
     let source = read_qa_script();
     let section_p = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
@@ -1679,6 +1685,176 @@ fn qa_script_attached_modal_typing_ensures_ephemeral_client() {
     writeln!(
         log,
         "PASS: attached modal typing helpers ensure an ephemeral tmux client"
+    )
+    .unwrap();
+}
+
+/// Attached keyboard and raw mouse helpers must also provision an ephemeral
+/// tmux client; otherwise dashboard shortcuts and direct pane input do not
+/// reach a headless named dashboard.
+#[test]
+fn qa_script_attached_input_helpers_ensure_ephemeral_client() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_input_helpers_ensure_ephemeral_client");
+
+    let source = read_qa_script();
+    let send_keys_fn = source.split("send_keys() {").nth(1).expect("send_keys() should exist");
+    let send_literal_fn =
+        source.split("send_literal() {").nth(1).expect("send_literal() should exist");
+    let send_mouse_fn = source
+        .split("send_mouse_click() {")
+        .nth(1)
+        .expect("send_mouse_click() should exist");
+
+    assert!(
+        send_keys_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && send_keys_fn.contains("ensure_attached_tmux_client 0 || true")
+            && send_literal_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && send_literal_fn.contains("ensure_attached_tmux_client 0 || true")
+            && source
+                .split("send_literal_slow() {")
+                .nth(1)
+                .expect("send_literal_slow() should exist")
+                .contains("ensure_attached_tmux_client 0 || true")
+            && send_mouse_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && send_mouse_fn.contains("ensure_attached_tmux_client 0 || true"),
+        "Attached send_keys/send_literal/send_literal_slow/send_mouse_click helpers should provision an ephemeral tmux client before injecting raw input"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached input helpers ensure an ephemeral tmux client"
+    )
+    .unwrap();
+}
+
+/// The later focused-pack sections should honor targeted reruns instead of
+/// leaking unrelated scenarios from the same section into DS-249/250,
+/// DS-251, DS-256..260, or DS-265..269 replay runs.
+#[test]
+fn qa_script_late_pack_sections_honor_should_run_for_targeted_reruns() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_late_pack_sections_honor_should_run");
+
+    let source = read_qa_script();
+    let section_s = source.split("run_section_s() {").nth(1).expect("run_section_s() should exist");
+    let section_ag = source
+        .split("run_section_ag() {")
+        .nth(1)
+        .expect("run_section_ag() should exist");
+    let section_ah = source
+        .split("run_section_ah() {")
+        .nth(1)
+        .expect("run_section_ah() should exist");
+    let section_aj = source
+        .split("run_section_aj() {")
+        .nth(1)
+        .expect("run_section_aj() should exist");
+
+    assert!(
+        section_s.contains("if should_run \"DS-249\"; then")
+            && section_s.contains("if should_run \"DS-250\"; then")
+            && section_s.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-249\" || \"$ONLY_SCENARIO\" == \"DS-250\" ]]; then"),
+        "Section S should isolate DS-249/250 targeted reruns before leaking into later help/launch-option checks"
+    );
+    assert!(
+        section_ag.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-251\" ]]; then"),
+        "Section AG should stop after DS-251 during a DS-251-only rerun"
+    );
+    assert!(
+        section_ah.contains("local run_ds256=false")
+            && section_ah.contains("local run_ds259=false")
+            && section_ah.contains("if [[ \"$run_ds256\" == \"true\" ]]")
+            && section_ah.contains("if [[ \"$run_ds259\" == \"true\" ]]")
+            && section_ah.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-256\" || \"$ONLY_SCENARIO\" == \"DS-257\" || \"$ONLY_SCENARIO\" == \"DS-259\" || \"$ONLY_SCENARIO\" == \"DS-260\" ]]; then"),
+        "Section AH should isolate targeted DS-256/257/259/260 reruns instead of leaking into unrelated launch-failure checks"
+    );
+    assert!(
+        section_aj.contains("local run_ds265=false")
+            && section_aj.contains("local run_ds268=false")
+            && section_aj.contains("if [[ \"$run_ds268\" == \"true\" ]]")
+            && section_aj.contains("if [[ \"$ONLY_SCENARIO\" == \"DS-265\" || \"$ONLY_SCENARIO\" == \"DS-266\" || \"$ONLY_SCENARIO\" == \"DS-267\" || \"$ONLY_SCENARIO\" == \"DS-268\" || \"$ONLY_SCENARIO\" == \"DS-269\" ]]; then"),
+        "Section AJ should isolate targeted DS-265..269 reruns instead of leaking into DS-270/271"
+    );
+
+    writeln!(
+        log,
+        "PASS: late focused-pack sections honor targeted reruns without leaking unrelated scenarios"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds259_uses_inspect_backed_task_info_fields() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds259_uses_inspect_backed_task_info_fields");
+
+    let source = read_qa_script();
+    let section_ah = source
+        .split("run_section_ah() {")
+        .nth(1)
+        .expect("run_section_ah() should exist");
+
+    assert!(
+        section_ah.contains(".dashboard.active_modal.kind // empty")
+            && section_ah.contains(".dashboard.active_modal.title // empty")
+            && section_ah.contains(".dashboard.active_modal.options[]?.text // empty")
+            && section_ah.contains("grep -q \"Working Directory\"")
+            && section_ah.contains("grep -q \"FS Snapshot Mode\""),
+        "DS-259 should verify Task Info through inspect-backed modal fields instead of blank detached-frame captures"
+    );
+
+    writeln!(log, "PASS: DS-259 uses inspect-backed task info fields").unwrap();
+}
+
+#[test]
+fn qa_script_ds249_and_ds250_focus_non_text_dashboard_context_first() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds249_and_ds250_focus_non_text_dashboard_context_first");
+
+    let source = read_qa_script();
+    let focus_helper = source
+        .split("ensure_non_text_dashboard_focus_for_help_overlay() {")
+        .nth(1)
+        .expect("help-overlay focus helper should exist");
+    let section_s = source.split("run_section_s() {").nth(1).expect("run_section_s() should exist");
+
+    assert!(
+        focus_helper.contains("launch_task_for_current_agent \"DS-249 shortcut help context demo")
+            && focus_helper.contains("control_click_target \"task-card:${task_id}\"")
+            && section_s.contains("ensure_non_text_dashboard_focus_for_help_overlay || true")
+            && section_s.contains("[[ \"$(attached_modal_title)\" == \"Keyboard Shortcuts\" ]]"),
+        "DS-249/250 should establish a non-text dashboard focus before exercising question-mark help and verify the overlay via inspect-backed modal state"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-249 and DS-250 establish non-text dashboard focus first"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_reset_drafts_ensures_client_and_timeout() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_reset_drafts_ensures_client_and_timeout");
+
+    let source = read_qa_script();
+    let reset_fn = source
+        .split("control_reset_drafts() {")
+        .nth(1)
+        .expect("control_reset_drafts() should exist");
+
+    assert!(
+        reset_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && reset_fn.contains("ensure_attached_tmux_client 0 || true")
+            && reset_fn.contains("timeout 10 \"${args[@]}\" >/dev/null"),
+        "Attached reset-drafts should provision an ephemeral client and time out instead of hanging the whole rerun"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached reset-drafts now ensures a client and timeout"
     )
     .unwrap();
 }
@@ -1833,7 +2009,8 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
             && section_d.contains(
                 "[[ \"$(attached_primary_draft_field repository)\" == \"$arrow_target_text\" ]]"
             )
-            && section_d.contains("replace_modal_text_input_exact \"${repo_selection_prefix}\" || true")
+            && section_d
+                .contains("replace_modal_text_input_exact \"${repo_selection_prefix}\" || true")
             && section_d.contains("wait_for_attached_modal_option_count_at_least 1 5")
             && section_d.contains("click_target_text=\"$(attached_modal_option_text_by_index 0)\"")
             && section_d.contains(
