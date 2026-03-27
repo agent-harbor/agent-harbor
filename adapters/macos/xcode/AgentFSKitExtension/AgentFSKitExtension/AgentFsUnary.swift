@@ -24,9 +24,6 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     // AgentFS core handle from Rust
     private var coreHandle: UnsafeMutableRawPointer?
 
-    // XPC control service
-    private var xpcService: AgentFSControlService?
-
     func probeResource(
         resource: FSResource,
         replyHandler: @escaping (FSProbeResult?, (any Error)?) -> Void
@@ -69,10 +66,6 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
         logger.info("AgentFS core initialized successfully")
 
-        // Initialize XPC control service
-        self.xpcService = AgentFSControlService(coreHandle: coreHandle)
-        logger.info("XPC control service initialized")
-
         // Create volume (synchronous for now)
         let volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
         replyHandler(volume, nil)
@@ -84,10 +77,6 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         logger.debug("unloadResource: \(resource, privacy: .public)")
-
-        // Cleanup XPC service first
-        self.xpcService = nil
-        logger.info("XPC control service cleaned up")
 
         // Cleanup AgentFS core instance
         if let handle = coreHandle {
