@@ -2718,9 +2718,14 @@ build-fskit-test-host-release-dev:
     @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile" {{ APPLE_PROVISIONING_PROFILE }}
     @echo "🧹 Removing existing signature from extension..."
     @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex" || true
-    @echo "🔐 Signing extension bundle with Apple Development certificate..."
-    codesign --sign "{{ CODESIGN_IDENTITY }}" \
+    @echo "🔐 Signing extension binary (inside-out)..."
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+        --options runtime \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/AgentFSKitExtension"
+    @echo "🔐 Signing extension bundle..."
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --options runtime \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"
     @echo "🔐 Signing app bundle with Apple Development certificate..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \

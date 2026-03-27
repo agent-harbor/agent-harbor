@@ -112,11 +112,23 @@ exports.default = async function afterPack(context) {
 
   // --- Sign the extension with its own entitlements ---
 
-  console.log('  Signing FSKit extension with extension-specific entitlements...');
+  // Inside-out signing: sign the binary first, then the bundle.
+  // codesign --deep doesn't properly bind the binary to the bundle's
+  // Info.plist for appex bundles, producing a malformed signature where
+  // the bundle "Executable" points to Info.plist instead of the Mach-O.
+  const extensionBinary = path.join(extensionPath, 'Contents', 'MacOS', 'AgentFSKitExtension');
+
+  console.log('  Signing FSKit extension binary...');
+  execFileSync(
+    'codesign',
+    ['--force', '--sign', identity, '--options', 'runtime', extensionBinary],
+    { stdio: 'inherit' },
+  );
+
+  console.log('  Signing FSKit extension bundle...');
   execFileSync(
     'codesign',
     [
-      '--deep',
       '--force',
       '--sign',
       identity,
