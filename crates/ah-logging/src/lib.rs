@@ -413,7 +413,7 @@ pub fn get_standard_log_path() -> PathBuf {
 /// }
 /// ```
 pub fn init(component: &str, default_level: Level, format: LogFormat) -> anyhow::Result<()> {
-    init_with_writer(component, default_level, format, io::stdout)
+    init_with_writer(component, default_level, format, io::stderr)
 }
 
 /// Initialize logging with default plaintext format
