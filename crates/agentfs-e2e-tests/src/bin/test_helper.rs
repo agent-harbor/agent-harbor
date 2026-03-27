@@ -145,6 +145,12 @@ fn main() {
         "mkdir-nlink-ops" => special::test_mkdir_nlink_ops(test_args),
         "open-rdonly-write-ops" => special::test_open_rdonly_write_ops(test_args),
         "stat-dev-ino-ops" => special::test_stat_dev_ino_ops(test_args),
+        "openat-ops" => special::test_openat_ops(test_args),
+        "unlinkat-ops" => special::test_unlinkat_ops(test_args),
+        "at-family-ops" => special::test_at_family_ops(test_args),
+        "fcntl-flags-ops" => special::test_fcntl_flags_ops(test_args),
+        "fcntl-dupfd-ops" => special::test_fcntl_dupfd_ops(test_args),
+        "fstatat-ops" => special::test_fstatat_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
