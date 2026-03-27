@@ -2812,6 +2812,7 @@ deploy-fskit-extension-dev:
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    -pkill -9 agent-harbor-gui 2>/dev/null || true
     @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
@@ -2836,8 +2837,10 @@ deploy-fskit-extension:
     @echo "📦 Installing Agent Harbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 agent-harbor-gui 2>/dev/null || true
-    @echo "🗑️  Removing old version from /Applications..."
+    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
+    -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
     ./scripts/install-electron-app.sh
     @echo "🔄 Registering app bundle with LaunchServices..."
