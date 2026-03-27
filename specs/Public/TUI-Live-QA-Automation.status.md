@@ -1648,6 +1648,9 @@ requires a live dashboard control socket` followed by tmux session loss).
     live verification path, and a minor artifact-management issue where
     launching multiple per-section runs in the same second reused the same
     timestamped output directory.
+  - Next focused rerun pack queued from the remaining wired scenarios:
+    `DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`, `DS-101`, `DS-103`,
+    `DS-104`, `DS-108`, `DS-110`.
 
 ### Wired And Verified Green Recently
 
