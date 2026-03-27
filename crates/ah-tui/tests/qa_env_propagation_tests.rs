@@ -946,14 +946,20 @@ fn qa_script_section_d_honors_should_run_for_targeted_repository_reruns() {
     let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
 
     assert!(
-        section_d.contains(
-            "if should_run \"DS-035\" || should_run \"DS-036\" || should_run \"DS-157\" || should_run \"DS-158\"; then"
-        ) && section_d.contains("if should_run \"DS-038\" || should_run \"DS-039\"; then"),
-        "Section D should guard the non-target repository and branch checks so DS-031/032/033 can be rerun in isolation"
+        section_d.contains("if should_run \"DS-031\"; then\n      record_result \"DS-031\" \"PASS\" \"Repository modal opened (iter $iter)\"")
+            && section_d.contains("if should_run \"DS-035\" || should_run \"DS-036\"; then")
+            && section_d.contains("if should_run \"DS-038\" || should_run \"DS-039\"; then"),
+        "Section D should guard DS-031 and the non-target repository and branch checks so targeted reruns only emit the requested scenario ids"
     );
     assert!(
-        section_d.contains("close_visible_modal_if_any\n    sleep_ms 300\n\n    # Reopen repository modal and test missing path rejection/hint."),
+        section_d.contains("if should_run \"DS-032\" || should_run \"DS-033\"; then\n      close_visible_modal_if_any\n      sleep_ms 300"),
         "Section D should close any leftover repository modal before the DS-032/DS-033 missing-path check"
+    );
+    assert!(
+        section_d.contains("if should_run \"DS-035\" || should_run \"DS-036\"; then")
+            && section_d.contains("if should_run \"DS-157\" || should_run \"DS-158\"; then")
+            && section_d.contains("if should_run \"DS-032\" || should_run \"DS-033\"; then"),
+        "Section D should isolate the prefix, arrow/click acceptance, and missing-path blocks so targeted reruns do not disturb each other"
     );
 
     writeln!(
@@ -1438,9 +1444,10 @@ fn qa_script_cleanup_scenarios_use_action_targets() {
         .nth(1)
         .expect("DS-063 block should exist");
     assert!(
-        ds063_block.contains("wait_for_visible_task_action_target clear 4")
-            && ds063_block.contains("wait_for_visible_task_action_target stop 5"),
-        "DS-063 should wait for inspect-driven clear/stop action targets"
+        ds063_block.contains("send_keys C-w")
+            && ds063_block.contains("expected_remaining=$((win_count - 1))")
+            && ds063_block.contains("Ctrl+W did not remove exactly one tmux window"),
+        "DS-063 should use DeleteCurrentTask and require the tmux window count to drop by exactly one"
     );
 
     writeln!(

@@ -1617,13 +1617,45 @@ Latest focused rerun notes:
   - Next focused rerun pack queued from the remaining wired scenarios:
     `DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-049`, `DS-052`, `DS-057`,
     `DS-058`, `DS-063`, `DS-070`.
+  - `qa-dev-loop-93` initially rechecked Section `D` and confirmed
+    `DS-035`, `DS-036`, `DS-038`, and `DS-039`, but the attached dashboard
+    session then died during the shared reset path (`Dashboard draft reset
+requires a live dashboard control socket` followed by tmux session loss).
+    That invalidated the attempt to chain the remaining sections through the
+    same dashboard.
+  - The runner needed two more fixes before the pack could be closed:
+    - Section `D` targeted reruns were still emitting `DS-031` and allowing
+      skipped `DS-157`/`DS-158` side effects to disturb the repository-modal
+      checks. The repository open/pass path is now guarded by `should_run`, and
+      the prefix, arrow/click, and missing-path sub-blocks are isolated.
+    - `DS-063` was being verified through task-card `Stop`/`Interrupt`
+      semantics, which is not the scenario contract. The master-list spec and
+      the automated regression both define `DS-063` as `DeleteCurrentTask`
+      (`Ctrl+W`) killing only the selected task window while others remain.
+      The live runner now uses that same path and requires the tmux window
+      count to drop by exactly one.
+  - Fresh rebuilt per-section reruns then closed the pack cleanly:
+    - `qa-dev-loop-94`: `DS-049`, `DS-052` passed.
+    - `qa-dev-loop-96`: `DS-070` passed.
+    - `qa-dev-loop-98`: `DS-035`, `DS-036`, `DS-038`, `DS-039` passed with no
+      stray `DS-031` result emission.
+    - `qa-dev-loop-99`: `DS-057`, `DS-058`, `DS-063` passed. `DS-063`
+      specifically verified `Ctrl+W` deleting one task reduced the tmux window
+      count from `4` to `3` while the visible task-card count dropped from `4`
+      to `3`.
+  - No new product bug was confirmed in this pack. The remaining findings were
+    runner-only: the Section `D` targeted-rerun leakage, the incorrect `DS-063`
+    live verification path, and a minor artifact-management issue where
+    launching multiple per-section runs in the same second reused the same
+    timestamped output directory.
 
 ### Wired And Verified Green Recently
 
 `DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`, `DS-007`,
 `DS-011`, `DS-012`, `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`,
-`DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-085`, `DS-089`, `DS-091`,
-`DS-105`, `DS-161`, `DS-287`, `DS-303`
+`DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-035`, `DS-036`, `DS-038`,
+`DS-039`, `DS-049`, `DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`,
+`DS-085`, `DS-089`, `DS-091`, `DS-105`, `DS-161`, `DS-287`, `DS-303`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
@@ -1635,14 +1667,12 @@ Latest focused rerun notes:
 
 ### Wired But Still Needing A Fresh Clean Rerun
 
-`DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-049`, `DS-052`, `DS-057`,
-`DS-058`, `DS-063`, `DS-070`, `DS-071`, `DS-073`, `DS-076`, `DS-086`,
-`DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-108`, `DS-110`, `DS-113`,
-`DS-117`, `DS-118`, `DS-132`, `DS-157`, `DS-158`, `DS-210`, `DS-249`,
-`DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`, `DS-263`,
-`DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`, `DS-270`,
-`DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`, `DS-278`,
-`DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`, `DS-288`,
-`DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`, `DS-294`, `DS-295`,
-`DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`, `DS-305`, `DS-306`,
-`DS-307`, `DS-308`, `DS-309`
+`DS-071`, `DS-073`, `DS-076`, `DS-086`, `DS-100`, `DS-101`, `DS-103`,
+`DS-104`, `DS-108`, `DS-110`, `DS-113`, `DS-117`, `DS-118`, `DS-132`,
+`DS-157`, `DS-158`, `DS-210`, `DS-249`, `DS-250`, `DS-251`, `DS-256`,
+`DS-257`, `DS-259`, `DS-260`, `DS-263`, `DS-264`, `DS-265`, `DS-266`,
+`DS-267`, `DS-268`, `DS-269`, `DS-270`, `DS-271`, `DS-272`, `DS-274`,
+`DS-275`, `DS-276`, `DS-277`, `DS-278`, `DS-281`, `DS-282`, `DS-283`,
+`DS-284`, `DS-285`, `DS-286`, `DS-288`, `DS-289`, `DS-290`, `DS-291`,
+`DS-292`, `DS-293`, `DS-294`, `DS-295`, `DS-296`, `DS-297`, `DS-299`,
+`DS-300`, `DS-301`, `DS-305`, `DS-306`, `DS-307`, `DS-308`, `DS-309`

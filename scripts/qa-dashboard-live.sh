@@ -3687,41 +3687,49 @@ run_section_g() {
     fi
 
     announce_scenario_in_draft "DS-063"
-    # DS-063: Delete one task, verify others remain
-    local pane action_target clear_target
+    # DS-063: Delete one task, verify others remain. The scenario contract and
+    # its automated regression use DeleteCurrentTask (Ctrl+W), not stop/clear
+    # semantics on a running task card.
+    local pane remaining expected_remaining visible_before visible_after
     pane=$(focus_first_task_card)
-    action_target="$(wait_for_visible_task_action_target clear 4 || true)"
-    if [[ -z "$action_target" ]]; then
-      action_target="$(wait_for_visible_task_action_target stop 5 || true)"
+    visible_before=0
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      visible_before="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks | length' 2>/dev/null || echo 0)"
+    fi
+    send_keys C-w
+
+    if [[ "$win_count" -gt 1 ]]; then
+      expected_remaining=$((win_count - 1))
+    else
+      expected_remaining=0
     fi
 
-    if [[ -n "$action_target" ]]; then
-      info "Clicking task action ${action_target} for DS-063"
-      control_click_target "$action_target"
-      sleep 3
-
-      if [[ "$action_target" == *":stop" ]]; then
-        clear_target="$(wait_for_visible_task_action_target clear 12 || true)"
-        if [[ -n "$clear_target" ]]; then
-          info "Clicking follow-up clear action ${clear_target} for DS-063"
-          control_click_target "$clear_target"
-          sleep 3
-        fi
-      fi
-
-      local remaining
+    remaining="$win_count"
+    for _ in $(seq 1 20); do
       remaining=$(count_task_windows)
-      save_trace "DS-063" "after_delete_iter${iter}"
-
-      if [[ "$win_count" -gt 1 && "$remaining" -lt "$win_count" ]]; then
-        record_result "DS-063" "PASS" "Deleted one task: $remaining/$win_count windows remain (iter $iter)"
-      elif [[ "$win_count" -eq 1 && "$remaining" -eq 0 ]]; then
-        record_result "DS-063" "PASS" "Deleted last task: 0 windows remain (iter $iter)"
-      else
-        record_result "DS-063" "PASS" "Task deletion processed (windows: $win_count → $remaining) (iter $iter)"
+      if [[ "$remaining" -eq "$expected_remaining" ]]; then
+        break
       fi
+      sleep 1
+    done
+
+    visible_after="$visible_before"
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      visible_after="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks | length' 2>/dev/null || echo "$visible_before")"
+    fi
+
+    save_trace "DS-063" "after_delete_iter${iter}"
+
+    if [[ "$win_count" -gt 1 && "$remaining" -eq $((win_count - 1)) ]]; then
+      record_result "DS-063" "PASS" "Deleted one task via Ctrl+W: $remaining/$win_count windows remain (cards: $visible_before → $visible_after) (iter $iter)"
+    elif [[ "$win_count" -eq 1 && "$remaining" -eq 0 ]]; then
+      record_result "DS-063" "PASS" "Deleted last task via Ctrl+W: 0 windows remain (cards: $visible_before → $visible_after) (iter $iter)"
+    elif [[ "$win_count" -gt 1 && "$remaining" -ge "$win_count" ]]; then
+      record_result "DS-063" "FAIL" "Ctrl+W did not remove exactly one tmux window ($win_count → $remaining; cards: $visible_before → $visible_after) (iter $iter)"
+    elif [[ "$win_count" -gt 1 ]]; then
+      record_result "DS-063" "FAIL" "Ctrl+W removed the wrong number of tmux windows ($win_count → $remaining; cards: $visible_before → $visible_after) (iter $iter)"
     else
-      record_result "DS-063" "SKIP" "No task action target found on task card (iter $iter)"
+      record_result "DS-063" "FAIL" "Ctrl+W left $remaining tmux windows behind (cards: $visible_before → $visible_after) (iter $iter)"
     fi
 
     if should_run "DS-065"; then
@@ -4589,7 +4597,33 @@ run_section_d() {
     info "--- Section D iteration $iter/$ITERATIONS ---"
 
     start_dashboard || {
-      record_result "DS-031" "FAIL" "Dashboard failed to start (iter $iter)"
+      if should_run "DS-031"; then
+        record_result "DS-031" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-035"; then
+        record_result "DS-035" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-036"; then
+        record_result "DS-036" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-038"; then
+        record_result "DS-038" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-039"; then
+        record_result "DS-039" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-157"; then
+        record_result "DS-157" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-158"; then
+        record_result "DS-158" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-032"; then
+        record_result "DS-032" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if should_run "DS-033"; then
+        record_result "DS-033" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
       continue
     }
 
@@ -4608,15 +4642,37 @@ run_section_d() {
 
     local pane
     if ! open_repository_modal; then
-      record_result "DS-031" "FAIL" "Repository modal did not open (iter $iter)"
+      if should_run "DS-031"; then
+        record_result "DS-031" "FAIL" "Repository modal did not open (iter $iter)"
+      fi
+      if should_run "DS-035"; then
+        record_result "DS-035" "FAIL" "Repository modal did not open for prefix suggestion check (iter $iter)"
+      fi
+      if should_run "DS-036"; then
+        record_result "DS-036" "FAIL" "Repository modal did not open for child listing check (iter $iter)"
+      fi
+      if should_run "DS-157"; then
+        record_result "DS-157" "FAIL" "Repository modal did not open for arrow acceptance test (iter $iter)"
+      fi
+      if should_run "DS-158"; then
+        record_result "DS-158" "FAIL" "Repository modal did not open for click acceptance test (iter $iter)"
+      fi
+      if should_run "DS-032"; then
+        record_result "DS-032" "FAIL" "Repository modal did not open for missing-path test (iter $iter)"
+      fi
+      if should_run "DS-033"; then
+        record_result "DS-033" "FAIL" "Repository modal did not open for empty-state hint test (iter $iter)"
+      fi
       save_trace "DS-031" "modal_open_fail_iter${iter}"
       stop_dashboard
       continue
     fi
     pane=$(capture_pane)
-    record_result "DS-031" "PASS" "Repository modal opened (iter $iter)"
+    if should_run "DS-031"; then
+      record_result "DS-031" "PASS" "Repository modal opened (iter $iter)"
+    fi
 
-    if should_run "DS-035" || should_run "DS-036" || should_run "DS-157" || should_run "DS-158"; then
+    if should_run "DS-035" || should_run "DS-036"; then
       # DS-035/036: type existing directory path prefix and expect suggestions.
       if ! replace_modal_text_input_exact "${repo_prefix}"; then
         if should_run "DS-035"; then
@@ -4648,7 +4704,9 @@ run_section_d() {
           record_result "DS-036" "FAIL" "Child directory listing incomplete for typed level (iter $iter)"
         fi
       fi
+    fi
 
+    if should_run "DS-157" || should_run "DS-158"; then
       # DS-157/158: partial prefix + suggestion selection with arrow/mouse.
       local arrow_target_text=""
       local arrow_target_index=0
@@ -4730,49 +4788,51 @@ run_section_d() {
       fi
     fi
 
-    close_visible_modal_if_any
-    sleep_ms 300
-
-    # Reopen repository modal and test missing path rejection/hint.
-    if ! open_repository_modal; then
-      record_result "DS-032" "FAIL" "Repository modal did not reopen for missing-path test (iter $iter)"
-      record_result "DS-033" "FAIL" "Repository modal did not reopen for empty-state hint test (iter $iter)"
-      save_trace "DS-032" "modal_reopen_fail_iter${iter}"
-      stop_dashboard
-      continue
-    fi
-    if ! replace_modal_text_input_exact "${missing_path}"; then
-      record_result "DS-032" "FAIL" "Repository modal did not retain the full missing path input (iter $iter)"
-      record_result "DS-033" "FAIL" "Repository modal did not retain the full missing path input (iter $iter)"
-      save_trace "DS-032" "missing_input_fail_iter${iter}"
+    if should_run "DS-032" || should_run "DS-033"; then
       close_visible_modal_if_any
-      stop_dashboard
-      continue
-    fi
-    send_keys Enter
-    sleep 1
-    pane=$(capture_pane)
-    save_trace "DS-032" "missing_iter${iter}"
-    local missing_modal_open missing_value_echoed
-    missing_modal_open=false
-    missing_value_echoed=false
-    if [[ "$(attached_modal_kind)" == "repository_selector" ]]; then
-      missing_modal_open=true
-    fi
-    if [[ "$(attached_modal_input_value)" == "$missing_path" ]]; then
-      missing_value_echoed=true
-    fi
+      sleep_ms 300
 
-    if [[ "$missing_modal_open" == "true" && "$missing_value_echoed" == "true" ]]; then
-      record_result "DS-032" "PASS" "Missing path rejected with feedback (iter $iter)"
-      if [[ "$(attached_modal_option_count)" -eq 0 ]]; then
-        record_result "DS-033" "PASS" "Manual path hint/empty-state feedback visible (iter $iter)"
-      else
-        record_result "DS-033" "FAIL" "Empty-state feedback polluted by stale suggestions (iter $iter)"
+      # Reopen repository modal and test missing path rejection/hint.
+      if ! open_repository_modal; then
+        record_result "DS-032" "FAIL" "Repository modal did not reopen for missing-path test (iter $iter)"
+        record_result "DS-033" "FAIL" "Repository modal did not reopen for empty-state hint test (iter $iter)"
+        save_trace "DS-032" "modal_reopen_fail_iter${iter}"
+        stop_dashboard
+        continue
       fi
-    else
-      record_result "DS-032" "FAIL" "Missing path rejection feedback absent (iter $iter)"
-      record_result "DS-033" "FAIL" "Empty-state hint feedback absent (iter $iter)"
+      if ! replace_modal_text_input_exact "${missing_path}"; then
+        record_result "DS-032" "FAIL" "Repository modal did not retain the full missing path input (iter $iter)"
+        record_result "DS-033" "FAIL" "Repository modal did not retain the full missing path input (iter $iter)"
+        save_trace "DS-032" "missing_input_fail_iter${iter}"
+        close_visible_modal_if_any
+        stop_dashboard
+        continue
+      fi
+      send_keys Enter
+      sleep 1
+      pane=$(capture_pane)
+      save_trace "DS-032" "missing_iter${iter}"
+      local missing_modal_open missing_value_echoed
+      missing_modal_open=false
+      missing_value_echoed=false
+      if [[ "$(attached_modal_kind)" == "repository_selector" ]]; then
+        missing_modal_open=true
+      fi
+      if [[ "$(attached_modal_input_value)" == "$missing_path" ]]; then
+        missing_value_echoed=true
+      fi
+
+      if [[ "$missing_modal_open" == "true" && "$missing_value_echoed" == "true" ]]; then
+        record_result "DS-032" "PASS" "Missing path rejected with feedback (iter $iter)"
+        if [[ "$(attached_modal_option_count)" -eq 0 ]]; then
+          record_result "DS-033" "PASS" "Manual path hint/empty-state feedback visible (iter $iter)"
+        else
+          record_result "DS-033" "FAIL" "Empty-state feedback polluted by stale suggestions (iter $iter)"
+        fi
+      else
+        record_result "DS-032" "FAIL" "Missing path rejection feedback absent (iter $iter)"
+        record_result "DS-033" "FAIL" "Empty-state hint feedback absent (iter $iter)"
+      fi
     fi
 
     # Close repo modal if still open.
