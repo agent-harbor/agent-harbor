@@ -1614,6 +1614,9 @@ Latest focused rerun notes:
     target scenarios passed live:
     `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`, `DS-030`, `DS-031`,
     `DS-032`, `DS-033`.
+  - Next focused rerun pack queued from the remaining wired scenarios:
+    `DS-035`, `DS-036`, `DS-038`, `DS-039`, `DS-049`, `DS-052`, `DS-057`,
+    `DS-058`, `DS-063`, `DS-070`.
 
 ### Wired And Verified Green Recently
 

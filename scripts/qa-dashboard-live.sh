@@ -3630,6 +3630,9 @@ run_section_g() {
 
     start_dashboard || {
       record_result "DS-057" "FAIL" "Dashboard failed to start (iter $iter)"
+      if should_run "DS-058"; then
+        record_result "DS-058" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
       continue
     }
 
@@ -3650,6 +3653,9 @@ run_section_g() {
     # Wait for at least one agent to start
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
       record_result "DS-057" "FAIL" "No agent windows appeared (iter $iter)"
+      if should_run "DS-058"; then
+        record_result "DS-058" "FAIL" "No agent windows appeared to prove per-task tmux rotation stayed dormant (iter $iter)"
+      fi
       save_trace "DS-057" "no_windows_iter${iter}"
       stop_dashboard
       continue
@@ -3668,6 +3674,16 @@ run_section_g() {
       record_result "DS-057" "PASS" "$win_count per-task tmux windows created (iter $iter)"
     else
       record_result "DS-057" "FAIL" "No per-task windows (iter $iter)"
+    fi
+
+    if should_run "DS-058"; then
+      if [[ "$win_count" -ge 1 ]] && ! echo "$windows" | grep -qE '(^|:)ah-tasks($|[^[:alnum:]-])'; then
+        record_result "DS-058" "PASS" "Per-task tmux windows launched without a shared ah-tasks window (iter $iter)"
+      elif [[ "$win_count" -ge 1 ]]; then
+        record_result "DS-058" "FAIL" "Shared ah-tasks window appeared during per-task launch flow (iter $iter)"
+      else
+        record_result "DS-058" "FAIL" "No per-task windows available to prove shared rotation was unnecessary (iter $iter)"
+      fi
     fi
 
     announce_scenario_in_draft "DS-063"
@@ -4231,43 +4247,78 @@ run_section_h() {
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section H iteration $iter/$ITERATIONS ---"
 
+    local run_ds070=false
+    local run_ds071=false
+    should_run "DS-070" && run_ds070=true || true
+    should_run "DS-071" && run_ds071=true || true
+
+    if [[ "$run_ds070" != "true" && "$run_ds071" != "true" ]]; then
+      record_result "DS-070" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-071" "SKIP" "Scenario skipped by request (iter $iter)"
+      continue
+    fi
+
     start_dashboard || {
-      record_result "DS-071" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds070" == "true" ]]; then
+        record_result "DS-070" "FAIL" "Dashboard failed to start (iter $iter)"
+      else
+        record_result "DS-070" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds071" == "true" ]]; then
+        record_result "DS-071" "FAIL" "Dashboard failed to start (iter $iter)"
+      else
+        record_result "DS-071" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       continue
     }
 
-    # DS-071: Successful task completes Running → Completed/Idle → Clear
+    announce_scenario_in_draft "DS-070"
     local prompt
-    prompt="$(scenario_prompt "DS-071" "quick" "$iter")"
+    prompt="$(scenario_prompt "DS-070" "quick" "$iter")"
     launch_task_for_current_agent "$prompt" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      record_result "DS-071" "FAIL" "No agent window appeared (iter $iter)"
+      if [[ "$run_ds070" == "true" ]]; then
+        record_result "DS-070" "FAIL" "No agent window appeared (iter $iter)"
+      fi
+      if [[ "$run_ds071" == "true" ]]; then
+        record_result "DS-071" "FAIL" "No agent window appeared (iter $iter)"
+      fi
       stop_dashboard
       continue
     fi
 
     # Verify startup status first. Some short prompts can complete so quickly
     # that "Running" is transient between sampling ticks.
-    if wait_for_status "Running" 15; then
-      record_result "DS-070" "PASS" "Agent started with Running status (iter $iter)"
-    else
-      local status_line terminal_state
-      status_line=""
-      for _ in $(seq 3); do
-        status_line=$(check_status_line)
-        [[ -n "$status_line" ]] && break
-        sleep 1
-      done
-
-      terminal_state=$(echo "$status_line" | grep -oE "Idle|Paused|Completed" | head -1 || true)
-      if [[ -n "$terminal_state" ]]; then
-        record_result "DS-070" "PASS" "Task reached ${terminal_state} before Running was sampled (fast completion) (iter $iter)"
+    if [[ "$run_ds070" == "true" ]]; then
+      if wait_for_status "Running" 15; then
+        record_result "DS-070" "PASS" "Agent started with Running status (iter $iter)"
       else
-        save_trace "DS-070" "no_running_iter${iter}"
-        record_result "DS-070" "FAIL" "No Running/Idle/Paused/Completed status within 18s (iter $iter)"
+        local status_line terminal_state
+        status_line=""
+        for _ in $(seq 3); do
+          status_line=$(check_status_line)
+          [[ -n "$status_line" ]] && break
+          sleep 1
+        done
+
+        terminal_state=$(echo "$status_line" | grep -oE "Idle|Paused|Completed" | head -1 || true)
+        if [[ -n "$terminal_state" ]]; then
+          record_result "DS-070" "PASS" "Task reached ${terminal_state} before Running was sampled (fast completion) (iter $iter)"
+        else
+          save_trace "DS-070" "no_running_iter${iter}"
+          record_result "DS-070" "FAIL" "No Running/Idle/Paused/Completed status within 18s (iter $iter)"
+        fi
       fi
     fi
+
+    if [[ "$run_ds071" != "true" ]]; then
+      stop_dashboard
+      continue
+    fi
+
+    # DS-071: Successful task completes Running → Completed/Idle → Clear
+    announce_scenario_in_draft "DS-071"
 
     # Wait for completion.
     #

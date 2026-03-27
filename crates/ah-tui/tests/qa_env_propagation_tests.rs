@@ -964,6 +964,58 @@ fn qa_script_section_d_honors_should_run_for_targeted_repository_reruns() {
 }
 
 #[test]
+fn qa_script_section_g_records_ds058_and_no_shared_window_check() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_g_records_ds058_and_no_shared_window_check");
+
+    let source = read_qa_script();
+    let section_g = source.split("run_section_g() {").nth(1).expect("run_section_g() should exist");
+
+    assert!(
+        section_g.contains("if should_run \"DS-058\"; then")
+            && section_g.contains("record_result \"DS-058\" \"PASS\" \"Per-task tmux windows launched without a shared ah-tasks window")
+            && section_g.contains("grep -qE '(^|:)ah-tasks($|[^[:alnum:]-])'")
+            && section_g.contains("record_result \"DS-058\" \"FAIL\" \"Dashboard failed to start")
+            && section_g.contains("record_result \"DS-058\" \"FAIL\" \"No agent windows appeared to prove per-task tmux rotation stayed dormant"),
+        "Section G should emit DS-058 results explicitly and verify that no shared ah-tasks window was created"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section G records DS-058 explicitly and checks that no shared ah-tasks window appears"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_h_honors_should_run_for_ds070_and_ds071() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_h_honors_should_run_for_ds070_and_ds071");
+
+    let source = read_qa_script();
+    let section_h = source.split("run_section_h() {").nth(1).expect("run_section_h() should exist");
+
+    assert!(
+        section_h.contains("local run_ds070=false")
+            && section_h.contains("local run_ds071=false")
+            && section_h.contains("should_run \"DS-070\" && run_ds070=true || true")
+            && section_h.contains("should_run \"DS-071\" && run_ds071=true || true")
+            && section_h.contains(
+                "if [[ \"$run_ds070\" != \"true\" && \"$run_ds071\" != \"true\" ]]; then"
+            )
+            && section_h.contains("if [[ \"$run_ds071\" != \"true\" ]]; then")
+            && section_h.contains("stop_dashboard\n      continue"),
+        "Section H should support targeted reruns where DS-070 can run without implicitly forcing DS-071 completion checks"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section H honors should_run for DS-070 and DS-071 targeted reruns"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift() {
     let (mut log, _log_path) = common::create_test_log(
         "qa_script_branch_baseline_waits_out_placeholder_before_declaring_drift",
