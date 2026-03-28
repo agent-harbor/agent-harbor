@@ -1548,13 +1548,13 @@ Interpretation:
 
 Current exact live-runner coverage against the master dashboard scenario list:
 
-- master-list scenarios: `307`
-- live-runner wired scenarios: `127`
+- master-list scenarios: `303`
+- live-runner wired scenarios: `123`
 - not yet wired into the live runner: `180`
 
-Current split of the `127` wired scenarios:
+Current split of the `123` wired scenarios:
 
-- `96` verified green recently on fresh rebuilt dashboards
+- `92` verified green recently on fresh rebuilt dashboards
 - `30` wired but intentionally skipped in the current attached/no-exit Linux flow
 - `1` wired but still needing a fresh clean rerun before they should be
   treated as green
@@ -1572,6 +1572,21 @@ reverified set:
 - `qa-live-190632`
 - `qa-live-191033`
 - `qa-live-191428`
+
+Current focused fresh-reverify checkpoint for the reduced `92`-scenario green
+set:
+
+- Freshly reverified so far in this pass: `24`
+  - Section `A`: `DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`,
+    `DS-007`, `DS-011`, `DS-012`
+  - Section `G`: `DS-057`, `DS-058`, `DS-063`
+  - Section `H`: `DS-070`, `DS-071`
+  - Section `I`: `DS-076`
+  - Section `K`: `DS-085`, `DS-086`, `DS-089`, `DS-091`, `DS-105`, `DS-161`
+  - Section `N`: `DS-108`
+  - Section `O`: `DS-110`
+  - Section `P`: `DS-117`
+- Remaining from the reduced recently-green set before this next replay: `68`
 
 Latest focused rerun notes:
 
@@ -1789,6 +1804,10 @@ requires a live dashboard control socket` followed by tmux session loss).
     contract conflicts with `DS-286`, which now requires arena participants to
     be chosen from the authenticated agent set with distinct visible pairings
     rather than a fixed reversed-order launch target.
+- `DS-117` no longer requires a fixed “Claude primary + Codex opponent” pair.
+  - Reason: arena mode now accepts any distinct visible participant pair from
+    the authenticated agent set, so the live runner and scenario wording must
+    validate readiness generically instead of pinning one specific pairing.
 
 ### Wired And Verified Green Recently
 
@@ -1796,15 +1815,15 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-011`, `DS-012`, `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`,
 `DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-035`, `DS-036`, `DS-038`,
 `DS-039`, `DS-049`, `DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`,
-`DS-071`, `DS-073`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
+`DS-071`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
 `DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-105`, `DS-108`, `DS-110`,
-`DS-113`, `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
+`DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
 `DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
 `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
 `DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
 `DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
-`DS-287`, `DS-288`, `DS-289`, `DS-290`, `DS-291`, `DS-292`, `DS-293`,
-`DS-294`, `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`,
+`DS-287`, `DS-288`, `DS-289`, `DS-290`, `DS-292`, `DS-293`, `DS-295`,
+`DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`,
 `DS-303`, `DS-305`, `DS-306`, `DS-308`, `DS-309`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow

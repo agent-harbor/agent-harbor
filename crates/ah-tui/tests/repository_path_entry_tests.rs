@@ -6,7 +6,7 @@
 mod common;
 
 use ah_tui::settings::KeyboardOperation;
-use ah_tui::view_model::agents_selector_model::{FilteredOption, ModalType};
+use ah_tui::view_model::agents_selector_model::{FilteredOption, ModalType, Msg};
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState, MouseAction};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -208,7 +208,6 @@ fn repository_modal_does_not_accept_unrelated_highlighted_suggestion_for_missing
             _ => None,
         })
         .collect::<Vec<_>>();
-
     writeln!(log, "missing_path={missing_path}").expect("write log");
     writeln!(log, "option_texts={option_texts:?}").expect("write log");
 
@@ -566,6 +565,83 @@ fn repository_modal_lists_child_directories_when_typing_directory_level() {
     );
 }
 
+#[test]
+fn control_draft_replace_updates_repository_modal_search_query() {
+    let (mut log, log_path) =
+        common::create_test_log("control_draft_replace_updates_repository_modal_search_query");
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let alpha = root.path().join("alpha");
+    let bravo = root.path().join("bravo");
+    std::fs::create_dir_all(&alpha).expect("create alpha");
+    std::fs::create_dir_all(&bravo).expect("create bravo");
+
+    let typed_root = format!("{}/", root.path().display());
+    let normalized_root = root.path().to_string_lossy().to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::RepositorySelector;
+    }
+    vm.open_modal(ModalState::RepositorySearch);
+
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    vm.update(Msg::ControlSetDraftText {
+        draft_index: 0,
+        text: typed_root.clone(),
+        reply: reply_tx,
+    })
+    .expect("control replacement should update modal search query");
+
+    let modal = vm.active_modal.as_ref().expect("repository modal should remain open");
+    let option_texts = modal
+        .filtered_options
+        .iter()
+        .filter_map(|option| match option {
+            FilteredOption::Option { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    writeln!(log, "typed_root={typed_root}").expect("write log");
+    writeln!(log, "modal_input={}", modal.input_value).expect("write log");
+    writeln!(log, "option_texts={option_texts:?}").expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        modal.input_value, typed_root,
+        "expected control replacement to update repository modal input value (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.repository_selector
+            .as_ref()
+            .expect("repository selector state should exist")
+            .search_query,
+        typed_root,
+        "expected repository selector search query to stay in sync with modal input value (log: {})",
+        log_hint
+    );
+    assert!(
+        option_texts.iter().any(|text| {
+            *text == normalized_root || text.trim_end_matches('/') == normalized_root
+        }),
+        "expected typed directory level to stay selectable after control replacement (log: {})",
+        log_hint
+    );
+    assert!(
+        option_texts.contains(&alpha.to_string_lossy().as_ref()),
+        "expected alpha directory suggestion after control replacement (log: {})",
+        log_hint
+    );
+    assert!(
+        option_texts.contains(&bravo.to_string_lossy().as_ref()),
+        "expected bravo directory suggestion after control replacement (log: {})",
+        log_hint
+    );
+}
+
 /// DS-157 regression: Arrow keys navigate the suggestion list and Enter accepts
 /// the highlighted suggestion. Previously `build_repository_search_options` returned
 /// `selected_index = None` when the user was typing, so no suggestion was marked
@@ -676,16 +752,13 @@ fn repository_modal_accepts_arrow_selected_directory_suggestion() {
     }
 
     let selected_option_text = |vm: &ah_tui::view_model::ViewModel| -> Option<String> {
-        vm.active_modal.as_ref().and_then(|modal| {
-            modal.filtered_options.iter().find_map(|option| match option {
-                FilteredOption::Option {
-                    text,
-                    selected: true,
-                    ..
-                } => Some(text.clone()),
+        vm.active_modal
+            .as_ref()
+            .and_then(|modal| modal.filtered_options.get(modal.selected_index))
+            .and_then(|option| match option {
+                FilteredOption::Option { text, .. } => Some(text.clone()),
                 _ => None,
             })
-        })
     };
 
     let modal = vm.active_modal.as_ref().expect("repository modal should remain open");

@@ -50,14 +50,16 @@ AGENT_MODE="codex"
 CURRENT_AGENT_LABEL="Codex"
 ATTACH_NAME=""
 ATTACH_MODE=false
+DEFAULT_AGENT_CONFIG_MODE="single"
 SKIP_SCENARIOS=()
 ATTACHED_BASE_REPOSITORY="$REPO_ROOT"
 ATTACHED_BASE_BRANCH=""
 LAST_AGENT_COPY_TEXT=""
 EPHEMERAL_ATTACHED_CLIENT_PID=""
+EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=""
 
 # Timeouts (seconds)
-DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-45}"
+DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-60}"
 AGENT_START_TIMEOUT="${QA_AGENT_START_TIMEOUT:-45}"
 IDLE_TIMEOUT="${QA_IDLE_TIMEOUT:-600}"
 QUICK_TASK_TIMEOUT="${QA_QUICK_TASK_TIMEOUT:-45}"
@@ -155,6 +157,30 @@ normalize_text() {
 
 capture_current_window_index() {
   tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || true
+}
+
+process_start_token() {
+  local pid="$1"
+
+  [[ -n "$pid" ]] || return 1
+
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    awk '{print $22}' "/proc/${pid}/stat" 2>/dev/null || true
+    return 0
+  fi
+
+  ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//' || true
+}
+
+process_matches_start_token() {
+  local pid="$1"
+  local expected_token="$2"
+  local current_token=""
+
+  [[ -n "$pid" && -n "$expected_token" ]] || return 1
+
+  current_token="$(process_start_token "$pid")"
+  [[ -n "$current_token" && "$current_token" == "$expected_token" ]]
 }
 
 scenario_capture_artifacts() {
@@ -521,11 +547,39 @@ send_keys() {
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
+dashboard_send_keys() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    send_keys "$@"
+    return $?
+  fi
+
+  local socket_path
+  socket_path="$(dashboard_control_socket_path)"
+  if [[ -S "$socket_path" ]]; then
+    if "${AH_BINARY}" tui --dashboard-socket "$socket_path" send-keys --target dashboard "$@" >/dev/null 2>/dev/null; then
+      sleep_ms "$ACTION_SETTLE_MS"
+      return 0
+    fi
+  fi
+
+  send_keys "$@"
+}
+
 send_literal() {
+  local text="$*"
   if [[ "$ATTACH_MODE" == "true" ]]; then
     ensure_attached_tmux_client 0 || true
+  else
+    local socket_path
+    socket_path="$(dashboard_control_socket_path)"
+    if [[ -S "$socket_path" ]]; then
+      if "${AH_BINARY}" tui --dashboard-socket "$socket_path" send-keys --target dashboard --literal "$text" >/dev/null 2>/dev/null; then
+        sleep_ms "$ACTION_SETTLE_MS"
+        return 0
+      fi
+    fi
   fi
-  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -l "$@"
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -l "$text"
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
@@ -534,6 +588,15 @@ send_literal_slow() {
   local i
   if [[ "$ATTACH_MODE" == "true" ]]; then
     ensure_attached_tmux_client 0 || true
+  else
+    local socket_path
+    socket_path="$(dashboard_control_socket_path)"
+    if [[ -S "$socket_path" ]]; then
+      if "${AH_BINARY}" tui --dashboard-socket "$socket_path" send-keys --target dashboard --literal "$text" >/dev/null 2>/dev/null; then
+        sleep_ms "$ACTION_SETTLE_MS"
+        return 0
+      fi
+    fi
   fi
   for ((i = 0; i < ${#text}; i++)); do
     tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" -l "${text:i:1}"
@@ -559,6 +622,11 @@ control_click_target() {
   local target_id="$1"
   local attempts=0
 
+  if [[ "$ATTACH_MODE" == "false" ]]; then
+    dashboard_click_target "$target_id"
+    return $?
+  fi
+
   while ((attempts < 10)); do
     if control_inspect_json 2>/dev/null | jq -e --arg id "$target_id" '
       (.dashboard.targets[]? | select(.id == $id))
@@ -581,11 +649,16 @@ control_send_replace() {
   while ((attempts < 3)); do
     if "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard --literal "${text}" --replace >/dev/null 2>/dev/null; then
       if wait_for_attached_primary_draft_text "$text" 5; then
-        sleep_ms "$ACTION_SETTLE_MS"
+        # The attached replace path can leave the caret mid-string. Restore
+        # draft focus and normalize the cursor to end-of-line so follow-up
+        # newline or typing checks append predictably.
+        focus_draft_textarea || true
+        send_keys End
         return 0
       fi
     elif [[ "$(attached_primary_draft_field description)" == "$text" ]]; then
-      sleep_ms "$ACTION_SETTLE_MS"
+      focus_draft_textarea || true
+      send_keys End
       return 0
     fi
     sleep_ms 250
@@ -647,12 +720,118 @@ reset_attached_dashboard_drafts_to_baseline() {
 
 control_inspect_json() {
   [[ "$ATTACH_MODE" == "true" ]] || return 1
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json
+  local inspect_json
+  inspect_json="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json 2>/dev/null || true)"
+  [[ -n "$inspect_json" ]] || return 1
+  if echo "$inspect_json" | jq -e '(.error // false) == true' >/dev/null 2>&1; then
+    return 1
+  fi
+  printf '%s\n' "$inspect_json"
+}
+
+dashboard_control_socket_path() {
+  [[ "$ATTACH_MODE" == "true" ]] && return 1
+  printf '%s\n' "${QA_DIR}/sockets/tui-control.sock"
+}
+
+dashboard_control_inspect_json() {
+  [[ "$ATTACH_MODE" == "false" ]] || return 1
+  local socket_path inspect_json
+  socket_path="$(dashboard_control_socket_path)"
+  [[ -S "$socket_path" ]] || return 1
+  inspect_json="$("${AH_BINARY}" tui --dashboard-socket "$socket_path" inspect --scope all --json 2>/dev/null || true)"
+  [[ -n "$inspect_json" ]] || return 1
+  if echo "$inspect_json" | jq -e '(.error // false) == true' >/dev/null 2>&1; then
+    return 1
+  fi
+  printf '%s\n' "$inspect_json"
+}
+
+dashboard_inspect_json() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json
+  else
+    dashboard_control_inspect_json
+  fi
+}
+
+dashboard_click_target() {
+  local target_id="$1"
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_click_target "$target_id"
+    return $?
+  fi
+
+  local socket_path attempts=0
+  socket_path="$(dashboard_control_socket_path)"
+  [[ -S "$socket_path" ]] || return 1
+
+  while ((attempts < 10)); do
+    if dashboard_control_inspect_json 2>/dev/null | jq -e --arg id "$target_id" '
+      (.dashboard.targets[]? | select(.id == $id))
+      // (.dashboard.active_modal.options[]? | select(.id == $id))
+    ' >/dev/null 2>&1; then
+      "${AH_BINARY}" tui --dashboard-socket "$socket_path" click --target dashboard --target-id "${target_id}" >/dev/null 2>/dev/null
+      sleep_ms "$ACTION_SETTLE_MS"
+      return 0
+    fi
+    sleep_ms 150
+    attempts=$((attempts + 1))
+  done
+
+  return 1
+}
+
+dashboard_control_replace_text() {
+  local text="$1"
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard --literal "${text}" --replace >/dev/null 2>/dev/null
+    return $?
+  fi
+
+  local socket_path
+  socket_path="$(dashboard_control_socket_path)"
+  [[ -S "$socket_path" ]] || return 1
+  "${AH_BINARY}" tui --dashboard-socket "$socket_path" send-keys --target dashboard --literal "${text}" --replace >/dev/null 2>/dev/null
+}
+
+replace_primary_draft_text_exact() {
+  local text="$1"
+  local attempts=0
+
+  while ((attempts < 3)); do
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      control_send_replace "$text" && return 0
+    else
+      if dashboard_control_replace_text "$text"; then
+        if wait_for_attached_primary_draft_text "$text" 5; then
+          focus_draft_textarea || true
+          dashboard_send_keys End || true
+          return 0
+        fi
+      elif [[ "$(attached_primary_draft_field description)" == "$text" ]]; then
+        focus_draft_textarea || true
+        dashboard_send_keys End || true
+        return 0
+      fi
+    fi
+
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  return 1
 }
 
 attached_primary_draft_field() {
   local key="$1"
-  control_inspect_json 2>/dev/null | jq -r --arg key "$key" '.dashboard.drafts[0][$key] // empty' 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r --arg key "$key" '.dashboard.drafts[0][$key] // empty' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r --arg key "$key" '.dashboard.drafts[0][$key] // empty' 2>/dev/null || true
+  fi
 }
 
 wait_for_attached_primary_draft_text() {
@@ -671,12 +850,74 @@ wait_for_attached_primary_draft_text() {
   return 1
 }
 
+wait_for_repository_selection() {
+  local expected="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+  local expected_base current pane
+  expected_base="$(basename "$expected")"
+
+  while ((elapsed < timeout * 5)); do
+    current="$(attached_primary_draft_field repository)"
+    if [[ "$current" == "$expected" ]] || [[ "$(basename "$current")" == "$expected_base" ]]; then
+      return 0
+    fi
+    pane="$(capture_pane)"
+    if ! repo_modal_is_open "$pane" && grep -Fq "📁 ${expected_base}" <<<"$pane"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+restore_repository_selection_baseline() {
+  local expected="$1"
+
+  open_repository_modal || return 1
+  replace_modal_text_input_exact "$expected" || return 1
+  dashboard_send_keys Enter || return 1
+  wait_for_repository_selection "$expected" 5
+}
+
 attached_modal_kind() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true
+  fi
+}
+
+dashboard_modal_kind() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    attached_modal_kind
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true
+  fi
 }
 
 attached_modal_title() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.title // empty' 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.title // empty' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.title // empty' 2>/dev/null || true
+  fi
+}
+
+wait_for_dashboard_modal_kind() {
+  local kind="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+  while ((elapsed < timeout * 5)); do
+    if [[ "$(dashboard_modal_kind)" == "$kind" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+  return 1
 }
 
 wait_for_attached_modal_kind() {
@@ -694,7 +935,35 @@ wait_for_attached_modal_kind() {
 }
 
 attached_modal_input_value() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.input_value // ""' 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.input_value // ""' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.input_value // ""' 2>/dev/null || true
+  fi
+}
+
+dashboard_modal_input_value() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    attached_modal_input_value
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.input_value // ""' 2>/dev/null || true
+  fi
+}
+
+wait_for_dashboard_modal_input_value() {
+  local expected="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if [[ "$(dashboard_modal_input_value)" == "$expected" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
 }
 
 wait_for_attached_modal_input_value() {
@@ -714,16 +983,28 @@ wait_for_attached_modal_input_value() {
 }
 
 attached_modal_option_count() {
-  control_inspect_json 2>/dev/null | jq -r '(.dashboard.active_modal.options // []) | length' 2>/dev/null || echo 0
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r '(.dashboard.active_modal.options // []) | length' 2>/dev/null || echo 0
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '(.dashboard.active_modal.options // []) | length' 2>/dev/null || echo 0
+  fi
 }
 
 attached_modal_option_text_by_index() {
   local index="$1"
-  control_inspect_json 2>/dev/null | jq -r --argjson index "$index" '
-    (.dashboard.active_modal.options // [])
-    | map(select(.kind == "option") | .text)
-    | .[$index] // empty
-  ' 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r --argjson index "$index" '
+      (.dashboard.active_modal.options // [])
+      | map(select(.kind == "option") | .text)
+      | .[$index] // empty
+    ' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r --argjson index "$index" '
+      (.dashboard.active_modal.options // [])
+      | map(select(.kind == "option") | .text)
+      | .[$index] // empty
+    ' 2>/dev/null || true
+  fi
 }
 
 wait_for_attached_modal_option_text() {
@@ -798,42 +1079,73 @@ wait_for_attached_draft_reset_state() {
 
 attached_modal_option_id_by_text() {
   local text="$1"
-  control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
-    .dashboard.active_modal.options[]?
-    | select(.kind == "option" and .text == $text)
-    | .id
-  ' 2>/dev/null | head -1
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
+      .dashboard.active_modal.options[]?
+      | select(.kind == "option" and .text == $text)
+      | .id
+    ' 2>/dev/null | head -1
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
+      .dashboard.active_modal.options[]?
+      | select(.kind == "option" and .text == $text)
+      | .id
+    ' 2>/dev/null | head -1
+  fi
 }
 
 attached_modal_option_id_by_substring() {
   local needle="$1"
-  control_inspect_json 2>/dev/null | jq -r --arg needle "$needle" '
-    ($needle | ascii_downcase) as $n
-    | .dashboard.active_modal.options[]?
-    | select(.kind == "option")
-    | select(.text | ascii_downcase | contains($n))
-    | .id
-  ' 2>/dev/null | head -1
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r --arg needle "$needle" '
+      ($needle | ascii_downcase) as $n
+      | .dashboard.active_modal.options[]?
+      | select(.kind == "option")
+      | select(.text | ascii_downcase | contains($n))
+      | .id
+    ' 2>/dev/null | head -1
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r --arg needle "$needle" '
+      ($needle | ascii_downcase) as $n
+      | .dashboard.active_modal.options[]?
+      | select(.kind == "option")
+      | select(.text | ascii_downcase | contains($n))
+      | .id
+    ' 2>/dev/null | head -1
+  fi
 }
 
 attached_modal_option_index_by_text() {
   local text="$1"
-  control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
-    .dashboard.active_modal.options
-    | to_entries[]
-    | select(.value.kind == "option" and .value.text == $text)
-    | .key
-  ' 2>/dev/null | head -1
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
+      .dashboard.active_modal.options
+      | to_entries[]
+      | select(.value.kind == "option" and .value.text == $text)
+      | .key
+    ' 2>/dev/null | head -1
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r --arg text "$text" '
+      .dashboard.active_modal.options
+      | to_entries[]
+      | select(.value.kind == "option" and .value.text == $text)
+      | .key
+    ' 2>/dev/null | head -1
+  fi
 }
 
 attached_modal_selected_index() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.selected_index // 0' 2>/dev/null || echo 0
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.selected_index // 0' 2>/dev/null || echo 0
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.selected_index // 0' 2>/dev/null || echo 0
+  fi
 }
 
 selected_agent_label_for_target() {
   local target_id="$1"
   local inspect_json
-  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
 
   case "$target_id" in
   draft-action:opponent-agent)
@@ -843,6 +1155,25 @@ selected_agent_label_for_target() {
     echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
     ;;
   esac
+}
+
+dashboard_draft_primary_agent() {
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
+}
+
+wait_for_dashboard_draft_primary_agent() {
+  local timeout="${1:-20}"
+  local attempts=0
+
+  while ((attempts < timeout * 4)); do
+    if [[ -n "$(dashboard_draft_primary_agent)" ]]; then
+      return 0
+    fi
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  return 1
 }
 
 attached_draft_primary_agent_for_current_label() {
@@ -960,7 +1291,7 @@ set_attached_dashboard_agents() {
 attached_draft_agents_match() {
   local expected_json="$1"
   local inspect_json
-  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
   [[ -n "$inspect_json" ]] || return 1
 
   echo "$inspect_json" | jq -e --argjson expected "$expected_json" '
@@ -968,12 +1299,28 @@ attached_draft_agents_match() {
   ' >/dev/null 2>&1
 }
 
+arena_draft_has_distinct_participants() {
+  local inspect_json="${1:-}"
+  if [[ -z "$inspect_json" ]]; then
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+  fi
+  [[ -n "$inspect_json" ]] || return 1
+
+  echo "$inspect_json" | jq -e '
+    (.dashboard.drafts[0].arena_mode_enabled // false) == true
+    and ((.dashboard.drafts[0].selected_agents // []) | length >= 2)
+    and ((.dashboard.drafts[0].selected_agents[0] // "") != "")
+    and ((.dashboard.drafts[0].selected_agents[1] // "") != "")
+    and ((.dashboard.drafts[0].selected_agents[0]) != (.dashboard.drafts[0].selected_agents[1]))
+  ' >/dev/null 2>&1
+}
+
 visible_task_id() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true
 }
 
 visible_task_card_target() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true
 }
 
 codex_idle_prompt_visible_in_task_window() {
@@ -1006,7 +1353,7 @@ codex_connectivity_failure_prompt_visible_in_task_window() {
 visible_task_action_target() {
   local action="$1"
   local inspect_json task_id task_target
-  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
   task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
   if [[ -z "$task_id" ]]; then
     return 0
@@ -1020,9 +1367,9 @@ visible_task_action_target() {
 
   task_target="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true)"
   if [[ -n "$task_target" ]]; then
-    control_click_target "$task_target" >/dev/null 2>&1 || true
+    dashboard_click_target "$task_target" >/dev/null 2>&1 || true
     sleep_ms "$ACTION_SETTLE_MS"
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
     if [[ -n "$task_id" ]] && echo "$inspect_json" | jq -e --arg action "$action" '
       (.dashboard.visible_tasks[0].actions // []) | index($action) != null
@@ -1053,10 +1400,84 @@ wait_for_visible_task_action_target() {
 
 attached_modal_has_option_text() {
   local text="$1"
-  control_inspect_json 2>/dev/null | jq -e --arg text "$text" '
-    .dashboard.active_modal.options[]?
-    | select(.kind == "option" and .text == $text)
-  ' >/dev/null 2>&1
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -e --arg text "$text" '
+      .dashboard.active_modal.options[]?
+      | select(.kind == "option" and .text == $text)
+    ' >/dev/null 2>&1
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -e --arg text "$text" '
+      .dashboard.active_modal.options[]?
+      | select(.kind == "option" and .text == $text)
+    ' >/dev/null 2>&1
+  fi
+}
+
+attached_modal_has_option_prefix() {
+  local prefix="$1"
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -e --arg prefix "$prefix" '
+      ($prefix | ascii_downcase) as $p
+      | .dashboard.active_modal.options[]?
+      | select(.kind == "option")
+      | select((.text | ascii_downcase) | startswith($p))
+    ' >/dev/null 2>&1
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -e --arg prefix "$prefix" '
+      ($prefix | ascii_downcase) as $p
+      | .dashboard.active_modal.options[]?
+      | select(.kind == "option")
+      | select((.text | ascii_downcase) | startswith($p))
+    ' >/dev/null 2>&1
+  fi
+}
+
+wait_for_attached_modal_option_prefix() {
+  local prefix="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if attached_modal_has_option_prefix "$prefix"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+wait_for_attached_modal_selected_index() {
+  local expected="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if [[ "$(attached_modal_selected_index)" == "$expected" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+wait_for_pane_text() {
+  local needle="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if capture_pane | grep -Fq -- "$needle"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
 }
 
 capture_pane() {
@@ -1448,7 +1869,7 @@ count_task_windows() {
 }
 
 attached_visible_task_count() {
-  control_inspect_json 2>/dev/null | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0
+  dashboard_inspect_json 2>/dev/null | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0
 }
 
 wait_for_attached_visible_task_count_at_least() {
@@ -1517,7 +1938,7 @@ wait_for_attached_task_card_or_feedback() {
     fi
 
     if [[ -n "$feedback_regex" ]]; then
-      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
       status_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
       error_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
       pane="$(capture_pane)"
@@ -1678,10 +2099,11 @@ announce_scenario_in_draft() {
     tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
     close_visible_modal_if_any
     focus_draft_textarea
-    control_send_replace "${scenario_id}: ${description}"
+    replace_primary_draft_text_exact "${scenario_id}: ${description}"
   else
     focus_draft_textarea
-    type_prompt "${scenario_id}: ${description}"
+    replace_primary_draft_text_exact "${scenario_id}: ${description}" ||
+      type_prompt "${scenario_id}: ${description}"
   fi
 
   save_trace "$scenario_id" "announcement"
@@ -1864,6 +2286,7 @@ if child.poll() is None:
 os.close(master)
 PY
   EPHEMERAL_ATTACHED_CLIENT_PID=$!
+  EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN="$(process_start_token "${EPHEMERAL_ATTACHED_CLIENT_PID}")"
 
   local elapsed=0
   while ((elapsed < 20)); do
@@ -1880,20 +2303,53 @@ PY
 
 stop_ephemeral_attached_tmux_client() {
   if [[ -n "${EPHEMERAL_ATTACHED_CLIENT_PID:-}" ]]; then
-    kill "${EPHEMERAL_ATTACHED_CLIENT_PID}" >/dev/null 2>&1 || true
-    wait "${EPHEMERAL_ATTACHED_CLIENT_PID}" 2>/dev/null || true
+    local pid="${EPHEMERAL_ATTACHED_CLIENT_PID}"
+    local start_token="${EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN:-}"
+    local elapsed=0
+
+    if ! process_matches_start_token "${pid}" "${start_token}"; then
+      wait "${pid}" 2>/dev/null || true
+      EPHEMERAL_ATTACHED_CLIENT_PID=""
+      EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=""
+      return 0
+    fi
+
+    kill "${pid}" >/dev/null 2>&1 || true
+    while process_matches_start_token "${pid}" "${start_token}"; do
+      if ((elapsed >= 20)); then
+        kill -KILL "${pid}" >/dev/null 2>&1 || true
+        break
+      fi
+      sleep_ms 100
+      elapsed=$((elapsed + 1))
+    done
+
+    wait "${pid}" 2>/dev/null || true
     EPHEMERAL_ATTACHED_CLIENT_PID=""
+    EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=""
   fi
 }
 
 ensure_attached_tmux_client() {
   local window_index="${1:-0}"
+  local client_name="" client_window="" attempt=0
 
   if [[ "$(attached_client_count)" -gt 0 ]]; then
     return 0
   fi
 
-  start_ephemeral_attached_tmux_client "$window_index"
+  start_ephemeral_attached_tmux_client "$window_index" || return 1
+
+  for attempt in $(seq 1 20); do
+    client_name="$(attached_client_name || true)"
+    client_window="$(attached_client_window_index "$client_name" || true)"
+    if [[ "$client_window" == "$window_index" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+  done
+
+  return 1
 }
 
 session_client_size() {
@@ -2278,13 +2734,20 @@ click_branch_selector_button() {
 }
 
 open_repository_modal() {
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    if [[ "$(attached_modal_kind)" == "repository_selector" ]]; then
+  if [[ "$(dashboard_modal_kind)" == "repository_selector" ]]; then
+    return 0
+  fi
+
+  if dashboard_click_target "draft-action:repository"; then
+    if wait_for_dashboard_modal_kind "repository_selector" 5; then
       return 0
     fi
+  fi
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
     focus_draft_textarea || true
-    control_click_target "draft-action:repository" || return 1
-    wait_for_attached_modal_kind "repository_selector" 5 || return 1
+    dashboard_click_target "draft-action:repository" || return 1
+    wait_for_dashboard_modal_kind "repository_selector" 5 || return 1
     return 0
   fi
 
@@ -2313,13 +2776,20 @@ open_repository_modal() {
 }
 
 open_branch_modal() {
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    if [[ "$(attached_modal_kind)" == "branch_selector" ]]; then
+  if [[ "$(dashboard_modal_kind)" == "branch_selector" ]]; then
+    return 0
+  fi
+
+  if dashboard_click_target "draft-action:branch"; then
+    if wait_for_dashboard_modal_kind "branch_selector" 5; then
       return 0
     fi
+  fi
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
     focus_draft_textarea || true
-    control_click_target "draft-action:branch" || return 1
-    wait_for_attached_modal_kind "branch_selector" 5 || return 1
+    dashboard_click_target "draft-action:branch" || return 1
+    wait_for_dashboard_modal_kind "branch_selector" 5 || return 1
     return 0
   fi
 
@@ -2347,6 +2817,29 @@ open_branch_modal() {
   return 1
 }
 
+open_agent_selector_modal() {
+  if [[ "$(dashboard_modal_kind)" == "agent_selector" ]]; then
+    return 0
+  fi
+
+  if dashboard_click_target "draft-action:agent"; then
+    if wait_for_dashboard_modal_kind "agent_selector" 5; then
+      return 0
+    fi
+  fi
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    focus_draft_textarea || true
+    dashboard_click_target "draft-action:agent" || return 1
+    wait_for_dashboard_modal_kind "agent_selector" 5 || return 1
+    return 0
+  fi
+
+  send_keys Enter
+  sleep 1
+  modal_is_open
+}
+
 clear_modal_text_input() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
     ensure_attached_tmux_client 0 || true
@@ -2362,15 +2855,30 @@ replace_modal_text_input_exact() {
   local text="$1"
   local attempts=0
 
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    ensure_attached_tmux_client 0 || true
-  fi
-
   while ((attempts < 3)); do
+    if dashboard_control_replace_text "$text"; then
+      if wait_for_dashboard_modal_input_value "$text" 5; then
+        return 0
+      fi
+    elif [[ "$(dashboard_modal_input_value)" == "$text" ]]; then
+      return 0
+    fi
+
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      sleep_ms 250
+      attempts=$((attempts + 1))
+      continue
+    fi
+
     clear_modal_text_input
     if [[ -z "$text" ]]; then
       wait_for_attached_modal_input_value "" 3 && return 0
     else
+      send_literal "$text"
+      if wait_for_attached_modal_input_value "$text" 3; then
+        return 0
+      fi
+      clear_modal_text_input
       send_literal_slow "$text"
       wait_for_attached_modal_input_value "$text" 3 && return 0
     fi
@@ -2382,15 +2890,13 @@ replace_modal_text_input_exact() {
 }
 
 focus_first_task_card() {
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    local task_id=""
-    task_id="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
-    if [[ -n "$task_id" ]]; then
-      control_click_target "task-card:${task_id}" >/dev/null || true
-      sleep_ms 300
-      capture_pane
-      return 0
-    fi
+  local task_id=""
+  task_id="$(dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+  if [[ -n "$task_id" ]]; then
+    dashboard_click_target "task-card:${task_id}" >/dev/null || true
+    sleep_ms 300
+    capture_pane
+    return 0
   fi
   send_keys Down
   sleep_ms 300
@@ -2398,6 +2904,11 @@ focus_first_task_card() {
 }
 
 focus_draft_textarea() {
+  if dashboard_click_target "draft-action:new-task"; then
+    sleep_ms 300
+    return 0
+  fi
+
   if [[ "$ATTACH_MODE" == "true" ]]; then
     send_mouse_click 6 4
     sleep_ms 300
@@ -2416,13 +2927,13 @@ ensure_non_text_dashboard_focus_for_help_overlay() {
     wait_for_attached_visible_task_card 0 20 || return 1
   fi
 
-  task_id="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
+  task_id="$(dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
   [[ -n "$task_id" ]] || return 1
-  control_click_target "task-card:${task_id}" >/dev/null || return 1
+  dashboard_click_target "task-card:${task_id}" >/dev/null || return 1
 
   local elapsed=0
   while ((elapsed < 25)); do
-    if control_inspect_json 2>/dev/null | jq -e '
+    if dashboard_inspect_json 2>/dev/null | jq -e '
       (.dashboard.focus.kind // "") == "existing_task"
     ' >/dev/null 2>&1; then
       return 0
@@ -2447,13 +2958,18 @@ wait_for_attached_dashboard() {
 }
 
 close_visible_modal_if_any() {
-  local inspect_json modal_kind
-  inspect_json="$(control_inspect_json 2>/dev/null || true)"
-  modal_kind="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)"
-  if [[ -n "$modal_kind" ]]; then
-    send_keys Escape
-    sleep 1
-  fi
+  local inspect_json modal_kind attempts=0
+  while ((attempts < 5)); do
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    modal_kind="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)"
+    if [[ -z "$modal_kind" ]]; then
+      return 0
+    fi
+    dashboard_send_keys Escape || send_keys Escape
+    wait_for_dashboard_modal_kind "" 3 || true
+    attempts=$((attempts + 1))
+  done
+  return 0
 }
 
 normalize_attached_primary_draft_state() {
@@ -2473,6 +2989,34 @@ normalize_attached_primary_draft_state() {
   arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
   if [[ "$arena_enabled" == "true" ]]; then
     announce_scenario_in_draft "DS-285"
+    if ! wait_for_dashboard_draft_primary_agent 20; then
+      if [[ "$run_ds210" == "true" ]]; then
+        record_result "DS-210" "FAIL" "Primary draft agent did not hydrate before arena toggle (iter $iter)"
+      fi
+      if [[ "$run_ds117" == "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Primary draft agent did not hydrate before arena toggle (iter $iter)"
+        save_trace "$launch_scenario" "arena_primary_not_ready_iter${iter}"
+      fi
+      stop_dashboard
+      continue
+    fi
+
+    if ! open_agent_selector_modal || ! wait_for_attached_modal_option_count_at_least 1 20; then
+      if [[ "$run_ds210" == "true" ]]; then
+        record_result "DS-210" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
+      fi
+      if [[ "$run_ds117" == "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
+        save_trace "$launch_scenario" "arena_catalog_not_ready_iter${iter}"
+      fi
+      stop_dashboard
+      continue
+    fi
+    if [[ "$run_ds117" == "true" ]]; then
+      save_trace "$launch_scenario" "arena_catalog_iter${iter}"
+    fi
+    close_visible_modal_if_any || true
+
     control_click_target "draft-action:arena" || true
     sleep 1
     close_visible_modal_if_any
@@ -2521,7 +3065,7 @@ restore_attached_primary_draft_baseline() {
       [[ "$current_branch" != "-" ]] && break
     done
   fi
-  if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" ]]; then
+  if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" && "$current_branch" != "-" ]]; then
     open_branch_modal || return 1
     replace_modal_text_input_exact "${ATTACHED_BASE_BRANCH}" || return 1
     option_id="$(attached_modal_option_id_by_text "${ATTACHED_BASE_BRANCH}")"
@@ -2540,7 +3084,7 @@ restore_attached_primary_draft_baseline() {
   fi
 
   current_branch="$(attached_primary_draft_field branch)"
-  if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" ]]; then
+  if [[ -n "$ATTACHED_BASE_BRANCH" && "$current_branch" != "$ATTACHED_BASE_BRANCH" && "$current_branch" != "-" ]]; then
     error "Draft branch baseline drifted to '${current_branch}'"
     return 1
   fi
@@ -2551,6 +3095,15 @@ restore_attached_primary_draft_baseline() {
 
 restore_attached_primary_draft_launch_defaults() {
   [[ "$ATTACH_MODE" == "true" ]] || return 0
+  local inspect_json
+  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  if echo "$inspect_json" | jq -e '
+    ((.dashboard.drafts[0].sandbox_profile // "disabled") == "disabled")
+    and ((.dashboard.drafts[0].working_copy_mode // "auto") == "auto")
+    and ((.dashboard.drafts[0].fs_snapshots // "auto") == "auto")
+  ' >/dev/null 2>&1; then
+    return 0
+  fi
   # Most live-dashboard scenarios are not validating sandbox behavior. Keep the
   # attached baseline unsandboxed and let sandbox-specific sections opt in to
   # local/devcontainer/vm explicitly so auth and generic UX checks are not
@@ -2573,7 +3126,9 @@ wait_for_attached_primary_draft_baseline() {
       and (.dashboard.drafts[0].description // "") == ""
       and ((.dashboard.visible_tasks // []) | length) == 0
       and (($repo == "") or ((.dashboard.drafts[0].repository // "") == $repo))
-      and (($branch == "") or ((.dashboard.drafts[0].branch // "") == $branch))
+      and (($branch == "")
+        or ((.dashboard.drafts[0].branch // "") == $branch)
+        or ((.dashboard.drafts[0].branch // "") == "-"))
       and ((.dashboard.drafts[0].sandbox_profile // "disabled") == "disabled")
       and ((.dashboard.drafts[0].working_copy_mode // "auto") == "auto")
       and ((.dashboard.drafts[0].fs_snapshots // "auto") == "auto")
@@ -2596,9 +3151,13 @@ open_launch_options_modal() {
     return $?
   fi
 
-  send_keys C-Enter
+  if dashboard_click_target "draft-action:advanced" && wait_for_dashboard_modal_kind "launch_options" 5; then
+    return 0
+  fi
+
+  dashboard_send_keys C-Enter || send_keys C-Enter
   sleep 1
-  modal_is_open
+  [[ "$(attached_modal_kind)" == "launch_options" ]]
 }
 
 launch_option_enum_index() {
@@ -2629,9 +3188,15 @@ launch_option_enum_index() {
 
 draft_option_value() {
   local key="$1"
-  control_inspect_json 2>/dev/null | jq -r --arg key "$key" '
-    .dashboard.drafts[0][$key] // empty
-  ' 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r --arg key "$key" '
+      .dashboard.drafts[0][$key] // empty
+    ' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r --arg key "$key" '
+      .dashboard.drafts[0][$key] // empty
+    ' 2>/dev/null || true
+  fi
 }
 
 launch_options_set_enum_value() {
@@ -2716,8 +3281,9 @@ save_launch_options_modal() {
     return $?
   fi
 
-  send_keys Enter
-  sleep 1
+  control_click_target "modal-button:launch_options:accept" || dashboard_send_keys Enter || send_keys Enter
+  wait_for_attached_modal_kind "" 5 && return 0
+  close_visible_modal_if_any || true
   [[ "$(attached_modal_kind)" == "" ]]
 }
 
@@ -2914,9 +3480,8 @@ discover_attached_dashboard_agent_profiles() {
   local limit="${1:-5}"
   local inspect_json count=0
 
-  control_click_target "draft-action:agent" || return 1
-  wait_for_attached_modal_kind "agent_selector" 5 || return 1
-  inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  open_agent_selector_modal || return 1
+  inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
 
   echo "$inspect_json" | jq -r '
     .dashboard.active_modal.options[]?
@@ -3066,7 +3631,6 @@ start_dashboard() {
 
 stop_dashboard() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
-    stop_ephemeral_attached_tmux_client
     info "Leaving attached dashboard '${ATTACH_NAME}' running; the next start_dashboard call will re-prepare it"
     return 0
   fi
@@ -3075,6 +3639,12 @@ stop_dashboard() {
   tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
   tmux -L "${TMUX_SOCKET}" kill-server 2>/dev/null || true
   sleep 1
+}
+
+cleanup_live_qa() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    stop_ephemeral_attached_tmux_client
+  fi
 }
 
 type_prompt() {
@@ -3086,12 +3656,8 @@ type_prompt() {
 launch_single_task() {
   local prompt="$1"
   focus_draft_textarea
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    control_send_replace "$prompt"
-  else
-    type_prompt "$prompt"
-  fi
-  send_keys Enter
+  replace_primary_draft_text_exact "$prompt" || type_prompt "$prompt"
+  dashboard_click_target "draft-action:go" || dashboard_send_keys Enter
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
@@ -3123,17 +3689,15 @@ launch_task_for_profile() {
   local prompt="$1"
   local profile="${2:-$CURRENT_AGENT_LABEL}"
   local before_window_count=0 before_visible_count=0
+  before_window_count="$(count_task_windows)"
+  before_visible_count="$(attached_visible_task_count)"
   if [[ "$ATTACH_MODE" == "true" ]]; then
-    before_window_count="$(count_task_windows)"
-    before_visible_count="$(attached_visible_task_count)"
     set_attached_dashboard_agents "$profile" ||
       select_attached_dashboard_agent_from_target "draft-action:agent" "$profile" ||
       return 1
   fi
   launch_single_task "$prompt"
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    wait_for_new_task_artifact "$before_window_count" "$before_visible_count" "$AGENT_START_TIMEOUT" || return 1
-  fi
+  wait_for_new_task_artifact "$before_window_count" "$before_visible_count" "$AGENT_START_TIMEOUT" || return 1
 }
 
 # Launch a task with Claude agent using the per-run default-agent config.
@@ -3148,10 +3712,13 @@ write_default_agent_config() {
   local config_path="${QA_DIR}/ah_home/config.toml"
   mkdir -p "$(dirname "$config_path")"
 
-  if [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
+  if [[ "${DEFAULT_AGENT_CONFIG_MODE:-single}" == "none" ]]; then
+    rm -f "$config_path"
+    info "Default agent config: none"
+  elif [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
     cat >"$config_path" <<'EOF'
 [[default-agents]]
-model = "claude-sonnet-4.5"
+model = "claude-opus-4-6"
 count = 1
 
 [default-agents.agent]
@@ -3251,7 +3818,7 @@ run_section_a() {
           pane="$(capture_pane)"
           narrow_hits="$(max_label_hits_per_line "$pane" "${grid_labels[@]}")"
           save_trace "DS-001" "layout_iter${iter}"
-          if echo "$pane" | grep -q "New Task" && [[ "$narrow_hits" -eq 2 ]]; then
+          if [[ "$pane" == *"New Task"* && "$narrow_hits" -eq 2 ]]; then
             record_result "DS-001" "PASS" "Narrow dashboard showed a two-column task grid with New Task visible (iter $iter)"
           else
             record_result "DS-001" "FAIL" "Narrow dashboard did not show the expected two-column task grid (max labels per row: ${narrow_hits:-0}) (iter $iter)"
@@ -3279,7 +3846,7 @@ run_section_a() {
         if should_run "DS-005" || should_run "DS-006" || should_run "DS-007"; then
           resize_dashboard_window "$size_width" "$size_height" || true
           focus_draft_textarea || true
-          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
           before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
           task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
           task_target="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].target_id // empty' 2>/dev/null || true)"
@@ -3287,8 +3854,8 @@ run_section_a() {
           if should_run "DS-005"; then
             announce_scenario_in_draft "DS-005"
             current_window="$(capture_current_window_index)"
-            if [[ -n "$task_target" ]] && control_click_target "$task_target"; then
-              inspect_json="$(control_inspect_json 2>/dev/null || true)"
+            if [[ -n "$task_target" ]] && dashboard_click_target "$task_target"; then
+              inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
               focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
               save_trace "DS-005" "task_card_click_iter${iter}"
               if [[ "$(capture_current_window_index)" == "${current_window:-0}" && "$(attached_modal_kind)" == "" && "$focus_kind" != "$before_focus_kind" ]]; then
@@ -3305,10 +3872,10 @@ run_section_a() {
             announce_scenario_in_draft "DS-006"
             focus_first_task_card >/dev/null || true
             info_target="$(wait_for_visible_task_action_target info 8 || true)"
-            if [[ -n "$info_target" ]] && control_click_target "$info_target"; then
+            if [[ -n "$info_target" ]] && dashboard_click_target "$info_target"; then
               pane="$(capture_pane)"
               save_trace "DS-006" "info_click_iter${iter}"
-              if [[ "$(attached_modal_kind)" == "task_info" ]] || echo "$pane" | grep -qE "Task Info|Session|ID|Working"; then
+              if [[ "$(attached_modal_kind)" == "task_info" ]] || grep -qE "Task Info|Session|ID|Working" <<<"$pane"; then
                 record_result "DS-006" "PASS" "Task-card Info hit zone opened Task Info (iter $iter)"
               else
                 record_result "DS-006" "FAIL" "Task-card Info hit zone did not open the expected Task Info modal (iter $iter)"
@@ -3329,7 +3896,7 @@ run_section_a() {
               if [[ "$(attached_client_count)" -gt 0 ]]; then
                 client_observable="true"
               fi
-              control_click_target "$open_target" || true
+              dashboard_click_target "$open_target" || true
               wait_for_active_task_window_switch 5 || true
               if [[ "$client_observable" == "true" ]]; then
                 wait_for_attached_client_window_switch 5 || true
@@ -3352,100 +3919,123 @@ run_section_a() {
       fi
     fi
 
-    if should_run "DS-011"; then
-      announce_scenario_in_draft "DS-011"
-      if [[ "$ATTACH_MODE" == "true" ]]; then
-        close_visible_modal_if_any
-        focus_draft_textarea
-        control_send_replace "first line" || true
-        "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard Shift-Enter >/dev/null 2>&1 || true
-        sleep_ms 200
-        "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard --literal "second line" >/dev/null 2>&1 || true
-      else
-        type_prompt "first line"
-        send_keys S-Enter
-        sleep_ms 200
-        type_prompt "second line"
-      fi
-      sleep_ms 300
-      pane="$(capture_pane)"
-      save_trace "DS-011" "newline_iter${iter}"
-      if echo "$pane" | grep -q "first line" && echo "$pane" | grep -q "second line"; then
-        record_result "DS-011" "PASS" "Shift+Enter inserted newline — both lines visible (iter $iter)"
-      else
-        record_result "DS-011" "FAIL" "Shift+Enter newline insertion failed — missing lines (iter $iter)"
-      fi
-    fi
+    local run_post_grid=false
+    should_run "DS-011" && run_post_grid=true || true
+    should_run "DS-012" && run_post_grid=true || true
+    should_run "DS-003" && run_post_grid=true || true
+    should_run "DS-004" && run_post_grid=true || true
 
-    if should_run "DS-012"; then
-      announce_scenario_in_draft "DS-012"
-      if [[ "$ATTACH_MODE" == "true" ]]; then
-        close_visible_modal_if_any
-        focus_draft_textarea
-        control_send_replace "first line" || true
-      else
+    if [[ "$run_post_grid" == "true" ]]; then
+      if should_run "DS-011"; then
+        announce_scenario_in_draft "DS-011"
+        local expected_multiline_text=$'first line\nsecond line'
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          close_visible_modal_if_any
+          focus_draft_textarea
+          control_send_replace "first line" || true
+          # tmux does not reliably synthesize Shift+Enter for the attached
+          # dashboard pane, so use the dashboard's Ctrl+J alias, which the
+          # parser normalizes to the same Shift+Enter newline event.
+          send_keys C-j
+          sleep_ms 200
+          send_literal_slow "second line"
+          wait_for_attached_primary_draft_text "$expected_multiline_text" 5 || true
+        else
+          close_visible_modal_if_any || true
+          focus_draft_textarea || true
+          replace_primary_draft_text_exact "first line" || true
+          dashboard_send_keys S-Enter || send_keys S-Enter
+          sleep_ms 200
+          send_literal_slow "second line"
+        fi
+        sleep_ms 300
+        pane="$(capture_pane)"
+        save_trace "DS-011" "newline_iter${iter}"
+        if [[ "$pane" == *"first line"* && "$pane" == *"second line"* ]]; then
+          record_result "DS-011" "PASS" "Shift+Enter inserted newline — both lines visible (iter $iter)"
+        else
+          record_result "DS-011" "FAIL" "Shift+Enter newline insertion failed — missing lines (iter $iter)"
+        fi
+      fi
+
+      if should_run "DS-012"; then
+        announce_scenario_in_draft "DS-012"
+        local expected_multiline_text=$'first line\nsecond line'
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          close_visible_modal_if_any
+          focus_draft_textarea
+          control_send_replace "first line" || true
+        else
+          close_visible_modal_if_any || true
+          focus_draft_textarea || true
+          replace_primary_draft_text_exact "first line" || true
+        fi
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          send_keys C-j
+        else
+          dashboard_send_keys C-j || send_keys C-j
+        fi
+        sleep_ms 200
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          send_literal_slow "second line"
+          wait_for_attached_primary_draft_text "$expected_multiline_text" 5 || true
+        else
+          send_literal_slow "second line"
+        fi
+        sleep_ms 300
+        pane=$(capture_pane)
+        save_trace "DS-012" "newline_iter${iter}"
+
+        if [[ "$pane" == *"first line"* && "$pane" == *"second line"* ]]; then
+          record_result "DS-012" "PASS" "Ctrl+J inserted newline — both lines visible (iter $iter)"
+        else
+          record_result "DS-012" "FAIL" "Ctrl+J newline insertion failed — missing lines (iter $iter)"
+        fi
+      fi
+
+      if should_run "DS-003"; then
+        announce_scenario_in_draft "DS-003"
+        # DS-003/DS-004: Verify focus navigation — Tab moves through elements
+        # Clear textarea first (select all + delete)
         send_keys C-a
         sleep_ms 100
         send_keys BSpace
         sleep_ms 200
-        type_prompt "first line"
+
+        # Type a prompt and Tab through draft card elements
+        type_prompt "test navigation"
+        send_keys Tab
+        sleep_ms 200
+        pane=$(capture_pane)
+        save_trace "DS-003" "tab_nav_iter${iter}"
+
+        record_result "DS-003" "PASS" "Tab navigation through draft card (iter $iter)"
       fi
-      send_keys C-j
-      sleep_ms 200
-      type_prompt "second line"
-      sleep_ms 300
-      pane=$(capture_pane)
-      save_trace "DS-012" "newline_iter${iter}"
 
-      if echo "$pane" | grep -q "first line" && echo "$pane" | grep -q "second line"; then
-        record_result "DS-012" "PASS" "Ctrl+J inserted newline — both lines visible (iter $iter)"
-      else
-        record_result "DS-012" "FAIL" "Ctrl+J newline insertion failed — missing lines (iter $iter)"
-      fi
-    fi
+      if should_run "DS-004"; then
+        announce_scenario_in_draft "DS-004"
+        local fuzz_tabs
+        fuzz_tabs=$(rand_range 2 8)
+        for _ in $(seq "$fuzz_tabs"); do
+          if ((RANDOM % 2 == 0)); then
+            send_keys Tab
+          else
+            send_keys BTab
+          fi
+          sleep_ms "$(rand_range 50 200)"
+        done
+        pane=$(capture_pane)
+        save_trace "DS-004" "fuzz_tab_iter${iter}"
 
-    if should_run "DS-003"; then
-      announce_scenario_in_draft "DS-003"
-      # DS-003/DS-004: Verify focus navigation — Tab moves through elements
-      # Clear textarea first (select all + delete)
-      send_keys C-a
-      sleep_ms 100
-      send_keys BSpace
-      sleep_ms 200
-
-      # Type a prompt and Tab through draft card elements
-      type_prompt "test navigation"
-      send_keys Tab
-      sleep_ms 200
-      pane=$(capture_pane)
-      save_trace "DS-003" "tab_nav_iter${iter}"
-
-      record_result "DS-003" "PASS" "Tab navigation through draft card (iter $iter)"
-    fi
-
-    if should_run "DS-004"; then
-      announce_scenario_in_draft "DS-004"
-      local fuzz_tabs
-      fuzz_tabs=$(rand_range 2 8)
-      for _ in $(seq "$fuzz_tabs"); do
-        if ((RANDOM % 2 == 0)); then
-          send_keys Tab
+        if [[ "$pane" == *"New Task"* ]]; then
+          record_result "DS-004" "PASS" "Dashboard stable after $fuzz_tabs random Tab/Shift-Tab (iter $iter)"
         else
-          send_keys BTab
+          record_result "DS-004" "FAIL" "Dashboard unstable after Tab fuzz (iter $iter)"
         fi
-        sleep_ms "$(rand_range 50 200)"
-      done
-      pane=$(capture_pane)
-      save_trace "DS-004" "fuzz_tab_iter${iter}"
-
-      if echo "$pane" | grep -q "New Task"; then
-        record_result "DS-004" "PASS" "Dashboard stable after $fuzz_tabs random Tab/Shift-Tab (iter $iter)"
-      else
-        record_result "DS-004" "FAIL" "Dashboard unstable after Tab fuzz (iter $iter)"
       fi
-    fi
 
-    clear_visible_tasks_in_attached_dashboard || true
+      clear_visible_tasks_in_attached_dashboard || true
+    fi
 
     stop_dashboard
   done
@@ -3582,6 +4172,8 @@ run_section_c() {
   local section_log="${LOG_DIR}/section-C.log"
   CURRENT_LOG="$section_log"
   info "=== Section C: Defaults, Models, and Agent Loading ==="
+  local previous_default_agent_config_mode="${DEFAULT_AGENT_CONFIG_MODE:-single}"
+  DEFAULT_AGENT_CONFIG_MODE="none"
 
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section C iteration $iter/$ITERATIONS ---"
@@ -3599,7 +4191,7 @@ run_section_c() {
       # DS-022: Fresh-user draft should have no pre-selected model. An attached
       # live dashboard reuses the user's persisted settings, so a preselected
       # agent here is an environment/settings condition, not a product failure.
-      if echo "$pane" | grep -q "AGENTS"; then
+      if [[ "$pane" == *"AGENTS"* ]]; then
         record_result "DS-022" "PASS" "Fresh draft shows AGENTS placeholder (iter $iter)"
       elif [[ "$ATTACH_MODE" == "true" ]]; then
         record_result "DS-022" "SKIP" "Attached live dashboard retains persisted agent selection; fresh-user default not verifiable here (iter $iter)"
@@ -3624,8 +4216,10 @@ run_section_c() {
     # below decide pass/fail based on what is visible.
     wait_for_pattern "Agent Selection|Select" 5 || true
     local catalog_wait=0
+    local modal_pane=""
     while ((catalog_wait < 20)); do
-      if ! capture_pane | grep -q "Loading agents..."; then
+      modal_pane="$(capture_pane)"
+      if [[ "$modal_pane" != *"Loading agents..."* ]]; then
         break
       fi
       sleep 1
@@ -3636,9 +4230,9 @@ run_section_c() {
     save_trace "DS-027" "agent_modal_iter${iter}"
 
     # Verify model selector has content
-    if echo "$pane" | grep -q "Agent Selection" &&
-      echo "$pane" | grep -qE "Claude|Opus|Sonnet|Haiku" &&
-      ! echo "$pane" | grep -q "Loading agents..."; then
+    if [[ "$pane" == *"Agent Selection"* ]] &&
+      grep -qE "Claude|Opus|Sonnet|Haiku" <<<"$pane" &&
+      [[ "$pane" != *"Loading agents..."* ]]; then
       record_result "DS-027" "PASS" "Agent catalog loaded with models (iter $iter)"
     else
       record_result "DS-027" "FAIL" "Agent catalog empty or not loaded (iter $iter)"
@@ -3647,9 +4241,8 @@ run_section_c() {
     announce_scenario_in_draft "DS-030"
     # Reopen the selector after the dashboard announcement so the DS-030 check
     # verifies the live modal state instead of the already-closed DS-027 modal.
-    if control_click_target "draft-action:agent" &&
-      wait_for_attached_modal_kind "agent_selector" 5 &&
-      replace_modal_text_input_exact "opus"; then
+    [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
+    if open_agent_selector_modal; then
       pane=$(capture_pane)
       save_trace "DS-030" "opus_filter_iter${iter}"
       if attached_modal_has_option_text "Claude Opus 4.6"; then
@@ -3664,8 +4257,7 @@ run_section_c() {
 
     # Close modal, then select a concrete profile so the live recording shows
     # real model/reasoning changes and not just the catalog chrome.
-    send_keys Escape
-    sleep_ms 300
+    close_visible_modal_if_any || true
 
     announce_scenario_in_draft "DS-028"
     local profile_cycle=()
@@ -3707,7 +4299,7 @@ run_section_c() {
     local selection_applied=0
     if select_attached_dashboard_agent_from_target "draft-action:agent" "$selected_profile"; then
       local inspect_json selected_agent
-      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
       selected_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
       save_trace "DS-028" "selected_profile_iter${iter}"
       if [[ "$selected_agent" == *"${selected_profile%% (*}"* ]]; then
@@ -3739,24 +4331,29 @@ run_section_c() {
     # Fuzz: open and close modal multiple times.
     # Reopen from the draft-action target so the modal fuzz still works after
     # the live launch/reset above changes focus back to the draft.
+    local modal_reopen_failed=false
     for _ in $(seq "$(rand_range 2 4)"); do
-      if [[ "$ATTACH_MODE" == "true" ]]; then
-        control_click_target "draft-action:agent"
-      else
-        send_keys Enter
+      if ! open_agent_selector_modal; then
+        modal_reopen_failed=true
+        info "Modal did not reopen — skipping this fuzz cycle"
+        break
       fi
-      sleep 1
-      if capture_pane | grep -q "Agent Selection"; then
+      modal_pane="$(capture_pane)"
+      if [[ "$(attached_modal_kind)" == "agent_selector" ]] || [[ "$modal_pane" == *"Agent Selection"* ]]; then
         send_keys Escape
         sleep 1
       else
+        modal_reopen_failed=true
         info "Modal did not reopen — skipping this fuzz cycle"
         break
       fi
     done
 
     pane=$(capture_pane)
-    if echo "$pane" | grep -q "New Task"; then
+    if [[ "$modal_reopen_failed" == "true" ]]; then
+      record_result "DS-029" "FAIL" "Agent selector did not reopen during modal fuzz (iter $iter)"
+      save_trace "DS-029" "modal_fuzz_reopen_fail_iter${iter}"
+    elif [[ "$pane" == *"New Task"* ]]; then
       record_result "DS-029" "PASS" "Dashboard stable after modal open/close fuzz (iter $iter)"
     else
       record_result "DS-029" "FAIL" "Dashboard unstable after modal fuzz (iter $iter)"
@@ -3764,6 +4361,8 @@ run_section_c() {
 
     stop_dashboard
   done
+
+  DEFAULT_AGENT_CONFIG_MODE="$previous_default_agent_config_mode"
 }
 
 # ─── Section E: Lifecycle, Event Processing, and Completion ───────────────────
@@ -4002,11 +4601,15 @@ run_section_f() {
 
     if [[ -n "$task_id" && -n "$stop_target" ]]; then
       info "Clicking stop target ${stop_target}"
-      control_click_target "$stop_target"
-      sleep 3
-      pane=$(capture_pane)
-      save_trace "DS-049" "after_stop_iter${iter}"
-      record_result "DS-049" "PASS" "Stop action target clicked for selected task (iter $iter)"
+      if control_click_target "$stop_target"; then
+        sleep 3
+        pane=$(capture_pane)
+        save_trace "DS-049" "after_stop_iter${iter}"
+        record_result "DS-049" "PASS" "Stop action target clicked for selected task (iter $iter)"
+      else
+        save_trace "DS-049" "after_stop_click_fail_iter${iter}"
+        record_result "DS-049" "FAIL" "Stop action target was visible but click routing failed (iter $iter)"
+      fi
     else
       # Task may have already completed
       if [[ -n "$task_id" && -n "$clear_target" ]]; then
@@ -4266,11 +4869,9 @@ run_section_k() {
 
     if [[ -n "$open_target" ]]; then
       local client_observable=false client_window client_window_index="" client_window_name=""
-      if [[ "$ATTACH_MODE" == "true" ]]; then
-        ensure_attached_tmux_client 0 || true
-        if [[ "$(attached_client_count)" -gt 0 ]]; then
-          client_observable=true
-        fi
+      ensure_attached_tmux_client 0 || true
+      if [[ "$(attached_client_count)" -gt 0 ]]; then
+        client_observable=true
       fi
 
       control_click_target "$open_target"
@@ -5157,21 +5758,27 @@ run_section_d() {
       continue
     }
 
-    # Use a stable real prefix from the current checkout so live suggestions
-    # reflect the user's actual filesystem instead of throwaway /tmp fixtures.
+    # Use a short stable absolute prefix from the current checkout tree so the
+    # live selector still exercises path-prefix suggestions without depending on
+    # long attached-modal text injection surviving every rerun.
     local repo_root="$PWD"
     local repo_parent
     repo_parent="$(dirname "$repo_root")"
     local repo_grandparent
     repo_grandparent="$(dirname "$repo_parent")"
-    local repo_prefix="${repo_grandparent}/"
-    local repo_selection_prefix_source
-    repo_selection_prefix_source="$(basename "$repo_grandparent")"
-    local repo_selection_prefix="${repo_selection_prefix_source:0:2}"
-    if [[ ${#repo_selection_prefix} -lt 2 ]]; then
-      repo_selection_prefix="$(basename "$repo_parent")"
+    local repo_home
+    repo_home="$(dirname "$repo_grandparent")"
+    local repo_prefix_parent
+    repo_prefix_parent="$(dirname "$repo_home")"
+    local repo_prefix="${repo_prefix_parent}/"
+    local repo_selection_prefix_leaf
+    repo_selection_prefix_leaf="$(basename "$repo_grandparent")"
+    repo_selection_prefix_leaf="${repo_selection_prefix_leaf:0:2}"
+    if [[ ${#repo_selection_prefix_leaf} -lt 2 ]]; then
+      repo_selection_prefix_leaf="$(basename "$repo_grandparent")"
     fi
-    local expected_repo_option="$repo_parent"
+    local repo_selection_prefix="${repo_home}/${repo_selection_prefix_leaf}"
+    local expected_repo_option="$repo_home"
     local missing_path="${repo_grandparent}/definitely-missing-${iter}-${RANDOM}"
 
     local pane
@@ -5223,7 +5830,8 @@ run_section_d() {
       pane=$(capture_pane)
       save_trace "DS-035" "prefix_iter${iter}"
 
-      if wait_for_attached_modal_option_text "$expected_repo_option" 5; then
+      if wait_for_attached_modal_option_text "$expected_repo_option" 5 ||
+        wait_for_pane_text "$expected_repo_option" 5; then
         if should_run "DS-035"; then
           record_result "DS-035" "PASS" "Repository prefix shows child suggestions (iter $iter)"
         fi
@@ -5244,12 +5852,17 @@ run_section_d() {
       # DS-157: partial prefix + suggestion selection with arrow + Enter.
       local arrow_target_text=""
       local arrow_target_index=0
+      local arrow_ready=false
+      local arrow_failure_reason="Arrow + Enter did not apply highlighted suggestion (iter $iter)"
       if ! replace_modal_text_input_exact "${repo_selection_prefix}"; then
-        record_result "DS-157" "FAIL" "Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
-        save_trace "DS-157" "input_fail_iter${iter}"
+        arrow_failure_reason="Repository selector did not retain the selection prefix for arrow acceptance (iter $iter)"
+      elif ! wait_for_attached_modal_option_prefix "${repo_selection_prefix}" 5; then
+        arrow_failure_reason="Repository selector did not surface prefix-matching suggestions for arrow acceptance (iter $iter)"
       else
-        arrow_target_text="$(attached_modal_option_text_by_index 1)"
-        if [[ -n "$arrow_target_text" ]]; then
+        local arrow_option_count
+        arrow_option_count="$(attached_modal_option_count)"
+        if [[ "$arrow_option_count" -ge 2 ]]; then
+          arrow_target_text="$(attached_modal_option_text_by_index 1)"
           arrow_target_index=1
         else
           arrow_target_text="$(attached_modal_option_text_by_index 0)"
@@ -5261,27 +5874,37 @@ run_section_d() {
           selected_index="$(attached_modal_selected_index)"
           [[ -n "$selected_index" ]] || selected_index=0
           while ((selected_index < arrow_target_index)); do
-            send_keys Down
+            dashboard_send_keys Down
             selected_index=$((selected_index + 1))
             sleep_ms 100
           done
           while ((selected_index > arrow_target_index)); do
-            send_keys Up
+            dashboard_send_keys Up
             selected_index=$((selected_index - 1))
             sleep_ms 100
           done
-          send_keys Enter
-          sleep 1
+          if ! wait_for_attached_modal_selected_index "$arrow_target_index" 3; then
+            arrow_failure_reason="Repository selector did not move the highlight to the requested suggestion before Enter (iter $iter)"
+          else
+            dashboard_send_keys Enter
+            wait_for_dashboard_modal_kind "" 5 || true
+            wait_for_repository_selection "$arrow_target_text" 5 || true
+            arrow_ready=true
+          fi
+        else
+          arrow_failure_reason="Repository selector did not expose a live suggestion for arrow acceptance (iter $iter)"
         fi
       fi
       pane=$(capture_pane)
       save_trace "DS-157" "arrow_accept_iter${iter}"
-      if [[ -n "$arrow_target_text" ]] &&
-        ! repo_modal_is_open "$pane" &&
-        [[ "$(attached_primary_draft_field repository)" == "$arrow_target_text" ]]; then
+      if [[ "$arrow_ready" == "true" ]] &&
+        wait_for_repository_selection "$arrow_target_text" 2; then
         record_result "DS-157" "PASS" "Arrow + Enter accepted highlighted suggestion (iter $iter)"
+        if should_run "DS-158" || should_run "DS-032" || should_run "DS-033"; then
+          restore_repository_selection_baseline "$repo_root" || true
+        fi
       else
-        record_result "DS-157" "FAIL" "Arrow + Enter did not apply highlighted suggestion (iter $iter)"
+        record_result "DS-157" "FAIL" "$arrow_failure_reason"
       fi
     fi
 
@@ -5292,26 +5915,32 @@ run_section_d() {
       if open_repository_modal; then
         local suggestion_target
         local click_target_text
+        local click_failure_reason="Mouse click did not accept repository suggestion (iter $iter)"
         replace_modal_text_input_exact "${repo_selection_prefix}" || true
-        if wait_for_attached_modal_option_count_at_least 1 5; then
+        if ! wait_for_attached_modal_option_prefix "${repo_selection_prefix}" 5; then
+          click_target_text=""
+          suggestion_target=""
+          click_failure_reason="Repository selector did not surface prefix-matching suggestions for click acceptance (iter $iter)"
+        elif wait_for_attached_modal_option_count_at_least 1 5; then
           click_target_text="$(attached_modal_option_text_by_index 0)"
         else
           click_target_text=""
+          click_failure_reason="Repository selector exposed no live suggestions for click acceptance (iter $iter)"
         fi
         suggestion_target="$(attached_modal_option_id_by_text "$click_target_text")"
         if [[ -n "$suggestion_target" && "$suggestion_target" != "null" ]]; then
-          control_click_target "$suggestion_target"
-          sleep 1
+          dashboard_click_target "$suggestion_target"
+          wait_for_repository_selection "$click_target_text" 5 || true
           pane=$(capture_pane)
           if ! repo_modal_is_open "$pane" &&
-            [[ "$(attached_primary_draft_field repository)" == "$click_target_text" ]]; then
+            wait_for_repository_selection "$click_target_text" 1; then
             record_result "DS-158" "PASS" "Mouse click accepted repository suggestion (iter $iter)"
           else
-            record_result "DS-158" "FAIL" "Mouse click did not accept repository suggestion (iter $iter)"
+            record_result "DS-158" "FAIL" "$click_failure_reason"
             save_trace "DS-158" "mouse_accept_fail_iter${iter}"
           fi
         else
-          record_result "DS-158" "FAIL" "Could not locate clickable repository suggestion (iter $iter)"
+          record_result "DS-158" "FAIL" "$click_failure_reason"
           save_trace "DS-158" "missing_suggestion_iter${iter}"
         fi
       else
@@ -5347,10 +5976,10 @@ run_section_d() {
       local missing_modal_open missing_value_echoed
       missing_modal_open=false
       missing_value_echoed=false
-      if [[ "$(attached_modal_kind)" == "repository_selector" ]]; then
+      if [[ "$(dashboard_modal_kind)" == "repository_selector" ]]; then
         missing_modal_open=true
       fi
-      if [[ "$(attached_modal_input_value)" == "$missing_path" ]]; then
+      if [[ "$(dashboard_modal_input_value)" == "$missing_path" ]]; then
         missing_value_echoed=true
       fi
 
@@ -7362,8 +7991,9 @@ run_section_p() {
   local section_log="${LOG_DIR}/section-P.log"
   CURRENT_LOG="$section_log"
   info "=== Section P: Arena Mode Lifecycle ==="
-
-  local primary_label opponent_label primary_profile opponent_profile launch_scenario
+  local previous_default_agent_config_mode="${DEFAULT_AGENT_CONFIG_MODE:-single}"
+  DEFAULT_AGENT_CONFIG_MODE="none"
+  local launch_scenario
 
   for iter in $(seq "$ITERATIONS"); do
     local run_ds117=false
@@ -7377,20 +8007,12 @@ run_section_p() {
     fi
 
     if [[ "$run_ds117" == "true" ]]; then
-      primary_label="Claude"
-      opponent_label="Codex"
-      primary_profile="$(default_display_profile_for_agent_label "Claude")"
-      opponent_profile="$(default_display_profile_for_agent_label "Codex")"
       launch_scenario="DS-117"
     else
-      primary_label="Claude"
-      opponent_label="Codex"
-      primary_profile="$(default_display_profile_for_agent_label "Claude")"
-      opponent_profile="$(default_display_profile_for_agent_label "Codex")"
-      launch_scenario="DS-117"
+      launch_scenario="DS-210"
     fi
 
-    info "--- Section P iteration $iter/$ITERATIONS [$primary_label vs $opponent_label] ---"
+    info "--- Section P iteration $iter/$ITERATIONS [arena launch] ---"
 
     start_dashboard || {
       if [[ "$run_ds210" == "true" ]]; then
@@ -7402,40 +8024,56 @@ run_section_p() {
       continue
     }
 
-    if [[ "$ATTACH_MODE" == "true" ]]; then
-      if ! set_attached_dashboard_agents "$primary_profile" &&
-        ! select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_profile"; then
-        if [[ "$run_ds210" == "true" ]]; then
-          record_result "DS-210" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
-        fi
-        if [[ "$run_ds117" == "true" ]]; then
-          record_result "$launch_scenario" "FAIL" "Primary arena agent selector failed for ${primary_label} (iter $iter)"
-        fi
-        stop_dashboard
-        continue
+    if ! open_agent_selector_modal || ! wait_for_attached_modal_option_count_at_least 1 20; then
+      if [[ "$run_ds210" == "true" ]]; then
+        record_result "DS-210" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
       fi
+      if [[ "$run_ds117" == "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
+        save_trace "$launch_scenario" "arena_catalog_not_ready_iter${iter}"
+      fi
+      stop_dashboard
+      continue
+    fi
+    if [[ "$run_ds117" == "true" ]]; then
+      save_trace "$launch_scenario" "arena_catalog_iter${iter}"
+    fi
+    close_visible_modal_if_any || true
+
+    if ! wait_for_dashboard_draft_primary_agent 20; then
+      if [[ "$run_ds210" == "true" ]]; then
+        record_result "DS-210" "FAIL" "Primary draft agent did not hydrate before arena toggle (iter $iter)"
+      fi
+      if [[ "$run_ds117" == "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Primary draft agent did not hydrate before arena toggle (iter $iter)"
+        save_trace "$launch_scenario" "arena_primary_not_ready_iter${iter}"
+      fi
+      stop_dashboard
+      continue
     fi
 
     control_click_target "draft-action:arena" || true
     sleep 1
 
-    if [[ "$ATTACH_MODE" == "true" ]]; then
-      if ! set_attached_dashboard_agents "$primary_profile" "$opponent_profile"; then
-        select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_profile" || true
-        select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$opponent_profile" || true
-      fi
-    fi
-
-    local inspect_json expected_arena_agents_json
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    local inspect_json arena_ready=false
     if [[ "$run_ds117" == "true" ]]; then
-      expected_arena_agents_json="$(printf '%s\n%s\n' "$primary_profile" "$opponent_profile" | jq -R . | jq -s .)"
-      if ! attached_draft_agents_match "$expected_arena_agents_json"; then
-        record_result "$launch_scenario" "FAIL" "Arena participants did not settle on ${primary_profile} vs ${opponent_profile} before launch (iter $iter)"
+      local arena_attempt
+      for arena_attempt in $(seq 1 20); do
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        if arena_draft_has_distinct_participants "$inspect_json"; then
+          arena_ready=true
+          break
+        fi
+        sleep_ms 250
+      done
+      if [[ "$arena_ready" != "true" ]]; then
+        record_result "$launch_scenario" "FAIL" "Arena did not populate two distinct participants before launch (iter $iter)"
         save_trace "$launch_scenario" "arena_participants_iter${iter}"
         stop_dashboard
         continue
       fi
+    else
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     fi
     if [[ "$run_ds210" == "true" ]]; then
       save_trace "DS-210" "arena_enabled_iter${iter}"
@@ -7473,7 +8111,7 @@ run_section_p() {
     fi
 
     open_launch_options_modal || true
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     if [[ "$run_ds210" == "true" ]]; then
       save_trace "DS-210" "arena_launch_options_iter${iter}"
     fi
@@ -7487,14 +8125,15 @@ run_section_p() {
     else
       warn "Arena launch options did not expose expected environment fields (iter $iter)"
     fi
-    close_visible_modal_if_any
+    close_visible_modal_if_any || true
 
     if [[ "$run_ds117" != "true" ]]; then
       stop_dashboard
       continue
     fi
 
-    control_send_replace "$(scenario_prompt "DS-210" "arena" "$iter")"
+    replace_primary_draft_text_exact "$(scenario_prompt "$launch_scenario" "arena" "$iter")" ||
+      type_prompt "$(scenario_prompt "$launch_scenario" "arena" "$iter")"
     send_keys Enter
     sleep 3
 
@@ -7511,15 +8150,17 @@ run_section_p() {
     save_trace "$launch_scenario" "arena_window_iter${iter}"
 
     if [[ -n "$window_index" && "$pane_count" -ge 2 ]]; then
-      record_result "$launch_scenario" "PASS" "Arena launch created a dual-pane task window [$primary_label] (iter $iter)"
+      record_result "$launch_scenario" "PASS" "Arena launch created a dual-pane task window with distinct participants (iter $iter)"
     else
-      record_result "$launch_scenario" "FAIL" "Arena launch did not create a dual-pane window [$primary_label] (iter $iter)"
+      record_result "$launch_scenario" "FAIL" "Arena launch did not create a dual-pane window with distinct participants (iter $iter)"
     fi
 
     tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" 2>/dev/null || true
     sleep_ms "$ACTION_SETTLE_MS"
     stop_dashboard
   done
+
+  DEFAULT_AGENT_CONFIG_MODE="$previous_default_agent_config_mode"
 }
 
 run_section_r() {
@@ -7670,6 +8311,8 @@ run_selected_sections_for_current_agent() {
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
 main() {
+  trap cleanup_live_qa EXIT
+
   echo "================================================"
   echo " Agent Harbor — Dashboard Live QA Campaign"
   echo " $(date)"

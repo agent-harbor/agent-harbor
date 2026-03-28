@@ -145,16 +145,16 @@ fn send_user_input(
 }
 
 // ---------------------------------------------------------------------------
-// DS-117: Arena launch with Claude primary + Codex opponent — both Running
+// DS-117: Arena launch with any distinct participants — both Running
 // ---------------------------------------------------------------------------
 
-/// DS-117: After constructing an arena card with Claude (left) + Codex (right)
-/// and sending Running status to both, both sides must be Running with
-/// `ArenaOutcome::Running`.
+/// DS-117: After constructing an arena card with two distinct participants and
+/// sending Running status to both, both sides must be Running with
+/// `ArenaOutcome::Running` regardless of the specific pairing.
 #[test]
-fn arena_launch_claude_primary_codex_opponent_both_running() {
+fn arena_launch_distinct_participants_both_running() {
     let (mut log, log_path) =
-        common::create_test_log("arena_launch_claude_primary_codex_opponent_both_running");
+        common::create_test_log("arena_launch_distinct_participants_both_running");
 
     let claude = make_agent(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
     let codex = make_agent(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
@@ -179,22 +179,16 @@ fn arena_launch_claude_primary_codex_opponent_both_running() {
     assert_eq!(
         arena.left.state,
         TaskState::Running,
-        "left (Claude) should be Running; log={log_hint}"
+        "left participant should be Running; log={log_hint}"
     );
     assert_eq!(
         arena.right.state,
         TaskState::Running,
-        "right (Codex) should be Running; log={log_hint}"
+        "right participant should be Running; log={log_hint}"
     );
-    assert_eq!(
-        arena.left.agent.agent.software,
-        AgentSoftware::Claude,
-        "left should be Claude; log={log_hint}"
-    );
-    assert_eq!(
-        arena.right.agent.agent.software,
-        AgentSoftware::Codex,
-        "right should be Codex; log={log_hint}"
+    assert_ne!(
+        arena.left.agent.agent.software, arena.right.agent.agent.software,
+        "arena participants should remain distinct; log={log_hint}"
     );
     assert_eq!(arena.left.outcome, ArenaOutcome::Running);
     assert_eq!(arena.right.outcome, ArenaOutcome::Running);

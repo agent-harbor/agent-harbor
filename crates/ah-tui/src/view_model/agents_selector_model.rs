@@ -5994,7 +5994,15 @@ impl ViewModel {
                 }
             }
             Msg::SetDraftText { draft_index, text } => {
-                if let Err(error) = self.set_draft_text(draft_index, &text) {
+                if let Err(error) =
+                    self.set_active_search_modal_text_for_automation(&text).and_then(|handled| {
+                        if handled {
+                            Ok(())
+                        } else {
+                            self.set_draft_text(draft_index, &text)
+                        }
+                    })
+                {
                     self.status_bar.status_message = None;
                     self.status_bar.error_message = Some(error);
                     self.needs_redraw = true;
@@ -6023,7 +6031,15 @@ impl ViewModel {
                 text,
                 reply: _,
             } => {
-                if let Err(error) = self.set_draft_text(draft_index, &text) {
+                if let Err(error) =
+                    self.set_active_search_modal_text_for_automation(&text).and_then(|handled| {
+                        if handled {
+                            Ok(())
+                        } else {
+                            self.set_draft_text(draft_index, &text)
+                        }
+                    })
+                {
                     self.status_bar.status_message = None;
                     self.status_bar.error_message = Some(error.clone());
                     self.needs_redraw = true;
@@ -12346,6 +12362,43 @@ impl ViewModel {
         self.status_bar.error_message = None;
         self.status_bar.status_message = Some(format!("Updated draft {}", draft_index + 1));
         Ok(())
+    }
+
+    fn set_active_search_modal_text_for_automation(&mut self, text: &str) -> Result<bool, String> {
+        match self.modal_state {
+            ModalState::RepositorySearch => {
+                let repo_selector = self.repository_selector.as_mut().ok_or_else(|| {
+                    "Repository search modal is missing selector state".to_string()
+                })?;
+                repo_selector.set_search_query(text);
+                repo_selector.error_message = None;
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.input_value = text.to_string();
+                }
+                let _ = self.refresh_active_search_modal_options();
+                self.status_bar.error_message = None;
+                self.status_bar.status_message =
+                    Some("Updated repository selector input".to_string());
+                self.needs_redraw = true;
+                Ok(true)
+            }
+            ModalState::BranchSearch => {
+                let branch_selector = self
+                    .branch_selector
+                    .as_mut()
+                    .ok_or_else(|| "Branch search modal is missing selector state".to_string())?;
+                branch_selector.set_search_query(text);
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.input_value = text.to_string();
+                }
+                let _ = self.refresh_active_search_modal_options();
+                self.status_bar.error_message = None;
+                self.status_bar.status_message = Some("Updated branch selector input".to_string());
+                self.needs_redraw = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn reset_drafts_for_automation(&mut self, keep: usize, clear_text: bool) -> Result<(), String> {

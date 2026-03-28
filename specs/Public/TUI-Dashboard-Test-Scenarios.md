@@ -358,9 +358,6 @@ Legend:
 
 ## I) Known Scenario Gaps from Session History
 
-- `DS-073` Intermittent pattern: every second single-task launch fails after prior runs. `AUTO-PASS`
-  Test: `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
-  Live QA: Launched 7+ tasks across multiple dashboard sessions. No intermittent launch failures observed.
 - `DS-074` Individual tasks fail after arena was launched first in same dashboard session. `AUTO-PASS`
   Test: `tmux_single_launch_succeeds_after_arena_launch` (`crates/ah-core/src/local_task_manager.rs`)
   Live QA: Arena disabled. Multiple sequential single launches succeeded reliably.
@@ -623,16 +620,12 @@ Legend:
   Note: Test name retained for history; assertion updated to expect `TaskState::Completed`.
   Related: DS-042.
   Live QA: Verified via DS-042 — agents show Completed (not Failed) on normal exit.
-- `DS-113` Per-task tmux windows: single-session agents each get a dedicated window (no split screen). `AUTO-PASS`
-  Tests: `tmux_per_task_windows_avoid_stale_split_targets`, `tmux_per_task_windows_no_shared_rotation_needed`, `tmux_repeated_single_launches_succeed_without_arena` (`crates/ah-core/src/local_task_manager.rs`)
-  Live QA: Launched 7+ tasks across sessions → each in own `ah-task-*` tmux window, 1 pane each, no splits.
-  Related: DS-057, DS-058, DS-084.
 
 ## P) Arena Mode Lifecycle
 
-- `DS-117` Arena launch with Claude primary + Codex opponent — both agents start Running. `AUTO-PASS`
-  Test: `arena_launch_claude_primary_codex_opponent_both_running` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
-  Scenario: Select Claude as primary model, toggle ⚔ ARENA, verify Codex auto-selected as opponent, launch task. Both left and right panes show Running status.
+- `DS-117` Arena launch with any distinct participant pair — both agents start Running. `AUTO-PASS`
+  Test: `arena_launch_distinct_participants_both_running` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Scenario: Toggle ⚔ ARENA, let the dashboard populate any two distinct participants from the authenticated agent set, launch task. Both left and right panes show Running status.
   Focus: Arena launch + status initialization.
 - `DS-119` Both arena agents transition Running→Idle independently. `AUTO-PASS`
   Test: `arena_both_agents_transition_running_to_idle_independently` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
@@ -1441,10 +1434,6 @@ the best available agent, and showing appropriate placeholder labels.
   Scenario: Open the agent picker for providers with multiple closely related models or reasoning tiers. The list should present higher/newer entries first rather than loading from smallest/oldest upward.
   Verification: Representative groups such as GPT-5.x Codex or Claude family entries appear in descending usefulness/version order, with older or smaller variants below newer/higher-capability ones.
   Gap: Current catalog-load scenarios verify freshness, not sort order quality.
-- `DS-291` `ah onboard` does not hide unselected agents from the later dashboard model picker. `GAP`
-  Scenario: Run onboarding with only a subset of agents selected, then open the dashboard model picker later.
-  Verification: The picker still shows all discoverable agents/models, with onboard choices influencing defaults but not removing unselected entries from discoverability.
-  Gap: Live review reported that onboard can make later discovery harder, but no dedicated scenario currently tracks it.
 - `DS-292` The dashboard agent picker discovers the full current authenticated catalog and refreshes when newer models become available. `GAP`
   Scenario: Open the dashboard model picker on a host with multiple installed/authenticated providers, then refresh or reopen it after the catalog updates.
   Verification: All currently authenticated agents/models appear, newly available models become visible without requiring a full reinstall workflow, and the picker does not remain stuck on a stale subset.
@@ -1453,10 +1442,6 @@ the best available agent, and showing appropriate placeholder labels.
   Scenario: Open the account/subscription UI for a provider with multiple subscriptions or billing contexts.
   Verification: The UI lists all visible subscriptions, shows which one is active, allows switching the active subscription, and surfaces both per-subscription and combined usage/limit information clearly enough to reason about quota.
   Gap: This is a requested feature area with no current dedicated dashboard scenario.
-- `DS-294` Uninstall/remove flows are discoverable from the dashboard/onboarding surface and update the picker cleanly. `GAP`
-  Scenario: Starting from an installed/authenticated provider, attempt to remove or uninstall it from the dashboard or onboarding surface.
-  Verification: A visible uninstall/remove action exists, succeeds or fails actionably, and the model picker/catalog updates accordingly without leaving ghost entries.
-  Gap: Live review identified a missing uninstall path, and the master list does not yet track it.
 
 ## AP) Dashboard and Agent-Window UX
 

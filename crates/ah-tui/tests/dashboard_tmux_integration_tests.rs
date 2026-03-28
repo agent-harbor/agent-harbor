@@ -248,8 +248,8 @@ impl TmuxDashboardHarness {
             &["list-clients", "-t", &self.session, "-F", "#{client_name}"],
             log,
         );
-        let has_attached_client = clients.status.success()
-            && !String::from_utf8_lossy(&clients.stdout).trim().is_empty();
+        let has_attached_client =
+            clients.status.success() && !String::from_utf8_lossy(&clients.stdout).trim().is_empty();
 
         if has_attached_client {
             self.tmux_ok(&["switch-client", "-t", window_target], log, context);

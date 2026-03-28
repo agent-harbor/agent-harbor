@@ -51,9 +51,8 @@ fn derive_targeted_section(source: &str, scenario_id: &str) -> Option<String> {
 
     for line in source.lines() {
         let trimmed = line.trim();
-        if let Some(section_suffix) = trimmed
-            .strip_prefix("run_section_")
-            .and_then(|rest| rest.strip_suffix("() {"))
+        if let Some(section_suffix) =
+            trimmed.strip_prefix("run_section_").and_then(|rest| rest.strip_suffix("() {"))
         {
             current_section = Some(section_suffix.to_ascii_uppercase());
             continue;
@@ -328,6 +327,53 @@ fn qa_script_waits_for_new_task_artifacts_in_attached_mode() {
     writeln!(log, "PASS: attached launches wait for new task artifacts").unwrap();
 }
 
+/// Fresh rebuilt dashboard reruns should use generic control-socket inspect and
+/// target ids instead of attached-only helpers, so launch and task-card checks
+/// keep working outside attach mode.
+#[test]
+fn qa_script_fresh_dashboard_paths_use_generic_control_targets() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_fresh_dashboard_paths_use_generic_control_targets");
+
+    let source = read_qa_script();
+    let visible_count_fn = source
+        .split("attached_visible_task_count() {")
+        .nth(1)
+        .expect("attached_visible_task_count() should exist");
+    let focus_fn = source
+        .split("focus_draft_textarea() {")
+        .nth(1)
+        .expect("focus_draft_textarea() should exist");
+    let launch_fn = source
+        .split("launch_single_task() {")
+        .nth(1)
+        .expect("launch_single_task() should exist");
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+
+    assert!(
+        source.contains("dashboard_inspect_json() {")
+            && visible_count_fn.contains("dashboard_inspect_json 2>/dev/null")
+            && focus_fn.contains("dashboard_click_target \"draft-action:new-task\"")
+            && launch_fn.contains(
+                "replace_primary_draft_text_exact \"$prompt\" || type_prompt \"$prompt\""
+            )
+            && launch_fn.contains(
+                "dashboard_click_target \"draft-action:go\" || dashboard_send_keys Enter"
+            )
+            && section_a.contains("inspect_json=\"$(dashboard_inspect_json 2>/dev/null || true)\"")
+            && section_a.contains("dashboard_click_target \"$task_target\"")
+            && section_a.contains("dashboard_click_target \"$info_target\"")
+            && section_a.contains("dashboard_click_target \"$open_target\""),
+        "Fresh rebuilt live reruns should use generic dashboard inspect plus explicit New Task/GO/task-card targets instead of attached-only inspect and click helpers"
+    );
+
+    writeln!(
+        log,
+        "PASS: fresh dashboard reruns use generic control targets"
+    )
+    .unwrap();
+}
+
 /// Task-card action checks in the attached runner should use inspect-driven
 /// action ids instead of scraping rendered text positions.
 #[test]
@@ -368,8 +414,8 @@ fn qa_script_selects_visible_task_card_before_action_assertions() {
 
     assert!(
         helper_fn.contains("visible_tasks[0].target_id")
-            && helper_fn.contains("control_click_target \"$task_target\""),
-        "visible_task_action_target() should select the first visible task card before it retries action lookup"
+            && helper_fn.contains("dashboard_click_target \"$task_target\""),
+        "visible_task_action_target() should select the first visible task card through the generic dashboard click helper before it retries action lookup"
     );
 
     writeln!(
@@ -456,9 +502,9 @@ fn qa_script_no_longer_uses_stale_delivery_method_field() {
     .unwrap();
 }
 
-/// Arena primary-agent selection should prefer the direct draft-agent setter
-/// with exact display names so it does not depend on the flakier modal path for
-/// the first model choice in arena mode.
+/// Arena launch verification should wait for the live dashboard to hydrate two
+/// distinct participants before it tries to launch, instead of depending on a
+/// hard-coded primary-agent replacement path.
 #[test]
 fn qa_script_uses_direct_primary_agent_setter_for_arena() {
     let (mut log, _log_path) =
@@ -469,13 +515,15 @@ fn qa_script_uses_direct_primary_agent_setter_for_arena() {
     let arena_fn = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
 
     assert!(
-        arena_fn.contains("set_attached_dashboard_agents \"$primary_profile\""),
-        "arena runner should use the direct draft-agent setter for the primary arena agent"
+        arena_fn.contains("wait_for_dashboard_draft_primary_agent 20")
+            && arena_fn.contains("arena_draft_has_distinct_participants \"$inspect_json\"")
+            && arena_fn.contains("Arena did not populate two distinct participants before launch"),
+        "arena runner should wait for the live draft to hydrate a distinct participant pair before launch"
     );
 
     writeln!(
         log,
-        "PASS: arena primary-agent path uses the direct draft-agent setter"
+        "PASS: arena launch waits for a distinct hydrated participant pair"
     )
     .unwrap();
 }
@@ -911,8 +959,11 @@ fn qa_script_branch_restore_waits_for_base_branch_after_modal_apply() {
     assert!(
         restore.contains("replace_modal_text_input_exact \"${ATTACHED_BASE_BRANCH}\"")
             && restore.contains("for wait_attempt in $(seq 1 20); do")
-            && restore.contains("[[ \"$current_branch\" == \"$ATTACHED_BASE_BRANCH\" ]] && break"),
-        "branch baseline restore should replace the modal input with the exact base branch and wait for the draft branch field to settle before declaring drift"
+            && restore.contains("[[ \"$current_branch\" == \"$ATTACHED_BASE_BRANCH\" ]] && break")
+            && restore.contains(
+                "\"$current_branch\" != \"$ATTACHED_BASE_BRANCH\" && \"$current_branch\" != \"-\""
+            ),
+        "branch baseline restore should replace the modal input with the exact base branch when needed, while tolerating the fresh-dashboard '-' placeholder"
     );
 
     writeln!(
@@ -942,6 +993,32 @@ fn qa_script_ds032_replaces_missing_repository_path_exactly() {
     writeln!(
         log,
         "PASS: DS-032 uses exact modal replacement for the missing path check"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds032_uses_dashboard_modal_state_helpers_for_non_attached_runs() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds032_uses_dashboard_modal_state_helpers_for_non_attached_runs",
+    );
+
+    let source = read_qa_script();
+    let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
+
+    assert!(
+        source.contains("dashboard_modal_kind() {")
+            && source.contains("dashboard_modal_input_value() {")
+            && section_d
+                .contains("if [[ \"$(dashboard_modal_kind)\" == \"repository_selector\" ]]; then")
+            && section_d
+                .contains("if [[ \"$(dashboard_modal_input_value)\" == \"$missing_path\" ]]; then"),
+        "DS-032 and DS-033 should read the modal kind and input value through the generic dashboard helpers so non-attached live runs do not false-fail on attached-only inspect paths"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-032 and DS-033 use dashboard modal state helpers in non-attached runs"
     )
     .unwrap();
 }
@@ -1126,13 +1203,291 @@ fn qa_script_control_send_replace_waits_for_draft_text_settle() {
     assert!(
         helper.contains("wait_for_attached_primary_draft_text \"$text\" 5")
             && helper.contains("attached_primary_draft_field description")
+            && helper.contains("focus_draft_textarea || true")
+            && helper.contains("send_keys End")
             && helper.contains("while ((attempts < 3)); do"),
-        "control_send_replace should retry and wait for the draft description to reflect the replacement text before proceeding"
+        "control_send_replace should retry, wait for the draft description to reflect the replacement text, and restore the attached caret to end-of-line before follow-up typing"
     );
 
     writeln!(
         log,
-        "PASS: control_send_replace waits for the draft text to settle before continuing"
+        "PASS: control_send_replace waits for draft settle and restores the attached caret to end-of-line"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_modal_replace_uses_control_replace_and_waits_for_modal_input() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_attached_modal_replace_uses_control_replace_and_waits_for_modal_input",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("replace_modal_text_input_exact() {")
+        .nth(1)
+        .expect("replace_modal_text_input_exact() should exist");
+
+    assert!(
+        source.contains("dashboard_control_replace_text() {")
+            && source.contains("dashboard_modal_input_value() {")
+            && source.contains("wait_for_dashboard_modal_input_value() {")
+            && helper.contains("dashboard_control_replace_text \"$text\"")
+            && helper.contains("wait_for_dashboard_modal_input_value \"$text\" 5")
+            && helper.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then"),
+        "replace_modal_text_input_exact should use the control-socket replace path and wait for the dashboard modal input value to settle before falling back to tmux typing"
+    );
+
+    writeln!(
+        log,
+        "PASS: modal replacement uses control replace and waits for dashboard modal input settle"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_non_attached_modal_open_prefers_dashboard_socket_control_targets() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_non_attached_modal_open_prefers_dashboard_socket_control_targets",
+    );
+
+    let source = read_qa_script();
+    let repo_helper = source
+        .split("open_repository_modal() {")
+        .nth(1)
+        .expect("open_repository_modal() should exist");
+    let branch_helper = source
+        .split("open_branch_modal() {")
+        .nth(1)
+        .expect("open_branch_modal() should exist");
+
+    assert!(
+        source.contains("dashboard_control_socket_path() {")
+            && source.contains("dashboard_control_inspect_json() {")
+            && source.contains("dashboard_click_target() {")
+            && source.contains("wait_for_dashboard_modal_kind() {")
+            && repo_helper.contains("dashboard_click_target \"draft-action:repository\"")
+            && repo_helper.contains("wait_for_dashboard_modal_kind \"repository_selector\" 5")
+            && branch_helper.contains("dashboard_click_target \"draft-action:branch\"")
+            && branch_helper.contains("wait_for_dashboard_modal_kind \"branch_selector\" 5"),
+        "non-attached selector modal helpers should use the dashboard control socket and target ids before falling back to tmux tab/click heuristics"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached selector modal helpers prefer dashboard socket control targets"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_non_attached_modal_option_helpers_use_dashboard_socket_inspect() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_non_attached_modal_option_helpers_use_dashboard_socket_inspect",
+    );
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("dashboard_control_inspect_json() {")
+            && source.contains("attached_modal_option_count() {")
+            && source.contains("attached_modal_option_text_by_index() {")
+            && source.contains("attached_modal_has_option_text() {")
+            && source.contains("dashboard_control_inspect_json 2>/dev/null | jq -r '(.dashboard.active_modal.options // []) | length'")
+            && source.contains("dashboard_control_inspect_json 2>/dev/null | jq -e --arg text \"$text\" '"),
+        "non-attached modal option helpers should read active modal options through the dashboard control socket"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached modal option helpers use dashboard socket inspect"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_dashboard_start_timeout_defaults_to_sixty_seconds() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_dashboard_start_timeout_defaults_to_sixty_seconds");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("DASHBOARD_START_TIMEOUT=\"${QA_DASHBOARD_START_TIMEOUT:-60}\""),
+        "dashboard start timeout should default to 60 seconds to absorb slower fresh live startup without requiring per-run env overrides"
+    );
+
+    writeln!(log, "PASS: dashboard start timeout defaults to 60 seconds").unwrap();
+}
+
+#[test]
+fn qa_script_primary_draft_field_helper_uses_dashboard_socket_when_not_attached() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_primary_draft_field_helper_uses_dashboard_socket_when_not_attached",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("attached_primary_draft_field() {")
+        .nth(1)
+        .expect("attached_primary_draft_field() should exist");
+
+    assert!(
+        helper.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && helper.contains("dashboard_control_inspect_json 2>/dev/null | jq -r --arg key \"$key\" '.dashboard.drafts[0][$key] // empty'"),
+        "primary draft field lookup should fall back to dashboard-socket inspect when the live QA run is not attached"
+    );
+
+    writeln!(
+        log,
+        "PASS: primary draft field helper uses dashboard socket inspect when not attached"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_launch_option_verification_uses_dashboard_socket_when_not_attached() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_launch_option_verification_uses_dashboard_socket_when_not_attached",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("draft_option_value() {")
+        .nth(1)
+        .expect("draft_option_value() should exist");
+
+    assert!(
+        helper.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && helper.contains("control_inspect_json 2>/dev/null | jq -r --arg key \"$key\" '")
+            && helper.contains(
+                "dashboard_control_inspect_json 2>/dev/null | jq -r --arg key \"$key\" '"
+            ),
+        "launch-option verification should read draft values through the dashboard socket during non-attached live reruns"
+    );
+
+    writeln!(
+        log,
+        "PASS: launch-option verification uses dashboard socket inspect when not attached"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_non_attached_launch_options_modal_prefers_dashboard_targets() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_non_attached_launch_options_modal_prefers_dashboard_targets",
+    );
+
+    let source = read_qa_script();
+    let open_helper = source
+        .split("open_launch_options_modal() {")
+        .nth(1)
+        .expect("open_launch_options_modal() should exist");
+    let save_helper = source
+        .split("save_launch_options_modal() {")
+        .nth(1)
+        .expect("save_launch_options_modal() should exist");
+
+    assert!(
+        open_helper.contains("if dashboard_click_target \"draft-action:advanced\" && wait_for_dashboard_modal_kind \"launch_options\" 5; then")
+            && open_helper.contains("dashboard_send_keys C-Enter || send_keys C-Enter")
+            && save_helper.contains("control_click_target \"modal-button:launch_options:accept\" || dashboard_send_keys Enter || send_keys Enter")
+            && save_helper.contains("wait_for_attached_modal_kind \"\" 5 && return 0"),
+        "non-attached launch-options open/save should prefer explicit dashboard targets and wait for the modal to close instead of relying only on raw key chords"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached launch-options modal path prefers dashboard targets"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_repository_selection_acceptance_waits_for_settle_in_section_d() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_repository_selection_acceptance_waits_for_settle_in_section_d",
+    );
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("wait_for_repository_selection() {")
+            && source.contains("dashboard_send_keys() {")
+            && source.contains("restore_repository_selection_baseline() {")
+            && source.contains("wait_for_attached_modal_option_prefix() {")
+            && source.contains("wait_for_attached_modal_selected_index() {")
+            && source
+                .contains("wait_for_attached_modal_option_prefix \"${repo_selection_prefix}\" 5")
+            && source.contains("dashboard_send_keys Enter")
+            && source.contains("wait_for_attached_modal_selected_index \"$arrow_target_index\" 3")
+            && source.contains("wait_for_repository_selection \"$arrow_target_text\" 5 || true")
+            && source.contains("wait_for_repository_selection \"$arrow_target_text\" 2")
+            && source.contains("restore_repository_selection_baseline \"$repo_root\" || true")
+            && source.contains("dashboard_click_target \"$suggestion_target\"")
+            && source.contains("wait_for_repository_selection \"$click_target_text\" 5 || true")
+            && source.contains("wait_for_repository_selection \"$click_target_text\" 1"),
+        "Section D repository acceptance checks should wait for prefix-matching live suggestions, confirm the modal highlight reached the requested suggestion before Enter, drive keyboard acceptance through the dashboard control socket, restore the repository baseline for later checks, then wait for the selected repository field to settle and use the generic dashboard click helper"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section D repository acceptance waits for live suggestion settle, confirms the selected index before Enter, uses dashboard keyboard control, restores the repository baseline, and uses dashboard click helper"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_close_visible_modal_waits_for_modal_to_clear() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_close_visible_modal_waits_for_modal_to_clear");
+
+    let source = read_qa_script();
+    let helper = source
+        .split("close_visible_modal_if_any() {")
+        .nth(1)
+        .expect("close_visible_modal_if_any() should exist");
+
+    assert!(
+        helper.contains("while ((attempts < 5)); do")
+            && helper.contains("inspect_json=\"$(dashboard_inspect_json 2>/dev/null || true)\"")
+            && helper.contains(".dashboard.active_modal.kind // empty")
+            && helper.contains("dashboard_send_keys Escape || send_keys Escape")
+            && helper.contains("wait_for_dashboard_modal_kind \"\" 3")
+            && helper.contains("return 0"),
+        "close_visible_modal_if_any should retry Escape through the generic dashboard control path and verify that the live modal cleared before returning"
+    );
+
+    writeln!(
+        log,
+        "PASS: close_visible_modal_if_any waits for the live modal to clear"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_control_inspect_json_filters_error_envelopes() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_control_inspect_json_filters_error_envelopes");
+
+    let source = read_qa_script();
+    let helper = source
+        .split("control_inspect_json() {")
+        .nth(1)
+        .expect("control_inspect_json() should exist");
+
+    assert!(
+        helper.contains("inspect_json=\"$(")
+            && helper.contains("inspect --scope all --json 2>/dev/null || true")
+            && helper.contains("(.error // false) == true")
+            && helper.contains("printf '%s\\n' \"$inspect_json\""),
+        "control_inspect_json should suppress named-socket error envelopes so attached helpers do not parse them as live dashboard state"
+    );
+
+    writeln!(
+        log,
+        "PASS: control_inspect_json filters named-socket error envelopes"
     )
     .unwrap();
 }
@@ -1151,9 +1506,17 @@ fn qa_script_uses_disabled_sandbox_for_attached_baseline() {
         .nth(1)
         .expect("restore_attached_primary_draft_launch_defaults() should exist");
     assert!(
-        restore_fn
-            .contains("apply_attached_launch_options \"disabled\" \"auto\" \"auto\" \"branch\""),
-        "attached baseline launch defaults should restore disabled/auto/auto so only sandbox-specific scenarios opt into local/devcontainer/vm"
+        restore_fn.contains("inspect_json=\"$(control_inspect_json 2>/dev/null || true)\"")
+            && restore_fn
+                .contains("(.dashboard.drafts[0].sandbox_profile // \"disabled\") == \"disabled\"")
+            && restore_fn
+                .contains("(.dashboard.drafts[0].working_copy_mode // \"auto\") == \"auto\"")
+            && restore_fn.contains("(.dashboard.drafts[0].fs_snapshots // \"auto\") == \"auto\"")
+            && restore_fn.contains("return 0")
+            && restore_fn.contains(
+                "apply_attached_launch_options \"disabled\" \"auto\" \"auto\" \"branch\""
+            ),
+        "attached baseline launch defaults should short-circuit when disabled/auto/auto is already present and otherwise restore that baseline so only sandbox-specific scenarios opt into local/devcontainer/vm"
     );
 
     let wait_fn = source
@@ -1161,13 +1524,14 @@ fn qa_script_uses_disabled_sandbox_for_attached_baseline() {
         .nth(1)
         .expect("wait_for_attached_primary_draft_baseline() should exist");
     assert!(
-        wait_fn.contains("(.dashboard.drafts[0].sandbox_profile // \"disabled\") == \"disabled\""),
-        "attached baseline wait should verify the draft has returned to disabled sandbox mode"
+        wait_fn.contains("(.dashboard.drafts[0].sandbox_profile // \"disabled\") == \"disabled\"")
+            && wait_fn.contains("or ((.dashboard.drafts[0].branch // \"\") == \"-\")"),
+        "attached baseline wait should verify disabled sandbox mode and tolerate the fresh-dashboard '-' branch placeholder"
     );
 
     writeln!(
         log,
-        "PASS: attached baseline restore/wait contract expects disabled sandbox mode"
+        "PASS: attached baseline restore/wait contract expects disabled sandbox mode and tolerates '-' branch placeholders"
     )
     .unwrap();
 }
@@ -1202,8 +1566,9 @@ fn qa_script_waits_for_dashboard_targets_before_clicking() {
 }
 
 /// The attached Section A newline demo should explicitly close stale modals and
-/// refocus the draft textarea before typing, otherwise multiline input can be
-/// sent into a leftover selector modal instead of the task description.
+/// seed the first line through the control socket, then use the dashboard's
+/// normalized newline alias for attached multiline checks so the live runner is
+/// not blocked by tmux's Shift+Enter synthesis gaps.
 #[test]
 fn qa_script_refocuses_textarea_before_ds011_newline_demo() {
     let (mut log, _log_path) =
@@ -1211,18 +1576,86 @@ fn qa_script_refocuses_textarea_before_ds011_newline_demo() {
 
     let source = read_qa_script();
     let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+    let ds011 = section_a
+        .split("if should_run \"DS-011\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-012\"; then").next())
+        .expect("DS-011 block should exist");
+    let ds012 = section_a
+        .split("if should_run \"DS-012\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-003\"; then").next())
+        .expect("DS-012 block should exist");
 
     assert!(
-        section_a.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
-            && section_a.contains("close_visible_modal_if_any")
-            && section_a.contains("focus_draft_textarea")
-            && section_a.contains("type_prompt \"first line\""),
-        "Section A should close stale modals and refocus the draft textarea before the DS-011 newline demo"
+        ds011.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && ds011.contains("close_visible_modal_if_any")
+            && ds011.contains("focus_draft_textarea")
+            && ds011.contains("local expected_multiline_text=$'first line\\nsecond line'")
+            && ds011.contains("control_send_replace \"first line\" || true")
+            && ds011.contains("tmux does not reliably synthesize Shift+Enter")
+            && ds011.contains("send_keys C-j")
+            && ds011.contains("send_literal_slow \"second line\"")
+            && ds011.contains(
+                "wait_for_attached_primary_draft_text \"$expected_multiline_text\" 5 || true"
+            )
+            && ds011
+                .contains("[[ \"$pane\" == *\"first line\"* && \"$pane\" == *\"second line\"* ]]")
+            && ds012.contains("local expected_multiline_text=$'first line\\nsecond line'")
+            && ds012.contains("control_send_replace \"first line\" || true")
+            && ds012.contains("send_keys C-j")
+            && ds012.contains("send_literal_slow \"second line\"")
+            && ds012.contains(
+                "wait_for_attached_primary_draft_text \"$expected_multiline_text\" 5 || true"
+            )
+            && ds012
+                .contains("[[ \"$pane\" == *\"first line\"* && \"$pane\" == *\"second line\"* ]]"),
+        "Section A should drive attached DS-011/DS-012 through the reliable control-socket-plus-newline-alias path before multiline verification"
     );
 
     writeln!(
         log,
-        "PASS: Section A refocuses the draft textarea before the DS-011 newline demo"
+        "PASS: Section A uses the attached newline alias path for DS-011/DS-012"
+    )
+    .unwrap();
+}
+
+/// Fresh rebuilt Section A reruns should replace the multiline seed text
+/// before issuing newline keys so stale scenario announcements do not leak into
+/// DS-011/DS-012.
+#[test]
+fn qa_script_resets_non_attached_multiline_seed_before_ds011_ds012() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_resets_non_attached_multiline_seed_before_ds011_ds012");
+
+    let source = read_qa_script();
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+    let ds011 = section_a
+        .split("if should_run \"DS-011\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-012\"; then").next())
+        .expect("DS-011 block should exist");
+    let ds012 = section_a
+        .split("if should_run \"DS-012\"; then")
+        .nth(1)
+        .and_then(|tail| tail.split("if should_run \"DS-003\"; then").next())
+        .expect("DS-012 block should exist");
+
+    assert!(
+        ds011.contains("close_visible_modal_if_any || true")
+            && ds011.contains("replace_primary_draft_text_exact \"first line\" || true")
+            && ds011.contains("dashboard_send_keys S-Enter || send_keys S-Enter")
+            && ds011.contains("send_literal_slow \"second line\"")
+            && ds012.contains("close_visible_modal_if_any || true")
+            && ds012.contains("replace_primary_draft_text_exact \"first line\" || true")
+            && ds012.contains("dashboard_send_keys C-j || send_keys C-j")
+            && ds012.contains("send_literal_slow \"second line\""),
+        "Fresh Section A newline demos should clear stale modals, replace the first line exactly, and use the generic dashboard key path so DS-011/DS-012 operate on the live draft"
+    );
+
+    writeln!(
+        log,
+        "PASS: fresh Section A multiline demos clear stale modals and reset the first line before newline keys"
     )
     .unwrap();
 }
@@ -1263,7 +1696,7 @@ fn qa_script_section_a_covers_first_dashboard_pack_explicitly() {
             && section_a.contains("max_label_hits_per_line")
             && section_a.contains("resize_dashboard_window 80 24")
             && section_a.contains("resize_dashboard_window 200 50")
-            && section_a.contains("send-keys --target dashboard Shift-Enter"),
+            && section_a.contains("send_keys S-Enter"),
         "Section A should explicitly cover DS-002, DS-006, DS-007, and DS-012 with live grid, task-card action, newline checks, and preflight scenario announcements before shared task-card prep"
     );
 
@@ -1293,11 +1726,18 @@ fn qa_script_sections_a_and_b_honor_should_run_for_targeted_reruns() {
             && section_a.contains("if should_run \"DS-007\"")
             && section_a.contains("if should_run \"DS-011\"")
             && section_a.contains("if should_run \"DS-012\"")
+            && section_a.contains("local run_post_grid=false")
+            && section_a.contains("should_run \"DS-011\" && run_post_grid=true || true")
+            && section_a.contains("should_run \"DS-012\" && run_post_grid=true || true")
+            && section_a.contains("should_run \"DS-003\" && run_post_grid=true || true")
+            && section_a.contains("should_run \"DS-004\" && run_post_grid=true || true")
+            && section_a.contains("if [[ \"$run_post_grid\" == \"true\" ]]; then")
+            && section_a.contains("clear_visible_tasks_in_attached_dashboard || true")
             && section_b.contains(
                 "if should_run \"DS-019\" || should_run \"DS-018\" || should_run \"DS-014\""
             )
             && section_b.contains("if should_run \"DS-014\""),
-        "Sections A and B should honor should_run() so targeted reruns can isolate DS-001..DS-014 without unrelated scenario leakage"
+        "Sections A and B should honor should_run() so targeted reruns can isolate DS-001..DS-014 without unrelated scenario leakage or post-grid cleanup from later Section A checks"
     );
 
     writeln!(
@@ -1325,15 +1765,18 @@ fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
 
     assert!(
         fn_body.contains("attached_draft_agents_match \"$expected_json\"")
-            && fn_body.contains("while ((attempts < 12))")
+            && fn_body.contains("local max_attempts=12")
+            && fn_body.contains("while ((attempts < max_attempts))")
             && fn_body.contains("verify_attempts=0")
             && fn_body.contains("while ((verify_attempts < 12))")
             && fn_body.contains(
                 "if [[ \"$error_output\" == *\"Unknown dashboard agent display name\"* ]]"
             )
-            && fn_body.contains("while ((attempts < 40))")
+            && fn_body.contains("selector_fallback_hint=true")
+            && fn_body.contains("max_attempts=80")
+            && fn_body.contains("sleep_ms 500")
             && fn_body.contains("sleep_ms 250"),
-        "direct attached draft-agent restore should check current selection first, verify that successful set-draft-agents calls actually applied, retry while the catalog settles, and suppress transient unknown-display-name startup errors once the desired selection appears"
+        "direct attached draft-agent restore should check current selection first, verify that successful set-draft-agents calls actually applied, and extend retries while the catalog settles through transient unknown-display-name startup races"
     );
 
     writeln!(
@@ -1638,26 +2081,65 @@ fn qa_script_section_p_honors_should_run_for_ds117_and_ds210() {
     assert!(
         section_p.contains("local run_ds117=false")
             && section_p.contains("local run_ds210=false")
+            && section_p.contains(
+                "local previous_default_agent_config_mode=\"${DEFAULT_AGENT_CONFIG_MODE:-single}\""
+            )
+            && section_p.contains("DEFAULT_AGENT_CONFIG_MODE=\"none\"")
             && section_p.contains("should_run \"DS-117\" && run_ds117=true || true")
             && section_p.contains("should_run \"DS-210\" && run_ds210=true || true")
-            && section_p.contains("default_display_profile_for_agent_label \"Codex\"")
-            && section_p.contains("default_display_profile_for_agent_label \"Claude\"")
             && section_p.contains(
                 "if [[ \"$run_ds117\" != \"true\" && \"$run_ds210\" != \"true\" ]]; then"
             )
             && section_p.contains("if [[ \"$run_ds117\" == \"true\" ]]; then")
-            && section_p.contains(
-                "expected_arena_agents_json=\"$(printf '%s\\n%s\\n' \"$primary_profile\" \"$opponent_profile\" | jq -R . | jq -s .)\""
-            )
-            && section_p.contains("attached_draft_agents_match \"$expected_arena_agents_json\"")
-            && section_p.contains("Arena participants did not settle on ${primary_profile} vs ${opponent_profile} before launch")
-            && section_p.contains("if [[ \"$run_ds117\" != \"true\" ]]; then"),
-        "Section P should isolate DS-117 and DS-210 so targeted reruns do not force an obsolete deterministic arena launch path"
+            && section_p.contains("launch_scenario=\"DS-117\"")
+            && section_p.contains("launch_scenario=\"DS-210\"")
+            && section_p.contains("if ! open_agent_selector_modal || ! wait_for_attached_modal_option_count_at_least 1 20; then")
+            && section_p.contains("Agent catalog did not load before arena toggle")
+            && section_p.contains("inspect_json=\"$(dashboard_inspect_json 2>/dev/null || true)\"")
+            && section_p.contains("arena_draft_has_distinct_participants \"$inspect_json\"")
+            && section_p.contains("Arena did not populate two distinct participants before launch")
+            && section_p.contains("close_visible_modal_if_any || true")
+            && section_p.contains("replace_primary_draft_text_exact \"$(scenario_prompt \"$launch_scenario\" \"arena\" \"$iter\")\" ||")
+            && section_p.contains("type_prompt \"$(scenario_prompt \"$launch_scenario\" \"arena\" \"$iter\")\"")
+            && section_p.contains("if [[ \"$run_ds117\" != \"true\" ]]; then")
+            && section_p.contains("DEFAULT_AGENT_CONFIG_MODE=\"$previous_default_agent_config_mode\""),
+        "Section P should isolate DS-117 and DS-210 without pinning arena launches to an obsolete deterministic agent pairing"
     );
 
     writeln!(
         log,
         "PASS: Section P honors should_run for DS-117 and DS-210"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_arena_participant_check_accepts_any_distinct_pair() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_arena_participant_check_accepts_any_distinct_pair");
+
+    let source = read_qa_script();
+    let helper = source
+        .split("arena_draft_has_distinct_participants() {")
+        .nth(1)
+        .and_then(|tail| tail.split("visible_task_id() {").next())
+        .expect("arena_draft_has_distinct_participants() should exist");
+
+    assert!(
+        helper.contains("inspect_json=\"$(dashboard_inspect_json 2>/dev/null || true)\"")
+            && helper.contains("(.dashboard.drafts[0].arena_mode_enabled // false) == true")
+            && helper.contains("((.dashboard.drafts[0].selected_agents // []) | length >= 2)")
+            && helper.contains("((.dashboard.drafts[0].selected_agents[0] // \"\") != \"\")")
+            && helper.contains("((.dashboard.drafts[0].selected_agents[1] // \"\") != \"\")")
+            && helper.contains(
+                "((.dashboard.drafts[0].selected_agents[0]) != (.dashboard.drafts[0].selected_agents[1]))"
+            ),
+        "Arena participant readiness should accept any distinct populated pair instead of hard-coding a specific Claude-vs-Codex launch contract"
+    );
+
+    writeln!(
+        log,
+        "PASS: arena participant readiness accepts any distinct pair"
     )
     .unwrap();
 }
@@ -1675,15 +2157,95 @@ fn qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard() {
 
     assert!(
         stop_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
-            && stop_fn.contains("stop_ephemeral_attached_tmux_client")
             && stop_fn.contains("Leaving attached dashboard '${ATTACH_NAME}' running; the next start_dashboard call will re-prepare it")
             && !stop_fn.contains("prepare_attached_dashboard || true"),
-        "Attached stop_dashboard should tear down any ephemeral client and return immediately instead of running another full prepare/reset cycle"
+        "Attached stop_dashboard should return immediately without a second prepare cycle and leave shared attached-client cleanup to the end of the run"
     );
 
     writeln!(
         log,
         "PASS: attached stop_dashboard returns immediately without a second prepare"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_cleanup_runs_once_at_exit() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_cleanup_runs_once_at_exit");
+
+    let source = read_qa_script();
+    let cleanup_fn = source
+        .split("cleanup_live_qa() {")
+        .nth(1)
+        .expect("cleanup_live_qa() should exist");
+    let main_fn = source.split("main() {").nth(1).expect("main() should exist");
+
+    assert!(
+        cleanup_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && cleanup_fn.contains("stop_ephemeral_attached_tmux_client")
+            && main_fn.contains("trap cleanup_live_qa EXIT"),
+        "Attached live QA should keep the shared helper client alive across section boundaries and clean it up once when the script exits"
+    );
+
+    writeln!(log, "PASS: attached cleanup is deferred to an EXIT trap").unwrap();
+}
+
+#[test]
+fn qa_script_attached_client_teardown_is_bounded() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_client_teardown_is_bounded");
+
+    let source = read_qa_script();
+    let stop_fn = source
+        .split("stop_ephemeral_attached_tmux_client() {")
+        .nth(1)
+        .expect("stop_ephemeral_attached_tmux_client() should exist");
+
+    assert!(
+        stop_fn.contains("local pid=\"${EPHEMERAL_ATTACHED_CLIENT_PID}\"")
+            && stop_fn
+                .contains("local start_token=\"${EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN:-}\"")
+            && stop_fn
+                .contains("if ! process_matches_start_token \"${pid}\" \"${start_token}\"; then")
+            && stop_fn.contains("local elapsed=0")
+            && stop_fn
+                .contains("while process_matches_start_token \"${pid}\" \"${start_token}\"; do")
+            && stop_fn.contains("if ((elapsed >= 20)); then")
+            && stop_fn.contains("kill -KILL \"${pid}\" >/dev/null 2>&1 || true")
+            && stop_fn.contains("sleep_ms 100")
+            && stop_fn.contains("wait \"${pid}\" 2>/dev/null || true"),
+        "Attached tmux client teardown should verify the helper identity, poll with a short timeout, and force-kill only the matching helper so agent handoff cannot hang or kill a reused PID"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached client teardown uses bounded wait with identity-checked kill fallback"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_attached_client_teardown_tracks_helper_start_token() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_client_teardown_tracks_helper_start_token");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=\"\"")
+            && source.contains("process_start_token() {")
+            && source.contains("process_matches_start_token() {")
+            && source.contains(
+                "EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=\"$(process_start_token \"${EPHEMERAL_ATTACHED_CLIENT_PID}\")\""
+            )
+            && source.contains("EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=\"\""),
+        "Attached tmux helper teardown should track and clear a helper start token so stale cached PIDs cannot terminate a reused process"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached client teardown tracks and clears a helper start token"
     )
     .unwrap();
 }
@@ -1756,6 +2318,36 @@ fn qa_script_attached_input_helpers_ensure_ephemeral_client() {
     writeln!(
         log,
         "PASS: attached input helpers ensure an ephemeral tmux client"
+    )
+    .unwrap();
+}
+
+/// Non-attached literal typing should prefer the live dashboard control socket
+/// so rebuilt-dashboard text injection does not lose characters mid-string.
+#[test]
+fn qa_script_non_attached_literal_helpers_use_dashboard_socket() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_non_attached_literal_helpers_use_dashboard_socket");
+
+    let source = read_qa_script();
+    let send_literal_fn =
+        source.split("send_literal() {").nth(1).expect("send_literal() should exist");
+    let send_literal_slow_fn = source
+        .split("send_literal_slow() {")
+        .nth(1)
+        .expect("send_literal_slow() should exist");
+
+    assert!(
+        send_literal_fn.contains("socket_path=\"$(dashboard_control_socket_path)\"")
+            && send_literal_fn.contains("--dashboard-socket \"$socket_path\" send-keys --target dashboard --literal \"$text\"")
+            && send_literal_slow_fn.contains("socket_path=\"$(dashboard_control_socket_path)\"")
+            && send_literal_slow_fn.contains("--dashboard-socket \"$socket_path\" send-keys --target dashboard --literal \"$text\""),
+        "Non-attached send_literal/send_literal_slow helpers should use the dashboard control socket before falling back to raw tmux literal typing"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached literal helpers prefer the dashboard control socket"
     )
     .unwrap();
 }
@@ -1879,7 +2471,7 @@ fn qa_script_targeted_live_sections_preserve_startup_isolation_and_fresh_boot_ti
         .expect("run_section_an() should exist");
 
     assert!(
-        source.contains("DASHBOARD_START_TIMEOUT=\"${QA_DASHBOARD_START_TIMEOUT:-45}\"")
+        source.contains("DASHBOARD_START_TIMEOUT=\"${QA_DASHBOARD_START_TIMEOUT:-60}\"")
             && source
                 .contains("wait_for_pattern \"New Task|ARENA|GO\" \"$DASHBOARD_START_TIMEOUT\"")
             && section_al.contains("if should_run \"DS-285\"; then")
@@ -1933,7 +2525,7 @@ fn qa_script_ds249_and_ds250_focus_non_text_dashboard_context_first() {
 
     assert!(
         focus_helper.contains("launch_task_for_current_agent \"DS-249 shortcut help context demo")
-            && focus_helper.contains("control_click_target \"task-card:${task_id}\"")
+            && focus_helper.contains("dashboard_click_target \"task-card:${task_id}\"")
             && section_s.contains("ensure_non_text_dashboard_focus_for_help_overlay || true")
             && section_s.contains("[[ \"$(attached_modal_title)\" == \"Keyboard Shortcuts\" ]]"),
         "DS-249/250 should establish a non-text dashboard focus before exercising question-mark help and verify the overlay via inspect-backed modal state"
@@ -1960,7 +2552,7 @@ fn qa_script_attached_reset_drafts_ensures_client_and_timeout() {
     assert!(
         reset_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
             && reset_fn.contains("ensure_attached_tmux_client 0 || true")
-            && reset_fn.contains("timeout 10 \"${args[@]}\" >/dev/null"),
+            && reset_fn.contains("reset_err=\"$(timeout 10 \"${args[@]}\" 2>&1 >/dev/null)\""),
         "Attached reset-drafts should provision an ephemeral client and time out instead of hanging the whole rerun"
     );
 
@@ -1973,9 +2565,8 @@ fn qa_script_attached_reset_drafts_ensures_client_and_timeout() {
 
 #[test]
 fn qa_script_attached_reset_drafts_retries_until_baseline_settles() {
-    let (mut log, _log_path) = common::create_test_log(
-        "qa_script_attached_reset_drafts_retries_until_baseline_settles",
-    );
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_attached_reset_drafts_retries_until_baseline_settles");
 
     let source = read_qa_script();
     let reset_fn = source
@@ -1988,8 +2579,7 @@ fn qa_script_attached_reset_drafts_retries_until_baseline_settles() {
             && source.contains("wait_for_attached_draft_reset_state() {")
             && reset_fn.contains("while ((attempts < 3)); do")
             && reset_fn.contains("reset_err=\"$(timeout 10 \"${args[@]}\" 2>&1 >/dev/null)\"")
-            && reset_fn
-                .contains("wait_for_attached_draft_reset_state \"$keep\" \"$clear_text\" 3"),
+            && reset_fn.contains("wait_for_attached_draft_reset_state \"$keep\" \"$clear_text\" 3"),
         "Attached reset-drafts should retry through transient control-socket timeouts and accept the reset once the dashboard reaches the requested draft baseline"
     );
 
@@ -2070,9 +2660,10 @@ fn qa_script_reopens_agent_selector_for_ds030_after_announcement() {
 
     assert!(
         section_c.contains("announce_scenario_in_draft \"DS-030\"")
-            && section_c.contains("control_click_target \"draft-action:agent\"")
-            && section_c.contains("wait_for_attached_modal_kind \"agent_selector\" 5")
-            && section_c.contains("replace_modal_text_input_exact \"opus\"")
+            && section_c.contains(
+                "[[ -z \"$(attached_modal_kind)\" ]] || close_visible_modal_if_any || true"
+            )
+            && section_c.contains("open_agent_selector_modal")
             && section_c.contains("attached_modal_has_option_text \"Claude Opus 4.6\""),
         "DS-030 should reopen the agent selector after the dashboard announcement and verify Claude Opus through inspect-backed modal options"
     );
@@ -2080,6 +2671,126 @@ fn qa_script_reopens_agent_selector_for_ds030_after_announcement() {
     writeln!(
         log,
         "PASS: DS-030 reopens the agent selector after the announcement and checks inspect-backed modal options"
+    )
+    .unwrap();
+}
+
+/// DS-029 modal fuzz should treat agent-selector reopen misses as a recorded
+/// scenario failure instead of aborting Section C under `set -e`.
+#[test]
+fn qa_script_records_ds029_modal_reopen_failures_instead_of_aborting() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_records_ds029_modal_reopen_failures");
+
+    let source = read_qa_script();
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+
+    assert!(
+        section_c.contains("announce_scenario_in_draft \"DS-029\"")
+            && section_c.contains("local modal_reopen_failed=false")
+            && section_c.contains("if ! open_agent_selector_modal; then")
+            && section_c.contains("record_result \"DS-029\" \"FAIL\" \"Agent selector did not reopen during modal fuzz (iter $iter)\"")
+            && section_c.contains("save_trace \"DS-029\" \"modal_fuzz_reopen_fail_iter${iter}\""),
+        "DS-029 should record a modal-reopen failure instead of aborting the Section C sweep when the agent selector cannot be reopened"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-029 records modal reopen failures instead of aborting Section C"
+    )
+    .unwrap();
+}
+
+/// Section C needs an unrestricted dashboard config; otherwise the live model
+/// selector intentionally filters itself down to the single per-run
+/// `default-agents` entry and the catalog-verification scenarios become
+/// runner-induced false failures.
+#[test]
+fn qa_script_section_c_disables_single_agent_default_config_filtering() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_c_disables_single_agent_default_config_filtering",
+    );
+
+    let source = read_qa_script();
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+    let write_config = source
+        .split("write_default_agent_config() {")
+        .nth(1)
+        .expect("write_default_agent_config() should exist");
+
+    assert!(
+        source.contains("DEFAULT_AGENT_CONFIG_MODE=\"single\"")
+            && section_c.contains(
+                "local previous_default_agent_config_mode=\"${DEFAULT_AGENT_CONFIG_MODE:-single}\""
+            )
+            && section_c.contains("DEFAULT_AGENT_CONFIG_MODE=\"none\"")
+            && section_c
+                .contains("DEFAULT_AGENT_CONFIG_MODE=\"$previous_default_agent_config_mode\"")
+            && write_config
+                .contains("if [[ \"${DEFAULT_AGENT_CONFIG_MODE:-single}\" == \"none\" ]]; then")
+            && write_config.contains("rm -f \"$config_path\"")
+            && write_config.contains("info \"Default agent config: none\""),
+        "Section C should temporarily remove the per-run default-agent config so DS-027/DS-030 can observe the full live catalog instead of the single configured family"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section C temporarily disables single-agent default config filtering"
+    )
+    .unwrap();
+}
+
+/// Fresh rebuilt non-attached Claude reruns depend on the per-run default
+/// agent config resolving to a currently supported Anthropic model.
+#[test]
+fn qa_script_uses_supported_claude_default_agent_model() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_uses_supported_claude_default_agent_model");
+
+    let source = read_qa_script();
+    let write_config = source
+        .split("write_default_agent_config() {")
+        .nth(1)
+        .expect("write_default_agent_config() should exist");
+
+    assert!(
+        write_config.contains("model = \"claude-opus-4-6\"")
+            && !write_config.contains("model = \"claude-sonnet-4.5\""),
+        "write_default_agent_config() should use a supported Claude default model so fresh rebuilt Claude reruns do not launch into an unavailable model error"
+    );
+
+    writeln!(
+        log,
+        "PASS: write_default_agent_config uses a supported Claude default model"
+    )
+    .unwrap();
+}
+
+/// Section A/C pane checks should avoid `echo ... | grep -q` predicates that
+/// can false-fail under `set -o pipefail` once `grep -q` exits early.
+#[test]
+fn qa_script_uses_shell_safe_pane_checks_in_section_a_and_c() {
+    let (mut log, _log_path) = common::create_test_log("qa_script_uses_shell_safe_pane_checks");
+
+    let source = read_qa_script();
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+
+    assert!(
+        section_a.contains("[[ \"$pane\" == *\"New Task\"* && \"$narrow_hits\" -eq 2 ]]")
+            && section_a.contains("[[ \"$pane\" == *\"New Task\"* ]]")
+            && section_c.contains("local modal_pane=\"\"")
+            && section_c.contains("[[ \"$pane\" == *\"AGENTS\"* ]]")
+            && section_c.contains("[[ \"$modal_pane\" != *\"Loading agents...\"* ]]")
+            && section_c.contains("[[ \"$pane\" == *\"Agent Selection\"* ]]")
+            && section_c.contains("[[ \"$modal_pane\" == *\"Agent Selection\"* ]]")
+            && section_c.contains("[[ \"$pane\" == *\"New Task\"* ]]"),
+        "Section A/C should use shell-safe pane predicates for currently-green reruns instead of pipefail-sensitive echo|grep checks"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section A/C use shell-safe pane checks for current reruns"
     )
     .unwrap();
 }
@@ -2100,23 +2811,61 @@ fn qa_script_attached_modal_openers_reuse_open_modal_and_refocus_draft() {
         .split("open_branch_modal() {")
         .nth(1)
         .expect("open_branch_modal() should exist");
+    let agent_fn = source
+        .split("open_agent_selector_modal() {")
+        .nth(1)
+        .expect("open_agent_selector_modal() should exist");
 
     assert!(
-        repo_fn.contains("if [[ \"$(attached_modal_kind)\" == \"repository_selector\" ]]; then")
+        repo_fn.contains("if [[ \"$(dashboard_modal_kind)\" == \"repository_selector\" ]]; then")
             && repo_fn.contains("focus_draft_textarea || true")
-            && repo_fn.contains("control_click_target \"draft-action:repository\""),
-        "open_repository_modal() should reuse an already-open repository modal and refocus the draft before reopening it in attached mode"
+            && repo_fn.contains("dashboard_click_target \"draft-action:repository\""),
+        "open_repository_modal() should reuse an already-open repository modal and refocus the draft before reopening it through the generic dashboard click path"
     );
     assert!(
-        branch_fn.contains("if [[ \"$(attached_modal_kind)\" == \"branch_selector\" ]]; then")
+        branch_fn.contains("if [[ \"$(dashboard_modal_kind)\" == \"branch_selector\" ]]; then")
             && branch_fn.contains("focus_draft_textarea || true")
-            && branch_fn.contains("control_click_target \"draft-action:branch\""),
-        "open_branch_modal() should reuse an already-open branch modal and refocus the draft before reopening it in attached mode"
+            && branch_fn.contains("dashboard_click_target \"draft-action:branch\""),
+        "open_branch_modal() should reuse an already-open branch modal and refocus the draft before reopening it through the generic dashboard click path"
+    );
+    assert!(
+        agent_fn.contains("if [[ \"$(dashboard_modal_kind)\" == \"agent_selector\" ]]; then")
+            && agent_fn.contains("focus_draft_textarea || true")
+            && agent_fn.contains("dashboard_click_target \"draft-action:agent\""),
+        "open_agent_selector_modal() should reuse an already-open agent modal and refocus the draft before reopening it through the generic dashboard click path"
     );
 
     writeln!(
         log,
         "PASS: attached modal openers reuse open modals and refocus the draft before clicking"
+    )
+    .unwrap();
+}
+
+/// Non-attached fresh rebuilt runs should drive click automation through the
+/// dashboard control socket instead of attached `--name` routing.
+#[test]
+fn qa_script_control_click_routes_non_attached_runs_through_dashboard_socket() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_control_click_routes_non_attached_runs_through_dashboard_socket",
+    );
+
+    let source = read_qa_script();
+    let click_fn = source
+        .split("control_click_target() {")
+        .nth(1)
+        .expect("control_click_target() should exist");
+
+    assert!(
+        click_fn.contains("if [[ \"$ATTACH_MODE\" == \"false\" ]]; then")
+            && click_fn.contains("dashboard_click_target \"$target_id\"")
+            && click_fn.contains("return $?"),
+        "control_click_target() should route non-attached clicks through dashboard_click_target so fresh rebuilt runs do not rely on attached-only --name routing"
+    );
+
+    writeln!(
+        log,
+        "PASS: control_click_target routes non-attached clicks through the dashboard socket"
     )
     .unwrap();
 }
@@ -2135,9 +2884,11 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
     assert!(
         source.contains("wait_for_attached_modal_input_value()")
             && source.contains("attached_modal_option_text_by_index()")
+            && source.contains("wait_for_attached_modal_option_prefix()")
+            && source.contains("wait_for_pane_text()")
             && source.contains("replace_modal_text_input_exact()")
             && source.contains("wait_for_attached_modal_option_count_at_least()"),
-        "QA script should define exact modal-input and option-text helpers for attached selector checks"
+        "QA script should define exact modal-input, option-prefix, pane-text, and option-text helpers for attached selector checks"
     );
 
     let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
@@ -2146,23 +2897,53 @@ fn qa_script_repository_selector_checks_use_exact_modal_input_and_live_option_te
         section_d.contains("replace_modal_text_input_exact \"${repo_prefix}\"")
             && section_d
                 .contains("wait_for_attached_modal_option_text \"$expected_repo_option\" 5")
+            && section_d.contains("wait_for_pane_text \"$expected_repo_option\" 5")
+            && section_d
+                .contains("wait_for_attached_modal_option_prefix \"${repo_selection_prefix}\" 5")
             && section_d.contains("arrow_target_text=\"$(attached_modal_option_text_by_index 1)\"")
-            && section_d.contains(
-                "[[ \"$(attached_primary_draft_field repository)\" == \"$arrow_target_text\" ]]"
-            )
+            && section_d.contains("arrow_target_text=\"$(attached_modal_option_text_by_index 0)\"")
             && section_d
                 .contains("replace_modal_text_input_exact \"${repo_selection_prefix}\" || true")
             && section_d.contains("wait_for_attached_modal_option_count_at_least 1 5")
+            && section_d.contains("click_failure_reason=")
             && section_d.contains("click_target_text=\"$(attached_modal_option_text_by_index 0)\"")
-            && section_d.contains(
-                "[[ \"$(attached_primary_draft_field repository)\" == \"$click_target_text\" ]]"
-            ),
-        "Section D should keep the exact-input checks for the prefix/arrow scenarios, use live modal option texts for click acceptance, and verify the accepted repository through inspect-backed draft state"
+            && section_d.contains("wait_for_repository_selection \"$click_target_text\" 1"),
+        "Section D should keep the exact-input checks for the prefix/arrow scenarios, wait for live prefix-matching suggestions, fall back to pane text when live repository options are visibly present, and use live option texts for click acceptance"
     );
 
     writeln!(
         log,
-        "PASS: Section D uses exact modal input and live option texts for repository-selector checks"
+        "PASS: Section D uses exact modal input, live suggestion waits, pane-text fallback, and live option texts for repository-selector checks"
+    )
+    .unwrap();
+}
+
+/// Attached modal exact-replace should try a whole literal send before
+/// slow per-character fallback so long repository prefixes do not truncate
+/// mid-string on fresh live dashboards.
+#[test]
+fn qa_script_exact_modal_replace_prefers_whole_literal_before_slow_fallback() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_exact_modal_replace_prefers_whole_literal_before_slow_fallback",
+    );
+
+    let source = read_qa_script();
+    let replace_fn = source
+        .split("replace_modal_text_input_exact() {")
+        .nth(1)
+        .expect("replace_modal_text_input_exact() should exist");
+
+    assert!(
+        replace_fn.contains("send_literal \"$text\"")
+            && replace_fn.contains("if wait_for_attached_modal_input_value \"$text\" 3; then")
+            && replace_fn.contains("clear_modal_text_input")
+            && replace_fn.contains("send_literal_slow \"$text\""),
+        "Exact modal replace should try a full literal send first and fall back to slow typing only if the inspect-backed input value still does not match"
+    );
+
+    writeln!(
+        log,
+        "PASS: exact modal replace prefers whole literal send before slow fallback"
     )
     .unwrap();
 }
@@ -2201,6 +2982,71 @@ fn qa_script_section_k_observes_open_with_a_real_attached_client() {
     .unwrap();
 }
 
+/// Section K must provision the same ephemeral attached client in non-attached
+/// fresh rebuilt runs, otherwise Open false-fails even when the task window was
+/// created correctly on the server.
+#[test]
+fn qa_script_section_k_provisions_ephemeral_client_for_non_attached_open_checks() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_k_provisions_ephemeral_client_for_non_attached_open_checks",
+    );
+
+    let source = read_qa_script();
+    let section_k = source.split("run_section_k() {").nth(1).expect("run_section_k() should exist");
+    let open_probe_block = section_k
+        .split("local client_observable=false client_window client_window_index=\"\" client_window_name=\"\"")
+        .nth(1)
+        .and_then(|tail| tail.split("control_click_target \"$open_target\"").next())
+        .expect("Section K Open probe block should exist");
+
+    assert!(
+        open_probe_block.contains("ensure_attached_tmux_client 0 || true")
+            && open_probe_block.contains("if [[ \"$(attached_client_count)\" -gt 0 ]]; then")
+            && !open_probe_block.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then"),
+        "Section K should provision an ephemeral attached tmux client for DS-105 even during non-attached fresh rebuilt reruns"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section K provisions an ephemeral attached client for non-attached Open checks"
+    )
+    .unwrap();
+}
+
+/// When the script provisions a temporary tmux client for attached
+/// Open-retargeting checks, it must wait until that client is actually sitting
+/// on the requested starting window before judging whether a click switched it.
+#[test]
+fn qa_script_waits_for_ephemeral_attached_client_to_land_on_requested_window() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_waits_for_ephemeral_attached_client_to_land_on_requested_window",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("ensure_attached_tmux_client() {")
+        .nth(1)
+        .expect("ensure_attached_tmux_client() should exist");
+
+    assert!(
+        helper.contains("start_ephemeral_attached_tmux_client \"$window_index\" || return 1")
+            && helper.contains("for attempt in $(seq 1 20); do")
+            && helper.contains("client_name=\"$(attached_client_name || true)\"")
+            && helper.contains(
+                "client_window=\"$(attached_client_window_index \"$client_name\" || true)\""
+            )
+            && helper.contains("if [[ \"$client_window\" == \"$window_index\" ]]; then")
+            && helper.contains("return 1"),
+        "ensure_attached_tmux_client() should wait for the newly spawned client to land on the requested window before DS-007/DS-105 observe Open retargeting"
+    );
+
+    writeln!(
+        log,
+        "PASS: ensure_attached_tmux_client waits for the spawned client to land on the requested window"
+    )
+    .unwrap();
+}
+
 #[test]
 fn qa_script_section_k_skips_when_open_retargeting_cannot_be_observed() {
     let (mut log, _log_path) = common::create_test_log(
@@ -2220,6 +3066,33 @@ fn qa_script_section_k_skips_when_open_retargeting_cannot_be_observed() {
     writeln!(
         log,
         "PASS: Section K downgrades no-client Open retargeting to SKIP"
+    )
+    .unwrap();
+}
+
+/// DS-049 should record a failed stop click instead of aborting the entire
+/// fresh rebuilt sweep under `set -e`.
+#[test]
+fn qa_script_ds049_records_stop_click_routing_failures_without_aborting() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds049_records_stop_click_routing_failures_without_aborting",
+    );
+
+    let source = read_qa_script();
+    let section_f = source.split("run_section_f() {").nth(1).expect("run_section_f() should exist");
+
+    assert!(
+        section_f.contains("if control_click_target \"$stop_target\"; then")
+            && section_f.contains("save_trace \"DS-049\" \"after_stop_click_fail_iter${iter}\"")
+            && section_f.contains(
+                "record_result \"DS-049\" \"FAIL\" \"Stop action target was visible but click routing failed (iter $iter)\""
+            ),
+        "DS-049 should turn stop-click routing misses into an explicit scenario failure instead of aborting the broader live sweep"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-049 records stop-click routing failures without aborting Section F"
     )
     .unwrap();
 }
@@ -2541,8 +3414,8 @@ fn qa_script_ds287_keeps_arena_enabled_while_switching_agents() {
         .nth(1)
         .expect("run_section_al() should exist");
     let ds287 = section_al
-        .split("if should_run \"DS-287\"; then")
-        .nth(1)
+        .rsplit("if should_run \"DS-287\"; then")
+        .next()
         .and_then(|tail| tail.split("if should_run \"DS-288\"; then").next())
         .expect("DS-287 block should exist");
 
