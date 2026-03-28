@@ -1576,7 +1576,7 @@ reverified set:
 Current focused fresh-reverify checkpoint for the reduced `92`-scenario green
 set:
 
-- Freshly reverified so far in this pass: `24`
+- Freshly reverified in the completed 2026-03-28 targeted replay: `24`
   - Section `A`: `DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`,
     `DS-007`, `DS-011`, `DS-012`
   - Section `G`: `DS-057`, `DS-058`, `DS-063`
@@ -1586,10 +1586,24 @@ set:
   - Section `N`: `DS-108`
   - Section `O`: `DS-110`
   - Section `P`: `DS-117`
-- Remaining from the reduced recently-green set before this next replay: `68`
+- Remaining from the reduced recently-green set after this targeted replay: `68`
 
 Latest focused rerun notes:
 
+- 2026-03-28 fresh rebuilt targeted replay of the requested `24` green
+  scenarios completed cleanly:
+  - `/tmp/ah-dashboard-qa-20260328-074414` reverified Section `A`
+  - `/tmp/ah-dashboard-qa-20260328-075015` reverified Section `G`
+  - `/tmp/ah-dashboard-qa-20260328-075227` reverified Section `H`
+  - `/tmp/ah-dashboard-qa-20260328-075823` reverified Section `I`
+  - `/tmp/ah-dashboard-qa-20260328-075930` reverified Section `K`
+  - `/tmp/ah-dashboard-qa-20260328-080109` reverified Section `N`
+  - `/tmp/ah-dashboard-qa-20260328-080216` reverified Section `O`
+  - `/tmp/ah-dashboard-qa-20260328-080323` reverified Section `P`
+- One runner-only issue surfaced during the same replay: Section `I` ignored
+  `--skip-scenario DS-073` and ran the retired scenario unconditionally.
+  `run_section_i()` now gates both `DS-073` and `DS-076` through `should_run`
+  and bootstraps a single task window for `DS-076` when `DS-073` is skipped.
 - `qa-dev-loop-84` first-pack live rerun (`DS-001`, `DS-002`, `DS-003`,
   `DS-004`, `DS-005`, `DS-006`, `DS-007`, `DS-011`, `DS-012`) exposed one real
   product/spec mismatch:

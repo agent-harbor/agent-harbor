@@ -5449,73 +5449,95 @@ run_section_i() {
   info "=== Section I: Known Scenario Gaps ==="
 
   for iter in $(seq "$ITERATIONS"); do
+    local run_ds073=false
+    local run_ds076=false
+
+    should_run "DS-073" && run_ds073=true || true
+    should_run "DS-076" && run_ds076=true || true
+
+    if [[ "$run_ds073" != "true" && "$run_ds076" != "true" ]]; then
+      continue
+    fi
+
     info "--- Section I iteration $iter/$ITERATIONS ---"
 
     start_dashboard || {
-      record_result "DS-073" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds073" == "true" ]]; then
+        record_result "DS-073" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds076" == "true" ]]; then
+        record_result "DS-076" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
       continue
     }
 
     # DS-073: Reliability — launch multiple tasks sequentially without failure
     local num_tasks=3
-    local all_ok=true
-    for t in $(seq "$num_tasks"); do
-      launch_task_for_current_agent "$(scenario_prompt "DS-073" "quick" "$t")" "$t"
+    if [[ "$run_ds073" == "true" ]]; then
+      for t in $(seq "$num_tasks"); do
+        launch_task_for_current_agent "$(scenario_prompt "DS-073" "quick" "$t")" "$t"
+        sleep 2
+
+        # Return to draft for next task
+        focus_draft_textarea
+      done
+
+      # Verify agent windows were created
+      local win_count
+      win_count=$(count_task_windows)
+      if ((win_count >= 1)); then
+        record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
+      else
+        record_result "DS-073" "FAIL" "No agent windows created (iter $iter)"
+      fi
+      save_trace "DS-073" "reliability_iter${iter}"
+    elif [[ "$run_ds076" == "true" ]]; then
+      launch_task_for_current_agent "$(scenario_prompt "DS-076" "quick" "$iter")" "$iter"
       sleep 2
-
-      # Return to draft for next task
-      focus_draft_textarea
-    done
-
-    # Verify agent windows were created
-    local win_count
-    win_count=$(count_task_windows)
-    if ((win_count >= 1)); then
-      record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
-    else
-      record_result "DS-073" "FAIL" "No agent windows created (iter $iter)"
+      focus_draft_textarea || true
     fi
-    save_trace "DS-073" "reliability_iter${iter}"
 
     # DS-076: F1 return to dashboard from agent window
     # NOTE: tmux send-keys F1 delivers the raw escape sequence to the pane program;
     # it does NOT trigger tmux key bindings (those only fire from client keyboard input).
     # Instead we verify: (1) binding is installed, (2) option is set, (3) the binding's
     # shell command correctly switches windows when executed via run-shell.
-    local agent_win
-    agent_win=$(first_task_window_index)
-    if [[ -n "$agent_win" ]]; then
-      # Switch to agent window first
-      tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
-      sleep_ms 500
+    if [[ "$run_ds076" == "true" ]]; then
+      local agent_win
+      agent_win=$(first_task_window_index)
+      if [[ -n "$agent_win" ]]; then
+        # Switch to agent window first
+        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
+        sleep_ms 500
 
-      # Check 1: F1 key binding exists on this server
-      local f1_binding
-      f1_binding=$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "F1" || true)
+        # Check 1: F1 key binding exists on this server
+        local f1_binding
+        f1_binding=$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "F1" || true)
 
-      # Check 2: @ah_dashboard_window option is set
-      local dash_target
-      dash_target=$(tmux -L "${TMUX_SOCKET}" show-options -v @ah_dashboard_window 2>/dev/null || true)
+        # Check 2: @ah_dashboard_window option is set
+        local dash_target
+        dash_target=$(tmux -L "${TMUX_SOCKET}" show-options -v @ah_dashboard_window 2>/dev/null || true)
 
-      # Check 3: Execute the binding's shell command via run-shell and verify window switch
-      if [[ -n "$f1_binding" ]] && [[ -n "$dash_target" ]]; then
-        # Extract and run the shell command from the F1 binding
-        tmux -L "${TMUX_SOCKET}" run-shell "target=\"\$(tmux show-options -v @ah_dashboard_window 2>/dev/null)\"; if [ -z \"\$target\" ]; then target=\"\$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)\"; fi; [ -n \"\$target\" ] && tmux select-window -t \"\$target\" 2>/dev/null || true"
-        sleep 1
-        local active_win
-        active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "")
-        if [[ "$active_win" == "0" ]]; then
-          record_result "DS-076" "PASS" "F1 binding works: binding='${f1_binding:0:60}', target=$dash_target (iter $iter)"
+        # Check 3: Execute the binding's shell command via run-shell and verify window switch
+        if [[ -n "$f1_binding" ]] && [[ -n "$dash_target" ]]; then
+          # Extract and run the shell command from the F1 binding
+          tmux -L "${TMUX_SOCKET}" run-shell "target=\"\$(tmux show-options -v @ah_dashboard_window 2>/dev/null)\"; if [ -z \"\$target\" ]; then target=\"\$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)\"; fi; [ -n \"\$target\" ] && tmux select-window -t \"\$target\" 2>/dev/null || true"
+          sleep 1
+          local active_win
+          active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "")
+          if [[ "$active_win" == "0" ]]; then
+            record_result "DS-076" "PASS" "F1 binding works: binding='${f1_binding:0:60}', target=$dash_target (iter $iter)"
+          else
+            record_result "DS-076" "FAIL" "F1 command ran but didn't switch, active=$active_win, target=$dash_target (iter $iter)"
+          fi
+        elif [[ -z "$f1_binding" ]]; then
+          record_result "DS-076" "FAIL" "F1 binding not installed on tmux server (iter $iter)"
         else
-          record_result "DS-076" "FAIL" "F1 command ran but didn't switch, active=$active_win, target=$dash_target (iter $iter)"
+          record_result "DS-076" "FAIL" "F1 binding exists but @ah_dashboard_window option not set (iter $iter)"
         fi
-      elif [[ -z "$f1_binding" ]]; then
-        record_result "DS-076" "FAIL" "F1 binding not installed on tmux server (iter $iter)"
       else
-        record_result "DS-076" "FAIL" "F1 binding exists but @ah_dashboard_window option not set (iter $iter)"
+        record_result "DS-076" "SKIP" "No agent window to test F1 (iter $iter)"
       fi
-    else
-      record_result "DS-076" "SKIP" "No agent window to test F1 (iter $iter)"
     fi
 
     stop_dashboard

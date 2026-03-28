@@ -2795,6 +2795,36 @@ fn qa_script_uses_shell_safe_pane_checks_in_section_a_and_c() {
     .unwrap();
 }
 
+#[test]
+fn qa_script_section_i_honors_skip_and_allows_ds076_without_ds073() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_i_honors_skip_and_allows_ds076_without_ds073");
+
+    let source = read_qa_script();
+    let section_i = source.split("run_section_i() {").nth(1).expect("run_section_i() should exist");
+
+    assert!(
+        section_i.contains("local run_ds073=false")
+            && section_i.contains("local run_ds076=false")
+            && section_i.contains("should_run \"DS-073\" && run_ds073=true || true")
+            && section_i.contains("should_run \"DS-076\" && run_ds076=true || true")
+            && section_i
+                .contains("if [[ \"$run_ds073\" != \"true\" && \"$run_ds076\" != \"true\" ]]; then")
+            && section_i.contains("elif [[ \"$run_ds076\" == \"true\" ]]; then")
+            && section_i.contains(
+                "launch_task_for_current_agent \"$(scenario_prompt \"DS-076\" \"quick\" \"$iter\")\" \"$iter\""
+            )
+            && section_i.contains("if [[ \"$run_ds076\" == \"true\" ]]; then"),
+        "Section I should honor DS-073 skips and still bootstrap a single agent window so DS-076 can run independently"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section I now honors DS-073 skips while preserving an independent DS-076 path"
+    )
+    .unwrap();
+}
+
 /// Attached repository and branch modal helpers should tolerate already-open
 /// modals and refocus the draft before clicking the dashboard action target.
 #[test]
