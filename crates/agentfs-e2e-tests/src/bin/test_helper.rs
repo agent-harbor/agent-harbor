@@ -163,6 +163,8 @@ fn main() {
         "enotdir-matrix-ops" => special::test_enotdir_matrix_ops(test_args),
         "enametoolong-matrix-ops" => special::test_enametoolong_matrix_ops(test_args),
         "eloop-matrix-ops" => special::test_eloop_matrix_ops(test_args),
+        "eacces-search-prefix-ops" => special::test_eacces_search_prefix_ops(test_args),
+        "eacces-write-parent-ops" => special::test_eacces_write_parent_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

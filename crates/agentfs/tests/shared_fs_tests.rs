@@ -653,3 +653,5 @@ fs_test!(test_chdir_getcwd_ops, "chdir-getcwd-ops");
 fs_test!(test_enotdir_matrix_ops, "enotdir-matrix-ops");
 fs_test!(test_enametoolong_matrix_ops, "enametoolong-matrix-ops");
 fs_test!(test_eloop_matrix_ops, "eloop-matrix-ops");
+fs_test!(test_eacces_search_prefix_ops, "eacces-search-prefix-ops");
+fs_test!(test_eacces_write_parent_ops, "eacces-write-parent-ops");
