@@ -55,12 +55,14 @@ vm-tests = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # Match all tests that use AgentFS daemon infrastructure:
-# - Tests with "agentfs" in the name (covers shared_fs_tests, smoke tests, etc.)
+# - All tests in the agentfs package (shared_fs_tests binary has case_3/case_4 FSKit tests
+#   whose names don't contain "agentfs", e.g. test_basic_open::case_3_fskit_inmemory)
+# - Tests with "agentfs" in the name (covers smoke tests in other packages, etc.)
 # - Tests with "interpose" in the name (covers interpose end-to-end and case_1_interpose variants)
 # - Provider core behavior tests for AgentFS
 # - Snapshot tests that use auto-detection (may detect AgentFS)
 # - External YAML tests for AgentFS sandbox integration (ext::agentfs_*)
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+filter = 'package(agentfs) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs'
 
 [[profile.default.overrides]]
@@ -205,7 +207,7 @@ store-failure-output = true
 
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+filter = 'package(agentfs) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs'
 
 [[profile.single.overrides]]
