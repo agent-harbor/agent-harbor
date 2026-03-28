@@ -8161,42 +8161,32 @@ run_section_p() {
       fi
     fi
 
-    local working_copy_mode fs_snapshots
-    if ((iter % 2 == 1)); then
-      working_copy_mode="cow-overlay"
-      fs_snapshots="auto"
-    else
-      working_copy_mode="worktree"
-      fs_snapshots="git"
-    fi
-
-    if ! apply_attached_launch_options "local" "$working_copy_mode" "$fs_snapshots" "branch"; then
-      if [[ "$run_ds210" == "true" ]]; then
-        record_result "DS-210" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
+    if [[ "$run_ds117" == "true" ]]; then
+      # Fresh arena reruns can show the seeded participant chips slightly
+      # before the launch path is ready. Require two consecutive stable
+      # observations so DS-117 validates the pair selection itself instead of
+      # racing an unrelated launch-options mutation.
+      local stable_arena_observations=0
+      local stable_attempt
+      for stable_attempt in $(seq 1 12); do
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        if arena_draft_has_distinct_participants "$inspect_json"; then
+          stable_arena_observations=$((stable_arena_observations + 1))
+          if ((stable_arena_observations >= 2)); then
+            break
+          fi
+        else
+          stable_arena_observations=0
+        fi
+        sleep_ms 250
+      done
+      if ((stable_arena_observations < 2)); then
+        record_result "$launch_scenario" "FAIL" "Arena participants did not remain stable before launch (iter $iter)"
+        save_trace "$launch_scenario" "arena_participants_unstable_iter${iter}"
+        stop_dashboard
+        continue
       fi
-      if [[ "$run_ds117" == "true" ]]; then
-        record_result "$launch_scenario" "FAIL" "Arena launch options did not apply local/${working_copy_mode}/${fs_snapshots} (iter $iter)"
-      fi
-      stop_dashboard
-      continue
     fi
-
-    open_launch_options_modal || true
-    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
-    if [[ "$run_ds210" == "true" ]]; then
-      save_trace "DS-210" "arena_launch_options_iter${iter}"
-    fi
-    if echo "$inspect_json" | jq -e '
-      (.dashboard.active_modal.kind // "") == "launch_options"
-      and any(.dashboard.targets[]?; .id == "modal-field:launch_options:1:sandbox-profile")
-      and any(.dashboard.targets[]?; .id == "modal-field:launch_options:2:working-copy-mode")
-      and any(.dashboard.targets[]?; .id == "modal-field:launch_options:3:fs-snapshots")
-    ' >/dev/null 2>&1; then
-      info "Arena launch options exposed sandbox, working copy, and snapshot fields (iter $iter)"
-    else
-      warn "Arena launch options did not expose expected environment fields (iter $iter)"
-    fi
-    close_visible_modal_if_any || true
 
     if [[ "$run_ds117" != "true" ]]; then
       stop_dashboard

@@ -1590,6 +1590,25 @@ set:
 
 Latest focused rerun notes:
 
+- Fresh timed rerun of the same requested `24`-scenario pack on `2026-03-28`
+  started at `2026-03-28T11:19:29+02:00`, finished at
+  `2026-03-28T11:29:28+02:00`, and completed in `599s` (`09:59`) with
+  `24/24` passing on rebuilt dashboards:
+  - timed batch log: `/tmp/qa-24pack-rerun-20260328-111929.log`
+  - `/tmp/ah-dashboard-qa-20260328-111929` reverified Section `A`
+  - `/tmp/ah-dashboard-qa-20260328-112300` reverified Section `G`
+  - `/tmp/ah-dashboard-qa-20260328-112422` reverified Section `H`
+  - `/tmp/ah-dashboard-qa-20260328-112525` reverified Section `I`
+  - `/tmp/ah-dashboard-qa-20260328-112558` reverified Section `K`
+  - `/tmp/ah-dashboard-qa-20260328-112657` reverified Section `N`
+  - `/tmp/ah-dashboard-qa-20260328-112742` reverified Section `O`
+  - `/tmp/ah-dashboard-qa-20260328-112825` reverified Section `P`
+- One more runner-only `DS-117` issue surfaced before that timed clean pass:
+  Section `P` was still mutating unrelated launch options before launching the
+  arena draft, which intermittently produced an immediate failed task card with
+  no tmux task window. Section `P` now waits for two consecutive stable arena
+  participant observations and launches `DS-117` without that extra
+  launch-options mutation.
 - Later on 2026-03-28, the same `24`-scenario pack was rerun again and exposed
   two runner-only flakes inside the otherwise green set:
   - `DS-007` intermittently missed the first observed `Open` handoff even

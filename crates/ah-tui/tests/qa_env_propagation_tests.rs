@@ -2240,6 +2240,41 @@ fn qa_script_section_p_seeds_arena_pair_from_loaded_catalog_when_needed() {
 }
 
 #[test]
+fn qa_script_section_p_waits_for_stable_participants_without_launch_option_mutation() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_p_waits_for_stable_participants_without_launch_option_mutation",
+    );
+
+    let source = read_qa_script();
+    let section_p = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
+    let stable_launch_block = section_p
+        .split("local stable_arena_observations=0")
+        .nth(1)
+        .and_then(|tail| tail.split("if [[ \"$run_ds117\" != \"true\" ]]; then").next())
+        .expect("Section P should include the DS-117 stable launch block");
+
+    assert!(
+        section_p.contains("local stable_arena_observations=0")
+            && stable_launch_block.contains("for stable_attempt in $(seq 1 12); do")
+            && stable_launch_block
+                .contains("stable_arena_observations=$((stable_arena_observations + 1))")
+            && stable_launch_block.contains("Arena participants did not remain stable before launch")
+            && !stable_launch_block.contains("apply_attached_launch_options \"local\"")
+            && !stable_launch_block.contains("open_launch_options_modal || true")
+            && !stable_launch_block.contains(
+                "Arena launch options exposed sandbox, working copy, and snapshot fields"
+            ),
+        "Section P should wait for a stable distinct arena pair and should not mutate unrelated launch options before validating DS-117"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section P waits for stable participants without mutating unrelated launch options"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard() {
     let (mut log, _log_path) =
         common::create_test_log("qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard");
