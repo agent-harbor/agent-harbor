@@ -2258,7 +2258,8 @@ fn qa_script_section_p_waits_for_stable_participants_without_launch_option_mutat
             && stable_launch_block.contains("for stable_attempt in $(seq 1 12); do")
             && stable_launch_block
                 .contains("stable_arena_observations=$((stable_arena_observations + 1))")
-            && stable_launch_block.contains("Arena participants did not remain stable before launch")
+            && stable_launch_block
+                .contains("Arena participants did not remain stable before launch")
             && !stable_launch_block.contains("apply_attached_launch_options \"local\"")
             && !stable_launch_block.contains("open_launch_options_modal || true")
             && !stable_launch_block.contains(
@@ -2319,6 +2320,32 @@ fn qa_script_attached_cleanup_runs_once_at_exit() {
     );
 
     writeln!(log, "PASS: attached cleanup is deferred to an EXIT trap").unwrap();
+}
+
+#[test]
+fn qa_script_non_attached_start_reports_tmux_attach_command() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_non_attached_start_reports_tmux_attach_command");
+
+    let source = read_qa_script();
+    let start_fn = source
+        .split("start_dashboard() {")
+        .nth(1)
+        .expect("start_dashboard() should exist");
+
+    assert!(
+        start_fn.contains("info \"Dashboard started successfully\"")
+            && start_fn.contains(
+                "info \"Attach any time with: tmux -L '${TMUX_SOCKET}' attach -t '${TMUX_SESSION}'\""
+            ),
+        "Non-attached dashboard starts should print the exact tmux attach command so a detached run can be inspected interactively at any point"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached dashboard start reports the tmux attach command"
+    )
+    .unwrap();
 }
 
 #[test]

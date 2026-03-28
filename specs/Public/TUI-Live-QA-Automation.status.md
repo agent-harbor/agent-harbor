@@ -1616,11 +1616,11 @@ Latest focused rerun notes:
   - `DS-117` intermittently stalled before arena launch because the modal
     readiness gate treated placeholder/loading state as a usable participant
     catalog.
-- Runner stabilizations applied after that replay:
+- Runner stability fixes applied after that replay:
   - Section `A` now retries the `DS-007` task-card `Open` handoff once after
     refocusing the first task card and only passes when a real task-window
     switch is observed.
-  - Section `P` now waits for two real launchable catalog options before arena
+  - Section `P` now waits for two real usable catalog options before arena
     toggle, supports dashboard-socket draft-agent replacement in non-attached
     runs, and keeps the generic “any distinct visible pair” `DS-117` contract.
 - Fresh rebuilt dashboards then reran the same requested `24` scenarios cleanly
@@ -1633,6 +1633,26 @@ Latest focused rerun notes:
   - `/tmp/ah-dashboard-qa-20260328-100625` reverified Section `N`
   - `/tmp/ah-dashboard-qa-20260328-100812` reverified Section `O`
   - `/tmp/ah-dashboard-qa-20260328-100950` reverified Section `P`
+- A later manual attached rerun on `manual-115751` failed before any task
+  windows appeared. Direct workspace-prepare probing showed the real cause was
+  environment-side ZFS snapshot exhaustion (`Failed to create ZFS snapshot ...
+out of space`), not a dashboard-only launch regression.
+- Product-side hardening landed after that attached failure:
+  - `ah agent workspace prepare --working-copy auto` now falls back across the
+    compiled snapshot providers instead of dying on the first failed
+    auto-selected provider.
+  - Dashboard/manual-launch failures now surface the underlying workspace
+    preparation exit status plus parsed stdout/stderr detail, so a user sees
+    the real provider failure message instead of a blank
+    `Workspace preparation failed:` suffix.
+  - Fresh non-attached dashboard starts now log the exact
+    `tmux -L <socket> attach -t <session>` command so detached runs can be
+    attached and inspected manually at any point.
+- After clearing stale ZFS snapshot state and rebuilding `target/debug/ah`, a
+  fresh named attached dashboard `manual-141218` passed the two smoke scenarios
+  that had previously exercised the broken launch path:
+  - `/tmp/ah-dashboard-qa-20260328-141302` reverified attached `DS-070`
+  - `/tmp/ah-dashboard-qa-20260328-141357` reverified attached `DS-117`
 - 2026-03-28 fresh rebuilt targeted replay of the requested `24` green
   scenarios completed cleanly:
   - `/tmp/ah-dashboard-qa-20260328-074414` reverified Section `A`

@@ -14,8 +14,8 @@
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::SnapshotProviderKind;
 use ah_domain_types::WorkspacePrepareOutput;
-use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
-use anyhow::Context;
+use ah_fs_snapshots::{FsSnapshotProvider, PreparedWorkspace, WorkingCopyMode};
+use anyhow::{Context, anyhow};
 use clap::{Args, Subcommand};
 use std::fs;
 use std::io::{self, Write};
@@ -148,167 +148,136 @@ impl WorkspacePrepareArgs {
             repo_path.display()
         );
 
-        // Select the snapshot provider based on fs_snapshots setting
-        let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
-            FsSnapshotsType::Git => {
-                #[cfg(feature = "git")]
-                {
-                    tracing::debug!("Selected Git provider");
-                    Box::new(ah_fs_snapshots::GitProvider::new())
-                }
-                #[cfg(not(feature = "git"))]
-                {
-                    tracing::error!("Git provider not available - feature not enabled");
-                    anyhow::bail!(
-                        "Provider 'git' is not available (feature not compiled in). \
+        let workspace = if self.fs_snapshots == FsSnapshotsType::Auto {
+            prepare_workspace_with_auto_provider_fallback(&repo_path, self.working_copy)?
+        } else {
+            // Select the snapshot provider based on fs_snapshots setting
+            let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
+                FsSnapshotsType::Git => {
+                    #[cfg(feature = "git")]
+                    {
+                        tracing::debug!("Selected Git provider");
+                        Box::new(ah_fs_snapshots::GitProvider::new())
+                    }
+                    #[cfg(not(feature = "git"))]
+                    {
+                        tracing::error!("Git provider not available - feature not enabled");
+                        anyhow::bail!(
+                            "Provider 'git' is not available (feature not compiled in). \
                          Try --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::Zfs => {
-                #[cfg(feature = "zfs")]
-                {
-                    tracing::debug!("Selected ZFS provider");
-                    Box::new(ah_fs_snapshots::ZfsProvider::new())
-                }
-                #[cfg(not(feature = "zfs"))]
-                {
-                    tracing::error!("ZFS provider not available - feature not enabled");
-                    anyhow::bail!(
-                        "Provider 'zfs' is not available (feature not compiled in). \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::Btrfs => {
-                #[cfg(feature = "btrfs")]
-                {
-                    tracing::debug!("Selected Btrfs provider");
-                    Box::new(ah_fs_snapshots::BtrfsProvider::new())
-                }
-                #[cfg(not(feature = "btrfs"))]
-                {
-                    tracing::error!("Btrfs provider not available - feature not enabled");
-                    anyhow::bail!(
-                        "Provider 'btrfs' is not available (feature not compiled in). \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::Agentfs => {
-                #[cfg(all(target_os = "linux", feature = "agentfs"))]
-                {
-                    tracing::debug!("Selected AgentFS provider");
-                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
-                }
-                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
-                {
-                    tracing::error!(
-                        "AgentFS provider not available - requires Linux with agentfs feature"
-                    );
-                    anyhow::bail!(
-                        "Provider 'agentfs' is only available on Linux with the agentfs feature. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::AgentfsFuse => {
-                #[cfg(all(target_os = "linux", feature = "agentfs"))]
-                {
-                    tracing::debug!("Selected AgentFS FUSE provider");
-                    Box::new(ah_fs_snapshots::AgentFsProvider::new())
-                }
-                #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
-                {
-                    tracing::error!(
-                        "AgentFS FUSE provider not available - requires Linux with agentfs feature"
-                    );
-                    anyhow::bail!(
-                        "Provider 'agentfs-fuse' is only available on Linux with the agentfs feature. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::AgentfsInterpose => {
-                #[cfg(target_os = "macos")]
-                {
-                    tracing::error!("AgentFS Interpose provider not yet implemented for macOS");
-                    anyhow::bail!(
-                        "Provider 'agentfs-interpose' is not yet implemented. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    tracing::error!("AgentFS Interpose is only available on macOS");
-                    anyhow::bail!(
-                        "Provider 'agentfs-interpose' is only available on macOS. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::AgentfsFskit => {
-                #[cfg(target_os = "macos")]
-                {
-                    tracing::error!("AgentFS FSKit provider not yet implemented for macOS");
-                    anyhow::bail!(
-                        "Provider 'agentfs-fskit' is not yet implemented. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    tracing::error!("AgentFS FSKit is only available on macOS");
-                    anyhow::bail!(
-                        "Provider 'agentfs-fskit' is only available on macOS. \
-                         Try --fs-snapshots=git or --fs-snapshots=auto"
-                    );
-                }
-            }
-            FsSnapshotsType::Auto => {
-                tracing::debug!("Auto-detecting filesystem snapshot provider");
-                match ah_fs_snapshots::provider_for(&repo_path) {
-                    Ok(provider) => {
-                        tracing::info!("Auto-selected provider: {:?}", provider.kind());
-                        provider
-                    }
-                    Err(e) => {
-                        tracing::error!("No filesystem snapshot provider available: {}", e);
-                        return Err(e.into());
+                        );
                     }
                 }
-            }
-            FsSnapshotsType::Disable => {
-                tracing::error!("Filesystem snapshots are disabled");
-                anyhow::bail!("Filesystem snapshots are disabled");
-            }
-        };
+                FsSnapshotsType::Zfs => {
+                    #[cfg(feature = "zfs")]
+                    {
+                        tracing::debug!("Selected ZFS provider");
+                        Box::new(ah_fs_snapshots::ZfsProvider::new())
+                    }
+                    #[cfg(not(feature = "zfs"))]
+                    {
+                        tracing::error!("ZFS provider not available - feature not enabled");
+                        anyhow::bail!(
+                            "Provider 'zfs' is not available (feature not compiled in). \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                }
+                FsSnapshotsType::Btrfs => {
+                    #[cfg(feature = "btrfs")]
+                    {
+                        tracing::debug!("Selected Btrfs provider");
+                        Box::new(ah_fs_snapshots::BtrfsProvider::new())
+                    }
+                    #[cfg(not(feature = "btrfs"))]
+                    {
+                        tracing::error!("Btrfs provider not available - feature not enabled");
+                        anyhow::bail!(
+                            "Provider 'btrfs' is not available (feature not compiled in). \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                }
+                FsSnapshotsType::Agentfs => {
+                    #[cfg(all(target_os = "linux", feature = "agentfs"))]
+                    {
+                        tracing::debug!("Selected AgentFS provider");
+                        Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                    }
+                    #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+                    {
+                        tracing::error!(
+                            "AgentFS provider not available - requires Linux with agentfs feature"
+                        );
+                        anyhow::bail!(
+                            "Provider 'agentfs' is only available on Linux with the agentfs feature. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                }
+                FsSnapshotsType::AgentfsFuse => {
+                    #[cfg(all(target_os = "linux", feature = "agentfs"))]
+                    {
+                        tracing::debug!("Selected AgentFS FUSE provider");
+                        Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                    }
+                    #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+                    {
+                        tracing::error!(
+                            "AgentFS FUSE provider not available - requires Linux with agentfs feature"
+                        );
+                        anyhow::bail!(
+                            "Provider 'agentfs-fuse' is only available on Linux with the agentfs feature. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                }
+                FsSnapshotsType::AgentfsInterpose => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        tracing::error!("AgentFS Interpose provider not yet implemented for macOS");
+                        anyhow::bail!(
+                            "Provider 'agentfs-interpose' is not yet implemented. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        tracing::error!("AgentFS Interpose is only available on macOS");
+                        anyhow::bail!(
+                            "Provider 'agentfs-interpose' is only available on macOS. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                }
+                FsSnapshotsType::AgentfsFskit => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        tracing::error!("AgentFS FSKit provider not yet implemented for macOS");
+                        anyhow::bail!(
+                            "Provider 'agentfs-fskit' is not yet implemented. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        tracing::error!("AgentFS FSKit is only available on macOS");
+                        anyhow::bail!(
+                            "Provider 'agentfs-fskit' is only available on macOS. \
+                         Try --fs-snapshots=git or --fs-snapshots=auto"
+                        );
+                    }
+                }
+                FsSnapshotsType::Auto => {
+                    unreachable!("auto mode handled above")
+                }
+                FsSnapshotsType::Disable => {
+                    tracing::error!("Filesystem snapshots are disabled");
+                    anyhow::bail!("Filesystem snapshots are disabled");
+                }
+            };
 
-        let resolved_working_copy =
-            resolve_working_copy_mode_for_provider(self.working_copy, provider.kind());
-
-        // Prepare the isolated workspace
-        tracing::debug!(
-            requested_working_copy = ?self.working_copy,
-            resolved_working_copy = ?resolved_working_copy,
-            provider = ?provider.kind(),
-            "Preparing writable workspace"
-        );
-        let workspace = match provider.prepare_writable_workspace(&repo_path, resolved_working_copy)
-        {
-            Ok(workspace) => {
-                tracing::info!(
-                    "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
-                    workspace.exec_path.display(),
-                    workspace.working_copy,
-                    workspace.provider
-                );
-                workspace
-            }
-            Err(e) => {
-                tracing::error!("Failed to prepare isolated workspace: {}", e);
-                return Err(e.into());
-            }
+            prepare_workspace_with_provider(provider.as_ref(), &repo_path, self.working_copy)?
         };
 
         // Create task branch if task_id is provided
@@ -381,6 +350,158 @@ impl WorkspacePrepareArgs {
 
         Ok(())
     }
+}
+
+struct AutoProviderAttempt<'a> {
+    kind: SnapshotProviderKind,
+    capability_score: u8,
+    prepare: Box<dyn Fn(WorkingCopyMode) -> anyhow::Result<PreparedWorkspace> + 'a>,
+}
+
+fn prepare_workspace_with_provider(
+    provider: &dyn FsSnapshotProvider,
+    repo_path: &Path,
+    requested_working_copy: WorkingCopyMode,
+) -> anyhow::Result<PreparedWorkspace> {
+    let resolved_working_copy =
+        resolve_working_copy_mode_for_provider(requested_working_copy, provider.kind());
+
+    tracing::debug!(
+        requested_working_copy = ?requested_working_copy,
+        resolved_working_copy = ?resolved_working_copy,
+        provider = ?provider.kind(),
+        "Preparing writable workspace"
+    );
+
+    let workspace = provider
+        .prepare_writable_workspace(repo_path, resolved_working_copy)
+        .map_err(|err| anyhow!(err))?;
+
+    tracing::info!(
+        "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
+        workspace.exec_path.display(),
+        workspace.working_copy,
+        workspace.provider
+    );
+
+    Ok(workspace)
+}
+
+fn prepare_workspace_with_auto_provider_fallback(
+    repo_path: &Path,
+    requested_working_copy: WorkingCopyMode,
+) -> anyhow::Result<PreparedWorkspace> {
+    let mut attempts: Vec<AutoProviderAttempt<'static>> = Vec::new();
+
+    #[cfg(feature = "agentfs")]
+    {
+        let repo_path = repo_path.to_path_buf();
+        let provider = ah_fs_snapshots::AgentFsProvider::new();
+        let capability_score = provider.detect_capabilities(&repo_path).score;
+        attempts.push(AutoProviderAttempt {
+            kind: SnapshotProviderKind::AgentFs,
+            capability_score,
+            prepare: Box::new(move |resolved_working_copy| {
+                prepare_workspace_with_provider(&provider, &repo_path, resolved_working_copy)
+            }),
+        });
+    }
+
+    #[cfg(feature = "zfs")]
+    {
+        let repo_path = repo_path.to_path_buf();
+        let provider = ah_fs_snapshots::ZfsProvider::new();
+        let capability_score = provider.detect_capabilities(&repo_path).score;
+        attempts.push(AutoProviderAttempt {
+            kind: SnapshotProviderKind::Zfs,
+            capability_score,
+            prepare: Box::new(move |resolved_working_copy| {
+                prepare_workspace_with_provider(&provider, &repo_path, resolved_working_copy)
+            }),
+        });
+    }
+
+    #[cfg(feature = "btrfs")]
+    {
+        let repo_path = repo_path.to_path_buf();
+        let provider = ah_fs_snapshots::BtrfsProvider::new();
+        let capability_score = provider.detect_capabilities(&repo_path).score;
+        attempts.push(AutoProviderAttempt {
+            kind: SnapshotProviderKind::Btrfs,
+            capability_score,
+            prepare: Box::new(move |resolved_working_copy| {
+                prepare_workspace_with_provider(&provider, &repo_path, resolved_working_copy)
+            }),
+        });
+    }
+
+    #[cfg(feature = "git")]
+    {
+        let repo_path = repo_path.to_path_buf();
+        let provider = ah_fs_snapshots::GitProvider::new();
+        let capability_score = provider.detect_capabilities(&repo_path).score;
+        attempts.push(AutoProviderAttempt {
+            kind: SnapshotProviderKind::Git,
+            capability_score,
+            prepare: Box::new(move |resolved_working_copy| {
+                prepare_workspace_with_provider(&provider, &repo_path, resolved_working_copy)
+            }),
+        });
+    }
+
+    prepare_workspace_with_auto_provider_attempts(repo_path, requested_working_copy, attempts)
+}
+
+fn prepare_workspace_with_auto_provider_attempts(
+    repo_path: &Path,
+    requested_working_copy: WorkingCopyMode,
+    attempts: Vec<AutoProviderAttempt<'_>>,
+) -> anyhow::Result<PreparedWorkspace> {
+    let mut failures = Vec::new();
+
+    for attempt in attempts {
+        if attempt.capability_score == 0 {
+            continue;
+        }
+
+        let resolved_working_copy =
+            resolve_working_copy_mode_for_provider(requested_working_copy, attempt.kind.clone());
+        tracing::info!(
+            provider = ?attempt.kind,
+            resolved_working_copy = ?resolved_working_copy,
+            capability_score = attempt.capability_score,
+            "Trying auto-selected workspace provider"
+        );
+
+        match (attempt.prepare)(resolved_working_copy) {
+            Ok(workspace) => return Ok(workspace),
+            Err(err) => {
+                tracing::warn!(
+                    provider = ?attempt.kind,
+                    resolved_working_copy = ?resolved_working_copy,
+                    error = %err,
+                    "Auto-selected workspace provider failed; trying next candidate"
+                );
+                failures.push(format!(
+                    "{:?} ({:?}): {}",
+                    attempt.kind, resolved_working_copy, err
+                ));
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        anyhow::bail!(
+            "No filesystem snapshot providers are available for {}",
+            repo_path.display()
+        );
+    }
+
+    anyhow::bail!(
+        "Auto workspace provider fallback exhausted for {}. Attempts: {}",
+        repo_path.display(),
+        failures.join(" | ")
+    );
 }
 
 fn resolve_working_copy_mode_for_provider(
@@ -630,12 +751,17 @@ fn tracked_uncommitted_changes(working_dir: &Path) -> anyhow::Result<Vec<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_task_branch, resolve_working_copy_mode_for_provider};
+    use super::{
+        AutoProviderAttempt, ensure_task_branch, prepare_workspace_with_auto_provider_attempts,
+        resolve_working_copy_mode_for_provider,
+    };
     use ah_domain_types::SnapshotProviderKind;
-    use ah_fs_snapshots::WorkingCopyMode;
+    use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
+    use anyhow::anyhow;
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
 
     struct TestLog {
@@ -845,6 +971,117 @@ mod tests {
             resolved,
             WorkingCopyMode::Worktree,
             "auto working-copy mode should resolve to Worktree for the Git provider"
+        );
+    }
+
+    #[test]
+    fn auto_provider_fallback_uses_next_available_provider_after_failure() {
+        let mut log =
+            TestLog::new("auto_provider_fallback_uses_next_available_provider_after_failure");
+        let repo_path = PathBuf::from("/tmp/auto-provider-fallback");
+        let call_order = Arc::new(Mutex::new(Vec::new()));
+
+        let zfs_order = Arc::clone(&call_order);
+        let git_order = Arc::clone(&call_order);
+        let attempts = vec![
+            AutoProviderAttempt {
+                kind: SnapshotProviderKind::Zfs,
+                capability_score: 100,
+                prepare: Box::new(move |mode| {
+                    zfs_order.lock().expect("zfs order lock").push(format!("zfs:{mode:?}"));
+                    Err(anyhow!("zfs provider is out of space"))
+                }),
+            },
+            AutoProviderAttempt {
+                kind: SnapshotProviderKind::Git,
+                capability_score: 50,
+                prepare: Box::new(move |mode| {
+                    git_order.lock().expect("git order lock").push(format!("git:{mode:?}"));
+                    Ok(PreparedWorkspace {
+                        exec_path: PathBuf::from("/tmp/git-worktree"),
+                        working_copy: mode,
+                        provider: SnapshotProviderKind::Git,
+                        cleanup_token: "git-cleanup-token".to_string(),
+                    })
+                }),
+            },
+        ];
+
+        let workspace = prepare_workspace_with_auto_provider_attempts(
+            &repo_path,
+            WorkingCopyMode::Auto,
+            attempts,
+        )
+        .expect("fallback should continue to Git after ZFS fails");
+
+        let order = call_order.lock().expect("read call order").clone();
+        let _ = writeln!(log.file, "order: {order:?}");
+        let _ = writeln!(
+            log.file,
+            "workspace: provider={:?} mode={:?} path={}",
+            workspace.provider,
+            workspace.working_copy,
+            workspace.exec_path.display()
+        );
+
+        assert_eq!(
+            workspace.provider,
+            SnapshotProviderKind::Git,
+            "fallback should return the first provider that prepares successfully"
+        );
+        assert_eq!(
+            workspace.working_copy,
+            WorkingCopyMode::Worktree,
+            "Git fallback should preserve the CLI auto->worktree mapping"
+        );
+        assert_eq!(
+            order,
+            vec!["zfs:CowOverlay".to_string(), "git:Worktree".to_string()],
+            "fallback should attempt providers in order with provider-appropriate working-copy modes"
+        );
+    }
+
+    #[test]
+    fn auto_provider_fallback_reports_all_attempt_failures() {
+        let mut log = TestLog::new("auto_provider_fallback_reports_all_attempt_failures");
+        let repo_path = PathBuf::from("/tmp/auto-provider-failure");
+        let attempts = vec![
+            AutoProviderAttempt {
+                kind: SnapshotProviderKind::Zfs,
+                capability_score: 100,
+                prepare: Box::new(|mode| {
+                    Err(anyhow!("zfs failed while preparing {mode:?} workspace"))
+                }),
+            },
+            AutoProviderAttempt {
+                kind: SnapshotProviderKind::Git,
+                capability_score: 50,
+                prepare: Box::new(|mode| {
+                    Err(anyhow!("git failed while preparing {mode:?} workspace"))
+                }),
+            },
+        ];
+
+        let err = prepare_workspace_with_auto_provider_attempts(
+            &repo_path,
+            WorkingCopyMode::Auto,
+            attempts,
+        )
+        .expect_err("all provider failures should bubble up with context");
+        let message = err.to_string();
+        let _ = writeln!(log.file, "error: {message}");
+
+        assert!(
+            message.contains("Auto workspace provider fallback exhausted"),
+            "error should explain that auto fallback ran out of providers: {message}"
+        );
+        assert!(
+            message.contains("Zfs (CowOverlay): zfs failed"),
+            "error should include the failed ZFS attempt: {message}"
+        );
+        assert!(
+            message.contains("Git (Worktree): git failed"),
+            "error should include the failed Git attempt: {message}"
         );
     }
 }

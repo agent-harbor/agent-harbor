@@ -3633,6 +3633,7 @@ start_dashboard() {
     return 1
   fi
   info "Dashboard started successfully"
+  info "Attach any time with: tmux -L '${TMUX_SOCKET}' attach -t '${TMUX_SESSION}'"
 }
 
 stop_dashboard() {

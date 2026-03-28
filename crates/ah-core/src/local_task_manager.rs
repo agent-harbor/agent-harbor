@@ -28,6 +28,7 @@ use ah_mux_core::{
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig, PaneRole};
 use async_trait::async_trait;
 use chrono::Utc;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,47 @@ enum AnsiParseState {
     Csi,
     Osc,
     OscEscape,
+}
+
+fn summarize_workspace_prepare_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes).trim().to_string();
+    if text.is_empty() {
+        return String::new();
+    }
+
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or(text)
+}
+
+fn format_workspace_prepare_failure_details(
+    status_summary: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    let stdout_summary = summarize_workspace_prepare_output(stdout);
+    let stderr_summary = summarize_workspace_prepare_output(stderr);
+
+    let mut details = vec![format!("status={status_summary}")];
+    if !stderr_summary.is_empty() {
+        details.push(format!("stderr={stderr_summary}"));
+    }
+    if !stdout_summary.is_empty() {
+        details.push(format!("stdout={stdout_summary}"));
+    }
+    if stderr_summary.is_empty() && stdout_summary.is_empty() {
+        details.push("no stdout/stderr captured".to_string());
+    }
+
+    format!("Workspace preparation failed ({})", details.join(", "))
 }
 
 /// Extracts plain-text lines from streamed PTY bytes, stripping ANSI control sequences.
@@ -2669,9 +2711,12 @@ where
                 };
 
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
                 return TaskLaunchResult::Failure {
-                    error: format!("Workspace preparation failed: {}", stderr),
+                    error: format_workspace_prepare_failure_details(
+                        &output.status.to_string(),
+                        &output.stdout,
+                        &output.stderr,
+                    ),
                 };
             }
 
@@ -4120,8 +4165,9 @@ pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send +
 mod tests {
     use super::{
         GenericLocalTaskManager, PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
-        log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
-        log_is_user_prompt_line, partial_running_is_stale_artifact, resolve_user_shell,
+        format_workspace_prepare_failure_details, log_is_claude_code_completion_summary,
+        log_is_claude_code_status_bar, log_is_user_prompt_line, partial_running_is_stale_artifact,
+        resolve_user_shell,
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
@@ -4255,6 +4301,52 @@ mod tests {
         let _ = writeln!(log.file, "input: {:?}", input);
         let _ = writeln!(log.file, "lines: {lines:?}");
         assert_eq!(lines, vec!["red one".to_string(), "plain two".to_string()]);
+    }
+
+    #[test]
+    fn workspace_prepare_failure_uses_json_stdout_message_when_stderr_is_empty() {
+        let mut log =
+            TestLog::new("workspace_prepare_failure_uses_json_stdout_message_when_stderr_is_empty");
+        let message = format_workspace_prepare_failure_details(
+            "exit status: 1",
+            br#"{"code":1,"error":true,"message":"Provider error: Failed to create ZFS snapshot: out of space"}"#,
+            b"",
+        );
+        let _ = writeln!(log.file, "message: {message}");
+
+        assert!(
+            message.contains("stdout=Provider error: Failed to create ZFS snapshot: out of space"),
+            "JSON stdout message should be extracted for user-facing errors: {message}"
+        );
+        assert!(
+            !message.contains("no stdout/stderr captured"),
+            "captured stdout should suppress the empty-stream placeholder: {message}"
+        );
+    }
+
+    #[test]
+    fn workspace_prepare_failure_includes_stderr_and_stdout_fallbacks() {
+        let mut log =
+            TestLog::new("workspace_prepare_failure_includes_stderr_and_stdout_fallbacks");
+        let message = format_workspace_prepare_failure_details(
+            "exit status: 42",
+            b"plain stdout detail",
+            b"plain stderr detail",
+        );
+        let _ = writeln!(log.file, "message: {message}");
+
+        assert!(
+            message.contains("status=exit status: 42"),
+            "status summary should be preserved: {message}"
+        );
+        assert!(
+            message.contains("stderr=plain stderr detail"),
+            "stderr should be surfaced when present: {message}"
+        );
+        assert!(
+            message.contains("stdout=plain stdout detail"),
+            "stdout should also be surfaced when present: {message}"
+        );
     }
 
     #[test]
