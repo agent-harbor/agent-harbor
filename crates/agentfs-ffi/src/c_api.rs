@@ -299,7 +299,7 @@ fn resolve_branch_path(path: &str) -> ResolvedBranchPath<'_> {
 
 /// Write synthetic directory attributes into the output buffer (same binary format as af_getattr).
 fn write_synthetic_dir_attrs(out_attrs: *mut u8, attrs_size: usize) -> AfResult {
-    let min = 56usize;
+    let min = 60usize;
     if attrs_size < min {
         return AfResult::AfErrInval;
     }
@@ -318,11 +318,13 @@ fn write_synthetic_dir_attrs(out_attrs: *mut u8, attrs_size: usize) -> AfResult 
         // uid = 0, gid = 0
         std::ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), base.add(13), 4);
         std::ptr::copy_nonoverlapping(0u32.to_le_bytes().as_ptr(), base.add(17), 4);
+        // nlink = 2 (. and ..)
+        std::ptr::copy_nonoverlapping(2u32.to_le_bytes().as_ptr(), base.add(21), 4);
         // times = now
-        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(21), 8);
-        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(29), 8);
-        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(37), 8);
-        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(45), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(25), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(33), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(41), 8);
+        std::ptr::copy_nonoverlapping(now.to_le_bytes().as_ptr(), base.add(49), 8);
     }
     AfResult::AfOk
 }
@@ -333,7 +335,7 @@ fn write_attrs_to_buffer(
     out_attrs: *mut u8,
     attrs_size: usize,
 ) -> AfResult {
-    let min = 56usize;
+    let min = 60usize;
     if attrs_size < min {
         return AfResult::AfErrInval;
     }
@@ -342,6 +344,13 @@ fn write_attrs_to_buffer(
         2u8
     } else if attrs.is_dir {
         1u8
+    } else if let Some(ref sk) = attrs.special_kind {
+        match sk {
+            agentfs_core::SpecialNodeKind::Fifo => 3u8,
+            agentfs_core::SpecialNodeKind::CharDevice { .. } => 4u8,
+            agentfs_core::SpecialNodeKind::BlockDevice { .. } => 5u8,
+            agentfs_core::SpecialNodeKind::Socket => 6u8,
+        }
     } else {
         0u8
     };
@@ -389,12 +398,13 @@ fn write_attrs_to_buffer(
         std::ptr::copy_nonoverlapping(mode.to_le_bytes().as_ptr(), base.add(9), 4);
         std::ptr::copy_nonoverlapping(attrs.uid.to_le_bytes().as_ptr(), base.add(13), 4);
         std::ptr::copy_nonoverlapping(attrs.gid.to_le_bytes().as_ptr(), base.add(17), 4);
-        std::ptr::copy_nonoverlapping(attrs.times.atime.to_le_bytes().as_ptr(), base.add(21), 8);
-        std::ptr::copy_nonoverlapping(attrs.times.mtime.to_le_bytes().as_ptr(), base.add(29), 8);
-        std::ptr::copy_nonoverlapping(attrs.times.ctime.to_le_bytes().as_ptr(), base.add(37), 8);
+        std::ptr::copy_nonoverlapping(attrs.nlink.to_le_bytes().as_ptr(), base.add(21), 4);
+        std::ptr::copy_nonoverlapping(attrs.times.atime.to_le_bytes().as_ptr(), base.add(25), 8);
+        std::ptr::copy_nonoverlapping(attrs.times.mtime.to_le_bytes().as_ptr(), base.add(33), 8);
+        std::ptr::copy_nonoverlapping(attrs.times.ctime.to_le_bytes().as_ptr(), base.add(41), 8);
         std::ptr::copy_nonoverlapping(
             attrs.times.birthtime.to_le_bytes().as_ptr(),
-            base.add(45),
+            base.add(49),
             8,
         );
     }
@@ -1287,10 +1297,13 @@ pub unsafe extern "C" fn af_getattr(
             // off 17: gid              u32
             // off 21: atime            i64 (seconds)
             // off 29: mtime            i64
-            // off 37: ctime            i64
-            // off 45: birthtime        i64
-            // total 53 bytes; align to 56 for safety
-            let min = 56usize;
+            // off 21: nlink            u32
+            // off 25: atime            i64
+            // off 33: mtime            i64
+            // off 41: ctime            i64
+            // off 49: birthtime        i64
+            // total 57 bytes; align to 60 for safety
+            let min = 60usize;
             if attrs_size < min {
                 return AfResult::AfErrInval;
             }
@@ -1299,6 +1312,13 @@ pub unsafe extern "C" fn af_getattr(
                 2u8
             } else if attrs.is_dir {
                 1u8
+            } else if let Some(ref sk) = attrs.special_kind {
+                match sk {
+                    agentfs_core::SpecialNodeKind::Fifo => 3u8,
+                    agentfs_core::SpecialNodeKind::CharDevice { .. } => 4u8,
+                    agentfs_core::SpecialNodeKind::BlockDevice { .. } => 5u8,
+                    agentfs_core::SpecialNodeKind::Socket => 6u8,
+                }
             } else {
                 0u8
             };
@@ -1362,24 +1382,25 @@ pub unsafe extern "C" fn af_getattr(
                 std::ptr::copy_nonoverlapping(mode.to_le_bytes().as_ptr(), base.add(9), 4);
                 std::ptr::copy_nonoverlapping(attrs.uid.to_le_bytes().as_ptr(), base.add(13), 4);
                 std::ptr::copy_nonoverlapping(attrs.gid.to_le_bytes().as_ptr(), base.add(17), 4);
+                std::ptr::copy_nonoverlapping(attrs.nlink.to_le_bytes().as_ptr(), base.add(21), 4);
                 std::ptr::copy_nonoverlapping(
                     attrs.times.atime.to_le_bytes().as_ptr(),
-                    base.add(21),
+                    base.add(25),
                     8,
                 );
                 std::ptr::copy_nonoverlapping(
                     attrs.times.mtime.to_le_bytes().as_ptr(),
-                    base.add(29),
+                    base.add(33),
                     8,
                 );
                 std::ptr::copy_nonoverlapping(
                     attrs.times.ctime.to_le_bytes().as_ptr(),
-                    base.add(37),
+                    base.add(41),
                     8,
                 );
                 std::ptr::copy_nonoverlapping(
                     attrs.times.birthtime.to_le_bytes().as_ptr(),
-                    base.add(45),
+                    base.add(49),
                     8,
                 );
             }
@@ -1986,6 +2007,101 @@ pub unsafe extern "C" fn af_unlink(fs: AfFs, pid: u32, path: *const c_char) -> A
             Ok(()) => AfResult::AfOk,
             Err(e) => fs_error_to_af_result(&e),
         },
+    }
+}
+
+/// Create hard link
+#[no_mangle]
+pub unsafe extern "C" fn af_link(
+    fs: AfFs,
+    pid: u32,
+    oldpath: *const c_char,
+    newpath: *const c_char,
+) -> AfResult {
+    if oldpath.is_null() || newpath.is_null() {
+        return AfResult::AfErrInval;
+    }
+
+    let oldpath_str = match unsafe { CStr::from_ptr(oldpath) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let newpath_str = match unsafe { CStr::from_ptr(newpath) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    let pid_ref = &agentfs_core::PID::new(pid);
+    match (
+        resolve_branch_path(oldpath_str),
+        resolve_branch_path(newpath_str),
+    ) {
+        (
+            ResolvedBranchPath::BranchPath(branch_id, old_sub),
+            ResolvedBranchPath::BranchPath(branch_id2, new_sub),
+        ) if branch_id == branch_id2 => {
+            match core.link_in_branch(
+                branch_id,
+                pid_ref,
+                std::path::Path::new(old_sub),
+                std::path::Path::new(new_sub),
+            ) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+        (ResolvedBranchPath::BranchPath(..), ResolvedBranchPath::BranchPath(..)) => {
+            // Cross-branch hard links are not supported
+            AfResult::AfErrInval
+        }
+        _ => {
+            match core.link(
+                pid_ref,
+                std::path::Path::new(oldpath_str),
+                std::path::Path::new(newpath_str),
+            ) {
+                Ok(()) => AfResult::AfOk,
+                Err(e) => fs_error_to_af_result(&e),
+            }
+        }
+    }
+}
+
+/// Create special node (FIFO, device, etc.)
+#[no_mangle]
+pub unsafe extern "C" fn af_mknod(
+    fs: AfFs,
+    pid: u32,
+    path: *const c_char,
+    mode: u32,
+    dev: u64,
+) -> AfResult {
+    if path.is_null() {
+        return AfResult::AfErrInval;
+    }
+
+    let path_str = match unsafe { CStr::from_ptr(path) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    let pid_ref = &agentfs_core::PID::new(pid);
+    match core.mknod(pid_ref, std::path::Path::new(path_str), mode, dev) {
+        Ok(()) => AfResult::AfOk,
+        Err(e) => fs_error_to_af_result(&e),
     }
 }
 

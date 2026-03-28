@@ -43,6 +43,12 @@ func af_symlink(_ fs: UInt64, _ pid: UInt32, _ target: UnsafePointer<CChar>?, _ 
 @_silgen_name("af_readlink")
 func af_readlink(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?, _ buffer: UnsafeMutablePointer<CChar>?, _ buffer_size: size_t) -> Int32
 
+@_silgen_name("af_link")
+func af_link(_ fs: UInt64, _ pid: UInt32, _ oldpath: UnsafePointer<CChar>?, _ newpath: UnsafePointer<CChar>?) -> Int32
+
+@_silgen_name("af_mknod")
+func af_mknod(_ fs: UInt64, _ pid: UInt32, _ path: UnsafePointer<CChar>?, _ mode: UInt32, _ dev: UInt64) -> Int32
+
 @_silgen_name("af_rename")
 func af_rename(_ fs: UInt64, _ pid: UInt32, _ oldpath: UnsafePointer<CChar>?, _ newpath: UnsafePointer<CChar>?) -> Int32
 
@@ -326,6 +332,13 @@ class AgentFsVolume: FSVolume {
     private var opensByItem: [FSItem.Identifier: [UInt64]] = [:]
     private let handleStateQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.handleState")
 
+    /// Item cache: FSKit requires the SAME FSItem object for the same file across
+    /// lookups. Each kernel vnode maps 1:1 to an FSItem instance. Returning
+    /// different objects for the same fileID causes the kernel to fail validation
+    /// when dispatching removeItem and renameItem (with overwrite).
+    private var itemCache: [UInt64: AgentFsItem] = [:]
+    private let itemCacheQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.itemCache")
+
     private static let auditTokenClass: NSObject.Type? = NSClassFromString("FSAuditToken") as? NSObject.Type
     private static let selToken = NSSelectorFromString("token")
     private static let selPid = NSSelectorFromString("pid")
@@ -350,6 +363,9 @@ class AgentFsVolume: FSVolume {
             volumeID: FSVolume.Identifier(uuid: Constants.volumeIdentifier),
             volumeName: FSFileName(string: "AgentHarborFS")
         )
+
+        // Pre-cache the root item so lookups return the same object
+        itemCache[FSItem.Identifier.rootDirectory.rawValue] = self.root
     }
 
     /// Attempt to resolve the caller identity from FSKit's thread-local audit token.
@@ -454,9 +470,7 @@ extension AgentFsVolume: FSVolume.Operations {
 
         let capabilities = FSVolume.SupportedCapabilities()
 
-        // Hard links are not implemented in the current AgentFS core
-        // TODO: Implement hard link support in AgentFS core when needed
-        capabilities.supportsHardLinks = false
+        capabilities.supportsHardLinks = true
 
         // Symbolic links are fully supported by AgentFS core
         capabilities.supportsSymbolicLinks = true
@@ -590,36 +604,38 @@ extension AgentFsVolume: FSVolume.Operations {
         let mode = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
         let uid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: UInt32.self) }
         let gid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 17, as: UInt32.self) }
-        let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
-        let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
-        let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
-        let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 45, as: Int64.self) }
+        let nlink = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: UInt32.self) }
+        let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 25, as: Int64.self) }
+        let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 33, as: Int64.self) }
+        let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 41, as: Int64.self) }
+        let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 49, as: Int64.self) }
 
         let attrs = FSItem.Attributes()
         switch fileTypeByte {
-        case 0:
-            attrs.type = .file
-            attrs.linkCount = 1
-        case 1:
-            attrs.type = .directory
-            attrs.linkCount = 2
-        case 2:
-            attrs.type = .symlink
-            attrs.linkCount = 1
-        default:
-            attrs.type = .file
-            attrs.linkCount = 1
+        case 0: attrs.type = .file
+        case 1: attrs.type = .directory
+        case 2: attrs.type = .symlink
+        case 3: attrs.type = .fifo
+        case 4: attrs.type = .charDevice
+        case 5: attrs.type = .blockDevice
+        case 6: attrs.type = .socket
+        default: attrs.type = .file
         }
+        attrs.linkCount = max(1, nlink)
         attrs.size = size
         attrs.allocSize = size
         attrs.mode = mode
         attrs.uid = uid
         attrs.gid = gid
+        attrs.flags = 0 // No BSD file flags
+        attrs.fileID = agentItem.attributes.fileID
         attrs.parentID = agentItem.attributes.parentID
         attrs.accessTime = timespec(tv_sec: Int(atime), tv_nsec: 0)
         attrs.modifyTime = timespec(tv_sec: Int(mtime), tv_nsec: 0)
         attrs.changeTime = timespec(tv_sec: Int(ctime), tv_nsec: 0)
         attrs.birthTime = timespec(tv_sec: Int(birthtime), tv_nsec: 0)
+        // Debug: uncomment for attribute diagnosis
+        // dbg("fetchAttrs: path=\(agentItem.path) nlink=\(nlink) type_valid=\(attrs.isValid(.type)) mode_valid=\(attrs.isValid(.mode)) linkCount_valid=\(attrs.isValid(.linkCount)) uid_valid=\(attrs.isValid(.uid)) fileID_valid=\(attrs.isValid(.fileID))")
         return attrs
     }
 
@@ -630,14 +646,34 @@ extension AgentFsVolume: FSVolume.Operations {
         guard let agentItem = item as? AgentFsItem else {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
+        // Debug: uncomment for attribute calls
+        // dbg("attributes: path=\(agentItem.path)")
 
-        // Root and synthetic items: return cached attributes
-        if agentItem.attributes.fileID == FSItem.Identifier.rootDirectory
-            || isControlFile(agentItem)
-            || isAgentFsDir(agentItem) {
-            return agentItem.attributes
+        // Synthetic items don't exist in the Rust VFS, so hardcode their attributes.
+        if isControlFile(agentItem) || isAgentFsDir(agentItem) {
+            let attrs = FSItem.Attributes()
+            attrs.type = isAgentFsDir(agentItem) ? .directory : .file
+            attrs.mode = isAgentFsDir(agentItem) ? UInt32(S_IFDIR | 0o755) : UInt32(S_IFREG | 0o444)
+            attrs.linkCount = isAgentFsDir(agentItem) ? 2 : 1
+            attrs.uid = 0
+            attrs.gid = 0
+            attrs.flags = 0
+            attrs.size = 0
+            attrs.allocSize = 0
+            attrs.fileID = agentItem.attributes.fileID
+            attrs.parentID = agentItem.attributes.parentID
+            var ts = timespec()
+            timespec_get(&ts, TIME_UTC)
+            attrs.accessTime = ts
+            attrs.modifyTime = ts
+            attrs.changeTime = ts
+            attrs.birthTime = ts
+            return attrs
         }
 
+        // For all real items (including root), fetch fresh attributes from the
+        // Rust VFS via af_stat. This avoids stale data from FSKit's
+        // invalidateAllProperties() clearing cached validity bits.
         return try fetchAttributesFor(agentItem)
     }
 
@@ -706,17 +742,31 @@ extension AgentFsVolume: FSVolume.Operations {
         named name: FSFileName,
         inDirectory directory: FSItem
     ) async throws -> (FSItem, FSFileName) {
-        logger.debug("lookupItem: \(String(describing: name.string)), \(directory)")
+        // Debug: uncomment for lookup tracing
+        // dbg("lookupItem ENTER: name=\(String(describing: name.string))")
 
         guard let dirItem = directory as? AgentFsItem else {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
+        // FSKit does not enforce maximumNameLength, so reject long names here.
+        if name.data.count > 255 {
+            throw fs_errorForPOSIXError(POSIXError.ENAMETOOLONG.rawValue)
+        }
+
         let fullPathBytes = constructPathBytes(for: name, in: dirItem)
 
         // Intercept .agentfs directory and .agentfs/control pseudo-file
+        // Use item cache for stable object identity
         if fullPathBytes == AgentFsVolume.agentfsDir {
-            let item = AgentFsItem(name: name, id: AgentFsVolume.agentfsDirNodeId)
+            let item: AgentFsItem = itemCacheQueue.sync {
+                if let cached = itemCache[AgentFsVolume.agentfsDirNodeId] {
+                    return cached
+                }
+                let newItem = AgentFsItem(name: name, id: AgentFsVolume.agentfsDirNodeId)
+                itemCache[AgentFsVolume.agentfsDirNodeId] = newItem
+                return newItem
+            }
             item.pathBytes = fullPathBytes
             item.path = String(decoding: fullPathBytes, as: UTF8.self)
             item.attributes.fileID = FSItem.Identifier(rawValue: AgentFsVolume.agentfsDirNodeId) ?? .invalid
@@ -736,7 +786,14 @@ extension AgentFsVolume: FSVolume.Operations {
             return (item, name)
         }
         if fullPathBytes == AgentFsVolume.controlPath {
-            let item = AgentFsItem(name: name, id: AgentFsVolume.controlNodeId)
+            let item: AgentFsItem = itemCacheQueue.sync {
+                if let cached = itemCache[AgentFsVolume.controlNodeId] {
+                    return cached
+                }
+                let newItem = AgentFsItem(name: name, id: AgentFsVolume.controlNodeId)
+                itemCache[AgentFsVolume.controlNodeId] = newItem
+                return newItem
+            }
             item.pathBytes = fullPathBytes
             item.path = String(decoding: fullPathBytes, as: UTF8.self)
             item.attributes.fileID = FSItem.Identifier(rawValue: AgentFsVolume.controlNodeId) ?? .invalid
@@ -776,7 +833,8 @@ extension AgentFsVolume: FSVolume.Operations {
 
         if result != 0 {
             let debugPath = String(decoding: fullPathBytes, as: UTF8.self)
-            logger.debug("lookupItem: failed to stat path \(debugPath), error: \(result)")
+            // Debug: uncomment for lookup error tracing
+            // dbg("lookupItem ENOENT/error: path=\(debugPath), error=\(result)")
             if let error = afResultToFSKitError(result) {
                 throw error
             } else {
@@ -784,8 +842,20 @@ extension AgentFsVolume: FSVolume.Operations {
             }
         }
 
-        // Parse the attributes from the buffer
-        let item = AgentFsItem(name: name, id: nodeId)
+        // Check item cache — FSKit requires the SAME FSItem object for the same
+        // kernel vnode. Returning a different object for the same fileID causes
+        // the kernel to skip dispatching removeItem and renameItem (with overwrite).
+        let item: AgentFsItem = itemCacheQueue.sync {
+            if let cached = itemCache[nodeId] {
+                return cached
+            }
+            let newItem = AgentFsItem(name: name, id: nodeId)
+            itemCache[nodeId] = newItem
+            return newItem
+        }
+
+        // Update path and name to reflect the current lookup path (handles renames, hard links)
+        item.name = name
         item.pathBytes = fullPathBytes
         item.path = String(decoding: fullPathBytes, as: UTF8.self)
         item.attributes.fileID = FSItem.Identifier(rawValue: nodeId) ?? .invalid
@@ -799,12 +869,13 @@ extension AgentFsVolume: FSVolume.Operations {
         //   off 9:  mode       u32  (POSIX mode)
         //   off 13: uid        u32
         //   off 17: gid        u32
-        //   off 21: atime      i64  (seconds)
-        //   off 29: mtime      i64
-        //   off 37: ctime      i64
-        //   off 45: birthtime  i64
-        //   total: 53 bytes minimum
-        if buffer.count >= 53 {
+        //   off 21: nlink      u32
+        //   off 25: atime      i64  (seconds)
+        //   off 33: mtime      i64
+        //   off 41: ctime      i64
+        //   off 49: birthtime  i64
+        //   total: 57 bytes minimum
+        if buffer.count >= 57 {
             let size = buffer.withUnsafeBytes { ptr in
                 ptr.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
             }
@@ -812,16 +883,19 @@ extension AgentFsVolume: FSVolume.Operations {
             let mode = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 9, as: UInt32.self) }
             let uid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 13, as: UInt32.self) }
             let gid = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 17, as: UInt32.self) }
-            let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: Int64.self) }
-            let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 29, as: Int64.self) }
-            let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 37, as: Int64.self) }
-            let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 45, as: Int64.self) }
+            let nlink = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 21, as: UInt32.self) }
+            let atime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 25, as: Int64.self) }
+            let mtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 33, as: Int64.self) }
+            let ctime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 41, as: Int64.self) }
+            let birthtime = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 49, as: Int64.self) }
 
             item.attributes.size = size
             item.attributes.allocSize = size
             item.attributes.mode = mode
             item.attributes.uid = uid
             item.attributes.gid = gid
+            item.attributes.flags = 0 // No BSD file flags
+            item.attributes.linkCount = max(1, nlink)
             item.attributes.accessTime = timespec(tv_sec: Int(atime), tv_nsec: 0)
             item.attributes.modifyTime = timespec(tv_sec: Int(mtime), tv_nsec: 0)
             item.attributes.changeTime = timespec(tv_sec: Int(ctime), tv_nsec: 0)
@@ -829,18 +903,14 @@ extension AgentFsVolume: FSVolume.Operations {
 
             // Map file type byte to FSItem.ItemType
             switch fileTypeByte {
-            case 0: // regular file
-                item.attributes.type = .file
-                item.attributes.linkCount = 1
-            case 1: // directory
-                item.attributes.type = .directory
-                item.attributes.linkCount = 2
-            case 2: // symlink
-                item.attributes.type = .symlink
-                item.attributes.linkCount = 1
-            default:
-                item.attributes.type = .file
-                item.attributes.linkCount = 1
+            case 0: item.attributes.type = .file
+            case 1: item.attributes.type = .directory
+            case 2: item.attributes.type = .symlink
+            case 3: item.attributes.type = .fifo
+            case 4: item.attributes.type = .charDevice
+            case 5: item.attributes.type = .blockDevice
+            case 6: item.attributes.type = .socket
+            default: item.attributes.type = .file
             }
         } else {
             // Fallback if buffer is too small
@@ -861,11 +931,18 @@ extension AgentFsVolume: FSVolume.Operations {
     }
 
     func reclaimItem(_ item: FSItem) async throws {
-        logger.debug("reclaimItem: \(item)")
-
         guard let agentItem = item as? AgentFsItem else {
-            logger.warning("reclaimItem: item is not an AgentFsItem")
             return
+        }
+
+        dbg("reclaimItem: path=\(agentItem.path) id=\(agentItem.id)")
+
+        // Remove from item cache
+        itemCacheQueue.sync {
+            // Only remove if this is the same object (not a stale reference)
+            if itemCache[agentItem.id] === agentItem {
+                itemCache.removeValue(forKey: agentItem.id)
+            }
         }
 
         let handlesToClose = handleStateQueue.sync { () -> [(UInt64, UInt32?)] in
@@ -878,7 +955,6 @@ extension AgentFsVolume: FSVolume.Operations {
         agentItem.userData = nil
 
         for (handle, storedPid) in handlesToClose {
-            logger.debug("reclaimItem: closing handle \(handle)")
             let pidForHandle = storedPid ?? getCallingPid()
             let result = coreQueue.sync { af_close(fsHandle, pidForHandle, handle) }
             if result != 0 {
@@ -887,12 +963,6 @@ extension AgentFsVolume: FSVolume.Operations {
         }
 
         agentItem.data = nil
-
-        // Note: We don't remove from children here as that's handled by the volume
-        // This method is called when FsKit determines the item is no longer needed
-        // and can be reclaimed for memory management purposes
-
-        logger.debug("reclaimItem: reclaimed item \(agentItem.name.string ?? "unnamed")")
     }
 
     func readSymbolicLink(
@@ -933,10 +1003,16 @@ extension AgentFsVolume: FSVolume.Operations {
         inDirectory directory: FSItem,
         attributes newAttributes: FSItem.SetAttributesRequest
     ) async throws -> (FSItem, FSFileName) {
-        logger.debug("createItem: \(String(describing: name.string)) - \(newAttributes.mode)")
+        // Debug: uncomment for create tracing
+        // dbg("createItem ENTER: name=\(String(describing: name.string)) type=\(type)")
 
         guard let directory = directory as? AgentFsItem else {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
+
+        // FSKit does not enforce maximumNameLength, so reject long names here.
+        if name.data.count > 255 {
+            throw fs_errorForPOSIXError(POSIXError.ENAMETOOLONG.rawValue)
         }
 
         // Build the full path for the new item (includes branch prefix if inside /branches/<id>/)
@@ -956,8 +1032,27 @@ extension AgentFsVolume: FSVolume.Operations {
                 if let error = afResultToFSKitError(result) { throw error }
                 throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }
+        } else if type == .fifo || type == .blockDevice || type == .charDevice || type == .socket {
+            // Special nodes: use mknod with appropriate S_IF* type bits
+            let mknodMode: UInt32
+            switch type {
+            case .fifo:        mknodMode = mode | 0o010000  // S_IFIFO
+            case .charDevice:  mknodMode = mode | 0o020000  // S_IFCHR
+            case .blockDevice: mknodMode = mode | 0o060000  // S_IFBLK
+            case .socket:      mknodMode = mode | 0o140000  // S_IFSOCK
+            default:           mknodMode = mode
+            }
+            let result: Int32 = fullPath.withCString { cPath in
+                coreQueue.sync {
+                    af_mknod(fsHandle, callingPid, cPath, mknodMode, 0)
+                }
+            }
+            if result != 0 {
+                if let error = afResultToFSKitError(result) { throw error }
+                throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+            }
         } else {
-            // Use path-based af_open with create=true which is branch-aware
+            // Regular files: use af_open with create=true which is branch-aware
             var handle: UInt64 = 0
             let optionsJson = "{\"read\":true,\"write\":true,\"create\":true,\"truncate\":false}"
             let result: Int32 = fullPath.withCString { cPath in
@@ -984,8 +1079,18 @@ extension AgentFsVolume: FSVolume.Operations {
             _ = af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
         }
 
-        // Build AgentFsItem and set path
-        let item = AgentFsItem(name: name)
+        // Build AgentFsItem and cache it — FSKit requires object identity stability
+        let item: AgentFsItem = itemCacheQueue.sync {
+            if createdNodeId != 0, let cached = itemCache[createdNodeId] {
+                return cached
+            }
+            let newItem = AgentFsItem(name: name, id: createdNodeId)
+            if createdNodeId != 0 {
+                itemCache[createdNodeId] = newItem
+            }
+            return newItem
+        }
+        item.name = name
         item.pathBytes = pathBytes
         item.path = fullPath
         mergeAttributes(item.attributes, request: newAttributes)
@@ -1026,14 +1131,30 @@ extension AgentFsVolume: FSVolume.Operations {
             }
         }
 
-        // Create FSItem for the new symlink
-        let item = AgentFsItem(name: name)
+        // Resolve node ID and cache the new symlink item
+        var symlinkNodeId: UInt64 = 0
+        var symlinkParentId: UInt64 = 0
+        withNullTerminatedCStr(linkBytes) { cPath in
+            _ = af_resolve_id(fsHandle, getCallingPid(), cPath, &symlinkNodeId, &symlinkParentId)
+        }
+
+        let item: AgentFsItem = itemCacheQueue.sync {
+            if symlinkNodeId != 0, let cached = itemCache[symlinkNodeId] {
+                return cached
+            }
+            let newItem = AgentFsItem(name: name, id: symlinkNodeId)
+            if symlinkNodeId != 0 {
+                itemCache[symlinkNodeId] = newItem
+            }
+            return newItem
+        }
+        item.name = name
         item.pathBytes = linkBytes
         item.path = String(decoding: linkBytes, as: UTF8.self)
         mergeAttributes(item.attributes, request: newAttributes)
         item.attributes.parentID = directory.attributes.fileID
+        item.attributes.fileID = FSItem.Identifier(rawValue: symlinkNodeId) ?? .invalid
         item.attributes.type = .symlink
-        // No need to add to in-memory children since we use path-based operations
 
         return (item, name)
     }
@@ -1044,31 +1165,19 @@ extension AgentFsVolume: FSVolume.Operations {
         inDirectory directory: FSItem
     ) async throws -> FSFileName {
         logger.debug("createLink: \(name)")
-        // Hard links are not implemented in the current Rust core
-        // TODO: Implement hard link support in Rust core
-        throw fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
-    }
 
-    func removeItem(
-        _ item: FSItem,
-        named name: FSFileName,
-        fromDirectory directory: FSItem
-    ) async throws {
-        logger.debug("remove: \(name)")
-
-        guard let agentItem = item as? AgentFsItem, let directory = directory as? AgentFsItem else {
+        guard let sourceItem = item as? AgentFsItem,
+              let destDir = directory as? AgentFsItem else {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
-        let itemBytes = constructPathBytes(for: name, in: directory)
+        let oldPathBytes = sourceItem.pathBytes
+        let newPathBytes = constructPathBytes(for: name, in: destDir)
 
-        let itemType = agentItem.attributes.type
         let result: Int32 = coreQueue.sync {
-            withNullTerminatedCStr(itemBytes) { cPath in
-                if itemType == .directory {
-                    af_rmdir(fsHandle, getCallingPid(), cPath)
-                } else {
-                    af_unlink(fsHandle, getCallingPid(), cPath)
+            withNullTerminatedCStr(oldPathBytes) { cOld in
+                withNullTerminatedCStr(newPathBytes) { cNew in
+                    af_link(fsHandle, getCallingPid(), cOld, cNew)
                 }
             }
         }
@@ -1081,7 +1190,55 @@ extension AgentFsVolume: FSVolume.Operations {
             }
         }
 
-        // No need to update in-memory state since we use path-based operations
+        return name
+    }
+
+    /// Write a debug line to /tmp/agentfs-debug.txt (os_log is suppressed in FSKit extensions)
+    private func dbg(_ msg: String) {
+        let ts = String(format: "%.3f", Date().timeIntervalSince1970)
+        let line = "\(ts): \(msg)\n"
+        if let fh = FileHandle(forWritingAtPath: "/tmp/agentfs-debug.txt") {
+            fh.seekToEndOfFile()
+            fh.write(Data(line.utf8))
+            fh.closeFile()
+        } else {
+            FileManager.default.createFile(atPath: "/tmp/agentfs-debug.txt", contents: Data(line.utf8))
+        }
+    }
+
+    func removeItem(
+        _ item: FSItem,
+        named name: FSFileName,
+        fromDirectory directory: FSItem
+    ) async throws {
+        guard let agentItem = item as? AgentFsItem, let dirItem = directory as? AgentFsItem else {
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
+
+        let itemBytes = constructPathBytes(for: name, in: dirItem)
+        let debugPath = String(decoding: itemBytes, as: UTF8.self)
+        dbg("removeItem: path=\(debugPath) type=\(agentItem.attributes.type)")
+
+        let itemType = agentItem.attributes.type
+        let pid = getCallingPid()
+        let result: Int32 = coreQueue.sync {
+            withNullTerminatedCStr(itemBytes) { cPath in
+                if itemType == .directory {
+                    af_rmdir(fsHandle, pid, cPath)
+                } else {
+                    af_unlink(fsHandle, pid, cPath)
+                }
+            }
+        }
+
+        dbg("removeItem result=\(result) for path=\(debugPath)")
+
+        if result != 0 {
+            if let error = afResultToFSKitError(result) {
+                throw error
+            }
+            throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
+        }
     }
 
     func renameItem(
@@ -1092,8 +1249,6 @@ extension AgentFsVolume: FSVolume.Operations {
         inDirectory destinationDirectory: FSItem,
         overItem: FSItem?
     ) async throws -> FSFileName {
-        logger.debug("rename: \(item)")
-
         guard let agentItem = item as? AgentFsItem,
               let sourceDir = sourceDirectory as? AgentFsItem,
               let destDir = destinationDirectory as? AgentFsItem else {
@@ -1102,34 +1257,13 @@ extension AgentFsVolume: FSVolume.Operations {
 
         let sourceBytes = constructPathBytes(for: sourceName, in: sourceDir)
         let destBytes = constructPathBytes(for: destinationName, in: destDir)
+        let srcDebug = String(decoding: sourceBytes, as: UTF8.self)
+        let dstDebug = String(decoding: destBytes, as: UTF8.self)
+        let hasOverItem = overItem != nil
+        dbg("renameItem: src=\(srcDebug) dst=\(dstDebug) overItem=\(hasOverItem)")
 
-        var destNode: UInt64 = 0
-        var destParent: UInt64 = 0
-        let destResolve = withNullTerminatedCStr(destBytes) { cDest in
-            af_resolve_id(fsHandle, getCallingPid(), cDest, &destNode, &destParent)
-        }
-
-        if overItem == nil && destResolve == 0 {
-            throw fs_errorForPOSIXError(POSIXError.EEXIST.rawValue)
-        }
-
-        if let overAgent = overItem as? AgentFsItem, destResolve == 0 {
-            let removeResult: Int32 = coreQueue.sync {
-                withNullTerminatedCStr(destBytes) { cDest in
-                    switch overAgent.attributes.type {
-                    case .directory:
-                        return af_rmdir(fsHandle, getCallingPid(), cDest)
-                    default:
-                        return af_unlink(fsHandle, getCallingPid(), cDest)
-                    }
-                }
-            }
-
-            if removeResult != 0, let err = afResultToFSKitError(removeResult) {
-                throw err
-            }
-        }
-
+        // The VFS rename() handles overwrites atomically — no need to pre-remove
+        // the destination. FSKit passes overItem when the destination exists.
         let result = coreQueue.sync {
             withNullTerminatedCStr(sourceBytes) { src_cstr in
                 withNullTerminatedCStr(destBytes) { dst_cstr in
@@ -1137,6 +1271,8 @@ extension AgentFsVolume: FSVolume.Operations {
                 }
             }
         }
+
+        dbg("renameItem result=\(result) src=\(srcDebug) dst=\(dstDebug)")
 
         if result != 0 {
             if let error = afResultToFSKitError(result) {
@@ -1938,6 +2074,24 @@ extension AgentFsVolume: FSVolume.XattrOperations {
                 offset = end + 1
             }
             return names
+        }
+    }
+}
+
+// MARK: - Item Deactivation
+
+@available(macOS 15.4, *)
+extension AgentFsVolume: FSVolume.ItemDeactivation {
+    var itemDeactivationPolicy: FSVolume.ItemDeactivationOptions {
+        [.forRemovedItems]
+    }
+
+    func deactivateItem(_ item: FSItem) async throws {
+        // Called by the kernel after an item is removed (unlink/rmdir).
+        if let agentItem = item as? AgentFsItem {
+            dbg("deactivateItem: path=\(agentItem.path) id=\(agentItem.id)")
+        } else {
+            dbg("deactivateItem: unknown item \(item)")
         }
     }
 }
