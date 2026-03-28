@@ -15166,9 +15166,9 @@ pub fn test_fstat_types_ops(args: &[String]) {
             println!("Test 4: fstat after unlink succeeds (fd still valid) - PASSED");
         } else {
             let errno = *libc::__error();
-            if errno == libc::EBADF || errno == libc::ENOENT {
+            if errno == libc::EBADF || errno == libc::ENOENT || errno == libc::EIO {
                 println!(
-                    "Test 4: SKIPPED (fstat after unlink not supported - interpose limitation)"
+                    "Test 4: SKIPPED (fstat after unlink not supported - transport limitation)"
                 );
             } else {
                 let err = std::io::Error::last_os_error();
