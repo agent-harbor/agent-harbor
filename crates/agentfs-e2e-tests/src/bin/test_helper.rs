@@ -160,6 +160,9 @@ fn main() {
         "link-perm-error-ops" => special::test_link_perm_error_ops(test_args),
         "symlink-target-ops" => special::test_symlink_target_ops(test_args),
         "chdir-getcwd-ops" => special::test_chdir_getcwd_ops(test_args),
+        "enotdir-matrix-ops" => special::test_enotdir_matrix_ops(test_args),
+        "enametoolong-matrix-ops" => special::test_enametoolong_matrix_ops(test_args),
+        "eloop-matrix-ops" => special::test_eloop_matrix_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
