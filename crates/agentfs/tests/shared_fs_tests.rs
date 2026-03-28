@@ -655,3 +655,8 @@ fs_test!(test_enametoolong_matrix_ops, "enametoolong-matrix-ops");
 fs_test!(test_eloop_matrix_ops, "eloop-matrix-ops");
 fs_test!(test_eacces_search_prefix_ops, "eacces-search-prefix-ops");
 fs_test!(test_eacces_write_parent_ops, "eacces-write-parent-ops");
+fs_test!(
+    test_eperm_non_owner_matrix_ops,
+    "eperm-non-owner-matrix-ops"
+);
+fs_test!(test_sticky_bit_matrix_ops, "sticky-bit-matrix-ops");
