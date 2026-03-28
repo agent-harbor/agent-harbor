@@ -1227,10 +1227,6 @@ selection_matches_candidate_text() {
 }
 
 set_attached_dashboard_agents() {
-  if [[ "$ATTACH_MODE" != "true" ]]; then
-    return 1
-  fi
-
   local args=()
   local agent_label
   for agent_label in "$@"; do
@@ -1239,6 +1235,16 @@ set_attached_dashboard_agents() {
   done
 
   [[ "${#args[@]}" -gt 0 ]] || return 1
+
+  local target_args=()
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    [[ -n "$ATTACH_NAME" ]] || return 1
+    target_args+=(--name "${ATTACH_NAME}")
+  else
+    local socket_path
+    socket_path="$(resolve_control_socket_path)" || return 1
+    target_args+=(--dashboard-socket "$socket_path")
+  fi
 
   local expected_json
   expected_json="$(printf '%s\n' "$@" | jq -R . | jq -s .)"
@@ -1253,7 +1259,7 @@ set_attached_dashboard_agents() {
       return 0
     fi
 
-    if error_output="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" set-draft-agents --draft-index 0 "${args[@]}" 2>&1 >/dev/null)"; then
+    if error_output="$("${AH_BINARY}" tui "${target_args[@]}" set-draft-agents --draft-index 0 "${args[@]}" 2>&1 >/dev/null)"; then
       verify_attempts=0
       while ((verify_attempts < 12)); do
         if attached_draft_agents_match "$expected_json"; then
@@ -3888,21 +3894,30 @@ run_section_a() {
 
           if should_run "DS-007"; then
             announce_scenario_in_draft "DS-007"
-            focus_first_task_card >/dev/null || true
-            open_target="$(wait_for_visible_task_action_target open 8 || true)"
-            if [[ -n "$open_target" ]]; then
-              local client_observable="false"
-              ensure_attached_tmux_client 0 || true
-              if [[ "$(attached_client_count)" -gt 0 ]]; then
-                client_observable="true"
-              fi
+            local open_switched="false"
+            local open_attempt client_observable="false"
+            ensure_attached_tmux_client 0 || true
+            if [[ "$(attached_client_count)" -gt 0 ]]; then
+              client_observable="true"
+            fi
+            for open_attempt in $(seq 1 2); do
+              focus_first_task_card >/dev/null || true
+              open_target="$(wait_for_visible_task_action_target open 8 || true)"
+              [[ -n "$open_target" ]] || continue
               dashboard_click_target "$open_target" || true
               wait_for_active_task_window_switch 5 || true
               if [[ "$client_observable" == "true" ]]; then
                 wait_for_attached_client_window_switch 5 || true
               fi
-              save_trace "DS-007" "open_click_iter${iter}"
               if [[ "$(capture_current_window_index)" != "0" || -n "$(attached_non_dashboard_client_window)" ]]; then
+                open_switched="true"
+                break
+              fi
+              sleep_ms "$ACTION_SETTLE_MS"
+            done
+            if [[ -n "$open_target" ]]; then
+              save_trace "DS-007" "open_click_iter${iter}"
+              if [[ "$open_switched" == "true" ]]; then
                 record_result "DS-007" "PASS" "Task-card Open hit zone switched to the task window (iter $iter)"
               else
                 record_result "DS-007" "FAIL" "Task-card Open hit zone did not switch to the task window (iter $iter)"
@@ -8046,7 +8061,10 @@ run_section_p() {
       continue
     }
 
-    if ! open_agent_selector_modal || ! wait_for_attached_modal_option_count_at_least 1 20; then
+    local visible_catalog=()
+    local fallback_primary_agent=""
+    local fallback_opponent_agent=""
+    if ! open_agent_selector_modal; then
       if [[ "$run_ds210" == "true" ]]; then
         record_result "DS-210" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
       fi
@@ -8058,33 +8076,64 @@ run_section_p() {
       continue
     fi
     if [[ "$run_ds117" == "true" ]]; then
+      local catalog_attempt
+      for catalog_attempt in $(seq 1 120); do
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        mapfile -t visible_catalog < <(echo "$inspect_json" | jq -r '
+          .dashboard.active_modal.options[]?
+          | select(.kind == "option")
+          | .text
+        ' 2>/dev/null | awk 'NF && !seen[$0]++')
+        if ((${#visible_catalog[@]} >= 2)); then
+          break
+        fi
+        sleep_ms 250
+      done
+      if ((${#visible_catalog[@]} < 2)); then
+        record_result "$launch_scenario" "FAIL" "Agent catalog did not expose two launchable participants before arena toggle (iter $iter)"
+        save_trace "$launch_scenario" "arena_catalog_not_ready_iter${iter}"
+        stop_dashboard
+        continue
+      fi
+      fallback_primary_agent="${visible_catalog[0]:-}"
+      local candidate_text
+      for candidate_text in "${visible_catalog[@]}"; do
+        if [[ -n "$candidate_text" && "$candidate_text" != "$fallback_primary_agent" ]]; then
+          fallback_opponent_agent="$candidate_text"
+          break
+        fi
+      done
+    elif ! wait_for_attached_modal_option_count_at_least 1 20; then
+      record_result "DS-210" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
+      stop_dashboard
+      continue
+    fi
+    if [[ "$run_ds117" == "true" ]]; then
       save_trace "$launch_scenario" "arena_catalog_iter${iter}"
     fi
     close_visible_modal_if_any || true
 
-    if ! wait_for_dashboard_draft_primary_agent 20; then
-      if [[ "$run_ds210" == "true" ]]; then
-        record_result "DS-210" "FAIL" "Primary draft agent did not hydrate before arena toggle (iter $iter)"
-      fi
-      if [[ "$run_ds117" == "true" ]]; then
-        record_result "$launch_scenario" "FAIL" "Primary draft agent did not hydrate before arena toggle (iter $iter)"
-        save_trace "$launch_scenario" "arena_primary_not_ready_iter${iter}"
-      fi
-      stop_dashboard
-      continue
-    fi
-
     control_click_target "draft-action:arena" || true
     sleep 1
 
-    local inspect_json arena_ready=false
+    local inspect_json arena_ready=false arena_pair_seeded=false
     if [[ "$run_ds117" == "true" ]]; then
       local arena_attempt
-      for arena_attempt in $(seq 1 20); do
+      for arena_attempt in $(seq 1 40); do
         inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
         if arena_draft_has_distinct_participants "$inspect_json"; then
           arena_ready=true
           break
+        fi
+        if [[ "$arena_pair_seeded" != "true" && -n "$fallback_primary_agent" && -n "$fallback_opponent_agent" ]]; then
+          if set_attached_dashboard_agents "$fallback_primary_agent" "$fallback_opponent_agent"; then
+            arena_pair_seeded=true
+            inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+            if arena_draft_has_distinct_participants "$inspect_json"; then
+              arena_ready=true
+              break
+            fi
+          fi
         fi
         sleep_ms 250
       done

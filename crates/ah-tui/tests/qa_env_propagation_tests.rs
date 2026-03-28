@@ -502,9 +502,9 @@ fn qa_script_no_longer_uses_stale_delivery_method_field() {
     .unwrap();
 }
 
-/// Arena launch verification should wait for the live dashboard to hydrate two
-/// distinct participants before it tries to launch, instead of depending on a
-/// hard-coded primary-agent replacement path.
+/// Arena launch verification should rely on the post-toggle arena participant
+/// hydration instead of blocking on the pre-toggle single-agent draft chip,
+/// which can lag behind fresh catalog availability.
 #[test]
 fn qa_script_uses_direct_primary_agent_setter_for_arena() {
     let (mut log, _log_path) =
@@ -515,15 +515,17 @@ fn qa_script_uses_direct_primary_agent_setter_for_arena() {
     let arena_fn = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
 
     assert!(
-        arena_fn.contains("wait_for_dashboard_draft_primary_agent 20")
+        !arena_fn.contains("wait_for_dashboard_draft_primary_agent 20")
+            && arena_fn.contains("control_click_target \"draft-action:arena\" || true")
+            && arena_fn.contains("for arena_attempt in $(seq 1 40); do")
             && arena_fn.contains("arena_draft_has_distinct_participants \"$inspect_json\"")
             && arena_fn.contains("Arena did not populate two distinct participants before launch"),
-        "arena runner should wait for the live draft to hydrate a distinct participant pair before launch"
+        "arena runner should toggle arena as soon as the catalog is ready and wait on the actual distinct participant pair instead of the pre-toggle draft chip"
     );
 
     writeln!(
         log,
-        "PASS: arena launch waits for a distinct hydrated participant pair"
+        "PASS: arena launch waits on the post-toggle distinct arena pair"
     )
     .unwrap();
 }
@@ -1747,6 +1749,33 @@ fn qa_script_sections_a_and_b_honor_should_run_for_targeted_reruns() {
     .unwrap();
 }
 
+#[test]
+fn qa_script_ds007_retries_open_handoff_before_failing() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds007_retries_open_handoff_before_failing");
+
+    let source = read_qa_script();
+
+    assert!(
+        source.contains("announce_scenario_in_draft \"DS-007\"")
+            && source.contains("local open_switched=\"false\"")
+            && source.contains("for open_attempt in $(seq 1 2); do")
+            && source.contains("focus_first_task_card >/dev/null || true")
+            && source
+                .contains("open_target=\"$(wait_for_visible_task_action_target open 8 || true)\"")
+            && source.contains("local open_attempt client_observable=\"false\"")
+            && source.contains("wait_for_active_task_window_switch 5 || true")
+            && source.contains("wait_for_attached_client_window_switch 5 || true")
+            && source.contains("capture_current_window_index")
+            && source.contains("attached_non_dashboard_client_window")
+            && source.contains("open_switched=\"true\"")
+            && source.contains("if [[ \"$open_switched\" == \"true\" ]]; then"),
+        "DS-007 should retry the Open handoff once before it declares the task-card window switch failed"
+    );
+
+    writeln!(log, "PASS: DS-007 retries the Open handoff before failing").unwrap();
+}
+
 /// The direct attached draft-agent setter should tolerate the attached catalog
 /// loading slightly after the runner starts by short-circuiting when the
 /// desired selection is already present and retrying set-draft-agents while the
@@ -1782,6 +1811,36 @@ fn qa_script_retries_direct_attached_agent_restore_until_catalog_is_ready() {
     writeln!(
         log,
         "PASS: direct attached draft-agent restore retries until the attached catalog is ready and tolerates transient unknown-display-name startup races"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_draft_agent_replacement_uses_control_socket_when_non_attached() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_draft_agent_replacement_uses_control_socket_when_non_attached",
+    );
+
+    let source = read_qa_script();
+    let fn_body = source
+        .split("set_attached_dashboard_agents() {")
+        .nth(1)
+        .and_then(|tail| tail.split("attached_draft_agents_match() {").next())
+        .expect("set_attached_dashboard_agents() should exist");
+
+    assert!(
+        fn_body.contains("local target_args=()")
+            && fn_body.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && fn_body.contains("target_args+=(--name \"${ATTACH_NAME}\")")
+            && fn_body.contains("socket_path=\"$(resolve_control_socket_path)\" || return 1")
+            && fn_body.contains("target_args+=(--dashboard-socket \"$socket_path\")")
+            && fn_body.contains("\"${AH_BINARY}\" tui \"${target_args[@]}\" set-draft-agents"),
+        "Draft-agent replacement should target the attached dashboard by name when available and fall back to the control socket in non-attached runs"
+    );
+
+    writeln!(
+        log,
+        "PASS: draft-agent replacement uses the control socket in non-attached runs"
     )
     .unwrap();
 }
@@ -2093,8 +2152,12 @@ fn qa_script_section_p_honors_should_run_for_ds117_and_ds210() {
             && section_p.contains("if [[ \"$run_ds117\" == \"true\" ]]; then")
             && section_p.contains("launch_scenario=\"DS-117\"")
             && section_p.contains("launch_scenario=\"DS-210\"")
-            && section_p.contains("if ! open_agent_selector_modal || ! wait_for_attached_modal_option_count_at_least 1 20; then")
+            && section_p.contains("if ! open_agent_selector_modal; then")
+            && section_p.contains("for catalog_attempt in $(seq 1 120); do")
             && section_p.contains("Agent catalog did not load before arena toggle")
+            && section_p.contains(
+                "Agent catalog did not expose two launchable participants before arena toggle"
+            )
             && section_p.contains("inspect_json=\"$(dashboard_inspect_json 2>/dev/null || true)\"")
             && section_p.contains("arena_draft_has_distinct_participants \"$inspect_json\"")
             && section_p.contains("Arena did not populate two distinct participants before launch")
@@ -2140,6 +2203,38 @@ fn qa_script_arena_participant_check_accepts_any_distinct_pair() {
     writeln!(
         log,
         "PASS: arena participant readiness accepts any distinct pair"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_p_seeds_arena_pair_from_loaded_catalog_when_needed() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_p_seeds_arena_pair_from_loaded_catalog_when_needed",
+    );
+
+    let source = read_qa_script();
+    let section_p = source.split("run_section_p() {").nth(1).expect("run_section_p() should exist");
+
+    assert!(
+        section_p.contains("local visible_catalog=()")
+            && section_p.contains("local fallback_primary_agent=\"\"")
+            && section_p.contains("local fallback_opponent_agent=\"\"")
+            && section_p.contains("for catalog_attempt in $(seq 1 120); do")
+            && section_p.contains("inspect_json=\"$(dashboard_inspect_json 2>/dev/null || true)\"")
+            && section_p.contains("mapfile -t visible_catalog < <(echo \"$inspect_json\" | jq -r '")
+            && section_p.contains("if ((${#visible_catalog[@]} >= 2)); then")
+            && section_p.contains("Agent catalog did not expose two launchable participants before arena toggle")
+            && section_p.contains("fallback_primary_agent=\"${visible_catalog[0]:-}\"")
+            && section_p.contains("if [[ \"$arena_pair_seeded\" != \"true\" && -n \"$fallback_primary_agent\" && -n \"$fallback_opponent_agent\" ]]; then")
+            && section_p.contains("if set_attached_dashboard_agents \"$fallback_primary_agent\" \"$fallback_opponent_agent\"; then")
+            && section_p.contains("arena_pair_seeded=true"),
+        "Section P should seed a distinct arena pair from the loaded catalog when default arena hydration stalls"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section P seeds a distinct arena pair from the loaded catalog when default hydration stalls"
     )
     .unwrap();
 }

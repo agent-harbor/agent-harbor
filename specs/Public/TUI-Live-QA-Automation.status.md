@@ -1590,6 +1590,30 @@ set:
 
 Latest focused rerun notes:
 
+- Later on 2026-03-28, the same `24`-scenario pack was rerun again and exposed
+  two runner-only flakes inside the otherwise green set:
+  - `DS-007` intermittently missed the first observed `Open` handoff even
+    though the task window already existed.
+  - `DS-117` intermittently stalled before arena launch because the modal
+    readiness gate treated placeholder/loading state as a usable participant
+    catalog.
+- Runner stabilizations applied after that replay:
+  - Section `A` now retries the `DS-007` task-card `Open` handoff once after
+    refocusing the first task card and only passes when a real task-window
+    switch is observed.
+  - Section `P` now waits for two real launchable catalog options before arena
+    toggle, supports dashboard-socket draft-agent replacement in non-attached
+    runs, and keeps the generic “any distinct visible pair” `DS-117` contract.
+- Fresh rebuilt dashboards then reran the same requested `24` scenarios cleanly
+  after the stabilization work:
+  - `/tmp/ah-dashboard-qa-20260328-095408` reverified Section `A`
+  - `/tmp/ah-dashboard-qa-20260328-095827` reverified Section `G`
+  - `/tmp/ah-dashboard-qa-20260328-100034` reverified Section `H`
+  - `/tmp/ah-dashboard-qa-20260328-100241` reverified Section `I`
+  - `/tmp/ah-dashboard-qa-20260328-100418` reverified Section `K`
+  - `/tmp/ah-dashboard-qa-20260328-100625` reverified Section `N`
+  - `/tmp/ah-dashboard-qa-20260328-100812` reverified Section `O`
+  - `/tmp/ah-dashboard-qa-20260328-100950` reverified Section `P`
 - 2026-03-28 fresh rebuilt targeted replay of the requested `24` green
   scenarios completed cleanly:
   - `/tmp/ah-dashboard-qa-20260328-074414` reverified Section `A`
