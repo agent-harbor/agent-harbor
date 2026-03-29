@@ -687,3 +687,10 @@ fs_test!(test_link_to_dir_eperm_ops, "link-to-dir-eperm-ops");
 fs_test!(test_link_exdev_ops, "link-exdev-ops");
 fs_test!(test_link_emlink_ops, "link-emlink-ops");
 fs_test!(test_mkfifo_error_matrix_ops, "mkfifo-error-matrix-ops");
+fs_test!(test_rmdir_dot_dotdot_ops, "rmdir-dot-dotdot-ops");
+fs_test!(
+    test_rmdir_ebusy_mountpoint_ops,
+    "rmdir-ebusy-mountpoint-ops"
+);
+fs_test!(test_unlink_dir_eperm_ops, "unlink-dir-eperm-ops");
+fs_test!(test_unlink_eacces_parent_ops, "unlink-eacces-parent-ops");

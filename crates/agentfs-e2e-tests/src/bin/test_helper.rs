@@ -185,6 +185,10 @@ fn main() {
         "link-exdev-ops" => special::test_link_exdev_ops(test_args),
         "link-emlink-ops" => special::test_link_emlink_ops(test_args),
         "mkfifo-error-matrix-ops" => special::test_mkfifo_error_matrix_ops(test_args),
+        "rmdir-dot-dotdot-ops" => special::test_rmdir_dot_dotdot_ops(test_args),
+        "rmdir-ebusy-mountpoint-ops" => special::test_rmdir_ebusy_mountpoint_ops(test_args),
+        "unlink-dir-eperm-ops" => special::test_unlink_dir_eperm_ops(test_args),
+        "unlink-eacces-parent-ops" => special::test_unlink_eacces_parent_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
