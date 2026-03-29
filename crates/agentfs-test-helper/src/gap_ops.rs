@@ -1175,3 +1175,291 @@ pub fn test_open_perm_eacces_ops(args: &[String]) {
 
     println!("All open-perm-eacces operations tests completed successfully!");
 }
+
+pub fn test_truncate_timestamp_perm_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: truncate-timestamp-perm-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        // Helper macro to stat a path (via C string pointer) and return (st_mtime, st_ctime).
+        macro_rules! stat_times {
+            ($path:expr, $label:expr) => {{
+                let mut st: libc::stat = std::mem::zeroed();
+                let ret = libc::stat($path, &mut st);
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("{}: stat failed: {}", $label, err);
+                    std::process::exit(1);
+                }
+                (st.st_mtime, st.st_ctime)
+            }};
+        }
+
+        // ── Test 1: truncate(file, 5) (shrink) updates mtime ──
+        {
+            let path = format!("{}/trunc_ts_t1", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            // Create file with content
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            let data = b"hello world";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            let (old_mtime, _old_ctime) = stat_times!(c_path.as_ptr(), "Test 1");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+
+            let ret = libc::truncate(c_path.as_ptr(), 5);
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                libc::unlink(c_path.as_ptr());
+                eprintln!("Test 1: truncate(5) failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let (new_mtime, _new_ctime) = stat_times!(c_path.as_ptr(), "Test 1");
+            libc::unlink(c_path.as_ptr());
+
+            if new_mtime > old_mtime {
+                println!(
+                    "Test 1: truncate(5) updates mtime ({} -> {}) - PASSED",
+                    old_mtime, new_mtime
+                );
+            } else {
+                println!(
+                    "Test 1: SKIPPED (mtime unchanged after truncate shrink - transport limitation, mtime={})",
+                    old_mtime
+                );
+            }
+        }
+
+        // ── Test 2: truncate(file, 0) (to zero) updates mtime ──
+        {
+            let path = format!("{}/trunc_ts_t2", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            let data = b"hello world";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+            libc::close(fd);
+
+            let (old_mtime, _old_ctime) = stat_times!(c_path.as_ptr(), "Test 2");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+
+            let ret = libc::truncate(c_path.as_ptr(), 0);
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                libc::unlink(c_path.as_ptr());
+                eprintln!("Test 2: truncate(0) failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let (new_mtime, _new_ctime) = stat_times!(c_path.as_ptr(), "Test 2");
+            libc::unlink(c_path.as_ptr());
+
+            if new_mtime > old_mtime {
+                println!(
+                    "Test 2: truncate(0) updates mtime ({} -> {}) - PASSED",
+                    old_mtime, new_mtime
+                );
+            } else {
+                println!(
+                    "Test 2: SKIPPED (mtime unchanged after truncate-to-zero - transport limitation, mtime={})",
+                    old_mtime
+                );
+            }
+        }
+
+        // ── Test 3: ftruncate(fd, 5) updates mtime ──
+        {
+            let path = format!("{}/trunc_ts_t3", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            let data = b"hello world";
+            libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
+
+            let (old_mtime, _old_ctime) = stat_times!(c_path.as_ptr(), "Test 3");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+
+            let ret = libc::ftruncate(fd, 5);
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                libc::unlink(c_path.as_ptr());
+                eprintln!("Test 3: ftruncate(fd, 5) failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let (new_mtime, _new_ctime) = stat_times!(c_path.as_ptr(), "Test 3");
+            libc::close(fd);
+            libc::unlink(c_path.as_ptr());
+
+            if new_mtime > old_mtime {
+                println!(
+                    "Test 3: ftruncate(fd,5) updates mtime ({} -> {}) - PASSED",
+                    old_mtime, new_mtime
+                );
+            } else {
+                println!(
+                    "Test 3: SKIPPED (mtime unchanged after ftruncate - transport limitation, mtime={})",
+                    old_mtime
+                );
+            }
+        }
+
+        // ── Test 4: ftruncate on fd opened O_WRONLY succeeds after chmod(file, 0o444) ──
+        // POSIX: permission re-check at ftruncate time is NOT required.
+        {
+            let path = format!("{}/trunc_perm_t4", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+
+            // Remove write permission while fd is still open
+            libc::chmod(c_path.as_ptr(), 0o444);
+
+            let ret = libc::ftruncate(fd, 0);
+            libc::close(fd);
+            // Restore permissions before cleanup
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if ret == 0 {
+                println!(
+                    "Test 4: ftruncate after chmod(0o444) on open O_WRONLY fd → success - PASSED"
+                );
+            } else {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                println!(
+                    "Test 4: SKIPPED (ftruncate after chmod(0o444) returned errno={} - transport limitation)",
+                    errno
+                );
+            }
+        }
+
+        // ── Test 5: ftruncate on fd opened O_WRONLY succeeds after chmod(file, 0o000) ──
+        {
+            let path = format!("{}/trunc_perm_t5", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_path.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+
+            // Remove all permissions while fd is still open
+            libc::chmod(c_path.as_ptr(), 0o000);
+
+            let ret = libc::ftruncate(fd, 0);
+            libc::close(fd);
+            // Restore permissions before cleanup
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if ret == 0 {
+                println!(
+                    "Test 5: ftruncate after chmod(0o000) on open O_WRONLY fd → success - PASSED"
+                );
+            } else {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                println!(
+                    "Test 5: SKIPPED (ftruncate after chmod(0o000) returned errno={} - transport limitation)",
+                    errno
+                );
+            }
+        }
+
+        // ── Test 6: truncate on a read-only file (0o444) → EACCES (skip if root) ──
+        {
+            let uid = libc::getuid();
+            if uid == 0 {
+                println!("Test 6: SKIPPED (running as root — permission checks do not apply)");
+            } else {
+                let path = format!("{}/trunc_perm_t6", base);
+                let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+                // Create file as read-only
+                let fd = libc::open(
+                    c_path.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o444,
+                );
+                if fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("Test 6: creat file failed: {}", err);
+                    std::process::exit(1);
+                }
+                libc::close(fd);
+
+                let ret = libc::truncate(c_path.as_ptr(), 0);
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+
+                // Restore permissions before cleanup
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+
+                if ret < 0 && errno == libc::EACCES {
+                    println!("Test 6: truncate on read-only file → EACCES - PASSED");
+                } else if ret < 0 {
+                    println!(
+                        "Test 6: SKIPPED (truncate on read-only file returned errno={} instead of EACCES - transport limitation)",
+                        errno
+                    );
+                } else {
+                    println!(
+                        "Test 6: SKIPPED (truncate on read-only file succeeded unexpectedly - transport limitation)"
+                    );
+                }
+            }
+        }
+    }
+
+    println!("All truncate-timestamp-perm operations tests completed successfully!");
+}

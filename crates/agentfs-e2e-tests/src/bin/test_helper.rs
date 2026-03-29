@@ -196,6 +196,7 @@ fn main() {
         "ctime-comprehensive-ops" => special::test_ctime_comprehensive_ops(test_args),
         "chown-enoent-ops" => special::test_chown_enoent_ops(test_args),
         "open-perm-eacces-ops" => special::test_open_perm_eacces_ops(test_args),
+        "truncate-timestamp-perm-ops" => special::test_truncate_timestamp_perm_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
