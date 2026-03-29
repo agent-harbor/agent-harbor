@@ -25710,4 +25710,5 @@ pub fn test_suid_sgid_chown_clear_ops(args: &[String]) {
 
 pub use crate::gap_ops::test_chown_enoent_ops;
 pub use crate::gap_ops::test_ctime_comprehensive_ops;
+pub use crate::gap_ops::test_open_perm_eacces_ops;
 pub use crate::gap_ops::test_parent_dir_timestamp_ops;

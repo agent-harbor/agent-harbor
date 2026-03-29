@@ -195,6 +195,7 @@ fn main() {
         "parent-dir-timestamp-ops" => special::test_parent_dir_timestamp_ops(test_args),
         "ctime-comprehensive-ops" => special::test_ctime_comprehensive_ops(test_args),
         "chown-enoent-ops" => special::test_chown_enoent_ops(test_args),
+        "open-perm-eacces-ops" => special::test_open_perm_eacces_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

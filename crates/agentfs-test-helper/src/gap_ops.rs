@@ -847,3 +847,331 @@ pub fn test_chown_enoent_ops(args: &[String]) {
 
     println!("All chown-enoent operations tests completed successfully!");
 }
+
+pub fn test_open_perm_eacces_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: open-perm-eacces-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    // Skip if running as root (root bypasses DAC permission checks)
+    unsafe {
+        if libc::getuid() == 0 {
+            println!("All open-perm-eacces operations tests SKIPPED (running as root)");
+            return;
+        }
+    }
+
+    unsafe {
+        // ── Test 1: mode 0o000, O_RDONLY → EACCES ──
+        {
+            let path = format!("{}/open_perm_t1", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o000);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 1: mode 0o000 O_RDONLY - FAILED: expected EACCES but open succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if errno == libc::EACCES {
+                println!("Test 1: mode 0o000 O_RDONLY → EACCES - PASSED");
+            } else {
+                println!(
+                    "Test 1: mode 0o000 O_RDONLY - FAILED: expected EACCES ({}), got {}",
+                    libc::EACCES,
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // ── Test 2: mode 0o000, O_WRONLY → EACCES ──
+        {
+            let path = format!("{}/open_perm_t2", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o000);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_WRONLY, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 2: mode 0o000 O_WRONLY - FAILED: expected EACCES but open succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if errno == libc::EACCES {
+                println!("Test 2: mode 0o000 O_WRONLY → EACCES - PASSED");
+            } else {
+                println!(
+                    "Test 2: mode 0o000 O_WRONLY - FAILED: expected EACCES ({}), got {}",
+                    libc::EACCES,
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // ── Test 3: mode 0o000, O_RDWR → EACCES ──
+        {
+            let path = format!("{}/open_perm_t3", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 3: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o000);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_RDWR, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!("Test 3: mode 0o000 O_RDWR - FAILED: expected EACCES but open succeeded");
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if errno == libc::EACCES {
+                println!("Test 3: mode 0o000 O_RDWR → EACCES - PASSED");
+            } else {
+                println!(
+                    "Test 3: mode 0o000 O_RDWR - FAILED: expected EACCES ({}), got {}",
+                    libc::EACCES,
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // ── Test 4: mode 0o200 (write-only), O_RDONLY → EACCES ──
+        {
+            let path = format!("{}/open_perm_t4", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 4: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o200);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 4: mode 0o200 O_RDONLY - FAILED: expected EACCES but open succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if errno == libc::EACCES {
+                println!("Test 4: mode 0o200 (write-only) O_RDONLY → EACCES - PASSED");
+            } else {
+                println!(
+                    "Test 4: mode 0o200 O_RDONLY - FAILED: expected EACCES ({}), got {}",
+                    libc::EACCES,
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // ── Test 5: mode 0o400 (read-only), O_WRONLY → EACCES ──
+        {
+            let path = format!("{}/open_perm_t5", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 5: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o400);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_WRONLY, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 5: mode 0o400 O_WRONLY - FAILED: expected EACCES but open succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+
+            if errno == libc::EACCES {
+                println!("Test 5: mode 0o400 (read-only) O_WRONLY → EACCES - PASSED");
+            } else {
+                println!(
+                    "Test 5: mode 0o400 O_WRONLY - FAILED: expected EACCES ({}), got {}",
+                    libc::EACCES,
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // ── Test 6: mode 0o400 (read-only), O_RDONLY → should SUCCEED ──
+        {
+            let path = format!("{}/open_perm_t6", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 6: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o400);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY, 0);
+            if fd < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 6: mode 0o400 O_RDONLY - FAILED: expected success but got errno={}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+            libc::close(fd);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 6: mode 0o400 (read-only) O_RDONLY → success - PASSED");
+        }
+
+        // ── Test 7: mode 0o200 (write-only), O_WRONLY → should SUCCEED ──
+        {
+            let path = format!("{}/open_perm_t7", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 7: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o200);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_WRONLY, 0);
+            if fd < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 7: mode 0o200 O_WRONLY - FAILED: expected success but got errno={}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+            libc::close(fd);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 7: mode 0o200 (write-only) O_WRONLY → success - PASSED");
+        }
+
+        // ── Test 8: mode 0o600 (read-write), O_RDWR → should SUCCEED ──
+        {
+            let path = format!("{}/open_perm_t8", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 8: creat file failed: {}", err);
+                std::process::exit(1);
+            }
+            libc::write(fd, b"data".as_ptr() as *const libc::c_void, 4);
+            libc::close(fd);
+
+            libc::chmod(c_path.as_ptr(), 0o600);
+
+            let fd = libc::open(c_path.as_ptr(), libc::O_RDWR, 0);
+            if fd < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                libc::chmod(c_path.as_ptr(), 0o644);
+                libc::unlink(c_path.as_ptr());
+                println!(
+                    "Test 8: mode 0o600 O_RDWR - FAILED: expected success but got errno={}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+            libc::close(fd);
+            libc::chmod(c_path.as_ptr(), 0o644);
+            libc::unlink(c_path.as_ptr());
+            println!("Test 8: mode 0o600 (read-write) O_RDWR → success - PASSED");
+        }
+    }
+
+    println!("All open-perm-eacces operations tests completed successfully!");
+}
