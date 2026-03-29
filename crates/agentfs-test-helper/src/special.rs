@@ -23940,15 +23940,18 @@ pub fn test_link_to_dir_eperm_ops(args: &[String]) {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             libc::rmdir(c_dir.as_ptr());
 
-            // POSIX requires EPERM; Linux may return EISDIR; some systems EACCES
-            if errno == libc::EPERM || errno == libc::EISDIR || errno == libc::EACCES {
+            // POSIX requires EPERM for link(2) on a directory.
+            // Linux may return EISDIR as an alternative.
+            // EACCES would indicate a permission problem unrelated to the directory-link
+            // prohibition, so it is not an acceptable response here.
+            if errno == libc::EPERM || errno == libc::EISDIR {
                 println!(
-                    "Test 1: link() on directory returns EPERM/EISDIR/EACCES (errno={}) - PASSED",
+                    "Test 1: link() on directory returns EPERM/EISDIR (errno={}) - PASSED",
                     errno
                 );
             } else {
                 eprintln!(
-                    "Test 1: FAILED: Expected EPERM/EISDIR/EACCES for link to directory, got errno {}",
+                    "Test 1: FAILED: Expected EPERM/EISDIR for link to directory, got errno {}",
                     errno
                 );
                 std::process::exit(1);
@@ -23990,14 +23993,17 @@ pub fn test_link_to_dir_eperm_ops(args: &[String]) {
             libc::rmdir(c_subdir.as_ptr());
             libc::rmdir(c_dir.as_ptr());
 
-            if errno == libc::EPERM || errno == libc::EISDIR || errno == libc::EACCES {
+            // Same rationale as Test 1: POSIX requires EPERM; Linux may return EISDIR.
+            // EACCES is excluded — it would indicate a permission issue, not the
+            // directory-link prohibition that this test exercises.
+            if errno == libc::EPERM || errno == libc::EISDIR {
                 println!(
-                    "Test 2: link() on non-empty directory returns EPERM/EISDIR/EACCES (errno={}) - PASSED",
+                    "Test 2: link() on non-empty directory returns EPERM/EISDIR (errno={}) - PASSED",
                     errno
                 );
             } else {
                 eprintln!(
-                    "Test 2: FAILED: Expected EPERM/EISDIR/EACCES for link to non-empty directory, got errno {}",
+                    "Test 2: FAILED: Expected EPERM/EISDIR for link to non-empty directory, got errno {}",
                     errno
                 );
                 std::process::exit(1);
@@ -24717,15 +24723,13 @@ pub fn test_rmdir_dot_dotdot_ops(args: &[String]) {
                 println!("Test 2: SKIPPED (rmdir(\"..\") succeeded - transport limitation)");
             } else {
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                // Different POSIX-conforming OSes return different errors:
-                // macOS: ENOTEMPTY (parent may have other entries)
+                // Different POSIX-conforming OSes return different errors for rmdir(".."):
+                // macOS: ENOTEMPTY (parent directory still has other entries)
                 // Linux: ENOTEMPTY or EINVAL
-                // Some: EBUSY
-                if errno == libc::ENOTEMPTY
-                    || errno == libc::EINVAL
-                    || errno == libc::EBUSY
-                    || errno == libc::EACCES
-                {
+                // Some transports/kernels: EBUSY
+                // EACCES would indicate a permission problem rather than the intended
+                // "cannot remove parent" semantics, so it is excluded here.
+                if errno == libc::ENOTEMPTY || errno == libc::EINVAL || errno == libc::EBUSY {
                     println!(
                         "Test 2: rmdir(\"..\") returns expected error (errno={}) - PASSED",
                         errno
@@ -24777,9 +24781,11 @@ pub fn test_rmdir_ebusy_mountpoint_ops(args: &[String]) {
             libc::mkdir(c_base.as_ptr(), 0o755);
         } else {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            // EBUSY is the canonical error for a busy mount point.
-            // EPERM / EACCES are acceptable on some transports / permission setups.
-            // ENOTEMPTY is acceptable when the directory is non-empty.
+            // EBUSY  – canonical POSIX error for rmdir on a busy/mounted directory.
+            // EPERM  – macOS may return this for root-level or SIP-protected directories.
+            // EACCES – some permission setups or non-FUSE transports may return this
+            //          when the caller cannot remove the mount-point entry.
+            // ENOTEMPTY – valid when the test directory still contains files/subdirs.
             if errno == libc::EBUSY
                 || errno == libc::EPERM
                 || errno == libc::EACCES
