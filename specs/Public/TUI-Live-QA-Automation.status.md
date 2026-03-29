@@ -1,7 +1,7 @@
 ---
 title: TUI Live QA Automation - Implementation Plan and Status
 started: 2026-03-24
-last_updated: 2026-03-27
+last_updated: 2026-03-29
 ---
 
 # TUI Live QA Automation - Implementation Plan and Status
@@ -1873,6 +1873,31 @@ requires a live dashboard control socket` followed by tmux session loss).
       the click, and dashboard handoff recovery now restores draft focus so the
       first mouse click after `F1` is accepted without a sacrificial keyboard
       rearm.
+
+### Final Fresh Reverify Sweep
+
+- The final `AN` / `AO` tail (`DS-295`, `DS-296`, `DS-297`, `DS-299`,
+  `DS-300`, `DS-301`, `DS-303`, `DS-305`, `DS-306`, `DS-308`, `DS-309`)
+  is now green on fresh live dashboards in both modes.
+  - Non-attached final logs:
+    - `/tmp/qa-last11-nonattached-rerun-20260329-040244.log`
+    - `/tmp/qa-ao-nonattached-final2-20260329-042527.log`
+  - Attached final logs:
+    - `/tmp/qa-last11-attached-rerun-manual-040244-20260329-040259.log`
+    - `/tmp/qa-ao-attached-final2-manual-040244-20260329-042527.log`
+- With that tail closed, every currently green wired scenario in the branch
+  list now has a fresh rebuilt live verification footprint across the latest
+  rerun campaign: `92` green, `30` intentionally skipped, `1` still open
+  (`DS-307`).
+- Runner fixes required to close the tail:
+  - `DS-308`: non-attached live capture no longer waits on a stale
+    trust-prompt scrollback condition, and the non-attached path now captures
+    the launched task window ANSI pane directly instead of relying on
+    `capture --target active`, which can still resolve to the dashboard when no
+    human client is attached.
+  - `DS-308`: post-trust Codex/Claude live frames are now treated as ready once
+    the actual agent UI is visible, even if the original trust text remains in
+    pane scrollback.
 
 ### Arena Scenario Retirement
 

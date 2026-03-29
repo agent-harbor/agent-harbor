@@ -56,6 +56,13 @@ fn summarize_workspace_prepare_output(bytes: &[u8]) -> String {
             value
                 .get("message")
                 .and_then(Value::as_str)
+                .or_else(|| value.get("error").and_then(Value::as_str))
+                .or_else(|| {
+                    value
+                        .get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                })
                 .map(str::trim)
                 .filter(|message| !message.is_empty())
                 .map(ToOwned::to_owned)
@@ -70,19 +77,34 @@ fn format_workspace_prepare_failure_details(
 ) -> String {
     let stdout_summary = summarize_workspace_prepare_output(stdout);
     let stderr_summary = summarize_workspace_prepare_output(stderr);
+    let primary_summary = if !stderr_summary.is_empty() {
+        stderr_summary.clone()
+    } else {
+        stdout_summary.clone()
+    };
 
     let mut details = vec![format!("status={status_summary}")];
-    if !stderr_summary.is_empty() {
+    if !stderr_summary.is_empty() && stderr_summary != primary_summary {
         details.push(format!("stderr={stderr_summary}"));
     }
-    if !stdout_summary.is_empty() {
+    if !stdout_summary.is_empty() && stdout_summary != primary_summary {
         details.push(format!("stdout={stdout_summary}"));
     }
     if stderr_summary.is_empty() && stdout_summary.is_empty() {
         details.push("no stdout/stderr captured".to_string());
     }
 
-    format!("Workspace preparation failed ({})", details.join(", "))
+    if primary_summary.is_empty() {
+        format!("Workspace preparation failed ({})", details.join(", "))
+    } else if details.is_empty() {
+        format!("Workspace preparation failed: {primary_summary}")
+    } else {
+        format!(
+            "Workspace preparation failed: {} ({})",
+            primary_summary,
+            details.join(", ")
+        )
+    }
 }
 
 /// Extracts plain-text lines from streamed PTY bytes, stripping ANSI control sequences.
@@ -4315,12 +4337,14 @@ mod tests {
         let _ = writeln!(log.file, "message: {message}");
 
         assert!(
-            message.contains("stdout=Provider error: Failed to create ZFS snapshot: out of space"),
-            "JSON stdout message should be extracted for user-facing errors: {message}"
+            message.starts_with(
+                "Workspace preparation failed: Provider error: Failed to create ZFS snapshot: out of space"
+            ),
+            "JSON stdout message should lead the user-facing error so provider details survive task-card truncation: {message}"
         );
         assert!(
-            !message.contains("no stdout/stderr captured"),
-            "captured stdout should suppress the empty-stream placeholder: {message}"
+            message.contains("status=exit status: 1"),
+            "status summary should still be retained alongside the provider-specific message: {message}"
         );
     }
 
@@ -4336,16 +4360,39 @@ mod tests {
         let _ = writeln!(log.file, "message: {message}");
 
         assert!(
-            message.contains("status=exit status: 42"),
-            "status summary should be preserved: {message}"
+            message.starts_with("Workspace preparation failed: plain stderr detail"),
+            "stderr should lead the summarized error details when present: {message}"
         );
         assert!(
-            message.contains("stderr=plain stderr detail"),
-            "stderr should be surfaced when present: {message}"
+            message.contains("status=exit status: 42"),
+            "status summary should still be preserved: {message}"
         );
         assert!(
             message.contains("stdout=plain stdout detail"),
             "stdout should also be surfaced when present: {message}"
+        );
+    }
+
+    #[test]
+    fn workspace_prepare_failure_uses_nested_error_message_when_present() {
+        let mut log =
+            TestLog::new("workspace_prepare_failure_uses_nested_error_message_when_present");
+        let message = format_workspace_prepare_failure_details(
+            "exit status: 1",
+            br#"{"error":{"kind":"workspace_preparation","message":"Failed to create Btrfs snapshot: out of space"}}"#,
+            b"",
+        );
+        let _ = writeln!(log.file, "message: {message}");
+
+        assert!(
+            message.starts_with(
+                "Workspace preparation failed: Failed to create Btrfs snapshot: out of space"
+            ),
+            "nested JSON error.message should be extracted so provider-specific snapshot failures remain visible in the dashboard: {message}"
+        );
+        assert!(
+            message.contains("status=exit status: 1"),
+            "nested-message summaries should still preserve the process status: {message}"
         );
     }
 

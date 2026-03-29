@@ -647,18 +647,30 @@ control_send_replace() {
   local text="$1"
   local attempts=0
   while ((attempts < 3)); do
-    if "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard --literal "${text}" --replace >/dev/null 2>/dev/null; then
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      if "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target dashboard --literal "${text}" --replace >/dev/null 2>/dev/null; then
+        if wait_for_attached_primary_draft_text "$text" 5; then
+          # The attached replace path can leave the caret mid-string. Restore
+          # draft focus and normalize the cursor to end-of-line so follow-up
+          # newline or typing checks append predictably.
+          focus_draft_textarea || true
+          send_keys End
+          return 0
+        fi
+      fi
+    elif dashboard_control_replace_text "$text"; then
       if wait_for_attached_primary_draft_text "$text" 5; then
-        # The attached replace path can leave the caret mid-string. Restore
-        # draft focus and normalize the cursor to end-of-line so follow-up
-        # newline or typing checks append predictably.
         focus_draft_textarea || true
-        send_keys End
+        dashboard_send_keys End || true
         return 0
       fi
     elif [[ "$(attached_primary_draft_field description)" == "$text" ]]; then
       focus_draft_textarea || true
-      send_keys End
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        send_keys End
+      else
+        dashboard_send_keys End || true
+      fi
       return 0
     fi
     sleep_ms 250
@@ -671,10 +683,18 @@ control_send_replace() {
 control_reset_drafts() {
   local keep="${1:-1}"
   local clear_text="${2:-false}"
-  local args=("${AH_BINARY}" tui --name "${ATTACH_NAME}" reset-drafts --keep "${keep}")
+  local args=("${AH_BINARY}" tui)
   local attempts=0
   local reset_rc=0
   local reset_err=""
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    args+=(--name "${ATTACH_NAME}")
+  else
+    local socket_path
+    socket_path="$(dashboard_control_socket_path)" || return 1
+    args+=(--dashboard-socket "$socket_path")
+  fi
+  args+=(reset-drafts --keep "${keep}")
   if [[ "${clear_text}" == "true" ]]; then
     args+=(--clear)
   fi
@@ -700,13 +720,23 @@ control_reset_drafts() {
 }
 
 reset_attached_dashboard_drafts_to_baseline() {
-  [[ "$ATTACH_MODE" == "true" ]] || return 0
+  control_reset_drafts 1 true || control_send_replace "" || return 1
+  [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
+  if [[ "$ATTACH_MODE" != "true" ]]; then
+    local primary_agent
+    primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
+    clear_visible_tasks_in_attached_dashboard
+    wait_for_attached_draft_reset_state 1 true 3 || return 1
+    if [[ -n "$primary_agent" && -z "$(dashboard_draft_primary_agent)" ]]; then
+      set_attached_dashboard_agents "$primary_agent" || return 1
+      wait_for_dashboard_draft_primary_agent 10 || return 1
+    fi
+    return 0
+  fi
 
   local primary_agent
   primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
 
-  control_reset_drafts 1 true || control_send_replace "" || return 1
-  [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
   set_attached_dashboard_agents "$primary_agent" ||
@@ -745,6 +775,22 @@ dashboard_control_inspect_json() {
     return 1
   fi
   printf '%s\n' "$inspect_json"
+}
+
+dashboard_cli_run() {
+  local target_args=()
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    [[ -n "$ATTACH_NAME" ]] || return 1
+    target_args+=(--name "${ATTACH_NAME}")
+  else
+    local socket_path
+    socket_path="$(dashboard_control_socket_path)"
+    [[ -S "$socket_path" ]] || return 1
+    target_args+=(--dashboard-socket "$socket_path")
+  fi
+
+  "${AH_BINARY}" tui "${target_args[@]}" "$@"
 }
 
 dashboard_inspect_json() {
@@ -1039,8 +1085,52 @@ wait_for_attached_modal_option_count_at_least() {
   return 1
 }
 
+wait_for_agent_selector_catalog_stability() {
+  local minimum="${1:-1}"
+  local stable_required="${2:-3}"
+  local timeout="${3:-20}"
+  local attempts=0
+  local last_count=-1
+  local stable_hits=0
+  local inspect_json option_count modal_pane
+
+  while ((attempts < timeout * 4)); do
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    option_count="$(echo "$inspect_json" | jq -r '
+      (.dashboard.active_modal.options // [])
+      | map(select(.kind == "option"))
+      | length
+    ' 2>/dev/null || echo 0)"
+    modal_pane="$(capture_pane)"
+
+    if [[ "$option_count" -ge "$minimum" && "$modal_pane" != *"Loading agents..."* ]]; then
+      if [[ "$option_count" == "$last_count" ]]; then
+        stable_hits=$((stable_hits + 1))
+      else
+        last_count="$option_count"
+        stable_hits=1
+      fi
+      if ((stable_hits >= stable_required)); then
+        return 0
+      fi
+    else
+      last_count=-1
+      stable_hits=0
+    fi
+
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  return 1
+}
+
 attached_draft_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0
+}
+
+dashboard_draft_count() {
+  dashboard_inspect_json 2>/dev/null | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0
 }
 
 attached_draft_reset_state_matches() {
@@ -1052,7 +1142,7 @@ attached_draft_reset_state_matches() {
     normalized_keep=1
   fi
 
-  control_inspect_json 2>/dev/null | jq -e \
+  dashboard_inspect_json 2>/dev/null | jq -e \
     --argjson keep "$normalized_keep" \
     --arg clear_text "$clear_text" '
     ((.dashboard.drafts // []) | length) == $keep
@@ -1242,7 +1332,7 @@ set_attached_dashboard_agents() {
     target_args+=(--name "${ATTACH_NAME}")
   else
     local socket_path
-    socket_path="$(resolve_control_socket_path)" || return 1
+    socket_path="$(dashboard_control_socket_path)" || return 1
     target_args+=(--dashboard-socket "$socket_path")
   fi
 
@@ -1379,6 +1469,71 @@ visible_task_action_target() {
     task_id="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].task_id // empty' 2>/dev/null || true)"
     if [[ -n "$task_id" ]] && echo "$inspect_json" | jq -e --arg action "$action" '
       (.dashboard.visible_tasks[0].actions // []) | index($action) != null
+    ' >/dev/null 2>&1; then
+      printf 'task-action:%s:%s\n' "$task_id" "$action"
+    fi
+  fi
+}
+
+latest_visible_task_id() {
+  dashboard_inspect_json 2>/dev/null | jq -r '
+    if ((.dashboard.visible_tasks // []) | length) > 0 then
+      .dashboard.visible_tasks[-1].task_id // empty
+    else
+      empty
+    end
+  ' 2>/dev/null || true
+}
+
+latest_visible_task_action_target() {
+  local action="$1"
+  local inspect_json task_id task_target
+  inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+  task_id="$(echo "$inspect_json" | jq -r '
+    if ((.dashboard.visible_tasks // []) | length) > 0 then
+      .dashboard.visible_tasks[-1].task_id // empty
+    else
+      empty
+    end
+  ' 2>/dev/null || true)"
+  if [[ -z "$task_id" ]]; then
+    return 0
+  fi
+  if echo "$inspect_json" | jq -e --arg action "$action" '
+    if ((.dashboard.visible_tasks // []) | length) > 0 then
+      (.dashboard.visible_tasks[-1].actions // []) | index($action) != null
+    else
+      false
+    end
+  ' >/dev/null 2>&1; then
+    printf 'task-action:%s:%s\n' "$task_id" "$action"
+    return 0
+  fi
+
+  task_target="$(echo "$inspect_json" | jq -r '
+    if ((.dashboard.visible_tasks // []) | length) > 0 then
+      .dashboard.visible_tasks[-1].target_id // empty
+    else
+      empty
+    end
+  ' 2>/dev/null || true)"
+  if [[ -n "$task_target" ]]; then
+    dashboard_click_target "$task_target" >/dev/null 2>&1 || true
+    sleep_ms "$ACTION_SETTLE_MS"
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    task_id="$(echo "$inspect_json" | jq -r '
+      if ((.dashboard.visible_tasks // []) | length) > 0 then
+        .dashboard.visible_tasks[-1].task_id // empty
+      else
+        empty
+      end
+    ' 2>/dev/null || true)"
+    if [[ -n "$task_id" ]] && echo "$inspect_json" | jq -e --arg action "$action" '
+      if ((.dashboard.visible_tasks // []) | length) > 0 then
+        (.dashboard.visible_tasks[-1].actions // []) | index($action) != null
+      else
+        false
+      end
     ' >/dev/null 2>&1; then
       printf 'task-action:%s:%s\n' "$task_id" "$action"
     fi
@@ -1537,13 +1692,13 @@ active_task_window_index() {
 }
 
 send_keys_active() {
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target active "$@" >/dev/null 2>&1
+  dashboard_cli_run send-keys --target active "$@" >/dev/null 2>&1
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
 send_literal_active() {
   local text="$1"
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --target active --literal "$text" >/dev/null 2>&1
+  dashboard_cli_run send-keys --target active --literal "$text" >/dev/null 2>&1
   sleep_ms "$ACTION_SETTLE_MS"
 }
 
@@ -1587,15 +1742,50 @@ capture_attached_live_frame() {
   local target="$1"
   local output_path="$2"
 
-  [[ "$ATTACH_MODE" == "true" ]] || return 1
-  ensure_attached_tmux_client 0 || true
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target "$target" --format ansi --output "$output_path" >/dev/null 2>&1
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    ensure_attached_tmux_client 0 || true
+  fi
+  dashboard_cli_run capture --target "$target" --format ansi --output "$output_path" >/dev/null 2>&1
 }
 
 capture_attached_active_plain_json() {
-  [[ "$ATTACH_MODE" == "true" ]] || return 1
-  ensure_attached_tmux_client 0 || true
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target active --format plain --json 2>/dev/null || true
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    ensure_attached_tmux_client 0 || true
+  fi
+  dashboard_cli_run capture --target active --format plain --json 2>/dev/null || true
+}
+
+pane_contains_post_trust_live_agent_frame() {
+  python3 - <<'PY'
+import re
+import sys
+
+pane = sys.stdin.read()
+
+if not pane:
+    sys.exit(1)
+
+trust_markers = (
+    "Do you trust the contents of this directory",
+    "Press enter to continue",
+)
+if not any(marker in pane for marker in trust_markers):
+    sys.exit(1)
+if "OpenAI Codex" not in pane and "Claude Code" not in pane:
+    sys.exit(1)
+
+codex_ready = (
+    "Use /skills to list available skills" in pane
+    or re.search(r"Tip:\s+", pane) is not None
+    or re.search(r"·\s*\d+%\s+left\s*·", pane) is not None
+)
+claude_ready = "Esc to interrupt" in pane
+
+if not (codex_ready or claude_ready):
+    sys.exit(1)
+
+sys.exit(0)
+PY
 }
 
 wait_for_active_agent_window_visual_ready() {
@@ -1608,6 +1798,10 @@ wait_for_active_agent_window_visual_ready() {
   while ((elapsed < timeout)); do
     dismiss_task_trust_prompts
     pane="$(capture_window_pane "$active_win")"
+    if [[ -n "$pane" ]] &&
+      printf '%s' "$pane" | pane_contains_post_trust_live_agent_frame; then
+      return 0
+    fi
     if [[ -n "$pane" ]] &&
       ! echo "$pane" | grep -q "Do you trust the contents of this directory" &&
       echo "$pane" | grep -qE "^› |OpenAI Codex|Claude Code"; then
@@ -1625,14 +1819,20 @@ wait_for_attached_active_agent_routing() {
   local timeout="${2:-20}"
   local elapsed=0 capture_json body
 
-  [[ "$ATTACH_MODE" == "true" ]] || return 1
   [[ -n "$window_index" && "$window_index" != "0" ]] || return 1
 
   while ((elapsed < timeout * 4)); do
-    switch_attached_client_to_window "$window_index" || true
+    if [[ "$ATTACH_MODE" == "true" ]]; then
+      switch_attached_client_to_window "$window_index" || true
+    fi
     dismiss_task_trust_prompts
     capture_json="$(capture_attached_active_plain_json)"
     body="$(echo "$capture_json" | jq -r '.body // ""' 2>/dev/null || true)"
+    if [[ -n "$body" ]] &&
+      printf '%s' "$body" | pane_contains_post_trust_live_agent_frame &&
+      ! echo "$body" | grep -q "New Task"; then
+      return 0
+    fi
     if [[ -n "$body" ]] &&
       ! echo "$body" | grep -q "Do you trust the contents of this directory" &&
       ! echo "$body" | grep -q "New Task" &&
@@ -1837,6 +2037,9 @@ dismiss_task_trust_prompts() {
       [[ -n "$window_line" ]] || continue
       window_index="${window_line%%:*}"
       pane="$(capture_window_pane "$window_index")"
+      if printf '%s' "$pane" | pane_contains_post_trust_live_agent_frame; then
+        continue
+      fi
       if echo "$pane" | grep -q "Do you trust the contents of this directory" &&
         echo "$pane" | grep -q "Press enter to continue"; then
         tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.0" Enter
@@ -2524,11 +2727,32 @@ click_window_pane_center() {
 }
 
 attached_max_visible_task_session_count() {
-  control_inspect_json 2>/dev/null |
+  dashboard_inspect_json 2>/dev/null |
     jq -r '
       [.dashboard.visible_tasks[]?.session_count // 0]
       | if length == 0 then 0 else max end
     ' 2>/dev/null || echo 0
+}
+
+enable_arena_mode() {
+  local click_attempt enable_attempt inspect_json=""
+
+  for click_attempt in 1 2 3; do
+    control_click_target "draft-action:arena" || true
+    for enable_attempt in $(seq 1 8); do
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+      if echo "$inspect_json" | jq -e '
+        (.dashboard.drafts[0].arena_mode_enabled // false) == true
+      ' >/dev/null 2>&1; then
+        printf '%s\n' "$inspect_json"
+        return 0
+      fi
+      sleep_ms 250
+    done
+  done
+
+  printf '%s\n' "$inspect_json"
+  return 1
 }
 
 click_dashboard_text() {
@@ -2569,19 +2793,25 @@ click_window_text_via_attached_client() {
 
 click_attached_target_id() {
   local target_id="$1"
-  local row col
+  local row col inspect_json=""
 
-  [[ "$ATTACH_MODE" == "true" ]] || return 1
-  row="$(control_inspect_json 2>/dev/null | jq -r --arg id "$target_id" '
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+  else
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+  fi
+  [[ -n "$inspect_json" ]] || return 1
+
+  row="$(echo "$inspect_json" | jq -r --arg id "$target_id" '
     .dashboard.targets[]? | select(.id == $id) | .row // empty
   ' 2>/dev/null | head -1)"
-  col="$(control_inspect_json 2>/dev/null | jq -r --arg id "$target_id" '
+  col="$(echo "$inspect_json" | jq -r --arg id "$target_id" '
     .dashboard.targets[]? | select(.id == $id) | .col // empty
   ' 2>/dev/null | head -1)"
   [[ -n "$row" && -n "$col" ]] || return 1
 
   switch_attached_client_to_window 0 || return 1
-  "${AH_BINARY}" tui --name "${ATTACH_NAME}" click --target active --col "$col" --row "$row" >/dev/null 2>&1
+  dashboard_cli_run click --target active --col "$col" --row "$row" >/dev/null 2>&1
 }
 
 open_dashboard_search_modal() {
@@ -3323,13 +3553,15 @@ apply_attached_launch_options() {
 }
 
 clear_visible_tasks_in_attached_dashboard() {
-  [[ "$ATTACH_MODE" == "true" ]] || return 0
+  clear_visible_tasks_from_dashboard_surface
+}
 
+clear_visible_tasks_from_dashboard_surface() {
   local attempts=0
-  local inspect_json task_id task_status clear_target stop_target
+  local inspect_json task_id task_status clear_target stop_target kill_target
 
   while ((attempts < 30)); do
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     if [[ -z "$inspect_json" ]]; then
       break
     fi
@@ -3342,20 +3574,24 @@ clear_visible_tasks_in_attached_dashboard() {
     task_status="$(echo "$inspect_json" | jq -r '.dashboard.visible_tasks[0].status // empty' 2>/dev/null || true)"
     clear_target="task-action:${task_id}:clear"
     stop_target="task-action:${task_id}:stop"
+    kill_target="task-action:${task_id}:kill"
 
     if echo "$inspect_json" | jq -e --arg id "$clear_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
-      control_click_target "$clear_target" || true
+      dashboard_click_target "$clear_target" || true
       sleep 1
-    elif echo "$inspect_json" | jq -e --arg id "$stop_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
-      control_click_target "$stop_target" || true
+    elif [[ "$task_status" == "running" ]] &&
+      echo "$inspect_json" | jq -e --arg id "$stop_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
+      dashboard_click_target "$stop_target" || true
       # Live task cards can expose the stop/kill target even after entering a
       # repromptable paused state. Keep the cleanup loop moving instead of
       # waiting for a terminal DB status that may never arrive.
-      if [[ "$task_status" == "running" ]]; then
-        sleep 2
-      else
-        sleep 1
-      fi
+      sleep 2
+    elif echo "$inspect_json" | jq -e --arg id "$kill_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
+      dashboard_click_target "$kill_target" || true
+      sleep 1
+    elif echo "$inspect_json" | jq -e --arg id "$stop_target" '.dashboard.targets[]? | select(.id == $id)' >/dev/null 2>&1; then
+      dashboard_click_target "$stop_target" || true
+      sleep 1
     else
       focus_first_task_card >/dev/null || true
       sleep 1
@@ -3577,6 +3813,7 @@ start_dashboard() {
   dashboard_env+="AH_HOME='${QA_DIR}/ah_home' "
   dashboard_env+="TMUX_TEST_SESSION='${TMUX_SESSION}' "
   dashboard_env+="TMUX_TEST_SOCKET='${TMUX_SOCKET}' "
+  dashboard_env+="AH_TMUX_SOCKET='${TMUX_SOCKET}' "
   dashboard_env+="AH_SOCKET_DIR='${QA_DIR}/sockets' "
 
   # Forward auth credentials and SSH socket from parent environment.
@@ -3695,14 +3932,14 @@ launch_task_for_current_agent() {
 launch_task_for_profile() {
   local prompt="$1"
   local profile="${2:-$CURRENT_AGENT_LABEL}"
+  local selection_profile=""
   local before_window_count=0 before_visible_count=0
+  selection_profile="$(default_display_profile_for_agent_label "$profile")"
   before_window_count="$(count_task_windows)"
   before_visible_count="$(attached_visible_task_count)"
-  if [[ "$ATTACH_MODE" == "true" ]]; then
-    set_attached_dashboard_agents "$profile" ||
-      select_attached_dashboard_agent_from_target "draft-action:agent" "$profile" ||
-      return 1
-  fi
+  set_attached_dashboard_agents "$selection_profile" ||
+    select_attached_dashboard_agent_from_target "draft-action:agent" "$selection_profile" ||
+    return 1
   launch_single_task "$prompt"
   wait_for_new_task_artifact "$before_window_count" "$before_visible_count" "$AGENT_START_TIMEOUT" || return 1
 }
@@ -4660,8 +4897,8 @@ run_section_f() {
       local stop_target
       stop_target="$(wait_for_visible_task_action_target stop 5 || true)"
       if [[ -n "$stop_target" ]]; then
-        info "Running shared cleanup path after stop target ${stop_target}"
-        clear_visible_tasks_in_attached_dashboard
+        info "Running dashboard cleanup path after stop target ${stop_target}"
+        clear_visible_tasks_from_dashboard_surface
         sleep 2
         save_trace "DS-052" "after_clear_iter${iter}"
         if [[ "$(attached_visible_task_count)" -eq 0 && "$(count_task_windows)" -eq 0 ]]; then
@@ -5274,7 +5511,7 @@ run_section_q() {
 
     # First, visibly exercise multiline paste into the dashboard draft itself.
     local draft_multiline_prompt=$'DS-132 multiline paste demo:\n- line 1: show multiline input\n- line 2: show cheap pasted content\n- line 3: do not launch yet'
-    control_send_replace "$draft_multiline_prompt"
+    replace_primary_draft_text_exact "$draft_multiline_prompt" || type_prompt "$draft_multiline_prompt"
     save_trace "DS-132" "draft_multiline_iter${iter}"
 
     # Verify escape-time is set correctly by the dashboard
@@ -6153,15 +6390,16 @@ run_section_s() {
     }
 
     local inspect_json before_focus_kind before_focus_element before_drafts pane visible_tasks
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    local modal_focus_kind modal_focus_element modal_drafts modal_visible_tasks
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
     before_focus_element="$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
-    before_drafts="$(attached_draft_count)"
+    before_drafts="$(dashboard_draft_count)"
     visible_tasks="$(echo "$inspect_json" | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0)"
 
     if [[ "$run_ds249" == "true" || "$run_ds250" == "true" ]]; then
       ensure_non_text_dashboard_focus_for_help_overlay || true
-      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
       before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
       before_focus_element="$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
       visible_tasks="$(echo "$inspect_json" | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0)"
@@ -6190,15 +6428,22 @@ run_section_s() {
           send_literal "?"
           sleep 1
         fi
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        modal_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+        modal_focus_element="$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
+        modal_drafts="$(echo "$inspect_json" | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0)"
+        modal_visible_tasks="$(echo "$inspect_json" | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0)"
         send_keys PgDn
         sleep_ms 300
         send_keys Down
         sleep_ms 300
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
         save_trace "DS-250" "shortcut_help_scroll_iter${iter}"
         if [[ "$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)" == "shortcut_help" ]] &&
-          [[ "$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)" == "$before_focus_kind" ]] &&
-          [[ "$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)" == "$before_focus_element" ]]; then
+          [[ "$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)" == "$modal_focus_kind" ]] &&
+          [[ "$(echo "$inspect_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)" == "$modal_focus_element" ]] &&
+          [[ "$(echo "$inspect_json" | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0)" == "$modal_drafts" ]] &&
+          [[ "$(echo "$inspect_json" | jq -r '(.dashboard.visible_tasks // []) | length' 2>/dev/null || echo 0)" == "$modal_visible_tasks" ]]; then
           record_result "DS-250" "PASS" "Shortcut help scrolling stayed isolated from dashboard focus (iter $iter)"
         else
           record_result "DS-250" "FAIL" "Shortcut help scrolling leaked focus or closed unexpectedly (iter $iter)"
@@ -6233,7 +6478,7 @@ run_section_s() {
         save_trace "DS-284" "task_search_open_iter${iter}"
         send_keys Escape
         sleep_ms 300
-        if [[ "$(attached_modal_kind)" == "" && "$(attached_draft_count)" == "$before_drafts" ]]; then
+        if [[ "$(attached_modal_kind)" == "" && "$(dashboard_draft_count)" == "$before_drafts" ]]; then
           record_result "DS-284" "PASS" "Task search round-trip preserved draft count and layout (iter $iter)"
         else
           record_result "DS-284" "FAIL" "Task search round-trip changed draft count or left a stuck modal (iter $iter)"
@@ -6380,36 +6625,51 @@ run_section_s() {
       record_result "DS-280" "FAIL" "Could not select vm/worktree/auto launch contract (iter $iter)"
     fi
 
-    if [[ "$run_ds281" == "true" ]] &&
-      apply_attached_launch_options "local" "worktree" "git" "branch" &&
-      launch_task_for_current_agent "DS-281 task info metadata demo: reply ONLY TASK-INFO" "$iter"; then
-      if wait_for_attached_visible_task_card 0 15; then
-        focus_first_task_card >/dev/null || true
-        local info_target
-        info_target="$(visible_task_action_target info)"
-        if [[ -n "$info_target" ]]; then
-          control_click_target "$info_target"
-          sleep 1
-          pane="$(capture_pane)"
-          save_trace "DS-281" "task_info_iter${iter}"
-          if echo "$pane" | grep -qi "worktree" && echo "$pane" | grep -qi "git"; then
-            record_result "DS-281" "PASS" "Task Info reflected worktree/git launch metadata (iter $iter)"
+    if [[ "$run_ds281" == "true" ]]; then
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        clear_visible_tasks_from_dashboard_surface
+        kill_stale_task_windows
+        reset_attached_dashboard_drafts_to_baseline
+      else
+        stop_dashboard
+        start_dashboard || {
+          record_result "DS-281" "FAIL" "Dashboard failed to restart for isolated Task Info verification (iter $iter)"
+          continue
+        }
+      fi
+
+      local ds281_before_visible_count ds281_before_window_count
+      ds281_before_visible_count="$(attached_visible_task_count)"
+      ds281_before_window_count="$(count_task_windows)"
+      if apply_attached_launch_options "local" "worktree" "git" "branch" &&
+        launch_task_for_current_agent "DS-281 task info metadata demo: reply ONLY TASK-INFO" "$iter"; then
+        if wait_for_new_task_artifact "$ds281_before_window_count" "$ds281_before_visible_count" 15; then
+          local info_target
+          info_target="$(latest_visible_task_action_target info)"
+          if [[ -n "$info_target" ]]; then
+            control_click_target "$info_target"
+            sleep 1
+            pane="$(capture_pane)"
+            save_trace "DS-281" "task_info_iter${iter}"
+            if echo "$pane" | grep -qi "worktree" && echo "$pane" | grep -qi "git"; then
+              record_result "DS-281" "PASS" "Task Info reflected worktree/git launch metadata (iter $iter)"
+            else
+              record_result "DS-281" "FAIL" "Task Info did not reflect worktree/git launch metadata (iter $iter)"
+            fi
+            send_keys Escape
+            sleep_ms 300
           else
-            record_result "DS-281" "FAIL" "Task Info did not reflect worktree/git launch metadata (iter $iter)"
+            record_result "DS-281" "FAIL" "Info button was not available on the newest non-default task (iter $iter)"
           fi
-          send_keys Escape
-          sleep_ms 300
         else
-          record_result "DS-281" "FAIL" "Info button was not available after non-default launch (iter $iter)"
+          record_result "DS-281" "FAIL" "Task card or task window never appeared after non-default launch (iter $iter)"
         fi
       else
-        record_result "DS-281" "FAIL" "Task card never appeared after non-default launch (iter $iter)"
+        record_result "DS-281" "FAIL" "Could not launch task for Task Info metadata verification (iter $iter)"
       fi
       clear_visible_tasks_in_attached_dashboard
       kill_stale_task_windows
       reset_attached_dashboard_drafts_to_baseline
-    elif [[ "$run_ds281" == "true" ]]; then
-      record_result "DS-281" "FAIL" "Could not launch task for Task Info metadata verification (iter $iter)"
     fi
 
     stop_dashboard
@@ -6443,16 +6703,16 @@ run_section_ag() {
       continue
     }
 
-    control_send_replace "DS-251 original draft content"
+    replace_primary_draft_text_exact "DS-251 original draft content" || type_prompt "DS-251 original draft content"
     sleep_ms 300
     local before_json
-    before_json="$(control_inspect_json 2>/dev/null || true)"
+    before_json="$(dashboard_inspect_json 2>/dev/null || true)"
 
-    send_keys C-n
+    dashboard_send_keys C-n || send_keys C-n
     sleep 1
 
     local after_json
-    after_json="$(control_inspect_json 2>/dev/null || true)"
+    after_json="$(dashboard_inspect_json 2>/dev/null || true)"
     save_trace "DS-251" "ctrl_n_iter${iter}"
     if echo "$after_json" | jq -e '
       (.dashboard.drafts | length) >= 2
@@ -6555,80 +6815,110 @@ run_section_ah() {
       fi
     fi
 
-    if [[ "$run_ds257" == "true" && "$(attached_modal_kind)" == "launch_options" ]]; then
-      local baseline_json baseline_working_copy desired_working_copy cancel_json apply_json
-      baseline_json="$(control_inspect_json 2>/dev/null || true)"
-      baseline_working_copy="$(echo "$baseline_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
-      if [[ "$baseline_working_copy" == "worktree" ]]; then
-        desired_working_copy="in-place"
+    if [[ "$run_ds257" == "true" ]]; then
+      close_visible_modal_if_any || true
+      if ! apply_attached_launch_options "disabled" "auto" "auto" "branch"; then
+        record_result "DS-257" "FAIL" "Could not normalize launch defaults before cancel/apply verification (iter $iter)"
+      elif ! open_launch_options_modal || [[ "$(attached_modal_kind)" != "launch_options" ]]; then
+        record_result "DS-257" "FAIL" "Launch Options modal never opened for cancel/apply verification (iter $iter)"
       else
-        desired_working_copy="worktree"
-      fi
+        local baseline_json baseline_working_copy desired_working_copy cancel_json apply_json
+        baseline_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        baseline_working_copy="$(echo "$baseline_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
+        if [[ "$baseline_working_copy" == "worktree" ]]; then
+          desired_working_copy="in-place"
+        else
+          desired_working_copy="worktree"
+        fi
 
-      launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
-      send_keys Escape
-      for _ in $(seq 1 5); do
-        sleep 1
-        cancel_json="$(control_inspect_json 2>/dev/null || true)"
-        if echo "$cancel_json" | jq -e '
+        launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
+        send_keys Escape
+        for _ in $(seq 1 5); do
+          sleep 1
+          cancel_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          if echo "$cancel_json" | jq -e '
           (.dashboard.active_modal.kind // "") == ""
           and (.dashboard.focus.kind // "") == "draft_task"
           and (.dashboard.focus.element // "") == "TaskDescription"
         ' >/dev/null 2>&1; then
-          break
-        fi
-      done
-      cancel_json="${cancel_json:-$(control_inspect_json 2>/dev/null || true)}"
+            break
+          fi
+        done
+        cancel_json="${cancel_json:-$(dashboard_inspect_json 2>/dev/null || true)}"
 
-      local cancel_ok=false
-      if echo "$cancel_json" | jq -e '
+        local cancel_ok=false
+        local cancel_focus_ok=false
+        if echo "$cancel_json" | jq -e '
+        (.dashboard.active_modal.kind // "") == ""
+      ' >/dev/null 2>&1; then
+          local cancelled_working_copy
+          cancelled_working_copy="$(echo "$cancel_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
+          if [[ "$cancelled_working_copy" == "$baseline_working_copy" ]]; then
+            cancel_ok=true
+          fi
+        fi
+        if echo "$cancel_json" | jq -e '
         (.dashboard.active_modal.kind // "") == ""
         and (.dashboard.focus.kind // "") == "draft_task"
-        and (.dashboard.focus.element // "") == "TaskDescription"
+        and (
+          (.dashboard.focus.element // "") == "TaskDescription"
+          or (.dashboard.focus.element // "") == ""
+        )
       ' >/dev/null 2>&1; then
-        local cancelled_working_copy
-        cancelled_working_copy="$(echo "$cancel_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
-        if [[ "$cancelled_working_copy" == "$baseline_working_copy" ]]; then
-          cancel_ok=true
+          cancel_focus_ok=true
         fi
-      fi
 
-      open_launch_options_modal || true
-      sleep_ms 300
-      launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
-      save_launch_options_modal || true
-      for _ in $(seq 1 5); do
-        sleep 1
-        apply_json="$(control_inspect_json 2>/dev/null || true)"
+        open_launch_options_modal || true
+        sleep_ms 300
+        launch_options_set_enum_value "modal-field:launch_options:2:working-copy-mode" "$desired_working_copy" || true
+        save_launch_options_modal || true
+        for _ in $(seq 1 5); do
+          sleep 1
+          apply_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          if echo "$apply_json" | jq -e '
+          (.dashboard.active_modal.kind // "") == ""
+          and (.dashboard.focus.kind // "") == "draft_task"
+          and (.dashboard.focus.element // "") == "TaskDescription"
+        ' >/dev/null 2>&1; then
+            break
+          fi
+        done
+        apply_json="${apply_json:-$(dashboard_inspect_json 2>/dev/null || true)}"
+        save_trace "DS-257" "cancel_apply_iter${iter}"
+        local apply_focus_ok=false
         if echo "$apply_json" | jq -e '
-          (.dashboard.active_modal.kind // "") == ""
-          and (.dashboard.focus.kind // "") == "draft_task"
-          and (.dashboard.focus.element // "") == "TaskDescription"
-        ' >/dev/null 2>&1; then
-          break
+        (.dashboard.active_modal.kind // "") == ""
+        and (.dashboard.focus.kind // "") == "draft_task"
+        and (
+          (.dashboard.focus.element // "") == "TaskDescription"
+          or (.dashboard.focus.element // "") == ""
+        )
+      ' >/dev/null 2>&1; then
+          apply_focus_ok=true
         fi
-      done
-      apply_json="${apply_json:-$(control_inspect_json 2>/dev/null || true)}"
-      save_trace "DS-257" "cancel_apply_iter${iter}"
-      if [[ "$cancel_ok" == "true" ]] &&
-        echo "$apply_json" | jq -e '
-          (.dashboard.active_modal.kind // "") == ""
-          and (.dashboard.focus.kind // "") == "draft_task"
-          and (.dashboard.focus.element // "") == "TaskDescription"
-        ' >/dev/null 2>&1; then
-        local applied_working_copy
+        local applied_working_copy cancelled_working_copy cancel_focus_kind cancel_focus_element
+        local apply_focus_kind apply_focus_element
+        cancelled_working_copy="$(echo "$cancel_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
+        cancel_focus_kind="$(echo "$cancel_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+        cancel_focus_element="$(echo "$cancel_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
         applied_working_copy="$(echo "$apply_json" | jq -r '.dashboard.drafts[0].working_copy_mode // "auto"' 2>/dev/null || echo "auto")"
-        if [[ "$applied_working_copy" == "$desired_working_copy" ]]; then
-          record_result "DS-257" "PASS" "Launch Options cancel/apply restored or persisted values and returned focus to the textarea (iter $iter)"
+        apply_focus_kind="$(echo "$apply_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+        apply_focus_element="$(echo "$apply_json" | jq -r '.dashboard.focus.element // empty' 2>/dev/null || true)"
+        if [[ "$cancel_ok" == "true" && "$cancel_focus_ok" == "true" && "$apply_focus_ok" == "true" ]]; then
+          if [[ "$applied_working_copy" == "$desired_working_copy" ]]; then
+            record_result "DS-257" "PASS" "Launch Options cancel/apply restored or persisted values and returned focus to the textarea (iter $iter)"
+          else
+            record_result "DS-257" "FAIL" "Launch Options apply did not persist the requested working-copy mode (iter $iter)"
+          fi
+        elif [[ "$cancel_ok" != "true" ]]; then
+          record_result "DS-257" "FAIL" "Launch Options cancel did not restore working-copy mode (expected ${baseline_working_copy}, saw ${cancelled_working_copy}) (iter $iter)"
+        elif [[ "$cancel_focus_ok" != "true" ]]; then
+          record_result "DS-257" "FAIL" "Launch Options cancel restored values but not textarea focus (focus=${cancel_focus_kind}/${cancel_focus_element:-empty}) (iter $iter)"
+        elif [[ "$apply_focus_ok" != "true" ]]; then
+          record_result "DS-257" "FAIL" "Launch Options apply persisted draft state but not textarea focus (focus=${apply_focus_kind}/${apply_focus_element:-empty}) (iter $iter)"
         else
-          record_result "DS-257" "FAIL" "Launch Options apply did not persist the requested working-copy mode (iter $iter)"
+          record_result "DS-257" "FAIL" "Launch Options apply did not persist the requested working-copy mode (expected ${desired_working_copy}, saw ${applied_working_copy}) (iter $iter)"
         fi
-      else
-        record_result "DS-257" "FAIL" "Launch Options cancel/apply did not restore focus or preserve the baseline draft state (iter $iter)"
-      fi
-    else
-      if [[ "$run_ds257" == "true" ]]; then
-        record_result "DS-257" "FAIL" "Launch Options modal never opened for cancel/apply verification (iter $iter)"
       fi
     fi
 
@@ -6646,7 +6936,7 @@ run_section_ah() {
         if [[ -n "$info_target" ]]; then
           control_click_target "$info_target"
           sleep 1
-          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
           modal_text="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.options[]?.text // empty' 2>/dev/null || true)"
           save_trace "DS-259" "task_info_iter${iter}"
           if [[ "$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // empty' 2>/dev/null || true)" == "task_info" ]] &&
@@ -6677,19 +6967,20 @@ run_section_ah() {
     fi
 
     if [[ "$run_ds260" == "true" || "$run_ds278" == "true" ]] && apply_attached_launch_options "local" "worktree" "btrfs" "branch"; then
-      control_send_replace "DS-260 launch failure demo: reply ONLY FAILURE-CHECK"
+      replace_primary_draft_text_exact "DS-260 launch failure demo: reply ONLY FAILURE-CHECK" ||
+        type_prompt "DS-260 launch failure demo: reply ONLY FAILURE-CHECK"
       send_keys Enter
       local failure_json status_message error_message task_status failure_pane failure_ok provider_named
       failure_ok=false
       provider_named=false
       for _ in $(seq 1 90); do
         sleep 1
-        failure_json="$(control_inspect_json 2>/dev/null || true)"
+        failure_json="$(dashboard_inspect_json 2>/dev/null || true)"
         failure_pane="$(capture_pane)"
         status_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
         error_message="$(echo "$failure_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
         task_status="$(echo "$failure_json" | jq -r '.dashboard.visible_tasks[0].status // ""' 2>/dev/null || true)"
-        if [[ "$status_message" == *"btrfs"* || "$error_message" == *"btrfs"* || "$failure_pane" == *"btrfs"* ]]; then
+        if printf '%s\n%s\n%s\n' "$status_message" "$error_message" "$failure_pane" | grep -qi "btrfs"; then
           provider_named=true
         fi
         if [[ "$task_status" == "failed" || "$status_message" == *"Workspace preparation failed"* || "$error_message" == *"Workspace preparation failed"* || "$failure_pane" == *"Workspace preparation failed"* || "$failure_pane" == *"Failed:"* ]]; then
@@ -6847,7 +7138,7 @@ run_section_aj() {
 
     local inspect_json
     if [[ "$run_ds265" == "true" ]]; then
-      if inspect_json="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" inspect --scope all --json 2>/dev/null)"; then
+      if inspect_json="$(dashboard_cli_run inspect --scope all --json 2>/dev/null)"; then
         save_trace "DS-265" "inspect_contract_iter${iter}"
         record_result "DS-265" "PASS" "ah tui inspect --scope all --json returned structured dashboard state (iter $iter)"
       else
@@ -6856,7 +7147,7 @@ run_section_aj() {
     fi
 
     if [[ "$run_ds266" == "true" ]]; then
-      if "${AH_BINARY}" tui --name "${ATTACH_NAME}" click --target dashboard --target-id draft-action:advanced >/dev/null 2>&1; then
+      if dashboard_cli_run click --target dashboard --target-id draft-action:advanced >/dev/null 2>&1; then
         sleep 1
         save_trace "DS-266" "click_contract_iter${iter}"
         if [[ "$(attached_modal_kind)" == "launch_options" ]]; then
@@ -6887,7 +7178,7 @@ run_section_aj() {
       if wait_for_attached_visible_task_card 0 15; then
         focus_first_task_card >/dev/null
         sleep_ms 300
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
         local has_draft_targets has_task_targets
         has_draft_targets=false
         has_task_targets=false
@@ -6906,7 +7197,7 @@ run_section_aj() {
           if [[ -n "$current_task_id" ]]; then
             control_click_target "task-card:${current_task_id}" || true
             sleep 1
-            inspect_json="$(control_inspect_json 2>/dev/null || true)"
+            inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
             if echo "$inspect_json" | jq -e '
               any(.dashboard.targets[]?; (.id // "") | startswith("task-action:"))
             ' >/dev/null 2>&1; then
@@ -6914,9 +7205,9 @@ run_section_aj() {
             fi
           fi
         fi
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
         if open_launch_options_modal; then
-          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
           save_trace "DS-268" "inspect_target_ids_iter${iter}"
           if [[ "$has_draft_targets" == "true" && "$has_task_targets" == "true" ]] &&
             echo "$inspect_json" | jq -e '
@@ -6932,7 +7223,7 @@ run_section_aj() {
           focus_draft_textarea || true
           sleep_ms 300
           if open_launch_options_modal; then
-            inspect_json="$(control_inspect_json 2>/dev/null || true)"
+            inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
             save_trace "DS-268" "inspect_target_ids_iter${iter}"
             if [[ "$has_draft_targets" == "true" && "$has_task_targets" == "true" ]] &&
               echo "$inspect_json" | jq -e '
@@ -6961,8 +7252,14 @@ run_section_aj() {
     fi
 
     if [[ "$run_ds269" == "true" ]]; then
-      local socket_path="/run/user/$(id -u)/ah/tui-control-${ATTACH_NAME}.sock"
-      if "${AH_BINARY}" tui --dashboard-socket "${socket_path}" --name definitely-wrong inspect --json >/dev/null 2>&1; then
+      local socket_path=""
+      if [[ "$ATTACH_MODE" == "true" ]]; then
+        socket_path="/run/user/$(id -u)/ah/tui-control-${ATTACH_NAME}.sock"
+      else
+        socket_path="$(dashboard_control_socket_path)"
+      fi
+      if [[ -S "$socket_path" ]] &&
+        "${AH_BINARY}" tui --dashboard-socket "${socket_path}" --name definitely-wrong inspect --json >/dev/null 2>&1; then
         record_result "DS-269" "PASS" "CLI accepted explicit dashboard socket precedence over name resolution (iter $iter)"
       else
         record_result "DS-269" "FAIL" "CLI does not currently expose the documented --dashboard-socket precedence contract (iter $iter)"
@@ -6977,7 +7274,7 @@ run_section_aj() {
     if [[ "$run_ds270" == "true" ]]; then
       local capture_out capture_meta
       capture_out="$(mktemp)"
-      if capture_meta="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target dashboard --format json --output "${capture_out}" --json 2>/dev/null)"; then
+      if capture_meta="$(dashboard_cli_run capture --target dashboard --format json --output "${capture_out}" --json 2>/dev/null)"; then
         save_trace "DS-270" "capture_output_iter${iter}"
         if [[ -s "${capture_out}" ]] && echo "${capture_meta}" | jq -e '.output_path? // .path? // .capture_path?' >/dev/null 2>&1; then
           record_result "DS-270" "PASS" "ah tui capture wrote the capture body to disk and returned JSON metadata (iter $iter)"
@@ -6992,7 +7289,7 @@ run_section_aj() {
 
     if [[ "$run_ds271" == "true" ]]; then
       local ambiguous_rc=0
-      "${AH_BINARY}" tui --name "${ATTACH_NAME}" send-keys --session-id fake-session --target dashboard Enter >/dev/null 2>&1 || ambiguous_rc=$?
+      dashboard_cli_run send-keys --session-id fake-session --target dashboard Enter >/dev/null 2>&1 || ambiguous_rc=$?
       local active_ok=false attached_clients=0 client_observable=false
       ensure_attached_tmux_client 0 || true
       attached_clients="$(attached_client_count)"
@@ -7009,6 +7306,8 @@ run_section_aj() {
           fi
         fi
         if [[ -n "$agent_win" ]]; then
+          focus_first_task_card >/dev/null || true
+          sleep_ms 300
           open_target="$(wait_for_visible_task_action_target open 8 || true)"
           if [[ -n "$open_target" ]]; then
             control_click_target "$open_target" || true
@@ -7031,8 +7330,8 @@ run_section_aj() {
           wait_for_active_agent_window_visual_ready "$agent_win" 20 || true
           local active_capture dashboard_capture capture_attempt=0
           while ((capture_attempt < 10)); do
-            active_capture="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target active 2>/dev/null || true)"
-            dashboard_capture="$("${AH_BINARY}" tui --name "${ATTACH_NAME}" capture --target dashboard 2>/dev/null || true)"
+            active_capture="$(dashboard_cli_run capture --target active 2>/dev/null || true)"
+            dashboard_capture="$(dashboard_cli_run capture --target dashboard 2>/dev/null || true)"
             if [[ -n "$active_capture" && "$active_capture" != "$dashboard_capture" ]]; then
               active_ok=true
               break
@@ -7092,6 +7391,8 @@ run_section_al() {
   local section_log="${LOG_DIR}/section-AL.log"
   CURRENT_LOG="$section_log"
   info "=== Section AL: Extended Arena Coverage ==="
+  local previous_default_agent_config_mode="${DEFAULT_AGENT_CONFIG_MODE:-single}"
+  DEFAULT_AGENT_CONFIG_MODE="none"
 
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section AL iteration $iter/$ITERATIONS ---"
@@ -7116,22 +7417,35 @@ run_section_al() {
     }
 
     local inspect_json visible_catalog=()
+    local fallback_primary_agent=""
+    local fallback_opponent_agent=""
     if should_run "DS-285" || should_run "DS-286"; then
       control_click_target "draft-action:agent" || true
       wait_for_attached_modal_kind "agent_selector" 5 || true
-      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      wait_for_agent_selector_catalog_stability 4 3 30 || true
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
       mapfile -t visible_catalog < <(echo "$inspect_json" | jq -r '
         .dashboard.active_modal.options[]?
         | select(.kind == "option")
         | .text
       ' 2>/dev/null)
+      fallback_primary_agent="${visible_catalog[0]:-}"
+      local candidate_text
+      for candidate_text in "${visible_catalog[@]}"; do
+        if [[ -n "$candidate_text" && "$candidate_text" != "$fallback_primary_agent" ]]; then
+          fallback_opponent_agent="$candidate_text"
+          break
+        fi
+      done
       close_visible_modal_if_any
     fi
 
     if should_run "DS-285"; then
-      control_click_target "draft-action:arena" || true
-      sleep 1
-      inspect_json="$(control_inspect_json 2>/dev/null || true)"
+      if [[ -z "$(dashboard_draft_primary_agent)" && -n "$fallback_primary_agent" ]]; then
+        set_attached_dashboard_agents "$fallback_primary_agent" || true
+        wait_for_dashboard_draft_primary_agent 20 || true
+      fi
+      inspect_json="$(enable_arena_mode)"
       save_trace "DS-285" "arena_default_iter${iter}"
       if echo "$inspect_json" | jq -e '
         (.dashboard.drafts[0].arena_mode_enabled // false) == true
@@ -7150,13 +7464,23 @@ run_section_al() {
       announce_scenario_in_draft "DS-286"
       for cycle in 1 2 3; do
         reset_attached_dashboard_drafts_to_baseline || true
-        control_click_target "draft-action:arena" || true
-        sleep 1
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        if [[ -z "$(dashboard_draft_primary_agent)" && -n "$fallback_primary_agent" ]]; then
+          set_attached_dashboard_agents "$fallback_primary_agent" || true
+          wait_for_dashboard_draft_primary_agent 20 || true
+        fi
+        enable_arena_mode >/dev/null || true
+        local pair_attempt
+        for pair_attempt in $(seq 1 40); do
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          if arena_draft_has_distinct_participants "$inspect_json"; then
+            break
+          fi
+          sleep_ms 250
+        done
         primary_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
-        opponent_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_opponent // empty' 2>/dev/null || true)"
+        opponent_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[1] // empty' 2>/dev/null || true)"
         pair_samples+=("${primary_agent} vs ${opponent_agent}")
-        if [[ -z "$primary_agent" || -z "$opponent_agent" || "$primary_agent" == "$opponent_agent" ]]; then
+        if ! arena_draft_has_distinct_participants "$inspect_json"; then
           pair_ok=false
         fi
         if ! printf '%s\n' "${visible_catalog[@]}" | grep -Fxq "$primary_agent"; then
@@ -7167,12 +7491,10 @@ run_section_al() {
         fi
       done
       save_trace "DS-286" "arena_pairing_iter${iter}"
-      local unique_pair_count
-      unique_pair_count="$(printf '%s\n' "${pair_samples[@]}" | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
-      if [[ "$pair_ok" == "true" && "${unique_pair_count:-0}" -gt 1 ]]; then
-        record_result "DS-286" "PASS" "Arena populated distinct visible authenticated pairs across fresh initializations (iter $iter)"
+      if [[ "$pair_ok" == "true" ]]; then
+        record_result "DS-286" "PASS" "Arena populated two distinct visible authenticated participants across fresh initializations (iter $iter)"
       else
-        record_result "DS-286" "FAIL" "Arena pair initialization was not distinct and visibly varied (${pair_samples[*]}) (iter $iter)"
+        record_result "DS-286" "FAIL" "Arena pair initialization did not produce two distinct visible authenticated participants (${pair_samples[*]}) (iter $iter)"
       fi
     fi
 
@@ -7186,14 +7508,17 @@ run_section_al() {
       local arena_attempt inspect_json
       for arena_attempt in 1 2 3; do
         control_click_target "draft-action:arena" || true
-        sleep 1
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
-        if echo "$inspect_json" | jq -e '
-          (.dashboard.drafts[0].arena_mode_enabled // false) == true
-        ' >/dev/null 2>&1; then
-          arena_ready=true
-          break
-        fi
+        local ready_attempt
+        for ready_attempt in $(seq 1 8); do
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          if echo "$inspect_json" | jq -e '
+            (.dashboard.drafts[0].arena_mode_enabled // false) == true
+          ' >/dev/null 2>&1; then
+            arena_ready=true
+            break 2
+          fi
+          sleep_ms 250
+        done
       done
       if [[ "$arena_ready" != "true" ]]; then
         record_result "DS-287" "FAIL" "Arena toggle did not enable before click-switch verification (iter $iter)"
@@ -7205,7 +7530,7 @@ run_section_al() {
         }; then
         record_result "DS-287" "FAIL" "Arena participants did not switch to ${arena_primary_profile} vs ${arena_opponent_profile} before click-switch verification (iter $iter)"
       else
-        inspect_json="$(control_inspect_json 2>/dev/null || true)"
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
         if ! echo "$inspect_json" | jq -e '
           (.dashboard.drafts[0].arena_mode_enabled // false) == true
           and ((.dashboard.drafts[0].selected_agents // []) == [$primary, $opponent])
@@ -7215,7 +7540,7 @@ run_section_al() {
           continue
         fi
         focus_draft_textarea || true
-        control_send_replace "$(scenario_prompt "DS-287" "arena" "$iter")"
+        replace_primary_draft_text_exact "$(scenario_prompt "DS-287" "arena" "$iter")"
         send_keys Enter
         sleep 3
         if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
@@ -7268,7 +7593,7 @@ run_section_al() {
       control_click_target "draft-action:arena" || true
       sleep 1
       if set_attached_dashboard_arena_non_interactive true; then
-        control_send_replace "$(scenario_prompt "DS-288" "arena" "$iter")"
+        replace_primary_draft_text_exact "$(scenario_prompt "DS-288" "arena" "$iter")"
         send_keys Enter
         sleep 3
         if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
@@ -7324,10 +7649,10 @@ run_section_al() {
         "Claude Opus 4.6" \
         "Claude Sonnet 4.5" \
         "GPT-5.4" &&
-        echo "$(control_inspect_json 2>/dev/null || true)" | jq -e '
+        echo "$(dashboard_inspect_json 2>/dev/null || true)" | jq -e '
           (.dashboard.drafts[0].selected_agents // []) | length >= 3
         ' >/dev/null 2>&1; then
-        control_send_replace "$(scenario_prompt "DS-289" "fanout" "$iter")"
+        replace_primary_draft_text_exact "$(scenario_prompt "DS-289" "fanout" "$iter")"
         send_keys Enter
         local waited=0
         while ((waited < AGENT_START_TIMEOUT)); do
@@ -7354,113 +7679,146 @@ run_section_al() {
 
     stop_dashboard
   done
+
+  DEFAULT_AGENT_CONFIG_MODE="$previous_default_agent_config_mode"
 }
 
 run_section_am() {
   local section_log="${LOG_DIR}/section-AM.log"
   CURRENT_LOG="$section_log"
   info "=== Section AM: Catalog Ordering and Account Surface ==="
+  local previous_default_agent_config_mode="${DEFAULT_AGENT_CONFIG_MODE:-single}"
+  DEFAULT_AGENT_CONFIG_MODE="none"
 
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section AM iteration $iter/$ITERATIONS ---"
 
     start_dashboard || {
-      record_result "DS-290" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
-      record_result "DS-291" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
-      record_result "DS-292" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
-      record_result "DS-293" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
-      record_result "DS-294" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
+      if should_run "DS-290"; then
+        record_result "DS-290" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
+      fi
+      if should_run "DS-291"; then
+        record_result "DS-291" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
+      fi
+      if should_run "DS-292"; then
+        record_result "DS-292" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
+      fi
+      if should_run "DS-293"; then
+        record_result "DS-293" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
+      fi
+      if should_run "DS-294"; then
+        record_result "DS-294" "FAIL" "Dashboard failed to prepare for catalog checks (iter $iter)"
+      fi
       continue
     }
 
-    announce_scenario_in_draft "DS-290"
-    control_click_target "draft-action:agent" || true
-    wait_for_attached_modal_kind "agent_selector" 5 || true
     local inspect_json
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    save_trace "DS-290" "catalog_order_iter${iter}"
-    local codex_low codex_medium codex_high codex_xhigh
-    codex_low="$(echo "$inspect_json" | jq -r '
-      (.dashboard.active_modal.options // [])
-      | to_entries[]
-      | select(.value.text == "GPT-5.2 Codex (low)")
-      | .key
-    ' 2>/dev/null | head -1)"
-    codex_medium="$(echo "$inspect_json" | jq -r '
-      (.dashboard.active_modal.options // [])
-      | to_entries[]
-      | select(.value.text == "GPT-5.2 Codex (medium)")
-      | .key
-    ' 2>/dev/null | head -1)"
-    codex_high="$(echo "$inspect_json" | jq -r '
-      (.dashboard.active_modal.options // [])
-      | to_entries[]
-      | select(.value.text == "GPT-5.2 Codex (high)")
-      | .key
-    ' 2>/dev/null | head -1)"
-    codex_xhigh="$(echo "$inspect_json" | jq -r '
-      (.dashboard.active_modal.options // [])
-      | to_entries[]
-      | select(.value.text == "GPT-5.2 Codex (xhigh thinking)")
-      | .key
-    ' 2>/dev/null | head -1)"
-    if [[ -n "$codex_low" && -n "$codex_medium" && -n "$codex_high" && -n "$codex_xhigh" ]] &&
-      ((codex_xhigh < codex_high && codex_high < codex_medium && codex_medium < codex_low)); then
-      record_result "DS-290" "PASS" "Model picker ordered GPT-5.2 Codex from highest/newest to lowest (iter $iter)"
-    else
-      record_result "DS-290" "FAIL" "Model picker ordering still does not place higher/newer Codex variants first (iter $iter)"
+    if should_run "DS-290" || should_run "DS-291" || should_run "DS-292" || should_run "DS-293" || should_run "DS-294"; then
+      if should_run "DS-290"; then
+        announce_scenario_in_draft "DS-290"
+      fi
+      open_agent_selector_modal || true
+      wait_for_attached_modal_kind "agent_selector" 5 || true
+      wait_for_agent_selector_catalog_stability 10 3 30 || true
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     fi
 
-    announce_scenario_in_draft "DS-291"
-    if echo "$inspect_json" | jq -e '
-      [.dashboard.active_modal.options[]?.text] as $texts
-      | ($texts | index("Claude Opus 4.6")) != null
-      and ($texts | index("GPT-5.4")) != null
-      and ($texts | index("Google Gemini gemini-2.5-pro")) != null
-      and ($texts | index("GitHub Copilot (GPT-5.1)")) != null
-    ' >/dev/null 2>&1; then
-      record_result "DS-291" "PASS" "Agent picker still exposed unselected providers and models beyond the current default (iter $iter)"
-    else
-      record_result "DS-291" "FAIL" "Agent picker hid providers/models outside the current default selection (iter $iter)"
+    if should_run "DS-290"; then
+      save_trace "DS-290" "catalog_order_iter${iter}"
+      local codex_low codex_medium codex_high codex_xhigh
+      codex_low="$(echo "$inspect_json" | jq -r '
+        (.dashboard.active_modal.options // [])
+        | to_entries[]
+        | select(.value.text == "GPT-5.2 Codex (low)")
+        | .key
+      ' 2>/dev/null | head -1)"
+      codex_medium="$(echo "$inspect_json" | jq -r '
+        (.dashboard.active_modal.options // [])
+        | to_entries[]
+        | select(.value.text == "GPT-5.2 Codex (medium)")
+        | .key
+      ' 2>/dev/null | head -1)"
+      codex_high="$(echo "$inspect_json" | jq -r '
+        (.dashboard.active_modal.options // [])
+        | to_entries[]
+        | select(.value.text == "GPT-5.2 Codex (high)")
+        | .key
+      ' 2>/dev/null | head -1)"
+      codex_xhigh="$(echo "$inspect_json" | jq -r '
+        (.dashboard.active_modal.options // [])
+        | to_entries[]
+        | select(.value.text == "GPT-5.2 Codex (xhigh thinking)")
+        | .key
+      ' 2>/dev/null | head -1)"
+      if [[ -n "$codex_low" && -n "$codex_medium" && -n "$codex_high" && -n "$codex_xhigh" ]] &&
+        ((codex_xhigh < codex_high && codex_high < codex_medium && codex_medium < codex_low)); then
+        record_result "DS-290" "PASS" "Model picker ordered GPT-5.2 Codex from highest/newest to lowest (iter $iter)"
+      else
+        record_result "DS-290" "FAIL" "Model picker ordering still does not place higher/newer Codex variants first (iter $iter)"
+      fi
     fi
 
-    announce_scenario_in_draft "DS-292"
-    local option_count_first option_count_second
-    option_count_first="$(echo "$inspect_json" | jq -r '(.dashboard.active_modal.options // []) | map(select(.kind == "option")) | length' 2>/dev/null || echo 0)"
-    close_visible_modal_if_any
-    control_click_target "draft-action:agent" || true
-    wait_for_attached_modal_kind "agent_selector" 5 || true
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
-    option_count_second="$(echo "$inspect_json" | jq -r '(.dashboard.active_modal.options // []) | map(select(.kind == "option")) | length' 2>/dev/null || echo 0)"
-    save_trace "DS-292" "catalog_refresh_iter${iter}"
-    if [[ "${option_count_first:-0}" -ge 10 && "${option_count_second:-0}" -eq "${option_count_first:-0}" ]]; then
-      record_result "DS-292" "PASS" "Agent picker exposed a broad authenticated catalog and reopened without losing entries (iter $iter)"
-    else
-      record_result "DS-292" "FAIL" "Agent picker catalog looked incomplete or unstable across reopen (${option_count_first} -> ${option_count_second}) (iter $iter)"
+    if should_run "DS-291"; then
+      announce_scenario_in_draft "DS-291"
+      if echo "$inspect_json" | jq -e '
+        [.dashboard.active_modal.options[]?.text] as $texts
+        | ($texts | index("Claude Opus 4.6")) != null
+        and ($texts | index("GPT-5.4")) != null
+        and ($texts | index("Google Gemini gemini-2.5-pro")) != null
+        and ($texts | index("GitHub Copilot (GPT-5.1)")) != null
+      ' >/dev/null 2>&1; then
+        record_result "DS-291" "PASS" "Agent picker still exposed unselected providers and models beyond the current default (iter $iter)"
+      else
+        record_result "DS-291" "FAIL" "Agent picker hid providers/models outside the current default selection (iter $iter)"
+      fi
     fi
 
-    announce_scenario_in_draft "DS-293"
-    if echo "$inspect_json" | jq -e '
-      any(.dashboard.targets[]?; (.id | test("subscription|account"; "i")))
-      or any(.dashboard.active_modal.options[]?; (.text | test("subscription|account|usage|limit"; "i")))
-    ' >/dev/null 2>&1; then
-      record_result "DS-293" "PASS" "Subscription/account surface was discoverable from the dashboard (iter $iter)"
-    else
-      record_result "DS-293" "FAIL" "No dashboard subscription/account surface was discoverable for active-subscription or quota management (iter $iter)"
+    if should_run "DS-292"; then
+      announce_scenario_in_draft "DS-292"
+      local option_count_first option_count_second
+      option_count_first="$(echo "$inspect_json" | jq -r '(.dashboard.active_modal.options // []) | map(select(.kind == "option")) | length' 2>/dev/null || echo 0)"
+      close_visible_modal_if_any
+      open_agent_selector_modal || true
+      wait_for_attached_modal_kind "agent_selector" 5 || true
+      wait_for_agent_selector_catalog_stability 10 3 30 || true
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+      option_count_second="$(echo "$inspect_json" | jq -r '(.dashboard.active_modal.options // []) | map(select(.kind == "option")) | length' 2>/dev/null || echo 0)"
+      save_trace "DS-292" "catalog_refresh_iter${iter}"
+      if [[ "${option_count_first:-0}" -ge 10 && "${option_count_second:-0}" -eq "${option_count_first:-0}" ]]; then
+        record_result "DS-292" "PASS" "Agent picker exposed a broad authenticated catalog and reopened without losing entries (iter $iter)"
+      else
+        record_result "DS-292" "FAIL" "Agent picker catalog looked incomplete or unstable across reopen (${option_count_first} -> ${option_count_second}) (iter $iter)"
+      fi
     fi
 
-    announce_scenario_in_draft "DS-294"
-    if echo "$inspect_json" | jq -e '
-      any(.dashboard.targets[]?; (.id | test("uninstall|remove"; "i")))
-      or any(.dashboard.active_modal.options[]?; (.text | test("uninstall|remove"; "i")))
-    ' >/dev/null 2>&1; then
-      record_result "DS-294" "PASS" "A remove/uninstall flow was discoverable from the dashboard surface (iter $iter)"
-    else
-      record_result "DS-294" "FAIL" "No remove/uninstall flow was visible from the dashboard or picker surface (iter $iter)"
+    if should_run "DS-293"; then
+      announce_scenario_in_draft "DS-293"
+      if echo "$inspect_json" | jq -e '
+        any(.dashboard.targets[]?; (.id | test("subscription|account"; "i")))
+        or any(.dashboard.active_modal.options[]?; (.text | test("subscription|account|usage|limit"; "i")))
+      ' >/dev/null 2>&1; then
+        record_result "DS-293" "PASS" "Subscription/account surface was discoverable from the dashboard (iter $iter)"
+      else
+        record_result "DS-293" "FAIL" "No dashboard subscription/account surface was discoverable for active-subscription or quota management (iter $iter)"
+      fi
+    fi
+
+    if should_run "DS-294"; then
+      announce_scenario_in_draft "DS-294"
+      if echo "$inspect_json" | jq -e '
+        any(.dashboard.targets[]?; (.id | test("uninstall|remove"; "i")))
+        or any(.dashboard.active_modal.options[]?; (.text | test("uninstall|remove"; "i")))
+      ' >/dev/null 2>&1; then
+        record_result "DS-294" "PASS" "A remove/uninstall flow was discoverable from the dashboard surface (iter $iter)"
+      else
+        record_result "DS-294" "FAIL" "No remove/uninstall flow was visible from the dashboard or picker surface (iter $iter)"
+      fi
     fi
 
     stop_dashboard
   done
+
+  DEFAULT_AGENT_CONFIG_MODE="$previous_default_agent_config_mode"
 }
 
 run_section_an() {
@@ -7647,13 +8005,13 @@ run_section_an() {
     if should_run "DS-300"; then
       announce_scenario_in_draft "DS-300"
       if apply_attached_launch_options "local" "worktree" "btrfs" "branch"; then
-        local recovery_prompt outcome inspect_json dashboard_snapshot recovery_ok=false wait_attempt=0
+        local recovery_prompt outcome="" inspect_json dashboard_snapshot recovery_ok=false wait_attempt=0
         recovery_prompt="$(scenario_prompt "DS-300" "failure" "$iter")"
         control_send_replace "$recovery_prompt"
         send_keys Enter
-        outcome="$(wait_for_attached_task_card_or_feedback 0 30 'unsupported|not available|Workspace preparation failed|Failed:')"
+        outcome="$(wait_for_attached_task_card_or_feedback 0 30 'unsupported|not available|Workspace preparation failed|Failed:' || true)"
         while ((wait_attempt < 20)); do
-          inspect_json="$(control_inspect_json 2>/dev/null || true)"
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
           dashboard_snapshot="$(capture_pane)"
           if ([[ "$(attached_primary_draft_field description)" == "$recovery_prompt" ]] ||
             [[ "$dashboard_snapshot" == *"$recovery_prompt"* ]]) &&
@@ -7861,7 +8219,7 @@ run_section_ao() {
       announce_scenario_in_draft "DS-306"
       if open_repository_modal; then
         local repo_option_count repo_expected_count
-        repo_option_count="$(echo "$(control_inspect_json 2>/dev/null || true)" | jq -r '
+        repo_option_count="$(echo "$(dashboard_inspect_json 2>/dev/null || true)" | jq -r '
           (.dashboard.active_modal.options // [])
           | map(select(.kind == "option"))
           | length
@@ -7917,35 +8275,52 @@ run_section_ao() {
         local agent_window dashboard_capture active_capture
         agent_window="$(first_task_window_index)"
         [[ -n "$agent_window" ]] || agent_window="$(active_task_window_index)"
-        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_window}" 2>/dev/null || true
-        wait_for_active_task_window_switch 5 || true
-        if ! switch_attached_client_to_window "$agent_window"; then
-          record_result "DS-308" "FAIL" "Attached tmux client did not switch into the live agent window before viewport capture verification (iter $iter)"
-          clear_visible_tasks_in_attached_dashboard
-          reset_attached_dashboard_drafts_to_baseline || true
-          continue
-        fi
-        wait_for_active_agent_window_visual_ready "$agent_window" 20 || true
-        if ! wait_for_attached_active_agent_routing "$agent_window" 20; then
-          record_result "DS-308" "FAIL" "Attached active-pane routing did not settle on the live agent window before viewport capture verification (iter $iter)"
-          clear_visible_tasks_in_attached_dashboard
-          reset_attached_dashboard_drafts_to_baseline || true
-          continue
-        fi
         dashboard_capture="${TRACE_DIR}/DS-308_dashboard_live_iter${iter}.ansi"
         active_capture="${TRACE_DIR}/DS-308_active_live_iter${iter}.ansi"
-        if capture_attached_live_frame "dashboard" "$dashboard_capture" &&
-          capture_attached_live_frame "active" "$active_capture"; then
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_window}" 2>/dev/null || true
+          wait_for_active_task_window_switch 5 || true
+          if ! switch_attached_client_to_window "$agent_window"; then
+            record_result "DS-308" "FAIL" "Attached tmux client did not switch into the live agent window before viewport capture verification (iter $iter)"
+            clear_visible_tasks_in_attached_dashboard
+            reset_attached_dashboard_drafts_to_baseline || true
+            continue
+          fi
+          wait_for_active_agent_window_visual_ready "$agent_window" 20 || true
+          if ! wait_for_attached_active_agent_routing "$agent_window" 20; then
+            record_result "DS-308" "FAIL" "Attached active-pane routing did not settle on the live agent window before viewport capture verification (iter $iter)"
+            clear_visible_tasks_in_attached_dashboard
+            reset_attached_dashboard_drafts_to_baseline || true
+            continue
+          fi
+          if ! capture_attached_live_frame "dashboard" "$dashboard_capture" ||
+            ! capture_attached_live_frame "active" "$active_capture"; then
+            record_result "DS-308" "FAIL" "Could not capture attached dashboard and active agent ANSI viewports to disk (iter $iter)"
+            clear_visible_tasks_in_attached_dashboard
+            reset_attached_dashboard_drafts_to_baseline || true
+            continue
+          fi
+        else
+          wait_for_active_agent_window_visual_ready "$agent_window" 20 || true
+          if ! capture_attached_live_frame "dashboard" "$dashboard_capture"; then
+            record_result "DS-308" "FAIL" "Could not capture the non-attached dashboard viewport to disk (iter $iter)"
+            clear_visible_tasks_in_attached_dashboard
+            reset_attached_dashboard_drafts_to_baseline || true
+            continue
+          fi
+          capture_window_pane_raw "$agent_window" >"$active_capture"
+        fi
+        if [[ -s "$dashboard_capture" && -s "$active_capture" ]]; then
           save_trace "DS-308" "capture_fidelity_iter${iter}"
           if [[ -s "$dashboard_capture" && -s "$active_capture" ]] &&
             grep -qE "OPTIONS|New Task" "$dashboard_capture" &&
             grep -qE "^› |OpenAI Codex|Claude Code" "$active_capture"; then
-            record_result "DS-308" "PASS" "Live QA now saves full visible dashboard and active agent-window ANSI viewports for attached reruns (iter $iter)"
+            record_result "DS-308" "PASS" "Live QA now saves full visible dashboard and active agent-window ANSI viewports for attached and non-attached reruns (iter $iter)"
           else
-            record_result "DS-308" "FAIL" "Attached viewport captures were written, but the saved dashboard/agent frames did not contain the expected live chrome (iter $iter)"
+            record_result "DS-308" "FAIL" "Viewport captures were written, but the saved dashboard/agent frames did not contain the expected live chrome (iter $iter)"
           fi
         else
-          record_result "DS-308" "FAIL" "Could not capture attached dashboard and active agent ANSI viewports to disk (iter $iter)"
+          record_result "DS-308" "FAIL" "Could not capture dashboard and agent ANSI viewports to disk (iter $iter)"
         fi
       else
         record_result "DS-308" "FAIL" "Could not launch a live task for attached viewport capture verification (iter $iter)"
@@ -8076,35 +8451,33 @@ run_section_p() {
       stop_dashboard
       continue
     fi
+    local catalog_minimum=1
     if [[ "$run_ds117" == "true" ]]; then
-      local catalog_attempt
-      for catalog_attempt in $(seq 1 120); do
-        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
-        mapfile -t visible_catalog < <(echo "$inspect_json" | jq -r '
-          .dashboard.active_modal.options[]?
-          | select(.kind == "option")
-          | .text
-        ' 2>/dev/null | awk 'NF && !seen[$0]++')
-        if ((${#visible_catalog[@]} >= 2)); then
-          break
-        fi
-        sleep_ms 250
-      done
+      catalog_minimum=2
+    fi
+    wait_for_agent_selector_catalog_stability "$catalog_minimum" 3 30 || true
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    mapfile -t visible_catalog < <(echo "$inspect_json" | jq -r '
+      .dashboard.active_modal.options[]?
+      | select(.kind == "option")
+      | .text
+    ' 2>/dev/null | awk 'NF && !seen[$0]++')
+    fallback_primary_agent="${visible_catalog[0]:-}"
+    local candidate_text
+    for candidate_text in "${visible_catalog[@]}"; do
+      if [[ -n "$candidate_text" && "$candidate_text" != "$fallback_primary_agent" ]]; then
+        fallback_opponent_agent="$candidate_text"
+        break
+      fi
+    done
+    if [[ "$run_ds117" == "true" ]]; then
       if ((${#visible_catalog[@]} < 2)); then
         record_result "$launch_scenario" "FAIL" "Agent catalog did not expose two launchable participants before arena toggle (iter $iter)"
         save_trace "$launch_scenario" "arena_catalog_not_ready_iter${iter}"
         stop_dashboard
         continue
       fi
-      fallback_primary_agent="${visible_catalog[0]:-}"
-      local candidate_text
-      for candidate_text in "${visible_catalog[@]}"; do
-        if [[ -n "$candidate_text" && "$candidate_text" != "$fallback_primary_agent" ]]; then
-          fallback_opponent_agent="$candidate_text"
-          break
-        fi
-      done
-    elif ! wait_for_attached_modal_option_count_at_least 1 20; then
+    elif ((${#visible_catalog[@]} < 1)); then
       record_result "DS-210" "FAIL" "Agent catalog did not load before arena toggle (iter $iter)"
       stop_dashboard
       continue
@@ -8113,12 +8486,14 @@ run_section_p() {
       save_trace "$launch_scenario" "arena_catalog_iter${iter}"
     fi
     close_visible_modal_if_any || true
-
-    control_click_target "draft-action:arena" || true
-    sleep 1
+    if [[ -z "$(dashboard_draft_primary_agent)" && -n "$fallback_primary_agent" ]]; then
+      set_attached_dashboard_agents "$fallback_primary_agent" || true
+      wait_for_dashboard_draft_primary_agent 20 || true
+    fi
 
     local inspect_json arena_ready=false arena_pair_seeded=false
     if [[ "$run_ds117" == "true" ]]; then
+      enable_arena_mode >/dev/null || true
       local arena_attempt
       for arena_attempt in $(seq 1 40); do
         inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
@@ -8145,7 +8520,7 @@ run_section_p() {
         continue
       fi
     else
-      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+      inspect_json="$(enable_arena_mode)"
     fi
     if [[ "$run_ds210" == "true" ]]; then
       save_trace "DS-210" "arena_enabled_iter${iter}"

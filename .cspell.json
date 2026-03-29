@@ -1078,6 +1078,7 @@
     "nomount",
     "NONBLOCK",
     "nonblocking",
+    "nonattached",
     "noninteractive",
     "noout",
     "NOPASSWD",

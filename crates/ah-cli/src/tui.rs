@@ -553,9 +553,8 @@ impl SendKeysArgs {
             anyhow::bail!("--replace cannot be used with --session-id");
         }
 
-        let socket = tmux_socket_name_for_instance(name);
-
         if let Some(session_id) = session_id {
+            let socket = tmux_socket_name_for_instance(name);
             if let Some(literal) = literal {
                 let response = if let Some(path) = dashboard_socket {
                     crate::tui_bridge::call_path(
@@ -654,6 +653,7 @@ impl SendKeysArgs {
         }
 
         let snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
+        let socket = tmux_socket_name_for_snapshot(&snapshot, name);
         let dashboard_target = resolve_dashboard_pane_target(&snapshot)?;
         let session_name = dashboard_session_name(&snapshot)?;
         let active_client = if matches!(live_target, LiveTarget::Active) {
@@ -994,7 +994,7 @@ impl ClickArgs {
 
         if self.target == LiveTarget::Active {
             let snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
-            let socket = tmux_socket_name_for_instance(name);
+            let socket = tmux_socket_name_for_snapshot(&snapshot, name);
             let session_name = dashboard_session_name(&snapshot)?;
             let active_client = resolve_active_client_target(&socket, &session_name)?;
             let active_pane = if let Some(client) = active_client.as_ref() {
@@ -1158,7 +1158,6 @@ impl CaptureArgs {
             anyhow::bail!("--session-id is required when --target session");
         }
 
-        let socket = tmux_socket_name_for_instance(name);
         let snapshot = if matches!(
             self.target,
             CaptureTarget::Dashboard | CaptureTarget::Active
@@ -1167,6 +1166,10 @@ impl CaptureArgs {
         } else {
             None
         };
+        let socket = snapshot
+            .as_ref()
+            .map(|snapshot| tmux_socket_name_for_snapshot(snapshot, name))
+            .unwrap_or_else(|| tmux_socket_name_for_instance(name));
 
         let tmux_target = match self.target {
             CaptureTarget::Dashboard => {
@@ -3762,6 +3765,18 @@ fn dashboard_session_name(snapshot: &serde_json::Value) -> anyhow::Result<String
         .ok_or_else(|| anyhow::anyhow!("Dashboard inspect snapshot is missing tmux.session_name"))
 }
 
+fn tmux_socket_name_for_snapshot(
+    snapshot: &serde_json::Value,
+    fallback_name: Option<&str>,
+) -> String {
+    snapshot
+        .pointer("/tmux/socket_name")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| tmux_socket_name_for_instance(fallback_name))
+}
+
 fn resolve_dashboard_pane_target(snapshot: &serde_json::Value) -> anyhow::Result<String> {
     if let Some(pane_id) = snapshot.pointer("/tmux/pane_id").and_then(|value| value.as_str()) {
         if !pane_id.is_empty() {
@@ -5361,6 +5376,41 @@ exit 0
         assert_eq!(
             derive_instance_socket(None),
             ah_mux::tmux::DEFAULT_TMUX_SOCKET
+        );
+    }
+
+    /// Verifies that live CLI operations honor the tmux socket advertised by
+    /// the dashboard snapshot when the caller uses an explicit control socket.
+    #[test]
+    fn tmux_socket_name_for_snapshot_prefers_reported_socket() {
+        let snapshot = serde_json::json!({
+            "tmux": {
+                "socket_name": "ah-qa",
+                "session_name": "ah-qa"
+            }
+        });
+
+        assert_eq!(
+            tmux_socket_name_for_snapshot(&snapshot, None),
+            "ah-qa",
+            "snapshot tmux.socket_name should override the default unnamed tmux socket"
+        );
+    }
+
+    /// Verifies that socket derivation falls back to the instance-derived
+    /// tmux socket when the inspect snapshot does not report one.
+    #[test]
+    fn tmux_socket_name_for_snapshot_falls_back_to_instance_name() {
+        let snapshot = serde_json::json!({
+            "tmux": {
+                "session_name": "agent-harbor-dev"
+            }
+        });
+
+        assert_eq!(
+            tmux_socket_name_for_snapshot(&snapshot, Some("dev")),
+            "agent-harbor-dev",
+            "missing tmux.socket_name should fall back to the instance-derived socket"
         );
     }
 
