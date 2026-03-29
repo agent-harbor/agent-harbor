@@ -8219,6 +8219,8 @@ run_section_ao() {
       announce_scenario_in_draft "DS-306"
       if open_repository_modal; then
         local repo_option_count repo_expected_count
+        replace_modal_text_input_exact "" || true
+        wait_for_dashboard_modal_input_value "" 5 || true
         repo_option_count="$(echo "$(dashboard_inspect_json 2>/dev/null || true)" | jq -r '
           (.dashboard.active_modal.options // [])
           | map(select(.kind == "option"))

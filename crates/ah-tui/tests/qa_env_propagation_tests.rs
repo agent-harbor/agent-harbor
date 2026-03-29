@@ -4409,6 +4409,32 @@ fn qa_script_ds306_uses_mode_agnostic_repo_modal_inspection() {
 }
 
 #[test]
+fn qa_script_ds306_clears_stale_repository_modal_query_before_counting() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds306_clears_stale_repository_modal_query_before_counting",
+    );
+
+    let source = read_qa_script();
+    let section_ao = source
+        .split("run_section_ao() {")
+        .nth(1)
+        .expect("run_section_ao() should exist");
+
+    assert!(
+        section_ao.contains("replace_modal_text_input_exact \"\" || true")
+            && section_ao.contains("wait_for_dashboard_modal_input_value \"\" 5 || true")
+            && section_ao.contains("repo_option_count=\"$(echo \"$(dashboard_inspect_json 2>/dev/null || true)\" | jq -r '"),
+        "DS-306 should clear any stale repository-modal search query before counting discovered repositories so the prior DS-305 typed-path check cannot leak a filtered /tmp-only list"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-306 clears stale repository modal input before counting options"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_ds296_accepts_compact_token_metadata_forms() {
     let (mut log, _log_path) =
         common::create_test_log("qa_script_ds296_accepts_compact_token_metadata_forms");

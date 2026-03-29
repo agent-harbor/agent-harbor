@@ -1889,6 +1889,21 @@ requires a live dashboard control socket` followed by tmux session loss).
   list now has a fresh rebuilt live verification footprint across the latest
   rerun campaign: `92` green, `30` intentionally skipped, `1` still open
   (`DS-307`).
+- A timed one-go rerun of the full current `92`-scenario green set initially
+  exposed one remaining runner-state leak in `DS-306`:
+  - `/tmp/qa-92-onego-20260329-051515.log`
+  - `DS-306` opened the repository selector with a stale query carried over
+    from `DS-305`, so the runner counted a filtered `/tmp` slice instead of
+    the full discovered repository set.
+- Section `AO` now explicitly clears the repository-modal text input before the
+  `DS-306` repo-count assertion, and the new targeted regression test locks
+  that behavior in place.
+- After that fix, a second timed one-go rerun closed the full current green set
+  in one non-attached pass:
+  - log: `/tmp/qa-92-onego-rerun-20260329-062301.log`
+  - summary: `/tmp/ah-dashboard-qa-20260329-062301/summary.txt`
+  - result: `92/92` target scenarios green, `0` failed
+  - duration: `2463s` (`41m 03s`)
 - Runner fixes required to close the tail:
   - `DS-308`: non-attached live capture no longer waits on a stale
     trust-prompt scrollback condition, and the non-attached path now captures
