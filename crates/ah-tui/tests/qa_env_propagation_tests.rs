@@ -3194,6 +3194,40 @@ fn qa_script_waits_for_stable_agent_selector_catalog_before_arena_and_catalog_ch
 }
 
 #[test]
+fn qa_script_ds292_waits_for_reopened_catalog_to_reach_the_original_count() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds292_waits_for_reopened_catalog_to_reach_the_original_count",
+    );
+
+    let source = read_qa_script();
+    let helper = source
+        .split("wait_for_agent_selector_option_count_at_least() {")
+        .nth(1)
+        .expect("wait_for_agent_selector_option_count_at_least() should exist");
+    let section_am = source
+        .split("run_section_am() {")
+        .nth(1)
+        .expect("run_section_am() should exist");
+
+    assert!(
+        helper.contains("modal_kind")
+            && helper.contains("\"agent_selector\"")
+            && helper.contains("\"Loading agents...\"")
+            && section_am.contains("option_count_first")
+            && section_am.contains(
+                "wait_for_agent_selector_option_count_at_least \"${option_count_first:-0}\" 10 3 || true"
+            ),
+        "DS-292 should wait for the reopened agent picker to rehydrate back to the previously observed option count before comparing reopen stability"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-292 now waits for the reopened catalog to reach the original option count before judging refresh stability"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_ds308_accepts_live_agent_frames_even_when_trust_prompt_text_lingers() {
     let (mut log, _log_path) = common::create_test_log(
         "qa_script_ds308_accepts_live_agent_frames_even_when_trust_prompt_text_lingers",
@@ -3329,6 +3363,7 @@ fn qa_script_section_i_honors_skip_and_allows_ds076_without_ds073() {
             && section_i.contains(
                 "launch_task_for_current_agent \"$(scenario_prompt \"DS-076\" \"quick\" \"$iter\")\" \"$iter\""
             )
+            && section_i.contains("wait_for_window_pattern \"ah-task\" \"$AGENT_START_TIMEOUT\"")
             && section_i.contains("if [[ \"$run_ds076\" == \"true\" ]]; then"),
         "Section I should honor DS-073 skips and still bootstrap a single agent window so DS-076 can run independently"
     );
@@ -3336,6 +3371,33 @@ fn qa_script_section_i_honors_skip_and_allows_ds076_without_ds073() {
     writeln!(
         log,
         "PASS: Section I now honors DS-073 skips while preserving an independent DS-076 path"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_ds076_waits_for_window_and_fails_instead_of_skipping_when_missing() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_ds076_waits_for_window_and_fails_instead_of_skipping_when_missing",
+    );
+
+    let source = read_qa_script();
+    let section_i = source.split("run_section_i() {").nth(1).expect("run_section_i() should exist");
+
+    assert!(
+        section_i.contains("save_trace \"DS-076\" \"launch_window_missing_iter${iter}\"")
+            && section_i.contains(
+                "record_result \"DS-076\" \"FAIL\" \"Task window did not appear before F1 verification (iter $iter)\""
+            )
+            && !section_i.contains(
+                "record_result \"DS-076\" \"SKIP\" \"No agent window to test F1 (iter $iter)\""
+            ),
+        "DS-076 should wait for its task window and treat a missing window as a failure instead of a skip"
+    );
+
+    writeln!(
+        log,
+        "PASS: DS-076 now waits for a task window and records a failure when the launch never produces one"
     )
     .unwrap();
 }

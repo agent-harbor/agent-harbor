@@ -1125,6 +1125,42 @@ wait_for_agent_selector_catalog_stability() {
   return 1
 }
 
+wait_for_agent_selector_option_count_at_least() {
+  local minimum="${1:-1}"
+  local timeout="${2:-10}"
+  local stable_required="${3:-2}"
+  local attempts=0
+  local stable_hits=0
+  local inspect_json option_count modal_kind modal_pane
+
+  while ((attempts < timeout * 4)); do
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    modal_kind="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.kind // ""' 2>/dev/null || true)"
+    option_count="$(echo "$inspect_json" | jq -r '
+      (.dashboard.active_modal.options // [])
+      | map(select(.kind == "option"))
+      | length
+    ' 2>/dev/null || echo 0)"
+    modal_pane="$(capture_pane)"
+
+    if [[ "$modal_kind" == "agent_selector" &&
+      "$option_count" -ge "$minimum" &&
+      "$modal_pane" != *"Loading agents..."* ]]; then
+      stable_hits=$((stable_hits + 1))
+      if ((stable_hits >= stable_required)); then
+        return 0
+      fi
+    else
+      stable_hits=0
+    fi
+
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  return 1
+}
+
 attached_draft_count() {
   control_inspect_json 2>/dev/null | jq -r '(.dashboard.drafts // []) | length' 2>/dev/null || echo 0
 }
@@ -5746,8 +5782,11 @@ run_section_i() {
       save_trace "DS-073" "reliability_iter${iter}"
     elif [[ "$run_ds076" == "true" ]]; then
       launch_task_for_current_agent "$(scenario_prompt "DS-076" "quick" "$iter")" "$iter"
-      sleep 2
-      focus_draft_textarea || true
+      if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        focus_draft_textarea || true
+      else
+        save_trace "DS-076" "launch_window_missing_iter${iter}"
+      fi
     fi
 
     # DS-076: F1 return to dashboard from agent window
@@ -5789,7 +5828,7 @@ run_section_i() {
           record_result "DS-076" "FAIL" "F1 binding exists but @ah_dashboard_window option not set (iter $iter)"
         fi
       else
-        record_result "DS-076" "SKIP" "No agent window to test F1 (iter $iter)"
+        record_result "DS-076" "FAIL" "Task window did not appear before F1 verification (iter $iter)"
       fi
     fi
 
@@ -7781,6 +7820,9 @@ run_section_am() {
       open_agent_selector_modal || true
       wait_for_attached_modal_kind "agent_selector" 5 || true
       wait_for_agent_selector_catalog_stability 10 3 30 || true
+      if [[ "${option_count_first:-0}" -gt 0 ]]; then
+        wait_for_agent_selector_option_count_at_least "${option_count_first:-0}" 10 3 || true
+      fi
       inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
       option_count_second="$(echo "$inspect_json" | jq -r '(.dashboard.active_modal.options // []) | map(select(.kind == "option")) | length' 2>/dev/null || echo 0)"
       save_trace "DS-292" "catalog_refresh_iter${iter}"
