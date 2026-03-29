@@ -10,20 +10,34 @@ This status file tracks the infrastructure needed to let an agent drive a live
 Agent Harbor dashboard, capture the dashboard and individual agent panes, file
 bugs from observed regressions, and rerun the same scenario set after fixes.
 
-The initial phase assumes the operator starts `ah tui` manually. Automation
-attaches to the live dashboard instead of owning dashboard startup.
+The harness now targets both fresh-launch and attach-to-existing workflows.
 Primary verification should use live authenticated agents so the runner can
-inspect real agent panes rather than mock-only behavior.
+inspect real agent panes rather than mock-only behavior, with attached and
+non-attached execution treated as equivalent feature paths rather than separate
+products.
 
 ## Goal
 
 Build a "Playwright for the TUI" workflow that can:
 
-- attach to a live dashboard that is already running
+- launch a fresh named dashboard itself or attach to one that is already running
+- run in both attached and non-attached modes with equivalent scenario semantics
+- start non-attached and remain attachable at any time for live human inspection
 - drive dashboard interactions and agent-pane interactions deterministically
-- capture dashboard and agent-pane screen state at each important step
+- prefer semantic `ah tui` / control-socket operations first and use tmux as a fallback or client bridge only when necessary
+- run scenarios as:
+  - a single scenario
+  - an explicit section
+  - an explicit scenario pack/list
+  - the whole current suite
+  - a rerun of previous failures
+  - a randomized or shuffled sequence with a recorded seed
+- capture dashboard and agent-pane state at each important step
 - emit at least one per-scenario screenshot/capture artifact for every recorded scenario result, including `SKIP`
+- optionally emit richer visual evidence such as full-frame screenshots and videos for later human review
+- write each scenario description into the draft task area before execution, then replace it with the real task input before launch, so observers can see what is being verified without contaminating the actual prompt
 - compare observed behavior against scenario expectations
+- propagate product failures, harness failures, provider/auth failures, and environment/preflight failures with the underlying raw error details whenever available
 - emit a bug bundle when a scenario fails
 - rerun the same scenarios after rebuilding the dashboard and confirm fixes
 
@@ -36,6 +50,114 @@ Build a "Playwright for the TUI" workflow that can:
 - Existing screenshot-oriented TUI harness code:
   - `tests/e2e-tests/agent-activity-integration/src/harness.rs`
   - `tests/e2e-tests/agent-activity-integration/src/e2e_harness.rs`
+
+## Desired End State
+
+- A single live-QA harness owns the authoritative execution contract for both
+  attached and non-attached dashboard verification.
+- Attached and non-attached runs are interchangeable:
+  - a run started non-attached can be attached to mid-flight without changing
+    scenario meaning or invalidating artifacts
+  - attached-only interactions may provision an ephemeral tmux client in the
+    background, but the run contract stays the same
+- The harness exposes explicit run modes:
+  - `single`
+  - `section`
+  - `pack`
+  - `all`
+  - `previous-failures`
+  - `random(seed)`
+- Every scenario in the master list eventually has at least one durable
+  automated regression path linked from the scenario catalog:
+  - unit test
+  - integration test
+  - end-to-end test
+  - fuzz/proptest coverage
+  - or a justified temporary manual-only gap with exact repro notes
+- Fuzzing is a first-class part of the harness, not an afterthought:
+  - timing fuzz
+  - focus/order fuzz
+  - modal/input fuzz
+  - catalog/order fuzz
+  - workspace/provider selection fuzz
+  - attach/detach transition fuzz
+- Long-horizon adversarial execution is part of the target system:
+  - an adversarial long-running agent should be able to keep probing the TUI
+    and surrounding workflow for edge cases over extended runs
+  - those long-running explorations should emit the same structured artifacts,
+    failure classifications, and replay data as curated scenario runs
+- Runs produce deterministic machine-readable and human-reviewable artifacts:
+  - manifest
+  - summary
+  - per-scenario traces
+  - dashboard and agent-pane captures
+  - screenshot and/or video evidence when enabled
+  - bug bundles for failures
+- Error propagation is explicit and lossless whenever possible:
+  - product-visible errors should be surfaced exactly as a user would see them
+  - harness-level failures should retain exit status, stdout, stderr, and the
+    failing primitive/action
+  - external/preflight issues should be separated from product regressions
+- The harness eventually evolves through three layers:
+  - curated pre-existing scenarios from the master list
+  - fuzzed/generated scenario variants that still map back to stable scenario
+    families
+  - arbitrary higher-level scenarios that can synthesize or update runner
+    coverage automatically, subject to review and regression locking
+- The harness should also scale outward:
+  - it should be able to fan out scenarios across isolated `ah workspace`
+    environments
+  - that fan-out should work both locally and in cloud-backed environments
+  - result aggregation should preserve per-workspace artifacts and a unified
+    suite summary
+
+## Current Snapshot
+
+- Current verified branch snapshot:
+  - `92` wired scenarios freshly green
+  - `30` wired scenarios intentionally skipped in the current Linux flow
+  - `1` wired scenario still open: `DS-307`
+  - current one-go non-attached rerun baseline: `92/92` green in `41m 03s`
+- Current runner reality:
+  - attached and non-attached execution both work for the current verified
+    packs
+  - non-attached runs remain attachable later via the recorded tmux attach
+    command
+  - some non-attached steps still rely on an ephemeral attached client bridge
+    for true client-only behaviors
+- Current evidence model:
+  - per-scenario traces and capture artifacts are reliable
+  - full screenshot/video coverage is still an explicit gap
+- Current structural gap in this document:
+  - this file mixes stable contract, implementation plan, and historical run
+    diary
+  - compared with the stronger patterns in `Status-Files.md` and Zahary-owned
+    release status files, it still needs a clearer top-level summary,
+    next-steps discipline, and a sharper separation between current state and
+    historical triage
+
+## Current Next Steps
+
+- Keep the top of this file focused on:
+  - current snapshot
+  - immediate next steps
+  - key source files
+  - milestone/workstream status
+- Continue separating stable harness contract from historical run logs and
+  one-off triage notes.
+- Close or explicitly defer the last open wired scenario (`DS-307`).
+- Formalize screenshot/video recording, seeded random runs, and distributed
+  `ah workspace` fan-out as first-class harness features.
+
+## Key Source Files
+
+- `scripts/qa-dashboard-live.sh` - live runner entrypoint and scenario sections
+- `crates/ah-tui/tests/qa_env_propagation_tests.rs` - structural regression
+  tests for runner behavior
+- `crates/ah-cli/src/tui.rs` - dashboard launch/bootstrap and CLI contract
+- `crates/ah-core/src/local_task_manager.rs` - task/workspace failure surfacing
+- `specs/Public/TUI-Dashboard-Test-Scenarios.md` - master scenario catalog and
+  automated/manual gap tracking
 
 ## Recent Progress
 
@@ -293,34 +415,81 @@ Build a "Playwright for the TUI" workflow that can:
   only established the new live runner coverage and captured durable evidence
   for the next implementation pass.
 
-## Current Live Attach Contract
+## Current Harness Contract
 
 - Rebuild `target/debug/ah` from branch `live-qa-contract-probe`.
 - Launch the dashboard with a named instance from a truecolor shell context:
   - `TERM=xterm-256color` plus the color terminal env var set to `truecolor`, then `target/debug/ah tui --name <instance>`
+- The harness must support both:
+  - attached runs against a named live dashboard
+  - non-attached runs that still print an attach command and remain manually
+    attachable later
 - Attach from a normal terminal with:
   - `TMUX='' tmux -L agent-harbor-<instance> attach -t agent-harbor-<instance>`
-- The launcher now explicitly clears `NO_COLOR` for the dashboard bootstrap path so a non-interactive agent shell does not force the live dashboard into monochrome rendering.
+- The launcher now explicitly clears `NO_COLOR` for the dashboard bootstrap
+  path so a non-interactive agent shell does not force the live dashboard into
+  monochrome rendering.
+- The non-attached path is allowed to provision an ephemeral tmux client when a
+  scenario step requires true attached-client behavior, but that must remain an
+  implementation detail rather than a different scenario contract.
+- The harness now relies on inspect/control-socket semantics first for target
+  discovery, task/action state, modal state, and failure analysis, using tmux
+  pane interaction primarily for visual-agent behavior and client-only events.
+- Current verified branch snapshot:
+  - `92` wired scenarios freshly green
+  - `30` wired scenarios intentionally skipped in the current Linux flow
+  - `1` wired scenario still open: `DS-307`
+  - current one-go non-attached rerun baseline: `92/92` green in `41m 03s`
 
 ## Gaps To Close
 
-- No structured scenario runner for a live manually-started dashboard
-- No first-class artifact manifest for dashboard QA runs
-- No unified full-frame image screenshot pipeline for dashboard pane plus mapped agent panes
-- No bug bundle format that an implementation agent can consume directly
-- No fix-loop runner that reuses the exact failed scenarios against a rebuilt dashboard
-- No compact focused-scenario manifest for a first live campaign
-- The current CLI/control socket surface does not yet expose granular dashboard input and capture primitives
-- No preflight/authentication contract for runs that depend on already-authenticated live agent providers
-- The Rust suite still does not provide one dedicated automated regression path for every scenario in the master dashboard list
+- No structured scenario manifest yet; the current runner is still section-heavy
+  shell logic instead of data-driven scenario definitions
+- No explicit seeded random/shuffle run mode contract yet
+- No first-class screenshot/video recording pipeline that guarantees full-frame
+  dashboard + active task-window evidence for every scenario result
+- No final machine-readable error taxonomy separating:
+  - product failures
+  - harness failures
+  - provider/auth failures
+  - unsupported-host capability failures
+  - resource/preflight failures
+- No complete bug-bundle format that an implementation agent can consume
+  directly without reading the raw run log
+- No first-class rerun manifest format that records exact scenario ordering,
+  skip list, mode, attach command, and random seed
+- The current CLI/control-socket surface still needs more granular input,
+  capture, and waiting primitives
+- No full preflight contract yet for:
+  - authentication
+  - provider availability
+  - snapshot backend availability
+  - color/terminal bootstrap
+  - disk-space/resource checks
+- The Rust suite still does not provide one dedicated automated regression path
+  for every scenario in the master dashboard list
+- The harness does not yet have a reviewed path from curated scenarios to
+  generated/fuzzed scenarios to arbitrary scenario ingestion that updates the
+  runner automatically
 
 ## Initial Constraints
 
-- Phase 1 assumes the operator starts the dashboard manually in a dedicated tmux session/socket so automation can attach reliably.
-- We do not attempt the full dashboard master list first. We start with a focused core pack of 5-10 scenarios, then expand it with a second 10-scenario tranche once the attach/input/capture path is stable.
-- The first version should optimize for deterministic text/ANSI/tmux captures, not pixel-perfect image diffing.
-- Richer CLI/control-socket commands are explicitly in scope when they reduce runner brittleness or remove ad-hoc tmux scripting.
-- Primary wave-1 verification uses authenticated live agents with simple prompts. Mock agents may still be useful for debugging, but they do not satisfy the main verification goal because they do not exercise real agent-pane behavior.
+- Earlier phases assumed the operator starts the dashboard manually in a
+  dedicated tmux session/socket so automation can attach reliably. That is no
+  longer sufficient as the only contract; the harness must also be able to
+  start named dashboards itself for clean reruns.
+- The first stable live runner optimized for deterministic text/ANSI/tmux
+  captures rather than pixel-perfect image diffing. That remains acceptable as
+  a baseline, but the product direction now includes screenshots and optional
+  video capture as first-class evidence.
+- Richer CLI/control-socket commands remain explicitly in scope whenever they
+  reduce runner brittleness or remove ad-hoc tmux scripting.
+- Primary verification continues to use authenticated live agents with simple
+  prompts. Mock agents remain useful for debugging, but they do not satisfy the
+  main verification goal because they do not exercise real agent-pane behavior.
+- Every scenario execution should visibly announce itself in the draft before
+  launch. This is already implemented and should remain part of the harness
+  contract for human-auditable live runs and recordings.
 
 ## 2026-03-26 User Review Backlog
 
@@ -943,15 +1112,27 @@ Fix status:
 Every live QA run should produce a timestamped run directory containing:
 
 - `manifest.json`
-  - branch, commit SHA, binary path, build timestamp, scenario pack, operator-supplied attach parameters, selected live-agent profile, authentication preflight result
+  - branch, commit SHA, binary path, build timestamp
+  - startup mode (`launch-fresh` or `attach-existing`)
+  - execution mode (`attached` or `non-attached`)
+  - scenario mode (`single`, `section`, `pack`, `all`, `previous-failures`, `random`)
+  - scenario order, skip list, and random seed when applicable
+  - exact tmux attach command for manual inspection
+  - operator-supplied attach parameters
+  - selected live-agent profile
+  - authentication and environment preflight result
 - `summary.json`
-  - per-scenario result, duration, primary failure reason, bug bundle path if failed
+  - per-scenario result, duration, primary failure reason
+  - failure classification (`product`, `harness`, `provider/auth`, `unsupported-host`, `resource/preflight`)
+  - bug bundle path if failed
 - `dashboard/`
   - per-step plain-text pane capture
   - per-step ANSI-preserved pane capture
   - tmux window/session metadata snapshots
+  - screenshots and/or video references when enabled
 - `scenarios/<scenario_id>/` or deterministic per-scenario trace files
   - at least one screenshot/capture artifact for every recorded scenario result, including `SKIP`
+  - scenario announcement capture showing the human-readable description before execution
   - dashboard capture for the final asserted state
   - current attached window capture, and mapped task-window capture when one exists
 - `sessions/<session_id>/`
@@ -965,20 +1146,29 @@ Tests and harness runs must print only compact summaries on success and artifact
 
 ## Milestones
 
-### M0 - Manual Attach Contract
+### M0 - Execution Modes, Startup, and Attach-Later
 
 - **Deliverables**
-  - Define the initial attach contract for a manually-started dashboard.
-  - Require a dedicated tmux socket/session for the live dashboard in wave 1.
-  - Add a run manifest schema so every QA run records the attach parameters and binary provenance.
-  - Define preflight checks for required live-agent authentication before any scenario starts.
+  - Support two first-class run modes:
+    - attached
+    - non-attached
+  - Support two startup sources:
+    - attach to an already-running named dashboard
+    - launch a fresh named dashboard for the run
+  - Guarantee attach-later behavior for detached runs by printing and recording
+    the exact tmux attach command.
+  - Define preflight checks for:
+    - live-agent authentication
+    - snapshot/provider availability
+    - terminal/color bootstrap
+    - disk-space/resource health
 - **Verification**
-  - [ ] Smoke attach: the runner detects a live dashboard and fails fast with an actionable error when it cannot.
-  - [ ] `ah task list --json` and `ah session list --json` return valid JSON against the live dashboard during an attached run.
-  - [ ] First dashboard capture is written to the run directory before any scenario steps execute.
-  - [ ] The runner fails fast with an actionable authentication error when the selected live provider is not already authenticated.
+  - [ ] The runner can start a fresh named dashboard itself and verify it is reachable.
+  - [ ] The runner can attach to an already-running named dashboard and verify it is reachable.
+  - [ ] A non-attached run remains manually attachable mid-flight without changing scenario semantics.
+  - [ ] Preflight failures are explicit and actionable before the first scenario runs.
 
-### M1 - Live Driver And Action Layer
+### M1 - Driver Parity and Semantic Control Surface
 
 - **Deliverables**
   - A single runner that can drive:
@@ -986,99 +1176,176 @@ Tests and harness runs must print only compact summaries on success and artifact
     - dashboard mouse input
     - task/session control through `ah` CLI subcommands
     - agent-pane input through `ah tui send-keys` and tmux targeting
-  - Add granular CLI helpers where raw tmux targeting would otherwise leak into scenario definitions.
-  - Stable waiting primitives that combine CLI state polling with screen-pattern polling.
-  - Deterministic attach arguments for dashboard tmux socket/session and terminal size.
+  - Prefer inspect/control-socket primitives and stable target IDs first.
+  - Use tmux only for:
+    - visual-agent interaction
+    - attached-client-only events
+    - fallbacks where no semantic primitive exists yet
+  - Keep attached and non-attached behavior parity for the same scenario definitions.
+  - Preserve the implemented “announce scenario in draft before execution”
+    behavior as a required part of the live-run contract.
 - **Verification**
-  - [ ] Driver can perform `LQ-001` and `LQ-002` end-to-end against an authenticated live agent without manual intervention after attach.
+  - [ ] The same scenario definition passes in both attached and non-attached modes unless it is explicitly mode-gated.
+  - [ ] Scenario announcements are visible in the draft before launch and replaced before real task submission.
+  - [ ] Attached-only behaviors can be exercised from non-attached runs through an ephemeral client bridge without changing scenario logic.
   - [ ] Dashboard-input commands emit stable JSON or well-defined exit codes on success and failure.
-  - [ ] Driver emits per-step action logs with timestamps and target pane/session metadata.
-  - [ ] Failures stop the current scenario, preserve artifacts, and continue to the next scenario unless `--fail-fast` is set.
 
-### M2 - Capture And Comparison Pipeline
+### M2 - Artifact, Screenshot, and Video Pipeline
 
 - **Deliverables**
-- Dashboard capture helpers for plain text, ANSI-preserved text, and normalized screen content.
-- Agent-pane capture helpers keyed by live `session_id` and resolved tmux window/pane metadata.
-- Prefer CLI capture commands for reusable dashboard/session capture paths; fall back to tmux only where no CLI primitive exists yet.
-- Optional normalization reuse from the existing agent-activity screenshot harness where it improves diff quality.
-- Plain-capture assertion helpers for `textContains` / `textNotContains` style checks so draft text, modal copy, and card titles can be verified without pixel diffs.
+  - Dashboard capture helpers for:
+    - plain text
+    - ANSI-preserved text
+    - normalized inspect/state snapshots
+    - full-frame screenshots
+    - optional video recording
+  - Agent-pane capture helpers keyed by live `session_id` and resolved tmux
+    window/pane metadata.
+  - Prefer CLI capture commands for reusable dashboard/session capture paths;
+    fall back to tmux only where no CLI primitive exists yet.
+  - Record enough metadata to replay or audit the run:
+    - attach command
+    - mode
+    - scenario order
+    - skip list
+    - random seed
 - **Verification**
-  - [ ] Every scenario step that asserts UI state stores both dashboard and relevant agent-pane artifacts.
-  - [ ] Every recorded scenario result produces at least one final screenshot/capture artifact bundle, even when the scenario is skipped.
-  - [ ] Capture commands can target dashboard and session panes independently.
+  - [ ] Every recorded scenario result produces at least one final artifact bundle, even when the scenario is skipped.
+  - [ ] Screenshot capture covers the full visible dashboard and relevant task window, not cropped fragments.
+  - [ ] Video capture, when enabled, is synchronized with the scenario timeline and artifact manifest.
   - [ ] Artifact names are deterministic within a run and grouped by scenario and step.
-  - [ ] On failure, the console output prints only the scenario ID, failing step, and artifact paths.
 
-### M3 - Focused Scenario Pack Runner
+### M3 - Scenario Execution Modes and Isolation
 
 - **Deliverables**
-  - Encode the Wave 1 scenario pack as structured data rather than shell-only imperative logic.
-  - Each scenario must declare:
-    - referenced DS IDs
-    - preconditions
-    - actions
-    - expected dashboard capture points
-    - expected agent-pane capture points
-    - pass/fail assertions
-  - Support selective rerun by scenario ID.
+  - Replace section-heavy shell-only logic with structured scenario manifests.
+  - Support explicit execution modes:
+    - `single`
+    - `section`
+    - `pack`
+    - `all`
+    - `previous-failures`
+    - `random(seed)`
+  - Guarantee scenario isolation:
+    - baseline reset
+    - stale-task/window cleanup
+    - no unrelated scenario leakage during targeted reruns
 - **Verification**
-- [ ] The runner can execute all `LQ-001` through `LQ-009` in one pass.
-- [ ] The runner can execute `LQ-010` through `LQ-019` once plain-capture text assertions are wired into the scenario engine.
-- [ ] The runner can execute `LQ-020` through `LQ-029` once status-poll and session-viewer assertions are wired into the scenario engine.
-  - [ ] The runner can rerun a single scenario without rewriting the command sequence.
-  - [ ] At least one intentionally broken expectation produces a clean failing bug bundle.
+  - [ ] The runner can rerun a single scenario without rewriting command sequences.
+  - [ ] The runner can rerun a section or explicit pack without leaking adjacent scenarios.
+  - [ ] The runner can execute the current green wired suite in one go and record duration.
+  - [ ] Randomized runs are reproducible from the recorded seed.
 
-### M4 - Bug Bundle And Triage Output
+### M4 - Error Taxonomy, Surfacing, and Bug Bundles
 
 - **Deliverables**
   - A machine-readable and human-readable bug bundle format.
-  - Each failure bundle should include:
-    - scenario ID and DS references
-    - short failure summary
-    - observed vs expected notes
-    - exact artifact paths
-    - branch and commit SHA
-    - suggested repro command
-  - Dedup key for repeated failures in the same scenario/step/assertion.
+  - Explicit classification for:
+    - product regression
+    - harness regression
+    - provider/auth issue
+    - unsupported-host capability
+    - resource/preflight issue
+  - Preserve raw underlying details whenever available:
+    - exit status
+    - stdout
+    - stderr
+    - failing command or primitive
+  - Distinguish product-visible errors from harness-only failures in summaries.
 - **Verification**
   - [ ] Every failing scenario emits exactly one bug bundle.
-  - [ ] Bug bundles are concise enough for an implementation agent to consume directly.
-  - [ ] Summary output links each failed scenario to its bug bundle path.
+  - [ ] Workspace/provider failures show the real underlying error rather than only a downstream symptom.
+  - [ ] Summary output links each failed scenario to its bug bundle path and classification.
 
-### M5 - Fix Loop And Reverification
+### M5 - Automated Coverage Per Scenario
+
+- **Deliverables**
+  - Every scenario in the master dashboard list eventually links to at least one
+    durable automated regression path.
+  - Keep the master list explicit about scenario state:
+    - automated and passing
+    - manual pending with exact repro
+    - gap
+  - Add regression tests for every runner fix that changes scenario semantics.
+- **Verification**
+  - [ ] The master list links each scenario to a test, fuzz target, or explicit temporary manual gap.
+  - [ ] Live-observed regressions gain an automated regression in the same implementation wave whenever feasible.
+  - [ ] The “green recently” set trends toward fully automated backing coverage.
+
+### M6 - Fuzzing and Scenario Generation
+
+- **Deliverables**
+  - Define first-class fuzzing strategies for:
+    - timing/delay variation
+    - focus and ordering variation
+    - modal/input mutation
+    - catalog/provider ordering
+    - workspace/provider combinations
+    - attach/detach transitions
+  - Evolve the harness through:
+    - curated pre-existing scenarios
+    - fuzzed/generated variants of those scenario families
+    - arbitrary higher-level scenarios that can synthesize or update runner coverage automatically
+  - Add an adversarial long-running agent mode that can keep exploring the TUI,
+    workspace, and task lifecycle surface over extended periods while still
+    emitting structured scenario/event artifacts and replay data.
+  - Require generated/arbitrary scenarios to produce structured artifacts and
+    proposed durable runner/test updates rather than remaining one-off chat flows.
+- **Verification**
+  - [ ] At least one fuzzing path exists for every major scenario family.
+  - [ ] Generated scenario variants are reproducible and attributable to a seed or generator config.
+  - [ ] Arbitrary scenario ingestion can propose or update structured scenario coverage automatically, with reviewable diffs and regression locking.
+  - [ ] Adversarial long-running exploration can run for extended periods and still produce bounded, reviewable artifacts and actionable failure summaries.
+
+### M7 - Parallel Fan-Out, Reverification, Comparison, and Reporting
 
 - **Deliverables**
   - A rerun mode that:
-    - rebuilds the requested binaries
-    - attaches to a newly started dashboard
+    - rebuilds the requested binaries when needed
+    - attaches to or launches a fresh dashboard
     - reruns the previous scenario pack or only previous failures
     - compares new results with the previous run summary
+  - A distributed execution mode that can fan out scenarios or packs across
+    isolated `ah workspace` environments:
+    - locally on the current host
+    - in cloud-backed worker environments
+  - Result aggregation that preserves per-workspace artifacts while also
+    producing one unified suite summary.
   - Regression guard: previously passing scenarios must stay green.
+  - Record suite duration and trend it over time for the key packs.
 - **Verification**
-  - [ ] Reverify mode can rerun only prior failures from a baseline run.
   - [ ] Reverify mode reports `fixed`, `still failing`, and `regressed` buckets.
   - [ ] A full rerun after a rebuild can prove that a previously failing scenario now passes with fresh artifacts.
+  - [ ] The current green wired suite can be rerun as one timed campaign with a durable artifact root and summary.
+  - [ ] Fan-out mode can execute multiple isolated scenarios in parallel through `ah workspace` environments and merge the results without losing artifact provenance.
 
-### M6 - Higher-Level QA CLI
+### M8 - Higher-Level QA CLI
 
 - **Deliverables**
-  - Consolidate the lower-level attach, input, capture, and rerun primitives behind a dedicated QA-oriented CLI entrypoint once the lower-level pieces are stable.
-  - Keep the initial runner architecture compatible with either tmux-backed or control-socket-backed dashboard driving.
+  - Consolidate attach, input, capture, scenario execution, rerun, and reporting
+    behind a dedicated QA-oriented CLI entrypoint once the lower-level pieces
+    are stable.
+  - Keep the lower-level commands independently testable and scriptable.
+  - Keep the runner architecture compatible with either tmux-backed or
+    control-socket-backed dashboard driving.
 - **Verification**
-  - [ ] QA entrypoint can run the focused scenario pack from a saved manifest.
+  - [ ] The QA entrypoint can run structured scenario manifests directly.
   - [ ] Lower-level commands remain independently testable and scriptable.
   - [ ] The live runner can swap dashboard input/capture backends without changing scenario definitions.
 
 ## Recommended Implementation Order
 
-1. M0 attach contract
-2. M1 live driver
-3. M2 capture pipeline
-4. M3 focused scenario pack
-5. M4 bug bundles
-6. M5 fix loop
-7. M6 higher-level QA CLI after the lower-level automation primitives settle
+1. M0 execution modes, startup, and attach-later
+2. M1 driver parity and semantic control surface
+3. M2 artifact, screenshot, and video pipeline
+4. M3 scenario execution modes and isolation
+5. M4 error taxonomy and bug bundles
+6. M5 automated coverage per scenario
+7. M6 fuzzing and scenario generation
+8. M7 reverification and comparison
+9. M8 higher-level QA CLI
+10. M5 fix loop
+11. M6 higher-level QA CLI after the lower-level automation primitives settle
 
 ## Key Source Files To Reuse Or Extend
 

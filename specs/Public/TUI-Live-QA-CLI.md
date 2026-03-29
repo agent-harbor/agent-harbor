@@ -9,8 +9,8 @@ last_updated: 2026-03-24
 This document defines the proposed CLI and control-socket surface for driving a
 live Agent Harbor dashboard in automated QA runs.
 
-The initial workflow assumes the operator starts `ah tui` manually. The CLI
-then attaches to the running dashboard instance and provides stable,
+The harness must support both launching a fresh named dashboard and attaching
+to an existing running dashboard instance. The CLI provides stable,
 machine-readable primitives for:
 
 - inspecting dashboard state
@@ -28,6 +28,12 @@ machine-readable primitives for:
 - Make the primary verification path work with authenticated live agents, not
   only mock sessions, so capture and inspection operate against real agent
   panes.
+- Keep attached and non-attached runs semantically equivalent from the scenario
+  definition point of view.
+- Preserve enough metadata to let a non-attached run become manually attached
+  later without losing observability.
+- Surface raw underlying error details whenever automation or workspace
+  preparation fails, rather than only a downstream dashboard symptom.
 - Support both:
   - low-level coordinate actions
   - higher-level stable target IDs discovered via `ah tui inspect`
