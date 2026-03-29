@@ -118,6 +118,9 @@ Build a "Playwright for the TUI" workflow that can:
   - `30` wired scenarios intentionally skipped in the current Linux flow
   - `1` wired scenario still open: `DS-307`
   - current one-go non-attached rerun baseline: `92/92` green in `41m 03s`
+  - latest attached 92-scenario sweep initially exposed runner-only timing
+    leaks in `DS-292` and `DS-076`; both have since been fixed and reverified
+    green in attached and non-attached targeted reruns
 - Current runner reality:
   - attached and non-attached execution both work for the current verified
     packs
@@ -2171,6 +2174,28 @@ requires a live dashboard control socket` followed by tmux session loss).
   - summary: `/tmp/ah-dashboard-qa-20260329-062301/summary.txt`
   - result: `92/92` target scenarios green, `0` failed
   - duration: `2463s` (`41m 03s`)
+- A later full attached rerun on `manual-073457` showed two remaining
+  runner-only timing issues even though the same scenarios were green in
+  isolated and non-attached runs:
+  - `DS-292` failed with a transient reopened picker count drop (`33 -> 31`)
+    because the runner compared the reopened modal before it had fully
+    rehydrated to the original option count.
+  - `DS-076` was incorrectly recorded as `SKIP` because Section `I` sampled for
+    a task window after a fixed sleep while the task was still only `queued`.
+- The live runner now addresses both of those cases:
+  - `DS-292` waits for the reopened agent selector to reach the previously
+    observed option count before judging refresh stability.
+  - `DS-076` waits for the launched task window and records a real failure if
+    the launch never materializes a window.
+- Focused reruns after that fix are green in both modes:
+  - Attached:
+    - `DS-290`, `DS-292`, `DS-293` passed in
+      `/tmp/ah-dashboard-qa-20260329-082445`
+    - `DS-076` passed in `/tmp/ah-dashboard-qa-20260329-082539`
+  - Non-attached:
+    - `DS-290`, `DS-292`, `DS-293` passed in
+      `/tmp/ah-dashboard-qa-20260329-082613`
+    - `DS-076` passed in `/tmp/ah-dashboard-qa-20260329-082703`
 - Runner fixes required to close the tail:
   - `DS-308`: non-attached live capture no longer waits on a stale
     trust-prompt scrollback condition, and the non-attached path now captures
