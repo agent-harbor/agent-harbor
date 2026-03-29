@@ -665,3 +665,10 @@ fs_test!(test_rename_dotdot_update_ops, "rename-dotdot-update-ops");
 fs_test!(test_rename_hardlink_dest_ops, "rename-hardlink-dest-ops");
 fs_test!(test_rename_ctime_ops, "rename-ctime-ops");
 fs_test!(test_rename_eisdir_ops, "rename-eisdir-ops");
+fs_test!(test_open_trunc_eacces_ops, "open-trunc-eacces-ops");
+fs_test!(
+    test_open_creat_eacces_parent_ops,
+    "open-creat-eacces-parent-ops"
+);
+fs_test!(test_open_fifo_nonblock_ops, "open-fifo-nonblock-ops");
+fs_test!(test_large_file_2gb_ops, "large-file-2gb-ops");

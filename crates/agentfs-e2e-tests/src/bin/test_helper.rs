@@ -172,6 +172,10 @@ fn main() {
         "rename-hardlink-dest-ops" => special::test_rename_hardlink_dest_ops(test_args),
         "rename-ctime-ops" => special::test_rename_ctime_ops(test_args),
         "rename-eisdir-ops" => special::test_rename_eisdir_ops(test_args),
+        "open-trunc-eacces-ops" => special::test_open_trunc_eacces_ops(test_args),
+        "open-creat-eacces-parent-ops" => special::test_open_creat_eacces_parent_ops(test_args),
+        "open-fifo-nonblock-ops" => special::test_open_fifo_nonblock_ops(test_args),
+        "large-file-2gb-ops" => special::test_large_file_2gb_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
