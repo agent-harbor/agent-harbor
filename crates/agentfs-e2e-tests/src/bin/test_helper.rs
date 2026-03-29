@@ -189,6 +189,9 @@ fn main() {
         "rmdir-ebusy-mountpoint-ops" => special::test_rmdir_ebusy_mountpoint_ops(test_args),
         "unlink-dir-eperm-ops" => special::test_unlink_dir_eperm_ops(test_args),
         "unlink-eacces-parent-ops" => special::test_unlink_eacces_parent_ops(test_args),
+        "suid-sgid-write-clear-ops" => special::test_suid_sgid_write_clear_ops(test_args),
+        "suid-sgid-truncate-clear-ops" => special::test_suid_sgid_truncate_clear_ops(test_args),
+        "suid-sgid-chown-clear-ops" => special::test_suid_sgid_chown_clear_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

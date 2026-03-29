@@ -694,3 +694,9 @@ fs_test!(
 );
 fs_test!(test_unlink_dir_eperm_ops, "unlink-dir-eperm-ops");
 fs_test!(test_unlink_eacces_parent_ops, "unlink-eacces-parent-ops");
+fs_test!(test_suid_sgid_write_clear_ops, "suid-sgid-write-clear-ops");
+fs_test!(
+    test_suid_sgid_truncate_clear_ops,
+    "suid-sgid-truncate-clear-ops"
+);
+fs_test!(test_suid_sgid_chown_clear_ops, "suid-sgid-chown-clear-ops");
