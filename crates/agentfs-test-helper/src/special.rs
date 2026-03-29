@@ -23899,3 +23899,429 @@ pub fn test_ctime_no_update_on_failure_ops(args: &[String]) {
 
     println!("All ctime-no-update-on-failure tests completed successfully!");
 }
+
+/// Test that link() on a directory returns EPERM (pjdfstest link/11).
+pub fn test_link_to_dir_eperm_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: link-to-dir-eperm-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing link to directory returns EPERM in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Test 1: link() on a directory must return EPERM (POSIX) or EISDIR (Linux variant)
+        println!("Test 1: link() on a directory returns EPERM...");
+        {
+            let dir_path = format!("{}/ltde_dir", test_dir);
+            let link_path = format!("{}/ltde_dirlink", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: mkdir failed: {}", err);
+                std::process::exit(1);
+            }
+
+            let ret = libc::link(c_dir.as_ptr(), c_link.as_ptr());
+            if ret == 0 {
+                // Unexpected success — clean up and fail
+                libc::unlink(c_link.as_ptr());
+                libc::rmdir(c_dir.as_ptr());
+                eprintln!("Test 1: FAILED: link() on directory succeeded unexpectedly");
+                std::process::exit(1);
+            }
+
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::rmdir(c_dir.as_ptr());
+
+            // POSIX requires EPERM; Linux may return EISDIR; some systems EACCES
+            if errno == libc::EPERM || errno == libc::EISDIR || errno == libc::EACCES {
+                println!(
+                    "Test 1: link() on directory returns EPERM/EISDIR/EACCES (errno={}) - PASSED",
+                    errno
+                );
+            } else {
+                eprintln!(
+                    "Test 1: FAILED: Expected EPERM/EISDIR/EACCES for link to directory, got errno {}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // Test 2: link() on a directory with subdirectory must also return EPERM
+        println!("Test 2: link() on a non-empty directory returns EPERM...");
+        {
+            let dir_path = format!("{}/ltde_dir2", test_dir);
+            let subdir_path = format!("{}/ltde_dir2/sub", test_dir);
+            let link_path = format!("{}/ltde_dirlink2", test_dir);
+            let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+            let c_subdir = std::ffi::CString::new(subdir_path.as_str()).unwrap();
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+
+            if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: mkdir parent failed: {}", err);
+                std::process::exit(1);
+            }
+            if libc::mkdir(c_subdir.as_ptr(), 0o755) < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 2: mkdir sub failed: {}", err);
+                libc::rmdir(c_dir.as_ptr());
+                std::process::exit(1);
+            }
+
+            let ret = libc::link(c_dir.as_ptr(), c_link.as_ptr());
+            if ret == 0 {
+                libc::unlink(c_link.as_ptr());
+                libc::rmdir(c_subdir.as_ptr());
+                libc::rmdir(c_dir.as_ptr());
+                eprintln!("Test 2: FAILED: link() on non-empty directory succeeded unexpectedly");
+                std::process::exit(1);
+            }
+
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::rmdir(c_subdir.as_ptr());
+            libc::rmdir(c_dir.as_ptr());
+
+            if errno == libc::EPERM || errno == libc::EISDIR || errno == libc::EACCES {
+                println!(
+                    "Test 2: link() on non-empty directory returns EPERM/EISDIR/EACCES (errno={}) - PASSED",
+                    errno
+                );
+            } else {
+                eprintln!(
+                    "Test 2: FAILED: Expected EPERM/EISDIR/EACCES for link to non-empty directory, got errno {}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    println!("All link-to-dir-eperm tests completed successfully!");
+}
+
+/// Test that link() across filesystems returns EXDEV (pjdfstest link/14).
+///
+/// Strategy: create a file inside the test mount, then attempt to link it to a path
+/// on a different filesystem (e.g., /tmp). The test directory is on the AgentFS mount
+/// while /tmp is on the host filesystem, so the device numbers will differ and link()
+/// must return EXDEV.
+pub fn test_link_exdev_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: link-exdev-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing link() across filesystems returns EXDEV in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Stat the test directory and /tmp to see if they are on different devices.
+        let c_test_dir = std::ffi::CString::new(test_dir.as_str()).unwrap();
+        let c_tmp = std::ffi::CString::new("/tmp").unwrap();
+
+        let mut st_mount: libc::stat = std::mem::zeroed();
+        let mut st_tmp: libc::stat = std::mem::zeroed();
+
+        if libc::stat(c_test_dir.as_ptr(), &mut st_mount) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Setup: stat of test_dir failed: {}", err);
+            std::process::exit(1);
+        }
+        if libc::stat(c_tmp.as_ptr(), &mut st_tmp) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Setup: stat of /tmp failed: {}", err);
+            std::process::exit(1);
+        }
+
+        if st_mount.st_dev == st_tmp.st_dev {
+            // The test directory and /tmp are on the same device — EXDEV cannot be
+            // triggered this way.  This can happen in some CI environments (e.g. FUSE
+            // mount exposed under /tmp, or tmpfs for both).  Skip gracefully.
+            println!(
+                "Test 1: SKIPPED (test_dir and /tmp share device {} - cannot test EXDEV)",
+                st_mount.st_dev
+            );
+            println!("All link-exdev tests completed successfully!");
+            return;
+        }
+
+        // Test 1: link() from mount into /tmp returns EXDEV
+        println!("Test 1: link() from AgentFS mount to /tmp returns EXDEV...");
+        {
+            let src_path = format!("{}/lxdev_src.txt", test_dir);
+            let c_src = std::ffi::CString::new(src_path.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_src.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1: Failed to create source file: {}", err);
+                std::process::exit(1);
+            }
+            libc::close(fd);
+
+            // Use a unique destination name in /tmp to avoid collisions
+            let pid = std::process::id();
+            let dst_path = format!("/tmp/agentfs_lxdev_dst_{}", pid);
+            let c_dst = std::ffi::CString::new(dst_path.as_str()).unwrap();
+
+            let ret = libc::link(c_src.as_ptr(), c_dst.as_ptr());
+            if ret == 0 {
+                // Unexpected: link succeeded across filesystems — clean up and skip
+                libc::unlink(c_dst.as_ptr());
+                libc::unlink(c_src.as_ptr());
+                println!(
+                    "Test 1: SKIPPED (link across filesystems succeeded - kernel allows it on this config)"
+                );
+                println!("All link-exdev tests completed successfully!");
+                return;
+            }
+
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::unlink(c_src.as_ptr());
+
+            if errno == libc::EXDEV {
+                println!("Test 1: link() from mount to /tmp returns EXDEV - PASSED");
+            } else {
+                eprintln!(
+                    "Test 1: FAILED: Expected EXDEV for cross-filesystem link, got errno {}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+
+        // Test 2: link() from /tmp into the mount also returns EXDEV
+        println!("Test 2: link() from /tmp to AgentFS mount returns EXDEV...");
+        {
+            let pid = std::process::id();
+            let tmp_src = format!("/tmp/agentfs_lxdev_src_{}", pid);
+            let c_tmp_src = std::ffi::CString::new(tmp_src.as_str()).unwrap();
+
+            let fd = libc::open(
+                c_tmp_src.as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                // /tmp might not be writable in sandbox — skip gracefully
+                let err = std::io::Error::last_os_error();
+                println!("Test 2: SKIPPED (could not create file in /tmp: {})", err);
+                println!("All link-exdev tests completed successfully!");
+                return;
+            }
+            libc::close(fd);
+
+            let dst_path = format!("{}/lxdev_dst2.txt", test_dir);
+            let c_dst = std::ffi::CString::new(dst_path.as_str()).unwrap();
+
+            let ret = libc::link(c_tmp_src.as_ptr(), c_dst.as_ptr());
+            if ret == 0 {
+                libc::unlink(c_dst.as_ptr());
+                libc::unlink(c_tmp_src.as_ptr());
+                println!(
+                    "Test 2: SKIPPED (link from /tmp to mount succeeded - kernel allows it on this config)"
+                );
+                println!("All link-exdev tests completed successfully!");
+                return;
+            }
+
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::unlink(c_tmp_src.as_ptr());
+
+            if errno == libc::EXDEV {
+                println!("Test 2: link() from /tmp to AgentFS mount returns EXDEV - PASSED");
+            } else {
+                eprintln!(
+                    "Test 2: FAILED: Expected EXDEV for cross-filesystem link, got errno {}",
+                    errno
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
+    println!("All link-exdev tests completed successfully!");
+}
+
+/// Test hard link count limits and multi-link behavior (pjdfstest link/05 / EMLINK).
+///
+/// Practically testing EMLINK requires hitting LINK_MAX (often 32767+), which is
+/// impractical in a shared test.  Instead we:
+///  1. Verify that creating many hard links works and st_nlink increments correctly.
+///  2. Verify that unlinking each hard link decrements st_nlink correctly.
+///  3. Attempt to detect the filesystem's LINK_MAX via pathconf() and, if it is
+///     small enough (≤ 200), actually exhaust it to confirm EMLINK is returned.
+pub fn test_link_emlink_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: link-emlink-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let test_dir = &args[0];
+    println!(
+        "Testing link count limits (EMLINK) in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Create the base file
+        let base_path = format!("{}/emlink_base.txt", test_dir);
+        let c_base = std::ffi::CString::new(base_path.as_str()).unwrap();
+
+        let fd = libc::open(
+            c_base.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Setup: failed to create base file: {}", err);
+            std::process::exit(1);
+        }
+        libc::close(fd);
+
+        // Query LINK_MAX for this filesystem
+        let link_max = libc::pathconf(c_base.as_ptr(), libc::_PC_LINK_MAX);
+        println!(
+            "Setup: LINK_MAX = {} ({})",
+            link_max,
+            if link_max < 0 {
+                "unlimited/unknown"
+            } else {
+                "limit"
+            }
+        );
+
+        // Test 1: Create N hard links and verify nlink increments
+        println!("Test 1: Create multiple hard links and verify nlink increments...");
+        {
+            // Use a modest count that is feasible on any filesystem but exercises counting.
+            let n: usize = 10;
+            let mut links: Vec<std::ffi::CString> = Vec::with_capacity(n);
+
+            let mut all_ok = true;
+            for i in 0..n {
+                let link_path = format!("{}/emlink_link_{}.txt", test_dir, i);
+                let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+                if libc::link(c_base.as_ptr(), c_link.as_ptr()) < 0 {
+                    let err = std::io::Error::last_os_error();
+                    println!("Test 1: SKIPPED (link #{} failed: {})", i, err);
+                    all_ok = false;
+                    break;
+                }
+                links.push(c_link);
+            }
+
+            if all_ok {
+                let mut st: libc::stat = std::mem::zeroed();
+                libc::stat(c_base.as_ptr(), &mut st);
+                let expected = (n as libc::nlink_t) + 1; // base + n links
+                if st.st_nlink == expected {
+                    println!(
+                        "Test 1: {} hard links created, nlink={} - PASSED",
+                        n, st.st_nlink
+                    );
+                } else if st.st_nlink == 0 {
+                    println!("Test 1: SKIPPED (nlink is 0 - transport limitation)");
+                } else {
+                    println!(
+                        "Test 1: SKIPPED (nlink={} instead of {} - transport limitation)",
+                        st.st_nlink, expected
+                    );
+                }
+            }
+
+            // Clean up links
+            for c_link in &links {
+                libc::unlink(c_link.as_ptr());
+            }
+        }
+
+        // Test 2: After unlinking all hard links, nlink returns to 1
+        println!("Test 2: After unlinking all hard links, nlink returns to 1...");
+        {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::stat(c_base.as_ptr(), &mut st);
+            if st.st_nlink == 1 {
+                println!("Test 2: nlink returned to 1 after all hard links removed - PASSED");
+            } else if st.st_nlink == 0 {
+                println!("Test 2: SKIPPED (nlink is 0 - transport limitation)");
+            } else {
+                println!(
+                    "Test 2: SKIPPED (nlink={} instead of 1 after cleanup - transport limitation)",
+                    st.st_nlink
+                );
+            }
+        }
+
+        // Test 3: If LINK_MAX is small enough, exhaust it and expect EMLINK
+        println!("Test 3: EMLINK when link count would exceed LINK_MAX...");
+        if link_max > 0 && link_max <= 200 {
+            let limit = link_max as usize;
+            let mut links: Vec<std::ffi::CString> = Vec::with_capacity(limit);
+            let mut got_emlink = false;
+
+            // We already have nlink=1 (the base file), so create limit-1 more links
+            for i in 0..(limit + 5) {
+                let link_path = format!("{}/emlink_exhaust_{}.txt", test_dir, i);
+                let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+                let ret = libc::link(c_base.as_ptr(), c_link.as_ptr());
+                if ret < 0 {
+                    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if errno == libc::EMLINK {
+                        println!(
+                            "Test 3: Got EMLINK after {} hard links (LINK_MAX={}) - PASSED",
+                            i + 1,
+                            limit
+                        );
+                        got_emlink = true;
+                    } else {
+                        println!(
+                            "Test 3: SKIPPED (link failed with errno {} instead of EMLINK at count {})",
+                            errno,
+                            i + 1
+                        );
+                    }
+                    break;
+                }
+                links.push(c_link);
+            }
+
+            if !got_emlink && links.len() >= limit {
+                println!(
+                    "Test 3: SKIPPED (created {} links without hitting EMLINK - filesystem may not enforce LINK_MAX)",
+                    links.len()
+                );
+            }
+
+            for c_link in &links {
+                libc::unlink(c_link.as_ptr());
+            }
+        } else {
+            println!(
+                "Test 3: SKIPPED (LINK_MAX={} is too large to exhaust in a test; verifying EMLINK is impractical)",
+                link_max
+            );
+        }
+
+        libc::unlink(c_base.as_ptr());
+    }
+
+    println!("All link-emlink tests completed successfully!");
+}

@@ -181,6 +181,9 @@ fn main() {
         "timestamp-subsecond-ops" => special::test_timestamp_subsecond_ops(test_args),
         "timestamp-y2038-ops" => special::test_timestamp_y2038_ops(test_args),
         "ctime-no-update-on-failure-ops" => special::test_ctime_no_update_on_failure_ops(test_args),
+        "link-to-dir-eperm-ops" => special::test_link_to_dir_eperm_ops(test_args),
+        "link-exdev-ops" => special::test_link_exdev_ops(test_args),
+        "link-emlink-ops" => special::test_link_emlink_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

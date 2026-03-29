@@ -683,3 +683,6 @@ fs_test!(
     test_ctime_no_update_on_failure_ops,
     "ctime-no-update-on-failure-ops"
 );
+fs_test!(test_link_to_dir_eperm_ops, "link-to-dir-eperm-ops");
+fs_test!(test_link_exdev_ops, "link-exdev-ops");
+fs_test!(test_link_emlink_ops, "link-emlink-ops");
