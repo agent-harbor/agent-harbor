@@ -709,3 +709,4 @@ fs_test!(
     "truncate-timestamp-perm-ops"
 );
 fs_test!(test_symlink_as_target_ops, "symlink-as-target-ops");
+fs_test!(test_eisdir_write_ops, "eisdir-write-ops");

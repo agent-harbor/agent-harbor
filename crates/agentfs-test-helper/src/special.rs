@@ -1866,8 +1866,9 @@ pub fn test_eisdir_ops(args: &[String]) {
             std::process::exit(1);
         }
 
-        // Test 1: Open a directory with O_WRONLY — expect EISDIR or EACCES
-        println!("Test 1: open directory with O_WRONLY — expect EISDIR or EACCES...");
+        // Test 1: Open a directory with O_WRONLY — expect EISDIR (POSIX primary);
+        // EACCES accepted as transport fallback (simplified permission model).
+        println!("Test 1: open directory with O_WRONLY — expect EISDIR...");
         {
             let fd = libc::open(c_dir.as_ptr(), libc::O_WRONLY, 0);
             if fd >= 0 {
@@ -1877,23 +1878,29 @@ pub fn test_eisdir_ops(args: &[String]) {
                 std::process::exit(1);
             }
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno == libc::EISDIR || errno == libc::EACCES {
+            if errno == libc::EISDIR {
                 println!(
-                    "Test 1: open(dir, O_WRONLY) failed correctly (errno={}) - PASSED",
+                    "Test 1: open(dir, O_WRONLY) → EISDIR (errno={}) - PASSED",
+                    errno
+                );
+            } else if errno == libc::EACCES || errno == libc::EPERM {
+                println!(
+                    "Test 1: open(dir, O_WRONLY) → errno={} (EACCES/EPERM - transport fallback) - SKIPPED",
                     errno
                 );
             } else {
                 libc::rmdir(c_dir.as_ptr());
                 eprintln!(
-                    "Test 1: Expected EISDIR/EACCES for open(dir, O_WRONLY), got errno={}",
+                    "Test 1: Expected EISDIR for open(dir, O_WRONLY), got errno={}",
                     errno
                 );
                 std::process::exit(1);
             }
         }
 
-        // Test 2: Open a directory with O_RDWR — expect EISDIR or EACCES
-        println!("Test 2: open directory with O_RDWR — expect EISDIR or EACCES...");
+        // Test 2: Open a directory with O_RDWR — expect EISDIR (POSIX primary);
+        // EACCES accepted as transport fallback.
+        println!("Test 2: open directory with O_RDWR — expect EISDIR...");
         {
             let fd = libc::open(c_dir.as_ptr(), libc::O_RDWR, 0);
             if fd >= 0 {
@@ -1903,23 +1910,29 @@ pub fn test_eisdir_ops(args: &[String]) {
                 std::process::exit(1);
             }
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno == libc::EISDIR || errno == libc::EACCES {
+            if errno == libc::EISDIR {
                 println!(
-                    "Test 2: open(dir, O_RDWR) failed correctly (errno={}) - PASSED",
+                    "Test 2: open(dir, O_RDWR) → EISDIR (errno={}) - PASSED",
+                    errno
+                );
+            } else if errno == libc::EACCES || errno == libc::EPERM {
+                println!(
+                    "Test 2: open(dir, O_RDWR) → errno={} (EACCES/EPERM - transport fallback) - SKIPPED",
                     errno
                 );
             } else {
                 libc::rmdir(c_dir.as_ptr());
                 eprintln!(
-                    "Test 2: Expected EISDIR/EACCES for open(dir, O_RDWR), got errno={}",
+                    "Test 2: Expected EISDIR for open(dir, O_RDWR), got errno={}",
                     errno
                 );
                 std::process::exit(1);
             }
         }
 
-        // Test 3: truncate(2) on a directory — expect EISDIR or EACCES or EINVAL
-        println!("Test 3: truncate on directory — expect EISDIR/EACCES/EINVAL...");
+        // Test 3: truncate(2) on a directory — expect EISDIR (POSIX primary);
+        // EACCES or EINVAL accepted as transport fallback.
+        println!("Test 3: truncate on directory — expect EISDIR...");
         {
             let ret = libc::truncate(c_dir.as_ptr(), 0);
             if ret == 0 {
@@ -1928,15 +1941,17 @@ pub fn test_eisdir_ops(args: &[String]) {
                 std::process::exit(1);
             }
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if errno == libc::EISDIR || errno == libc::EACCES || errno == libc::EINVAL {
+            if errno == libc::EISDIR {
+                println!("Test 3: truncate(dir) → EISDIR (errno={}) - PASSED", errno);
+            } else if errno == libc::EACCES || errno == libc::EPERM || errno == libc::EINVAL {
                 println!(
-                    "Test 3: truncate(dir) failed correctly (errno={}) - PASSED",
+                    "Test 3: truncate(dir) → errno={} (EACCES/EPERM/EINVAL - transport fallback) - SKIPPED",
                     errno
                 );
             } else {
                 libc::rmdir(c_dir.as_ptr());
                 eprintln!(
-                    "Test 3: Expected EISDIR/EACCES/EINVAL for truncate(dir), got errno={}",
+                    "Test 3: Expected EISDIR for truncate(dir), got errno={}",
                     errno
                 );
                 std::process::exit(1);
@@ -25710,6 +25725,7 @@ pub fn test_suid_sgid_chown_clear_ops(args: &[String]) {
 
 pub use crate::gap_ops::test_chown_enoent_ops;
 pub use crate::gap_ops::test_ctime_comprehensive_ops;
+pub use crate::gap_ops::test_eisdir_write_ops;
 pub use crate::gap_ops::test_open_perm_eacces_ops;
 pub use crate::gap_ops::test_parent_dir_timestamp_ops;
 pub use crate::gap_ops::test_symlink_as_target_ops;

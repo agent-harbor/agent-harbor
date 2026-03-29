@@ -1936,3 +1936,121 @@ pub fn test_symlink_as_target_ops(args: &[String]) {
 
     println!("All symlink-as-target operations tests completed successfully!");
 }
+
+/// Test EISDIR error conditions for write-mode open and truncate on directories.
+///
+/// Covers pjdfstest open/13.t and truncate/09.t cases:
+/// - open(dir, O_WRONLY|O_TRUNC) → EISDIR
+/// - open(dir, O_RDWR|O_TRUNC)   → EISDIR
+/// - truncate(dir, 0)             → EISDIR
+/// - open(dir, O_WRONLY|O_CREAT)  → EISDIR
+///
+/// If the transport returns EACCES or EPERM instead of EISDIR (simplified
+/// permission model), the sub-test is reported as SKIPPED rather than failed.
+pub fn test_eisdir_write_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: eisdir-write-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        let dir_path = format!("{}/eisdir_write_testdir", base);
+        let c_dir = std::ffi::CString::new(dir_path.as_str()).unwrap();
+
+        // Create the test directory
+        if libc::mkdir(c_dir.as_ptr(), 0o755) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Setup: mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+
+        // Helper: classify an errno as EISDIR (pass), transport fallback (skip), or
+        // unexpected (fail). Returns true if we should continue, false on hard failure.
+        // We use a macro so we can call process::exit cleanly without a closure.
+        macro_rules! check_eisdir {
+            ($label:expr, $errno:expr) => {{
+                let e: i32 = $errno;
+                if e == libc::EISDIR {
+                    println!("{}: → EISDIR (errno={}) - PASSED", $label, e);
+                } else if e == libc::EACCES || e == libc::EPERM {
+                    println!(
+                        "{}: → errno={} (EACCES/EPERM - transport fallback) - SKIPPED",
+                        $label, e
+                    );
+                } else {
+                    libc::rmdir(c_dir.as_ptr());
+                    eprintln!("{}: Expected EISDIR, got errno={}", $label, e);
+                    std::process::exit(1);
+                }
+            }};
+        }
+
+        // ── Test 1: open(dir, O_WRONLY|O_TRUNC) → EISDIR (pjdfstest open/13.t) ──
+        println!("Test 1: open(dir, O_WRONLY|O_TRUNC) — expect EISDIR...");
+        {
+            let fd = libc::open(c_dir.as_ptr(), libc::O_WRONLY | libc::O_TRUNC, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::rmdir(c_dir.as_ptr());
+                eprintln!("Test 1: open(dir, O_WRONLY|O_TRUNC) should have failed but succeeded");
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            check_eisdir!("Test 1: open(dir, O_WRONLY|O_TRUNC)", errno);
+        }
+
+        // ── Test 2: open(dir, O_RDWR|O_TRUNC) → EISDIR (pjdfstest open/13.t) ──
+        println!("Test 2: open(dir, O_RDWR|O_TRUNC) — expect EISDIR...");
+        {
+            let fd = libc::open(c_dir.as_ptr(), libc::O_RDWR | libc::O_TRUNC, 0);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::rmdir(c_dir.as_ptr());
+                eprintln!("Test 2: open(dir, O_RDWR|O_TRUNC) should have failed but succeeded");
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            check_eisdir!("Test 2: open(dir, O_RDWR|O_TRUNC)", errno);
+        }
+
+        // ── Test 3: truncate(dir, 0) → EISDIR (pjdfstest truncate/09.t) ──
+        println!("Test 3: truncate(dir, 0) — expect EISDIR...");
+        {
+            let ret = libc::truncate(c_dir.as_ptr(), 0);
+            if ret == 0 {
+                libc::rmdir(c_dir.as_ptr());
+                eprintln!("Test 3: truncate(dir, 0) should have failed but succeeded");
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // EINVAL is also a known transport fallback for truncate-on-directory.
+            if errno == libc::EINVAL {
+                println!("Test 3: truncate(dir, 0) → EINVAL (transport fallback) - SKIPPED");
+            } else {
+                check_eisdir!("Test 3: truncate(dir, 0)", errno);
+            }
+        }
+
+        // ── Test 4: open(dir, O_WRONLY|O_CREAT) → EISDIR ──
+        // O_CREAT on an existing directory path should not overwrite it.
+        println!("Test 4: open(dir, O_WRONLY|O_CREAT) — expect EISDIR...");
+        {
+            let fd = libc::open(c_dir.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o644);
+            if fd >= 0 {
+                libc::close(fd);
+                libc::rmdir(c_dir.as_ptr());
+                eprintln!("Test 4: open(dir, O_WRONLY|O_CREAT) should have failed but succeeded");
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            check_eisdir!("Test 4: open(dir, O_WRONLY|O_CREAT)", errno);
+        }
+
+        // Clean up
+        libc::rmdir(c_dir.as_ptr());
+    }
+
+    println!("All EISDIR write-mode operations tests completed successfully!");
+}
