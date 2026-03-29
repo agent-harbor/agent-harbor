@@ -1322,14 +1322,6 @@ test-spell-checking:
 check-test-environment *args:
     scripts/check-test-environment.sh {{args}}
 
-# Set up a persistent FSKit test mount for fast test runs (macOS, no sudo)
-setup-fskit-test-mount:
-    scripts/setup-fskit-test-mount.sh
-
-# Tear down the persistent FSKit test mount
-teardown-fskit-test-mount:
-    scripts/setup-fskit-test-mount.sh --teardown
-
 # Create reusable file-backed filesystems for testing ZFS and Btrfs providers
 # This sets up persistent test environments in ~/.cache/agent-harbor
 create-test-filesystems:
