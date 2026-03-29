@@ -710,3 +710,8 @@ fs_test!(
 );
 fs_test!(test_symlink_as_target_ops, "symlink-as-target-ops");
 fs_test!(test_eisdir_write_ops, "eisdir-write-ops");
+fs_test!(test_fifo_link_attr_ops, "fifo-link-attr-ops");
+fs_test!(test_mkfifo_umask_ops, "mkfifo-umask-ops");
+fs_test!(test_chown_noop_ctime_ops, "chown-noop-ctime-ops");
+fs_test!(test_ftruncate_rdonly_ops, "ftruncate-rdonly-ops");
+fs_test!(test_sticky_bit_nondir_ops, "sticky-bit-nondir-ops");

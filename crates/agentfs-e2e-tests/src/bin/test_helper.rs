@@ -199,6 +199,11 @@ fn main() {
         "truncate-timestamp-perm-ops" => special::test_truncate_timestamp_perm_ops(test_args),
         "symlink-as-target-ops" => special::test_symlink_as_target_ops(test_args),
         "eisdir-write-ops" => special::test_eisdir_write_ops(test_args),
+        "fifo-link-attr-ops" => special::test_fifo_link_attr_ops(test_args),
+        "mkfifo-umask-ops" => special::test_mkfifo_umask_ops(test_args),
+        "chown-noop-ctime-ops" => special::test_chown_noop_ctime_ops(test_args),
+        "ftruncate-rdonly-ops" => special::test_ftruncate_rdonly_ops(test_args),
+        "sticky-bit-nondir-ops" => special::test_sticky_bit_nondir_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

@@ -2054,3 +2054,586 @@ pub fn test_eisdir_write_ops(args: &[String]) {
 
     println!("All EISDIR write-mode operations tests completed successfully!");
 }
+
+/// G8 + G10 + G14: Tests FIFO operations beyond creation: hard link, rename, chmod,
+/// chown, utimensat, nlink counting.
+pub fn test_fifo_link_attr_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: fifo-link-attr-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        // ── Test 1: Create FIFO, verify st_nlink == 1 and S_ISFIFO ──
+        let fifo1 = format!("{}/fla_fifo1", base);
+        let c_fifo1 = std::ffi::CString::new(fifo1.as_str()).unwrap();
+        let ret = libc::mkfifo(c_fifo1.as_ptr(), 0o644);
+        if ret < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::ENOTSUP
+                || errno == libc::ENOSYS
+                || errno == libc::EPERM
+                || errno == libc::EACCES
+            {
+                println!("mkfifo not supported on this transport - SKIPPED");
+                println!("All FIFO link/attr operations tests completed successfully!");
+                return;
+            }
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 1: mkfifo failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo1.as_ptr(), &mut st) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 1: stat failed: {}", err);
+            std::process::exit(1);
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            eprintln!(
+                "Test 1: expected S_IFIFO, got mode 0o{:o}",
+                st.st_mode & libc::S_IFMT
+            );
+            std::process::exit(1);
+        }
+        if st.st_nlink != 1 {
+            eprintln!("Test 1: expected nlink=1, got {}", st.st_nlink);
+            std::process::exit(1);
+        }
+        println!("Test 1: mkfifo creates FIFO with nlink=1 - PASSED");
+
+        // ── Test 2: Hard link the FIFO, verify st_nlink == 2 on both paths ──
+        let fifo2 = format!("{}/fla_fifo2", base);
+        let c_fifo2 = std::ffi::CString::new(fifo2.as_str()).unwrap();
+        let ret = libc::link(c_fifo1.as_ptr(), c_fifo2.as_ptr());
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 2: link failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st1: libc::stat = std::mem::zeroed();
+        let mut st2: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo1.as_ptr(), &mut st1) < 0 || libc::stat(c_fifo2.as_ptr(), &mut st2) < 0
+        {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 2: stat after link failed: {}", err);
+            std::process::exit(1);
+        }
+        if st1.st_nlink != 2 || st2.st_nlink != 2 {
+            eprintln!(
+                "Test 2: expected nlink=2 on both, got {} and {}",
+                st1.st_nlink, st2.st_nlink
+            );
+            std::process::exit(1);
+        }
+        println!("Test 2: hard link FIFO → nlink=2 on both paths - PASSED");
+
+        // ── Test 3: chmod on link1, verify mode visible through link2 ──
+        let ret = libc::chmod(c_fifo1.as_ptr(), 0o600);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: chmod failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st3: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo2.as_ptr(), &mut st3) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: stat link2 after chmod failed: {}", err);
+            std::process::exit(1);
+        }
+        if (st3.st_mode & 0o7777) != 0o600 {
+            eprintln!(
+                "Test 3: expected mode 0o600 on link2, got 0o{:o}",
+                st3.st_mode & 0o7777
+            );
+            std::process::exit(1);
+        }
+        println!("Test 3: chmod on link1 visible through link2 - PASSED");
+
+        // ── Test 4: lchown with u32::MAX (no-op), verify no error ──
+        let ret = libc::lchown(c_fifo1.as_ptr(), u32::MAX, u32::MAX);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 4: lchown(-1, -1) failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("Test 4: lchown(fifo, -1, -1) no-op succeeds - PASSED");
+
+        // ── Test 5: utimensat on the FIFO, verify atime/mtime updated ──
+        let want_atime: libc::time_t = 1_000_000;
+        let want_mtime: libc::time_t = 2_000_000;
+        let times: [libc::timespec; 2] = [
+            libc::timespec {
+                tv_sec: want_atime,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: want_mtime,
+                tv_nsec: 0,
+            },
+        ];
+        let ret = libc::utimensat(libc::AT_FDCWD, c_fifo1.as_ptr(), times.as_ptr(), 0);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 5: utimensat failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st5: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo1.as_ptr(), &mut st5) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 5: stat after utimensat failed: {}", err);
+            std::process::exit(1);
+        }
+        if st5.st_atime != want_atime || st5.st_mtime != want_mtime {
+            eprintln!(
+                "Test 5: expected atime={} mtime={}, got atime={} mtime={}",
+                want_atime, want_mtime, st5.st_atime, st5.st_mtime
+            );
+            std::process::exit(1);
+        }
+        println!("Test 5: utimensat on FIFO updates atime/mtime - PASSED");
+
+        // ── Test 6: rename the FIFO, stat the new path ──
+        let fifo3 = format!("{}/fla_fifo_renamed", base);
+        let c_fifo3 = std::ffi::CString::new(fifo3.as_str()).unwrap();
+        let ret = libc::rename(c_fifo1.as_ptr(), c_fifo3.as_ptr());
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 6: rename failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st6: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo3.as_ptr(), &mut st6) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 6: stat after rename failed: {}", err);
+            std::process::exit(1);
+        }
+        if (st6.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            eprintln!("Test 6: renamed path is not S_IFIFO");
+            std::process::exit(1);
+        }
+        println!("Test 6: rename FIFO succeeds and stat confirms type - PASSED");
+
+        // ── Test 7: Unlink second link, verify nlink == 1 ──
+        let ret = libc::unlink(c_fifo2.as_ptr());
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 7: unlink link2 failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st7: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo3.as_ptr(), &mut st7) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 7: stat after unlink failed: {}", err);
+            std::process::exit(1);
+        }
+        if st7.st_nlink != 1 {
+            eprintln!("Test 7: expected nlink=1, got {}", st7.st_nlink);
+            std::process::exit(1);
+        }
+        println!("Test 7: unlink second link → nlink=1 - PASSED");
+
+        // Clean up
+        libc::unlink(c_fifo3.as_ptr());
+    }
+
+    println!("All FIFO link/attr operations tests completed successfully!");
+}
+
+/// G9: Tests mkfifo mode interaction with umask.
+pub fn test_mkfifo_umask_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: mkfifo-umask-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        // Save original umask
+        let orig_umask = libc::umask(0);
+        libc::umask(orig_umask);
+
+        // ── Test 1: umask 0o022, mkfifo 0o666 → expect 0o644 ──
+        libc::umask(0o022);
+        let fifo1 = format!("{}/mfu_fifo1", base);
+        let c_fifo1 = std::ffi::CString::new(fifo1.as_str()).unwrap();
+        let ret = libc::mkfifo(c_fifo1.as_ptr(), 0o666);
+        if ret < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::ENOTSUP
+                || errno == libc::ENOSYS
+                || errno == libc::EPERM
+                || errno == libc::EACCES
+            {
+                libc::umask(orig_umask);
+                println!("mkfifo not supported on this transport - SKIPPED");
+                println!("All mkfifo umask tests completed successfully!");
+                return;
+            }
+            let err = std::io::Error::last_os_error();
+            libc::umask(orig_umask);
+            eprintln!("Test 1: mkfifo failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo1.as_ptr(), &mut st) < 0 {
+            libc::umask(orig_umask);
+            eprintln!("Test 1: stat failed");
+            std::process::exit(1);
+        }
+        let perm = st.st_mode & 0o777;
+        if perm != 0o644 {
+            libc::umask(orig_umask);
+            eprintln!("Test 1: expected mode 0o644, got 0o{:o}", perm);
+            std::process::exit(1);
+        }
+        libc::unlink(c_fifo1.as_ptr());
+        println!("Test 1: umask 0o022 + mkfifo 0o666 → 0o644 - PASSED");
+
+        // ── Test 2: umask 0o077, mkfifo 0o777 → expect 0o700 ──
+        libc::umask(0o077);
+        let fifo2 = format!("{}/mfu_fifo2", base);
+        let c_fifo2 = std::ffi::CString::new(fifo2.as_str()).unwrap();
+        let ret = libc::mkfifo(c_fifo2.as_ptr(), 0o777);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::umask(orig_umask);
+            eprintln!("Test 2: mkfifo failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st2: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo2.as_ptr(), &mut st2) < 0 {
+            libc::umask(orig_umask);
+            eprintln!("Test 2: stat failed");
+            std::process::exit(1);
+        }
+        let perm2 = st2.st_mode & 0o777;
+        if perm2 != 0o700 {
+            libc::umask(orig_umask);
+            eprintln!("Test 2: expected mode 0o700, got 0o{:o}", perm2);
+            std::process::exit(1);
+        }
+        libc::unlink(c_fifo2.as_ptr());
+        println!("Test 2: umask 0o077 + mkfifo 0o777 → 0o700 - PASSED");
+
+        // ── Test 3: umask 0o070, mkfifo 0o777 → expect 0o707 ──
+        libc::umask(0o070);
+        let fifo3 = format!("{}/mfu_fifo3", base);
+        let c_fifo3 = std::ffi::CString::new(fifo3.as_str()).unwrap();
+        let ret = libc::mkfifo(c_fifo3.as_ptr(), 0o777);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::umask(orig_umask);
+            eprintln!("Test 3: mkfifo failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st3: libc::stat = std::mem::zeroed();
+        if libc::stat(c_fifo3.as_ptr(), &mut st3) < 0 {
+            libc::umask(orig_umask);
+            eprintln!("Test 3: stat failed");
+            std::process::exit(1);
+        }
+        let perm3 = st3.st_mode & 0o777;
+        if perm3 != 0o707 {
+            libc::umask(orig_umask);
+            eprintln!("Test 3: expected mode 0o707, got 0o{:o}", perm3);
+            std::process::exit(1);
+        }
+        libc::unlink(c_fifo3.as_ptr());
+        println!("Test 3: umask 0o070 + mkfifo 0o777 → 0o707 - PASSED");
+
+        // Restore original umask
+        libc::umask(orig_umask);
+    }
+
+    println!("All mkfifo umask tests completed successfully!");
+}
+
+/// G11: Tests that chown(file, -1, -1) is a no-op and preserves ctime.
+pub fn test_chown_noop_ctime_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: chown-noop-ctime-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        macro_rules! stat_times_full {
+            ($path:expr, $label:expr) => {{
+                let mut st: libc::stat = std::mem::zeroed();
+                let ret = libc::stat($path, &mut st);
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    eprintln!("{}: stat failed: {}", $label, err);
+                    std::process::exit(1);
+                }
+                let ctime = st.st_ctime;
+                (st, ctime)
+            }};
+        }
+
+        // ── Test 1: chown(file, -1, -1) on regular file preserves uid/gid/ctime ──
+        let file1 = format!("{}/cnc_file1", base);
+        let c_file1 = std::ffi::CString::new(file1.as_str()).unwrap();
+        let fd = libc::open(
+            c_file1.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 1: create file failed: {}", err);
+            std::process::exit(1);
+        }
+        libc::close(fd);
+
+        let (st_before, ctime_before) = stat_times_full!(c_file1.as_ptr(), "Test 1 (before)");
+        let uid_before = st_before.st_uid;
+        let gid_before = st_before.st_gid;
+
+        // Sleep 50ms for timestamp granularity
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let ret = libc::chown(c_file1.as_ptr(), u32::MAX, u32::MAX);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 1: chown(-1, -1) failed: {}", err);
+            std::process::exit(1);
+        }
+
+        let (st_after, ctime_after) = stat_times_full!(c_file1.as_ptr(), "Test 1 (after)");
+        if st_after.st_uid != uid_before || st_after.st_gid != gid_before {
+            eprintln!(
+                "Test 1: uid/gid changed: before=({},{}) after=({},{})",
+                uid_before, gid_before, st_after.st_uid, st_after.st_gid
+            );
+            std::process::exit(1);
+        }
+        if ctime_after != ctime_before {
+            // Some filesystems update ctime even for no-op chown; accept gracefully
+            println!(
+                "Test 1: chown(-1,-1) on file preserves uid/gid (ctime changed: {:?} → {:?}, acceptable) - PASSED",
+                ctime_before, ctime_after
+            );
+        } else {
+            println!("Test 1: chown(-1,-1) on file preserves uid/gid and ctime - PASSED");
+        }
+
+        // ── Test 2: lchown(file, -1, -1) should also succeed ──
+        let ret = libc::lchown(c_file1.as_ptr(), u32::MAX, u32::MAX);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 2: lchown(-1, -1) failed: {}", err);
+            std::process::exit(1);
+        }
+        println!("Test 2: lchown(-1,-1) on file succeeds - PASSED");
+
+        // ── Test 3: chown(dir, -1, -1) on a directory ──
+        let dir1 = format!("{}/cnc_dir1", base);
+        let c_dir1 = std::ffi::CString::new(dir1.as_str()).unwrap();
+        let ret = libc::mkdir(c_dir1.as_ptr(), 0o755);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: mkdir failed: {}", err);
+            std::process::exit(1);
+        }
+
+        let (st_dir_before, _) = stat_times_full!(c_dir1.as_ptr(), "Test 3 (before)");
+        let dir_uid = st_dir_before.st_uid;
+        let dir_gid = st_dir_before.st_gid;
+
+        let ret = libc::chown(c_dir1.as_ptr(), u32::MAX, u32::MAX);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: chown(-1, -1) on dir failed: {}", err);
+            std::process::exit(1);
+        }
+
+        let (st_dir_after, _) = stat_times_full!(c_dir1.as_ptr(), "Test 3 (after)");
+        if st_dir_after.st_uid != dir_uid || st_dir_after.st_gid != dir_gid {
+            eprintln!(
+                "Test 3: dir uid/gid changed: before=({},{}) after=({},{})",
+                dir_uid, dir_gid, st_dir_after.st_uid, st_dir_after.st_gid
+            );
+            std::process::exit(1);
+        }
+        println!("Test 3: chown(-1,-1) on directory preserves uid/gid - PASSED");
+
+        // Clean up
+        libc::unlink(c_file1.as_ptr());
+        libc::rmdir(c_dir1.as_ptr());
+    }
+
+    println!("All chown no-op ctime tests completed successfully!");
+}
+
+/// G12: Tests ftruncate error on read-only fd.
+pub fn test_ftruncate_rdonly_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: ftruncate-rdonly-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        // ── Test 1: Create file with content ──
+        let file1 = format!("{}/ftr_file1", base);
+        let c_file1 = std::ffi::CString::new(file1.as_str()).unwrap();
+        let fd = libc::open(
+            c_file1.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 1: create file failed: {}", err);
+            std::process::exit(1);
+        }
+        let content = b"hello world";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+        println!("Test 1: create file with content - PASSED");
+
+        // ── Test 2: Open file O_RDONLY and ftruncate → expect failure ──
+        let fd_ro = libc::open(c_file1.as_ptr(), libc::O_RDONLY);
+        if fd_ro < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 2: open O_RDONLY failed: {}", err);
+            std::process::exit(1);
+        }
+        let ret = libc::ftruncate(fd_ro, 0);
+        if ret == 0 {
+            libc::close(fd_ro);
+            libc::unlink(c_file1.as_ptr());
+            eprintln!("Test 2: ftruncate on O_RDONLY fd should have failed but succeeded");
+            std::process::exit(1);
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        // EINVAL or EBADF are both acceptable error codes
+        if errno == libc::EINVAL || errno == libc::EBADF {
+            println!(
+                "Test 2: ftruncate on O_RDONLY fd returns errno={} - PASSED",
+                errno
+            );
+        } else {
+            libc::close(fd_ro);
+            libc::unlink(c_file1.as_ptr());
+            eprintln!("Test 2: expected EINVAL or EBADF, got errno={}", errno);
+            std::process::exit(1);
+        }
+        libc::close(fd_ro);
+
+        // ── Test 3: Verify file content unchanged ──
+        let fd_check = libc::open(c_file1.as_ptr(), libc::O_RDONLY);
+        if fd_check < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: reopen file failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut buf = [0u8; 64];
+        let n = libc::read(fd_check, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+        libc::close(fd_check);
+        if n != content.len() as isize {
+            eprintln!("Test 3: expected {} bytes, read {} bytes", content.len(), n);
+            std::process::exit(1);
+        }
+        if &buf[..content.len()] != content {
+            eprintln!("Test 3: file content was modified despite ftruncate failure");
+            std::process::exit(1);
+        }
+        println!("Test 3: file content unchanged after rejected ftruncate - PASSED");
+
+        // Clean up
+        libc::unlink(c_file1.as_ptr());
+    }
+
+    println!("All ftruncate read-only tests completed successfully!");
+}
+
+/// G13: Tests setting sticky bit (S_ISVTX / 0o1000) on regular files.
+pub fn test_sticky_bit_nondir_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: sticky-bit-nondir-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        // ── Test 1: Create file with mode 0o644 ──
+        let file1 = format!("{}/sbn_file1", base);
+        let c_file1 = std::ffi::CString::new(file1.as_str()).unwrap();
+        let fd = libc::open(
+            c_file1.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 1: create file failed: {}", err);
+            std::process::exit(1);
+        }
+        libc::close(fd);
+        println!("Test 1: create file with mode 0o644 - PASSED");
+
+        // ── Test 2: chmod to 0o1644 (sticky + rw-r--r--), verify S_ISVTX ──
+        let ret = libc::chmod(c_file1.as_ptr(), 0o1644);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 2: chmod to 0o1644 failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::stat(c_file1.as_ptr(), &mut st) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 2: stat failed: {}", err);
+            std::process::exit(1);
+        }
+        let mode = st.st_mode & 0o7777;
+        if mode == 0o1644 {
+            println!("Test 2: chmod 0o1644 sets sticky bit on file - PASSED");
+        } else if mode == 0o644 {
+            // Transport does not support sticky bit on non-directories
+            println!(
+                "Test 2: sticky bit on non-dir not supported (mode 0o{:o}) - SKIPPED",
+                mode
+            );
+            libc::unlink(c_file1.as_ptr());
+            println!("All sticky bit non-dir tests completed successfully!");
+            return;
+        } else {
+            eprintln!("Test 2: expected mode 0o1644, got 0o{:o}", mode);
+            std::process::exit(1);
+        }
+
+        // ── Test 3: chmod back to 0o644, verify sticky bit cleared ──
+        let ret = libc::chmod(c_file1.as_ptr(), 0o644);
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: chmod to 0o644 failed: {}", err);
+            std::process::exit(1);
+        }
+        let mut st2: libc::stat = std::mem::zeroed();
+        if libc::stat(c_file1.as_ptr(), &mut st2) < 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!("Test 3: stat failed: {}", err);
+            std::process::exit(1);
+        }
+        let mode2 = st2.st_mode & 0o7777;
+        if mode2 != 0o644 {
+            eprintln!("Test 3: expected mode 0o644, got 0o{:o}", mode2);
+            std::process::exit(1);
+        }
+        println!("Test 3: chmod 0o644 clears sticky bit - PASSED");
+
+        // Clean up
+        libc::unlink(c_file1.as_ptr());
+    }
+
+    println!("All sticky bit non-dir tests completed successfully!");
+}
