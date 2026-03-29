@@ -285,10 +285,220 @@ pub struct TaskExecutionInfoViewModel {
     pub working_copy_mode: Option<String>,
     /// Filesystem snapshot mode/provider description.
     pub fs_snapshot_mode: Option<String>,
+    /// Requested sandbox profile for this task (for example local/devcontainer/vm).
+    pub sandbox_profile: Option<String>,
+    /// Additional sandbox contract detail shown for auditability.
+    pub sandbox_detail: Option<String>,
     /// Agent software being used (e.g., "claude", "codex", "cursor").
     pub agent: Option<String>,
     /// Model being used (e.g., "sonnet", "gpt-4").
     pub model: Option<String>,
+}
+
+impl TaskExecutionInfoViewModel {
+    pub fn from_launch_contract(
+        params: &ah_core::task_manager::TaskLaunchParams,
+        settings: &Settings,
+    ) -> Self {
+        let mut info = Self::default();
+        info.apply_launch_contract(params, settings);
+        info
+    }
+
+    pub fn merge_missing_from(&mut self, other: &Self) {
+        if self.working_dir.is_none() {
+            self.working_dir = other.working_dir.clone();
+        }
+        if self.project_workspace.is_none() {
+            self.project_workspace = other.project_workspace.clone();
+        }
+        if self.target_branch.is_none() {
+            self.target_branch = other.target_branch.clone();
+        }
+        if self.source_branch.is_none() {
+            self.source_branch = other.source_branch.clone();
+        }
+        if self.working_copy_mode.is_none() {
+            self.working_copy_mode = other.working_copy_mode.clone();
+        }
+        if self.fs_snapshot_mode.is_none() {
+            self.fs_snapshot_mode = other.fs_snapshot_mode.clone();
+        }
+        if self.sandbox_profile.is_none() {
+            self.sandbox_profile = other.sandbox_profile.clone();
+        }
+        if self.sandbox_detail.is_none() {
+            self.sandbox_detail = other.sandbox_detail.clone();
+        }
+        if self.agent.is_none() {
+            self.agent = other.agent.clone();
+        }
+        if self.model.is_none() {
+            self.model = other.model.clone();
+        }
+    }
+
+    /// Apply the effective launch contract that created the task card.
+    ///
+    /// The dashboard currently creates optimistic task cards before the task
+    /// manager reports back richer execution metadata, so we preserve the
+    /// launch-time contract here for Task Info auditing and live QA scenarios.
+    pub fn apply_launch_contract(
+        &mut self,
+        params: &ah_core::task_manager::TaskLaunchParams,
+        settings: &Settings,
+    ) {
+        self.working_copy_mode = Some(format!("{:?}", params.working_copy_mode()));
+
+        if let Some(fs_snapshots) = params.fs_snapshots().map(str::trim).filter(|v| !v.is_empty()) {
+            self.fs_snapshot_mode = Some(fs_snapshots.to_string());
+        } else if let Some(provider) = settings
+            .agent_fs_snapshots_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            self.fs_snapshot_mode = Some(provider.to_string());
+        }
+
+        if let Some(target_branch) = params.target_branch().map(str::trim).filter(|v| !v.is_empty())
+        {
+            self.target_branch = Some(target_branch.to_string());
+        }
+
+        self.sandbox_profile = params
+            .sandbox_profile()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+
+        self.sandbox_detail = match self.sandbox_profile.as_deref() {
+            Some("devcontainer") => Some(
+                params
+                    .devcontainer_path()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(|path| format!("devcontainer ref: {path}"))
+                    .unwrap_or_else(|| "devcontainer ref: default".to_string()),
+            ),
+            Some("vm") => Some(if params.allow_vms() == Some(true) {
+                "vm access: enabled".to_string()
+            } else {
+                "vm sandbox requested".to_string()
+            }),
+            _ => None,
+        };
+    }
+}
+
+fn infer_sandbox_contract_from_launch_command(
+    launch_command: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(command) = launch_command.map(str::trim).filter(|value| !value.is_empty()) else {
+        return (None, None);
+    };
+
+    let normalized = command.to_ascii_lowercase();
+
+    if normalized.contains("--sandbox-type=devcontainer")
+        || normalized.contains("--sandbox-type devcontainer")
+    {
+        return (
+            Some("devcontainer".to_string()),
+            Some("devcontainer requested".to_string()),
+        );
+    }
+
+    if normalized.contains("--sandbox-type=vm")
+        || normalized.contains("--sandbox-type vm")
+        || normalized.contains("--allow-kvm")
+    {
+        let detail = if normalized.contains("--allow-kvm") {
+            "vm access: enabled"
+        } else {
+            "vm sandbox requested"
+        };
+        return (Some("vm".to_string()), Some(detail.to_string()));
+    }
+
+    (None, None)
+}
+
+/// Build the user-facing Task Info modal lines plus the raw working directory
+/// path used by the copy-to-clipboard action.
+pub fn build_task_info_modal_lines(card: &TaskExecutionViewModel) -> (Vec<String>, String) {
+    let working_copy_mode_value =
+        card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
+    let fs_snapshot_mode_value = card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
+    let (inferred_sandbox_profile, inferred_sandbox_detail) =
+        infer_sandbox_contract_from_launch_command(card.launch_command.as_deref());
+    let sandbox_profile_value =
+        card.info.sandbox_profile.as_deref().or(inferred_sandbox_profile.as_deref());
+    let sandbox_detail_value =
+        card.info.sandbox_detail.as_deref().or(inferred_sandbox_detail.as_deref());
+    let agent_value = card.info.agent.as_deref();
+    let model_value = card.info.model.as_deref();
+
+    let working_dir_raw = card
+        .task
+        .working_dir
+        .as_ref()
+        .and_then(|p| p.to_str())
+        .or(card.info.working_dir.as_deref())
+        .unwrap_or("<not available>");
+    let working_dir_value = if let Ok(home) = std::env::var("HOME") {
+        working_dir_raw.replace(&home, "~")
+    } else {
+        working_dir_raw.to_string()
+    };
+
+    let repo_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
+    let working_branch_value = &card.id;
+    let base_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
+
+    let mut lines: Vec<String> = Vec::new();
+
+    lines.push("⚙️ Working Copy Mode:              💾 FS Snapshot Mode:".to_string());
+    lines.push(format!(
+        "\t{:<35}\t{}",
+        working_copy_mode_value, fs_snapshot_mode_value
+    ));
+
+    if sandbox_profile_value.is_some() || sandbox_detail_value.is_some() {
+        lines.push(String::new());
+        lines.push("🧰 Sandbox Profile:                🧪 Sandbox Detail:".to_string());
+        lines.push(format!(
+            "\t{:<35}\t{}",
+            sandbox_profile_value.unwrap_or("<not available>"),
+            sandbox_detail_value.unwrap_or("<not available>")
+        ));
+    }
+
+    if agent_value.is_some() || model_value.is_some() {
+        lines.push(String::new());
+        lines.push("🤖 Agent:                          🧠 Model:".to_string());
+        lines.push(format!(
+            "\t{:<35}\t{}",
+            agent_value.unwrap_or("<not available>"),
+            model_value.unwrap_or("<not available>")
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("📁 Working Directory:".to_string());
+    lines.push(format!("\t{}", working_dir_value));
+
+    lines.push(String::new());
+    lines.push("📦 Repo:".to_string());
+    lines.push(format!("\t{}", repo_value));
+    lines.push(String::new());
+    lines.push("🛠️ Working Branch:".to_string());
+    lines.push(format!("\t{}", working_branch_value));
+    lines.push(String::new());
+    lines.push("🌿 Base Branch:".to_string());
+    lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
+
+    (lines, working_dir_raw.to_string())
 }
 
 /// Type of user input for distinguishing between text and audio input.

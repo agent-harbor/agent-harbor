@@ -65,7 +65,7 @@ use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
     SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
-    TaskMetadataViewModel,
+    TaskMetadataViewModel, build_task_info_modal_lines,
 };
 use ah_core::agent_executor::{AgentExecutor, ah_full_path};
 use ah_core::branches_enumerator::BranchesEnumerator;
@@ -2183,6 +2183,9 @@ impl ViewModel {
             };
 
             let task_id = card.id.clone();
+            let launch_contract =
+                TaskExecutionInfoViewModel::from_launch_contract(&params, &self.settings);
+            self.task_launch_contracts.insert(task_id.clone(), launch_contract.clone());
 
             // Create TaskExecution for the launched task (assume success for now).
             let launch_command_line =
@@ -2217,35 +2220,7 @@ impl ViewModel {
                 };
             }
 
-            // Enrich task info for the info modal using launch parameters and current settings.
-            //
-            // - working_dir / project_workspace / source_branch are initialized inside
-            //   create_task_card_from_execution
-            // - working_copy_mode reflects the core WorkingCopyMode used for this launch
-            // - fs_snapshot_mode comes from the advanced fs_snapshots option when present,
-            //   otherwise from agent defaults in Settings when available
-            // - target_branch comes from launch parameters when set
-            let working_copy_mode_label = format!("{:?}", params.working_copy_mode());
-            task_card.info.working_copy_mode = Some(working_copy_mode_label);
-
-            if let Some(fs_snapshots) = params.fs_snapshots() {
-                let value = fs_snapshots.trim();
-                if !value.is_empty() {
-                    task_card.info.fs_snapshot_mode = Some(value.to_string());
-                }
-            } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
-                let value = provider.trim();
-                if !value.is_empty() {
-                    task_card.info.fs_snapshot_mode = Some(value.to_string());
-                }
-            }
-
-            if let Some(target_branch) = params.target_branch() {
-                let value = target_branch.trim();
-                if !value.is_empty() {
-                    task_card.info.target_branch = Some(value.to_string());
-                }
-            }
+            task_card.info.merge_missing_from(&launch_contract);
 
             task_card.launch_command = launch_command_line;
             let task_card_arc = Arc::new(Mutex::new(task_card));
@@ -3786,6 +3761,7 @@ impl ViewModel {
 
         self.task_cards.remove(task_index);
         self.task_session_ids.remove(&task_id);
+        self.task_launch_contracts.remove(&task_id);
         self.task_focus_session_cursor.remove(&task_id);
 
         if self.task_cards.is_empty() {
@@ -5157,6 +5133,10 @@ pub struct ViewModel {
     pub task_search_filtered_indices: Vec<usize>,
     // Track live session IDs per task so stop actions target the right sessions.
     pub(crate) task_session_ids: std::collections::HashMap<String, Vec<String>>,
+    // Preserve launch-contract metadata keyed by task ID so Task Info can
+    // recover it even if a later task-card refresh rebuilds the visible card
+    // from backend task state alone.
+    pub(crate) task_launch_contracts: std::collections::HashMap<String, TaskExecutionInfoViewModel>,
     // When a task has multiple sessions (arena, multiple instances), stepping into it should be
     // able to focus each individual session pane. We keep a small per-task cursor so repeated
     // activation cycles through the known session IDs.
@@ -5536,6 +5516,7 @@ impl ViewModel {
         )];
         let task_cards = vec![]; // Start with no task cards
         let task_session_ids = std::collections::HashMap::new();
+        let task_launch_contracts = std::collections::HashMap::new();
         let task_focus_session_cursor = std::collections::HashMap::new();
 
         // Extract the initial draft task for modal initialization
@@ -5624,6 +5605,7 @@ impl ViewModel {
             task_search_query: String::new(),
             task_search_filtered_indices: (0..task_cards.len()).collect(),
             task_session_ids,
+            task_launch_contracts,
             task_focus_session_cursor,
             selected_card: 0,
             last_textarea_area: None,
@@ -5902,6 +5884,14 @@ impl ViewModel {
             } => {
                 if !session_ids.is_empty() {
                     self.task_session_ids.insert(task_id.clone(), session_ids.clone());
+                    if let Some(launch_contract) = self.task_launch_contracts.get(&task_id).cloned()
+                    {
+                        for session_id in &session_ids {
+                            self.task_launch_contracts
+                                .entry(session_id.clone())
+                                .or_insert_with(|| launch_contract.clone());
+                        }
+                    }
                     self.task_focus_session_cursor.insert(task_id.clone(), 0);
                     for task_card in &self.task_cards {
                         let Ok(mut card) = task_card.lock() else {
@@ -6074,10 +6064,11 @@ impl ViewModel {
             Msg::Tick => {
                 self.maybe_refresh_agents_catalog();
                 // Handle periodic updates (activity simulation, etc.)
+                let auto_save_changed = self.handle_tick();
                 let had_activity_changes = self.update_active_task_activities();
                 let autocomplete_changed = self.autocomplete.tick();
 
-                if had_activity_changes || autocomplete_changed {
+                if auto_save_changed || had_activity_changes || autocomplete_changed {
                     self.needs_redraw = true;
                 }
             }
@@ -7270,20 +7261,18 @@ impl ViewModel {
         // InputState::preprocess_key_event() in the dashboard event loop,
         // so `key` already has the correct code/modifiers by the time it arrives here.
 
-        if is_shortcut_help_key(&key) {
-            match self.modal_state {
-                ModalState::None => {
-                    self.open_modal(ModalState::ShortcutHelp);
-                    self.needs_redraw = true;
-                    return true;
-                }
-                ModalState::ShortcutHelp => {
-                    self.close_modal(false);
-                    self.needs_redraw = true;
-                    return true;
-                }
-                _ => {}
-            }
+        if self.modal_state == ModalState::ShortcutHelp && is_shortcut_help_toggle_key(&key) {
+            self.close_modal(false);
+            self.needs_redraw = true;
+            return true;
+        }
+
+        if self.modal_state == ModalState::None
+            && is_shortcut_help_open_key(&key, self.is_draft_textarea_focused())
+        {
+            self.open_modal(ModalState::ShortcutHelp);
+            self.needs_redraw = true;
+            return true;
         }
 
         // Autocomplete dropdown "standard" UI behavior:
@@ -7536,6 +7525,8 @@ impl ViewModel {
 
                                     // Update runtime flags from dialog state
                                     self.word_wrap_enabled = settings_state.general.word_wrap;
+                                    self.tui_config.theme =
+                                        Some(settings_state.general.theme.clone());
                                     self.tui_config.high_contrast =
                                         Some(settings_state.general.high_contrast);
 
@@ -7595,6 +7586,7 @@ impl ViewModel {
 
                         // Keep ViewModel flags in sync with dialog state
                         self.word_wrap_enabled = settings_state.general.word_wrap;
+                        self.tui_config.theme = Some(settings_state.general.theme.clone());
                         self.tui_config.high_contrast = Some(settings_state.general.high_contrast);
 
                         settings_state.has_unsaved_changes = false;
@@ -7634,6 +7626,7 @@ impl ViewModel {
 
                         // Update runtime flags from dialog state
                         self.word_wrap_enabled = settings_state.general.word_wrap;
+                        self.tui_config.theme = Some(settings_state.general.theme.clone());
                         self.tui_config.high_contrast = Some(settings_state.general.high_contrast);
 
                         // Best-effort save; on error, keep dialog open so caller can react later
@@ -11359,6 +11352,9 @@ impl ViewModel {
 
             // Keep dialog's high-contrast and word-wrap in sync with current runtime config
             if let Some(dialog) = self.settings_dialog.as_mut() {
+                dialog.general.theme = self.tui_config.theme.clone().unwrap_or_else(|| {
+                    crate::view_model::settings_dialog::DEFAULT_THEME_NAME.to_string()
+                });
                 dialog.general.word_wrap = self.word_wrap_enabled;
                 dialog.general.high_contrast = self.tui_config.high_contrast.unwrap_or(false);
 
@@ -11583,70 +11579,14 @@ impl ViewModel {
             return false;
         };
 
-        let card = match card_arc.lock() {
-            Ok(guard) => guard,
+        let mut card = match card_arc.lock() {
+            Ok(guard) => guard.clone(),
             Err(_) => return false,
         };
-
-        // Prepare user-facing values with sensible fallbacks
-        let working_copy_mode_value =
-            card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
-        let fs_snapshot_mode_value =
-            card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
-        let agent_value = card.info.agent.as_deref();
-        let model_value = card.info.model.as_deref();
-        // Use actual task working_dir if available, otherwise fall back to card.info.working_dir
-        let working_dir_raw = card
-            .task
-            .working_dir
-            .as_ref()
-            .and_then(|p| p.to_str())
-            .or(card.info.working_dir.as_deref())
-            .unwrap_or("<not available>");
-        // Replace home directory with ~ for display
-        let working_dir_value = if let Ok(home) = std::env::var("HOME") {
-            working_dir_raw.replace(&home, "~")
-        } else {
-            working_dir_raw.to_string()
-        };
-        let repo_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
-        // Use task ID for Working Branch (the unique branch created for this task)
-        let working_branch_value = &card.id;
-        let base_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
-
-        let mut lines: Vec<String> = Vec::new();
-
-        // Group 1: Sandbox Configuration (two-column: labels on top, values below)
-        lines.push("⚙️ Working Copy Mode:              💾 FS Snapshot Mode:".to_string());
-        lines.push(format!(
-            "\t{:<35}\t{}",
-            working_copy_mode_value, fs_snapshot_mode_value
-        ));
-
-        // Group 2: Execution Configuration (two-column: labels on top, values below)
-        if agent_value.is_some() || model_value.is_some() {
-            lines.push(String::new()); // spacing
-            lines.push("🤖 Agent:                          🧠 Model:".to_string());
-            let agent_display = agent_value.unwrap_or("<not available>");
-            let model_display = model_value.unwrap_or("<not available>");
-            lines.push(format!("\t{:<35}\t{}", agent_display, model_display));
+        if let Some(launch_contract) = self.task_launch_contracts.get(&card.id) {
+            card.info.merge_missing_from(launch_contract);
         }
-
-        // Group 3: Working Directory (single column: label on top, value below)
-        lines.push(String::new()); // spacing
-        lines.push("📁 Working Directory:".to_string());
-        lines.push(format!("\t{}", working_dir_value));
-
-        // Group 4: Repository Information (single column: label on top, value below each)
-        lines.push(String::new()); // spacing
-        lines.push("📦 Repo:".to_string());
-        lines.push(format!("\t{}", repo_value));
-        lines.push(String::new()); // spacing
-        lines.push("[wrk] Working Branch:".to_string());
-        lines.push(format!("\t{}", working_branch_value));
-        lines.push(String::new()); // spacing
-        lines.push("* Base Branch:".to_string());
-        lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
+        let (lines, working_dir_raw) = build_task_info_modal_lines(&card);
 
         let filtered_options: Vec<FilteredOption> = lines
             .into_iter()
@@ -11660,7 +11600,7 @@ impl ViewModel {
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
             title: "Task Information".to_string(),
-            input_value: working_dir_raw.to_string(),
+            input_value: working_dir_raw,
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
@@ -12136,6 +12076,10 @@ impl ViewModel {
             .map(|repo| repo.id)
             .collect();
 
+        if !draft_infos.is_empty() && self.has_only_startup_placeholder_draft() {
+            self.draft_cards.clear();
+        }
+
         // Only add draft cards from TaskManager if we don't already have any draft cards
         if self.draft_cards.is_empty() {
             // Convert draft TaskInfo to draft cards with embedded tasks
@@ -12193,6 +12137,7 @@ impl ViewModel {
                 .insert(task_execution.id.clone(), vec![task_execution.id.clone()]);
         }
         self.rebuild_task_search_filter();
+        self.update_footer();
 
         // UI is already updated since we pushed the cards directly
 
@@ -12200,6 +12145,17 @@ impl ViewModel {
         // spawned event consumers. The main thread doesn't need to get receivers for them.
 
         Ok(())
+    }
+
+    fn has_only_startup_placeholder_draft(&self) -> bool {
+        let [card] = self.draft_cards.as_slice() else {
+            return false;
+        };
+
+        card.description.lines().iter().all(|line| line.trim().is_empty())
+            && card.dirty_generation == 0
+            && card.last_saved_generation == 0
+            && card.pending_save_request_id.is_none()
     }
 
     /// Get the currently focused draft card (mutable reference)
@@ -13767,10 +13723,23 @@ fn default_shortcut_help_entries() -> Vec<ShortcutHelpEntry> {
     ]
 }
 
-fn is_shortcut_help_key(key: &KeyEvent) -> bool {
+fn is_shortcut_help_toggle_key(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('?'))
         || (matches!(key.code, KeyCode::Char('/')) && key.modifiers.contains(KeyModifiers::SHIFT))
         || (matches!(key.code, KeyCode::Char('/')) && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
+fn is_shortcut_help_open_key(key: &KeyEvent, draft_textarea_focused: bool) -> bool {
+    if matches!(key.code, KeyCode::Char('/')) && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return true;
+    }
+
+    if draft_textarea_focused {
+        return false;
+    }
+
+    matches!(key.code, KeyCode::Char('?'))
+        || (matches!(key.code, KeyCode::Char('/')) && key.modifiers.contains(KeyModifiers::SHIFT))
 }
 
 fn build_modal_options(
@@ -14605,6 +14574,8 @@ impl ViewModel {
             source_branch: Some(task.branch.clone()),
             working_copy_mode: None,
             fs_snapshot_mode: None,
+            sandbox_profile: None,
+            sandbox_detail: None,
             agent: None,
             model: None,
         };
@@ -14666,6 +14637,7 @@ mod tests {
 
     struct NullTaskManager {
         tx: tokio::sync::broadcast::Sender<ah_core::task_manager::SessionEvent>,
+        initial_drafts: Vec<TaskInfo>,
     }
 
     #[async_trait]
@@ -14689,7 +14661,7 @@ mod tests {
         }
 
         async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
-            (Vec::new(), Vec::new())
+            (self.initial_drafts.clone(), Vec::new())
         }
 
         async fn save_draft_task(
@@ -14753,7 +14725,10 @@ mod tests {
             Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::new(
                 EmptyWorkspaceFilesEnumerator,
             ))),
-            Arc::new(NullTaskManager { tx: task_events_tx }),
+            Arc::new(NullTaskManager {
+                tx: task_events_tx,
+                initial_drafts: Vec::new(),
+            }),
             Arc::new(EmptyRepositoriesEnumerator),
             Arc::new(EmptyBranchesEnumerator),
             Arc::new(ah_core::MockAgentsEnumerator::new(
@@ -14780,7 +14755,10 @@ mod tests {
             Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::new(
                 EmptyWorkspaceFilesEnumerator,
             ))),
-            Arc::new(NullTaskManager { tx: task_events_tx }),
+            Arc::new(NullTaskManager {
+                tx: task_events_tx,
+                initial_drafts: Vec::new(),
+            }),
             Arc::new(EmptyRepositoriesEnumerator),
             Arc::new(EmptyBranchesEnumerator),
             Arc::new(ah_core::MockAgentsEnumerator::new(
@@ -14795,6 +14773,36 @@ mod tests {
             ui_tx,
         );
         (vm, ui_rx)
+    }
+
+    fn make_test_view_model_with_initial_drafts(initial_drafts: Vec<TaskInfo>) -> ViewModel {
+        let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+        let (task_events_tx, _task_events_rx) = tokio::sync::broadcast::channel(8);
+        ViewModel::new(
+            Arc::new(EmptyWorkspaceFilesEnumerator),
+            Arc::new(ah_workflows::WorkflowProcessor::new(
+                ah_workflows::WorkflowConfig::default(),
+            )),
+            Arc::new(DefaultWorkspaceTermsEnumerator::new(Arc::new(
+                EmptyWorkspaceFilesEnumerator,
+            ))),
+            Arc::new(NullTaskManager {
+                tx: task_events_tx,
+                initial_drafts,
+            }),
+            Arc::new(EmptyRepositoriesEnumerator),
+            Arc::new(EmptyBranchesEnumerator),
+            Arc::new(ah_core::MockAgentsEnumerator::new(
+                ah_domain_types::AgentCatalog {
+                    agents: Vec::new(),
+                    last_updated: None,
+                    source: None,
+                },
+            )),
+            Settings::default(),
+            crate::tui_config::TuiConfig::default(),
+            ui_tx,
+        )
     }
 
     #[test]
@@ -14821,6 +14829,58 @@ mod tests {
                 "GPT-5.2 Codex (low)".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn load_initial_tasks_replaces_startup_placeholder_with_persisted_draft() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        runtime.block_on(async {
+            let persisted_agents = vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.4".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.4".to_string()),
+                acp_stdio_launch_command: None,
+            }];
+            let mut vm = make_test_view_model_with_initial_drafts(vec![TaskInfo {
+                id: "persisted-draft".to_string(),
+                title: "restored prompt".to_string(),
+                status: "draft".to_string(),
+                repository: "/tmp/restored-repo".to_string(),
+                branch: "restored-branch".to_string(),
+                created_at: "2026-03-29T09:21:01Z".to_string(),
+                models: persisted_agents.clone(),
+                repository_id: None,
+            }]);
+
+            assert_eq!(
+                vm.draft_cards.len(),
+                1,
+                "startup should seed one placeholder draft"
+            );
+            assert!(
+                vm.draft_cards[0].description.lines().iter().all(|line| line.trim().is_empty()),
+                "precondition: startup draft should be the blank placeholder"
+            );
+
+            vm.load_initial_tasks().await.expect("initial tasks should load");
+
+            assert_eq!(
+                vm.draft_cards.len(),
+                1,
+                "persisted startup draft should replace placeholder"
+            );
+            let card = &vm.draft_cards[0];
+            assert_eq!(card.id, "persisted-draft");
+            assert_eq!(card.description.lines().join("\n"), "restored prompt");
+            assert_eq!(card.repository, "/tmp/restored-repo");
+            assert_eq!(card.branch, "restored-branch");
+            assert_eq!(card.selected_agents, persisted_agents);
+        });
     }
 
     #[test]

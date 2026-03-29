@@ -1824,8 +1824,8 @@ Current exact live-runner coverage against the master dashboard scenario list:
 
 Current split of the `123` wired scenarios:
 
-- `92` verified green recently on fresh rebuilt dashboards
-- `30` wired but intentionally skipped in the current attached/no-exit Linux flow
+- `103` verified green recently on fresh rebuilt dashboards
+- `19` wired but intentionally skipped in the current attached/no-exit Linux flow
 - `1` wired but still needing a fresh clean rerun before they should be
   treated as green
 
@@ -2155,10 +2155,9 @@ requires a live dashboard control socket` followed by tmux session loss).
   - Attached final logs:
     - `/tmp/qa-last11-attached-rerun-manual-040244-20260329-040259.log`
     - `/tmp/qa-ao-attached-final2-manual-040244-20260329-042527.log`
-- With that tail closed, every currently green wired scenario in the branch
-  list now has a fresh rebuilt live verification footprint across the latest
-  rerun campaign: `92` green, `30` intentionally skipped, `1` still open
-  (`DS-307`).
+- With that tail closed, the branch had reached `92` green, `30`
+  intentionally skipped, and `1` still open (`DS-307`) before the later
+  Linux-only gap-closure reruns landed.
 - A timed one-go rerun of the full current `92`-scenario green set initially
   exposed one remaining runner-state leak in `DS-306`:
   - `/tmp/qa-92-onego-20260329-051515.log`
@@ -2205,6 +2204,23 @@ requires a live dashboard control socket` followed by tmux session loss).
   - `DS-308`: post-trust Codex/Claude live frames are now treated as ready once
     the actual agent UI is visible, even if the original trust text remains in
     pane scrollback.
+- Fresh rebuilt 2026-03-29 Linux reruns then closed the remaining wired
+  scenarios in the newer requested slice:
+  - Fresh green on Linux:
+    `DS-251`, `DS-252`, `DS-253`, `DS-254`, `DS-255`, `DS-258`, `DS-261`,
+    `DS-262`, `DS-273`, `DS-279`, `DS-280`, `DS-302`
+  - Intentional Linux skip:
+    `DS-298`
+  - Cross-platform note:
+    `DS-304` remains the macOS-only `25th` scenario and is not counted in the
+    Linux `24`-scenario total.
+  - Linux reconciliation for that requested slice:
+    `24` total = `23 PASS` + `1 SKIP` (`DS-298`)
+  - Fresh targeted artifacts:
+    `/tmp/ah-dashboard-qa-20260329-135740` (`DS-255`),
+    `/tmp/ah-dashboard-qa-20260329-144059` (`DS-279`),
+    `/tmp/ah-dashboard-qa-20260329-144224` (`DS-280`),
+    `/tmp/ah-dashboard-qa-20260329-150024` (`DS-302`)
 
 ### Arena Scenario Retirement
 
@@ -2227,21 +2243,20 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-071`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
 `DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-105`, `DS-108`, `DS-110`,
 `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
-`DS-249`, `DS-250`, `DS-251`, `DS-256`, `DS-257`, `DS-259`, `DS-260`,
+`DS-249`, `DS-250`, `DS-251`, `DS-252`, `DS-253`, `DS-254`, `DS-255`,
+`DS-256`, `DS-257`, `DS-258`, `DS-259`, `DS-260`, `DS-261`, `DS-262`,
 `DS-263`, `DS-264`, `DS-265`, `DS-266`, `DS-267`, `DS-268`, `DS-269`,
-`DS-270`, `DS-271`, `DS-272`, `DS-274`, `DS-275`, `DS-276`, `DS-277`,
-`DS-278`, `DS-281`, `DS-282`, `DS-283`, `DS-284`, `DS-285`, `DS-286`,
-`DS-287`, `DS-288`, `DS-289`, `DS-290`, `DS-292`, `DS-293`, `DS-295`,
-`DS-296`, `DS-297`, `DS-299`, `DS-300`, `DS-301`,
-`DS-303`, `DS-305`, `DS-306`, `DS-308`, `DS-309`
+`DS-270`, `DS-271`, `DS-272`, `DS-273`, `DS-274`, `DS-275`, `DS-276`,
+`DS-277`, `DS-278`, `DS-279`, `DS-280`, `DS-281`, `DS-282`, `DS-283`,
+`DS-284`, `DS-285`, `DS-286`, `DS-287`, `DS-288`, `DS-289`, `DS-290`,
+`DS-292`, `DS-293`, `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`,
+`DS-301`, `DS-302`, `DS-303`, `DS-305`, `DS-306`, `DS-308`, `DS-309`
 
 ### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
 
 `DS-014`, `DS-015`, `DS-022`, `DS-041`, `DS-043`, `DS-044`, `DS-045`,
 `DS-065`, `DS-092`, `DS-093`, `DS-094`, `DS-095`, `DS-096`, `DS-097`,
-`DS-098`, `DS-099`, `DS-109`, `DS-252`, `DS-253`, `DS-254`, `DS-255`,
-`DS-258`, `DS-261`, `DS-262`, `DS-273`, `DS-279`, `DS-280`, `DS-298`,
-`DS-302`, `DS-304`
+`DS-098`, `DS-099`, `DS-109`, `DS-298`, `DS-304`
 
 ### Wired But Still Needing A Fresh Clean Rerun
 

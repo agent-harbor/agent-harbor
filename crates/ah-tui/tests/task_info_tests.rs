@@ -54,6 +54,8 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         target_branch: Some("main".to_string()),
         working_copy_mode: Some("Worktree".to_string()),
         fs_snapshot_mode: Some("btrfs".to_string()),
+        sandbox_profile: None,
+        sandbox_detail: None,
         agent: None,
         model: None,
     };
@@ -232,6 +234,117 @@ fn task_info_modal_falls_back_when_no_fields() {
     assert!(texts[13].starts_with('\t'));
     assert!(texts[13].contains("<not available>"));
     assert!(texts[13].contains("{ESC_HINT}"));
+}
+
+#[test]
+fn task_info_modal_includes_sandbox_contract_when_available() {
+    let (mut _log, _log_path) =
+        create_test_log("task_info_modal_includes_sandbox_contract_when_available");
+    let mut vm = new_view_model();
+
+    let mut card = make_sample_task_card();
+    card.info.sandbox_profile = Some("devcontainer".to_string());
+    card.info.sandbox_detail =
+        Some("devcontainer ref: .devcontainer/devcontainer.json".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        texts.iter().any(|line| line.contains("Sandbox Profile:")),
+        "Task Info should render a sandbox-profile label when launch-contract metadata exists"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("devcontainer")),
+        "Task Info should surface the devcontainer contract for auditability"
+    );
+}
+
+#[test]
+fn task_info_modal_infers_devcontainer_contract_from_launch_command() {
+    let (mut _log, _log_path) =
+        create_test_log("task_info_modal_infers_devcontainer_contract_from_launch_command");
+    let mut vm = new_view_model();
+
+    let mut card = make_sample_task_card();
+    card.info.sandbox_profile = None;
+    card.info.sandbox_detail = None;
+    card.launch_command = Some("ah agent start --sandbox --sandbox-type devcontainer".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        texts.iter().any(|line| line.contains("Sandbox Profile:")),
+        "Task Info should render the sandbox section when the launch command carries sandbox flags"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("devcontainer")),
+        "Task Info should infer the devcontainer profile from the launch command when cached metadata is absent"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("devcontainer requested")),
+        "Task Info should surface a best-effort devcontainer detail from the launch command fallback"
+    );
+}
+
+#[test]
+fn task_info_modal_infers_vm_contract_from_launch_command() {
+    let (mut _log, _log_path) =
+        create_test_log("task_info_modal_infers_vm_contract_from_launch_command");
+    let mut vm = new_view_model();
+
+    let mut card = make_sample_task_card();
+    card.info.sandbox_profile = None;
+    card.info.sandbox_detail = None;
+    card.launch_command =
+        Some("ah agent start --sandbox --sandbox-type vm --allow-kvm".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        texts.iter().any(|line| line.contains("Sandbox Profile:")),
+        "Task Info should render the sandbox section when the launch command carries vm flags"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("vm")),
+        "Task Info should infer the vm profile from the launch command when cached metadata is absent"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("vm access: enabled")),
+        "Task Info should infer the VM detail from the launch command when cached metadata is absent"
+    );
 }
 
 #[test]

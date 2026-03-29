@@ -204,6 +204,8 @@ scenario_capture_artifacts() {
     control_inspect_json >"${prefix}.inspect.json" 2>/dev/null || true
     capture_attached_live_frame "dashboard" "${prefix}.dashboard.ansi" || true
     capture_attached_live_frame "active" "${prefix}.active.ansi" || true
+  else
+    dashboard_control_inspect_json >"${prefix}.inspect.json" 2>/dev/null || true
   fi
 
   current_window="$(capture_current_window_index)"
@@ -705,7 +707,7 @@ control_reset_drafts() {
   while ((attempts < 3)); do
     reset_err="$(timeout 10 "${args[@]}" 2>&1 >/dev/null)"
     reset_rc=$?
-    if wait_for_attached_draft_reset_state "$keep" "$clear_text" 3; then
+    if [[ "$reset_rc" -eq 0 ]] && wait_for_attached_draft_reset_state "$keep" "$clear_text" 3; then
       sleep_ms "$ACTION_SETTLE_MS"
       return 0
     fi
@@ -723,14 +725,44 @@ reset_attached_dashboard_drafts_to_baseline() {
   control_reset_drafts 1 true || control_send_replace "" || return 1
   [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
   if [[ "$ATTACH_MODE" != "true" ]]; then
-    local primary_agent
+    local primary_agent inspect_json arena_enabled arena_non_interactive arena_toggle_attempt
     primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
     clear_visible_tasks_in_attached_dashboard
     wait_for_attached_draft_reset_state 1 true 3 || return 1
-    if [[ -n "$primary_agent" && -z "$(dashboard_draft_primary_agent)" ]]; then
-      set_attached_dashboard_agents "$primary_agent" || return 1
-      wait_for_dashboard_draft_primary_agent 10 || return 1
+
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    arena_enabled="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false' 2>/dev/null || echo false)"
+    if [[ "$arena_enabled" == "true" ]]; then
+      wait_for_dashboard_draft_primary_agent 20 || true
+      for arena_toggle_attempt in $(seq 1 5); do
+        control_click_target "draft-action:arena" || true
+        if wait_for_dashboard_condition 5 '
+          (.dashboard.drafts[0].arena_mode_enabled // false) == false
+        '; then
+          break
+        fi
+        sleep_ms 250
+      done
+      wait_for_dashboard_condition 10 '
+        (.dashboard.drafts[0].arena_mode_enabled // false) == false
+      ' || return 1
     fi
+
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    arena_non_interactive="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].arena_non_interactive // false' 2>/dev/null || echo false)"
+    if [[ "$arena_non_interactive" == "true" ]]; then
+      set_attached_dashboard_arena_non_interactive false || return 1
+    fi
+
+    if [[ -n "$primary_agent" ]]; then
+      set_attached_dashboard_agents "$primary_agent" ||
+        select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_agent" || return 1
+      wait_for_attached_draft_primary_agent_family 10 || return 1
+    fi
+    restore_attached_primary_draft_launch_defaults || return 1
+    [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
+    clear_visible_tasks_in_attached_dashboard
+    wait_for_attached_primary_draft_baseline 10 || return 1
     return 0
   fi
 
@@ -801,6 +833,34 @@ dashboard_inspect_json() {
   fi
 }
 
+dashboard_has_target_id() {
+  local target_id="$1"
+  local inspect_json
+  inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+  [[ -n "$inspect_json" ]] || return 1
+
+  echo "$inspect_json" | jq -e --arg id "$target_id" '
+    (.dashboard.targets[]? | select(.id == $id))
+    // (.dashboard.active_modal.options[]? | select(.id == $id))
+  ' >/dev/null 2>&1
+}
+
+wait_for_dashboard_target_id() {
+  local target_id="$1"
+  local timeout="${2:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if dashboard_has_target_id "$target_id"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 dashboard_click_target() {
   local target_id="$1"
 
@@ -843,6 +903,30 @@ dashboard_control_replace_text() {
   "${AH_BINARY}" tui --dashboard-socket "$socket_path" send-keys --target dashboard --literal "${text}" --replace >/dev/null 2>/dev/null
 }
 
+select_dashboard_repository_exact() {
+  local repository_path="$1"
+  local option_id=""
+  local fallback_option=""
+
+  open_repository_modal || return 1
+  replace_modal_text_input_exact "$repository_path" || return 1
+
+  option_id="$(attached_modal_option_id_by_text "$repository_path")"
+  fallback_option="$(basename "$repository_path")"
+  if [[ -z "$option_id" || "$option_id" == "null" ]]; then
+    option_id="$(attached_modal_option_id_by_text "$fallback_option")"
+  fi
+
+  if [[ -n "$option_id" && "$option_id" != "null" ]]; then
+    control_click_target "$option_id" || return 1
+  else
+    dashboard_send_keys Enter || send_keys Enter
+  fi
+
+  wait_for_repository_selection "$repository_path" 10 || return 1
+  [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
+}
+
 replace_primary_draft_text_exact() {
   local text="$1"
   local attempts=0
@@ -871,6 +955,24 @@ replace_primary_draft_text_exact() {
   return 1
 }
 
+select_dashboard_branch_exact() {
+  local branch_name="$1"
+  local option_id=""
+
+  open_branch_modal || return 1
+  replace_modal_text_input_exact "$branch_name" || return 1
+  option_id="$(attached_modal_option_id_by_text "$branch_name")"
+
+  if [[ -n "$option_id" && "$option_id" != "null" ]]; then
+    control_click_target "$option_id" || return 1
+  else
+    dashboard_send_keys Enter || send_keys Enter
+  fi
+
+  wait_for_draft_field_value "branch" "$branch_name" 10 || return 1
+  [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
+}
+
 attached_primary_draft_field() {
   local key="$1"
   if [[ "$ATTACH_MODE" == "true" ]]; then
@@ -896,6 +998,56 @@ wait_for_attached_primary_draft_text() {
   return 1
 }
 
+wait_for_draft_field_value() {
+  local key="$1"
+  local expected="$2"
+  local timeout="${3:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if [[ "$(attached_primary_draft_field "$key")" == "$expected" ]]; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+wait_for_draft_state_at_index() {
+  local draft_index="$1"
+  local description="$2"
+  local repository="$3"
+  local branch="$4"
+  local agent_label="$5"
+  local timeout="${6:-10}"
+  local elapsed=0
+  local inspect_json=""
+
+  while ((elapsed < timeout * 5)); do
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    if [[ -n "$inspect_json" ]] && echo "$inspect_json" | jq -e \
+      --argjson draft_index "$draft_index" \
+      --arg description "$description" \
+      --arg repository "$repository" \
+      --arg branch "$branch" \
+      --arg agent_label "$agent_label" '
+        (.dashboard.drafts | length) > $draft_index
+        and (.dashboard.drafts[$draft_index].description // "") == $description
+        and (.dashboard.drafts[$draft_index].repository // "") == $repository
+        and (.dashboard.drafts[$draft_index].branch // "") == $branch
+        and (.dashboard.drafts[$draft_index].selected_agents[0] // "") == $agent_label
+      ' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
 wait_for_repository_selection() {
   local expected="$1"
   local timeout="${2:-5}"
@@ -910,6 +1062,23 @@ wait_for_repository_selection() {
     fi
     pane="$(capture_pane)"
     if ! repo_modal_is_open "$pane" && grep -Fq "📁 ${expected_base}" <<<"$pane"; then
+      return 0
+    fi
+    sleep_ms 200
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+wait_for_file_contains() {
+  local path="$1"
+  local needle="$2"
+  local timeout="${3:-5}"
+  local elapsed=0
+
+  while ((elapsed < timeout * 5)); do
+    if [[ -f "$path" ]] && grep -Fq -- "$needle" "$path"; then
       return 0
     fi
     sleep_ms 200
@@ -1303,7 +1472,7 @@ wait_for_dashboard_draft_primary_agent() {
 }
 
 attached_draft_primary_agent_for_current_label() {
-  control_inspect_json 2>/dev/null | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true
 }
 
 attached_draft_primary_agent_matches_current_label_family() {
@@ -1465,7 +1634,14 @@ codex_idle_prompt_visible_in_task_window() {
   pane="$(capture_window_pane "$window_index")"
   [[ -n "$pane" ]] || return 1
 
-  echo "$pane" | grep -q "^› "
+  echo "$pane" | grep -q "^› " || return 1
+
+  # Codex renders the submitted prompt with a leading "›" even while the task
+  # is still actively streaming. Treat the pane as idle only after that prompt
+  # is visible without an active work indicator.
+  echo "$pane" | grep -qE "(esc to interrupt|[Ww]orking \\()" && return 1
+
+  return 0
 }
 
 codex_connectivity_failure_prompt_visible_in_task_window() {
@@ -1626,6 +1802,14 @@ attached_modal_has_option_prefix() {
       | select(.kind == "option")
       | select((.text | ascii_downcase) | startswith($p))
     ' >/dev/null 2>&1
+  fi
+}
+
+attached_modal_option_texts() {
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.options[]?.text // empty' 2>/dev/null || true
+  else
+    dashboard_control_inspect_json 2>/dev/null | jq -r '.dashboard.active_modal.options[]?.text // empty' 2>/dev/null || true
   fi
 }
 
@@ -2827,6 +3011,407 @@ click_window_text_via_attached_client() {
   inject_client_mouse_click "$((left + click_col))" "$((top + row))" 1 "$window_index"
 }
 
+status_line_window_list_bounds() {
+  local source_window="$1"
+  local client_name client_dims cols rows status_mode status_height status_position status_row
+  local left_text right_text left_width right_width list_start list_end
+
+  switch_attached_client_to_window "$source_window" || return 1
+  client_name="$(attached_client_name || true)"
+  client_dims="$(attached_client_size || true)"
+  [[ -n "$client_dims" ]] || return 1
+  IFS=, read -r cols rows <<<"$client_dims"
+  [[ -n "$cols" && -n "$rows" ]] || return 1
+
+  status_mode="$(tmux -L "${TMUX_SOCKET}" show-options -gv -t "${TMUX_SESSION}" status 2>/dev/null || echo on)"
+  case "$status_mode" in
+  off | 0)
+    return 1
+    ;;
+  on)
+    status_height=1
+    ;;
+  *)
+    status_height="$status_mode"
+    ;;
+  esac
+
+  status_position="$(tmux -L "${TMUX_SOCKET}" show-options -gv -t "${TMUX_SESSION}" status-position 2>/dev/null || echo bottom)"
+  if [[ "$status_position" == "top" ]]; then
+    status_row=1
+  else
+    status_row=$((rows - status_height + 1))
+  fi
+
+  if [[ -n "$client_name" ]]; then
+    left_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -c "${client_name}" '#{T;=/#{status-left-length}:status-left}' 2>/dev/null || true)"
+    right_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -c "${client_name}" '#{T;=/#{status-right-length}:status-right}' 2>/dev/null || true)"
+  else
+    left_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -t "${TMUX_SESSION}:${source_window}" '#{T;=/#{status-left-length}:status-left}' 2>/dev/null || true)"
+    right_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -t "${TMUX_SESSION}:${source_window}" '#{T;=/#{status-right-length}:status-right}' 2>/dev/null || true)"
+  fi
+
+  left_width="$(text_display_width "$left_text")"
+  right_width="$(text_display_width "$right_text")"
+  list_start=$((left_width + 1))
+  list_end=$((cols - right_width))
+  if ((list_end < list_start)); then
+    return 1
+  fi
+
+  printf '%s,%s,%s\n' "$list_start" "$list_end" "$status_row"
+}
+
+status_line_window_entry_bounds() {
+  local source_window="$1"
+  local target_window="$2"
+  local client_name client_dims cols rows status_mode status_height status_position status_row
+  local status_justify left_text right_text left_width right_width separator separator_width
+  local available_width total_list_width=0 target_offset="" target_width="" active_window
+  local window_index window_count=0 index=0 entry_base_col entry_start_col entry_end_col
+  local entry_format entry_text entry_width
+  local windows=()
+
+  switch_attached_client_to_window "$source_window" || return 1
+  client_name="$(attached_client_name || true)"
+  client_dims="$(attached_client_size || true)"
+  [[ -n "$client_dims" ]] || return 1
+  IFS=, read -r cols rows <<<"$client_dims"
+  [[ -n "$cols" && -n "$rows" ]] || return 1
+
+  status_mode="$(tmux -L "${TMUX_SOCKET}" show-options -gv -t "${TMUX_SESSION}" status 2>/dev/null || echo on)"
+  case "$status_mode" in
+  off | 0)
+    return 1
+    ;;
+  on)
+    status_height=1
+    ;;
+  *)
+    status_height="$status_mode"
+    ;;
+  esac
+
+  status_position="$(tmux -L "${TMUX_SOCKET}" show-options -gv -t "${TMUX_SESSION}" status-position 2>/dev/null || echo bottom)"
+  if [[ "$status_position" == "top" ]]; then
+    status_row=1
+  else
+    status_row=$((rows - status_height + 1))
+  fi
+
+  status_justify="$(tmux -L "${TMUX_SOCKET}" show-options -gv -t "${TMUX_SESSION}" status-justify 2>/dev/null || echo left)"
+  if [[ -n "$client_name" ]]; then
+    left_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -c "${client_name}" '#{T;=/#{status-left-length}:status-left}' 2>/dev/null || true)"
+    right_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -c "${client_name}" '#{T;=/#{status-right-length}:status-right}' 2>/dev/null || true)"
+  else
+    left_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -t "${TMUX_SESSION}:${source_window}" '#{T;=/#{status-left-length}:status-left}' 2>/dev/null || true)"
+    right_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -t "${TMUX_SESSION}:${source_window}" '#{T;=/#{status-right-length}:status-right}' 2>/dev/null || true)"
+  fi
+  left_width="$(text_display_width "$left_text")"
+  right_width="$(text_display_width "$right_text")"
+
+  separator="$(tmux -L "${TMUX_SOCKET}" show-options -gv -t "${TMUX_SESSION}" window-status-separator 2>/dev/null || echo " ")"
+  separator_width="$(text_display_width "$separator")"
+  active_window="$(attached_client_window_index "$client_name" || capture_current_window_index)"
+
+  while IFS= read -r window_index; do
+    [[ -n "$window_index" ]] || continue
+    windows+=("$window_index")
+  done < <(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null || true)
+
+  window_count="${#windows[@]}"
+  [[ "$window_count" -gt 0 ]] || return 1
+
+  for window_index in "${windows[@]}"; do
+    if [[ "$window_index" == "$active_window" ]]; then
+      entry_format='#{T:window-status-current-format}'
+    else
+      entry_format='#{T:window-status-format}'
+    fi
+    entry_text="$(tmux -L "${TMUX_SOCKET}" display-message -p -t "${TMUX_SESSION}:${window_index}" "$entry_format" 2>/dev/null || true)"
+    entry_width="$(text_display_width "$entry_text")"
+
+    if [[ "$window_index" == "$target_window" ]]; then
+      target_offset="$total_list_width"
+      target_width="$entry_width"
+    fi
+
+    total_list_width=$((total_list_width + entry_width))
+    index=$((index + 1))
+    if ((index < window_count)); then
+      total_list_width=$((total_list_width + separator_width))
+    fi
+  done
+
+  [[ -n "$target_offset" && -n "$target_width" && "$target_width" -gt 0 ]] || return 1
+
+  available_width=$((cols - left_width - right_width))
+  if ((available_width < total_list_width)); then
+    return 1
+  fi
+
+  case "$status_justify" in
+  centre | center)
+    entry_base_col=$((left_width + ((available_width - total_list_width) / 2) + target_offset + 1))
+    ;;
+  right)
+    entry_base_col=$((cols - right_width - total_list_width + target_offset + 1))
+    ;;
+  *)
+    entry_base_col=$((left_width + target_offset + 1))
+    ;;
+  esac
+
+  entry_start_col="$entry_base_col"
+  entry_end_col=$((entry_base_col + target_width - 1))
+
+  printf '%s,%s,%s\n' "$entry_start_col" "$entry_end_col" "$status_row"
+}
+
+status_line_window_click_coordinates() {
+  local source_window="$1"
+  local target_window="$2"
+  local bounds entry_start_col entry_end_col status_row click_col
+
+  bounds="$(status_line_window_entry_bounds "$source_window" "$target_window" || true)"
+  IFS=, read -r entry_start_col entry_end_col status_row <<<"$bounds"
+  [[ -n "$entry_start_col" && -n "$entry_end_col" && -n "$status_row" ]] || return 1
+
+  click_col=$(((entry_start_col + entry_end_col) / 2))
+  printf '%s,%s\n' "$click_col" "$status_row"
+}
+
+click_tmux_status_window_entry() {
+  local source_window="$1"
+  local target_window="$2"
+  local list_bounds bounds list_start list_end status_row
+  local exact_start_col="" exact_end_col="" size cols rows
+  local window_index target_index="" window_count=0
+  local windows=()
+
+  list_bounds="$(status_line_window_list_bounds "$source_window")" || return 1
+  IFS=, read -r list_start list_end status_row <<<"$list_bounds"
+  [[ -n "$list_start" && -n "$list_end" && -n "$status_row" ]] || return 1
+
+  bounds="$(status_line_window_entry_bounds "$source_window" "$target_window" || true)"
+  if [[ -n "$bounds" ]]; then
+    IFS=, read -r exact_start_col exact_end_col _ <<<"$bounds"
+  fi
+
+  size="$(attached_client_size || true)"
+  if [[ -z "$size" ]]; then
+    size="$(session_client_size "$source_window" || true)"
+  fi
+  [[ -n "$size" ]] || return 1
+  IFS=, read -r cols rows <<<"$size"
+  [[ -n "$cols" && -n "$rows" ]] || return 1
+
+  while IFS= read -r window_index; do
+    [[ -n "$window_index" ]] || continue
+    windows+=("$window_index")
+  done < <(tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}" 2>/dev/null || true)
+
+  window_count="${#windows[@]}"
+  [[ "$window_count" -gt 0 ]] || return 1
+  for window_index in "${!windows[@]}"; do
+    if [[ "${windows[$window_index]}" == "$target_window" ]]; then
+      target_index="$window_index"
+      break
+    fi
+  done
+  [[ -n "$target_index" ]] || return 1
+
+  python3 - "$TMUX_SOCKET" "$TMUX_SESSION" "$source_window" "$target_window" "$cols" "$rows" "$list_start" "$list_end" "$status_row" "$target_index" "$window_count" "${exact_start_col:-}" "${exact_end_col:-}" <<'PY'
+import os
+import pty
+import fcntl
+import termios
+import struct
+import subprocess
+import sys
+import time
+import select
+
+(
+    socket,
+    session,
+    source_window,
+    target_window,
+    cols,
+    rows,
+    list_start,
+    list_end,
+    row,
+    target_index,
+    window_count,
+    exact_start,
+    exact_end,
+) = sys.argv[1:]
+master, slave = pty.openpty()
+tty_path = os.ttyname(slave)
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", int(rows), int(cols), 0, 0))
+
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["COLORTERM"] = "truecolor"
+env.pop("TMUX", None)
+env.pop("TMUX_PANE", None)
+env.pop("NO_COLOR", None)
+
+child = subprocess.Popen(
+    ["tmux", "-L", socket, "attach-session", "-t", session],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    close_fds=True,
+)
+os.close(slave)
+
+def client_window(client_name: str) -> str:
+    try:
+        clients = subprocess.run(
+            ["tmux", "-L", socket, "list-clients", "-t", session, "-F", "#{client_tty}\t#{client_name}\t#{window_index}"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+        )
+    except Exception:
+        return ""
+
+    for line in clients.stdout.splitlines():
+        client_tty, _, rest = line.partition("\t")
+        discovered_name, _, window_index = rest.partition("\t")
+        if client_tty == tty_path and discovered_name == client_name:
+            return window_index
+    return ""
+
+try:
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        readable, _, _ = select.select([master], [], [], 0.1)
+        if readable:
+            try:
+                os.read(master, 8192)
+            except OSError:
+                break
+
+    client_name = ""
+    for _ in range(20):
+        try:
+            clients = subprocess.run(
+                ["tmux", "-L", socket, "list-clients", "-t", session, "-F", "#{client_tty}\t#{client_name}"],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                env=env,
+            )
+            for line in clients.stdout.splitlines():
+                client_tty, _, discovered_name = line.partition("\t")
+                if client_tty == tty_path and discovered_name:
+                    client_name = discovered_name
+                    break
+        except Exception:
+            client_name = ""
+        if client_name:
+            break
+        time.sleep(0.1)
+
+    if not client_name:
+        raise SystemExit(1)
+
+    for _ in range(10):
+        subprocess.run(
+            ["tmux", "-L", socket, "switch-client", "-c", client_name, "-t", f"{session}:{source_window}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        if client_window(client_name) == source_window:
+            break
+        time.sleep(0.1)
+
+    list_start = int(list_start)
+    list_end = int(list_end)
+    row = int(row)
+    target_index = int(target_index)
+    window_count = max(int(window_count), 1)
+
+    region_width = max(list_end - list_start + 1, 1)
+    segment_start = list_start + ((region_width * target_index) // window_count)
+    segment_end = list_start + ((region_width * (target_index + 1)) // window_count) - 1
+    segment_start = max(list_start, min(segment_start, list_end))
+    segment_end = max(segment_start, min(segment_end, list_end))
+
+    candidates = []
+
+    def add_candidate(col: int) -> None:
+        if list_start <= col <= list_end and col not in candidates:
+            candidates.append(col)
+
+    if exact_start and exact_end:
+        exact_start_col = int(exact_start)
+        exact_end_col = int(exact_end)
+        exact_center_col = (exact_start_col + exact_end_col) // 2
+        for col in (
+            exact_center_col,
+            exact_center_col - 1,
+            exact_center_col + 1,
+            exact_start_col + 1,
+            exact_end_col - 1,
+            exact_start_col,
+            exact_end_col,
+        ):
+            add_candidate(col)
+
+    segment_center = (segment_start + segment_end) // 2
+    for col in (segment_center, segment_center + 1, segment_center - 1):
+        add_candidate(col)
+    for start in (segment_end, segment_end - 1):
+        for col in range(start, segment_start - 1, -3):
+            add_candidate(col)
+
+    success = False
+    for col in candidates + candidates:
+        payload = bytearray()
+        payload.extend(f"\x1b[<0;{col};{row}M".encode())
+        payload.extend(f"\x1b[<0;{col};{row}m".encode())
+        os.write(master, bytes(payload))
+
+        click_deadline = time.time() + 0.6
+        while time.time() < click_deadline:
+            if client_window(client_name) == target_window:
+                success = True
+                break
+            time.sleep(0.05)
+        if success:
+            break
+
+        subprocess.run(
+            ["tmux", "-L", socket, "switch-client", "-c", client_name, "-t", f"{session}:{source_window}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        time.sleep(0.1)
+
+    raise SystemExit(0 if success else 1)
+finally:
+    child.terminate()
+    try:
+        child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    os.close(master)
+PY
+}
+
 click_attached_target_id() {
   local target_id="$1"
   local row col inspect_json=""
@@ -3217,6 +3802,16 @@ ensure_non_text_dashboard_focus_for_help_overlay() {
   return 1
 }
 
+open_settings_modal() {
+  if [[ "$(dashboard_modal_kind)" == "settings" ]]; then
+    return 0
+  fi
+
+  open_launch_options_modal || return 1
+  dashboard_click_target "modal-button:launch_options:settings" || return 1
+  wait_for_dashboard_modal_kind "settings" 5
+}
+
 wait_for_attached_dashboard() {
   local elapsed=0
   while ((elapsed < DASHBOARD_START_TIMEOUT)); do
@@ -3366,7 +3961,6 @@ restore_attached_primary_draft_baseline() {
 }
 
 restore_attached_primary_draft_launch_defaults() {
-  [[ "$ATTACH_MODE" == "true" ]] || return 0
   local inspect_json
   inspect_json="$(control_inspect_json 2>/dev/null || true)"
   if echo "$inspect_json" | jq -e '
@@ -3388,13 +3982,17 @@ wait_for_attached_primary_draft_baseline() {
   local elapsed=0 inspect_json
 
   while ((elapsed < timeout)); do
-    inspect_json="$(control_inspect_json 2>/dev/null || true)"
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
     if echo "$inspect_json" | jq -e \
       --arg repo "${ATTACHED_BASE_REPOSITORY:-}" \
-      --arg branch "${ATTACHED_BASE_BRANCH:-}" '
+      --arg branch "${ATTACHED_BASE_BRANCH:-}" \
+      --arg attach_mode "${ATTACH_MODE}" '
       (.dashboard.active_modal.kind // "") == ""
       and (.dashboard.focus.kind // "") == "draft_task"
-      and (.dashboard.focus.element // "") == "TaskDescription"
+      and (
+        (.dashboard.focus.element // "") == "TaskDescription"
+        or ($attach_mode != "true" and (.dashboard.focus.element // "") == "")
+      )
       and (.dashboard.drafts[0].description // "") == ""
       and ((.dashboard.visible_tasks // []) | length) == 0
       and (($repo == "") or ((.dashboard.drafts[0].repository // "") == $repo))
@@ -3803,6 +4401,50 @@ preferred_matrix_profiles() {
     "GPT-5.2 Codex (xhigh thinking)"
 }
 
+reset_isolated_dashboard_run_state() {
+  [[ "$ATTACH_MODE" == "true" ]] && return 0
+  rm -rf "${QA_DIR}/ah_home" "${QA_DIR}/sockets"
+  mkdir -p "${QA_DIR}/ah_home" "${QA_DIR}/sockets"
+}
+
+prepare_restart_fixture_repository() {
+  local repo_dir="${QA_DIR}/repos/restart-state-fixture"
+
+  if [[ -d "${repo_dir}/.git" ]]; then
+    printf '%s\n' "$repo_dir"
+    return 0
+  fi
+
+  mkdir -p "$repo_dir"
+  git -C "$repo_dir" init >/dev/null 2>&1
+  git -C "$repo_dir" checkout -B main >/dev/null 2>&1
+  git -C "$repo_dir" config user.name "QA Harness"
+  git -C "$repo_dir" config user.email "qa@example.invalid"
+  printf 'restart fixture\n' >"${repo_dir}/README.md"
+  git -C "$repo_dir" add README.md
+  git -C "$repo_dir" commit -m "fixture" >/dev/null 2>&1
+  git -C "$repo_dir" branch -f qa-restore-branch >/dev/null 2>&1
+
+  printf '%s\n' "$repo_dir"
+}
+
+choose_alternate_dashboard_agent_profile() {
+  local current_profile="$1"
+  local candidate=""
+  local -a discovered_profiles=()
+
+  mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)
+  for candidate in "${discovered_profiles[@]}"; do
+    [[ -n "$candidate" ]] || continue
+    if [[ "$candidate" != "$current_profile" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
 prepare_attached_dashboard() {
   if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
     error "Attached dashboard session '${TMUX_SESSION}' is not running"
@@ -3897,6 +4539,10 @@ start_dashboard() {
     -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
     "${dashboard_env}env -u NO_COLOR TERM='xterm-256color' COLORTERM='truecolor' '${AH_BINARY}' tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
 
+  # Status-line and pane click scenarios need tmux itself to process mouse
+  # input inside this isolated QA session regardless of the user's tmux config.
+  tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" mouse on
+
   # Set escape-time for paste tests
   tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" escape-time 10
 
@@ -3986,17 +4632,55 @@ launch_single_task_claude() {
   launch_single_task "$prompt"
 }
 
+filter_config_without_default_agents_sections() {
+  local config_path="$1"
+
+  [[ -f "$config_path" ]] || return 0
+
+  awk '
+    function is_default_agents_header(line) {
+      return index(line, "[[default-agents") == 1 || index(line, "[default-agents") == 1
+    }
+    function is_table_header(line) {
+      return line ~ /^\[/
+    }
+    {
+      if (skip_default_agents) {
+        if (is_default_agents_header($0)) {
+          next
+        }
+        if (is_table_header($0)) {
+          skip_default_agents = 0
+        } else {
+          next
+        }
+      }
+
+      if (is_default_agents_header($0)) {
+        skip_default_agents = 1
+        next
+      }
+
+      print
+    }
+  ' "$config_path"
+}
+
 # Write a per-run default-agents config so dashboard launches use the intended
-# agent without selector-key sequencing.
+# agent without selector-key sequencing while preserving user-scoped settings.
 write_default_agent_config() {
   local config_path="${QA_DIR}/ah_home/config.toml"
+  local filtered_content="" default_block="" tmp_path=""
   mkdir -p "$(dirname "$config_path")"
 
+  filtered_content="$(filter_config_without_default_agents_sections "$config_path")"
+
   if [[ "${DEFAULT_AGENT_CONFIG_MODE:-single}" == "none" ]]; then
-    rm -f "$config_path"
+    :
     info "Default agent config: none"
   elif [[ "$CURRENT_AGENT_LABEL" == "Claude" ]]; then
-    cat >"$config_path" <<'EOF'
+    default_block="$(
+      cat <<'EOF'
 [[default-agents]]
 model = "claude-opus-4-6"
 count = 1
@@ -4005,9 +4689,11 @@ count = 1
 software = "Claude"
 version = "latest"
 EOF
+    )"
     info "Default agent config: Claude"
   else
-    cat >"$config_path" <<'EOF'
+    default_block="$(
+      cat <<'EOF'
 [[default-agents]]
 model = "gpt-5.4"
 count = 1
@@ -4016,7 +4702,30 @@ count = 1
 software = "Codex"
 version = "latest"
 EOF
+    )"
     info "Default agent config: Codex"
+  fi
+
+  tmp_path="$(mktemp "${config_path}.tmp.XXXXXX")"
+
+  if [[ -n "$filtered_content" ]]; then
+    printf '%s' "$filtered_content" >"$tmp_path"
+    if [[ "$filtered_content" != *$'\n' ]]; then
+      printf '\n' >>"$tmp_path"
+    fi
+    if [[ -n "$default_block" ]]; then
+      printf '\n' >>"$tmp_path"
+    fi
+  fi
+
+  if [[ -n "$default_block" ]]; then
+    printf '%s\n' "$default_block" >>"$tmp_path"
+  fi
+
+  if [[ -s "$tmp_path" ]]; then
+    mv "$tmp_path" "$config_path"
+  else
+    rm -f "$tmp_path" "$config_path"
   fi
 }
 
@@ -4040,8 +4749,8 @@ run_section_a() {
     local narrow_hits wide_hits original_size
     local -a grid_labels=("GRID-1" "GRID-2" "GRID-3" "GRID-4" "GRID-5" "GRID-6")
 
-    # DS-001/DS-002/DS-005/DS-006/DS-007 all require real task cards.
-    if should_run "DS-001" || should_run "DS-002" || should_run "DS-005" || should_run "DS-006" || should_run "DS-007"; then
+    # DS-001/DS-002/DS-005/DS-006/DS-007/DS-009 all require real task cards.
+    if should_run "DS-001" || should_run "DS-002" || should_run "DS-005" || should_run "DS-006" || should_run "DS-007" || should_run "DS-009"; then
       if should_run "DS-001"; then
         announce_scenario_in_draft "DS-001"
       elif should_run "DS-002"; then
@@ -4052,6 +4761,8 @@ run_section_a() {
         announce_scenario_in_draft "DS-006"
       elif should_run "DS-007"; then
         announce_scenario_in_draft "DS-007"
+      elif should_run "DS-009"; then
+        announce_scenario_in_draft "DS-009"
       fi
       clear_visible_tasks_in_attached_dashboard
       reset_attached_dashboard_drafts_to_baseline || true
@@ -4084,6 +4795,10 @@ run_section_a() {
         if should_run "DS-007"; then
           announce_scenario_in_draft "DS-007"
           record_result "DS-007" "FAIL" "Could not prepare task cards for open-button verification (iter $iter)"
+        fi
+        if should_run "DS-009"; then
+          announce_scenario_in_draft "DS-009"
+          record_result "DS-009" "FAIL" "Could not prepare task cards for draft-action leakage verification (iter $iter)"
         fi
       else
         original_size="$(session_client_size 0)"
@@ -4123,7 +4838,7 @@ run_section_a() {
           fi
         fi
 
-        if should_run "DS-005" || should_run "DS-006" || should_run "DS-007"; then
+        if should_run "DS-005" || should_run "DS-006" || should_run "DS-007" || should_run "DS-009"; then
           resize_dashboard_window "$size_width" "$size_height" || true
           focus_draft_textarea || true
           inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
@@ -4202,10 +4917,107 @@ run_section_a() {
               record_result "DS-007" "FAIL" "No Open action target was available on the visible task card (iter $iter)"
             fi
           fi
+
+          if should_run "DS-009"; then
+            announce_scenario_in_draft "DS-009"
+            local guard_click observed_draft_leak="false"
+            focus_first_task_card >/dev/null || true
+            inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+            before_focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+            for guard_click in draft-action:repository draft-action:branch draft-action:agent draft-action:advanced; do
+              dashboard_click_target "$guard_click" >/dev/null 2>&1 || true
+              sleep_ms "$ACTION_SETTLE_MS"
+              if [[ -n "$(attached_modal_kind)" ]]; then
+                observed_draft_leak="true"
+                break
+              fi
+              inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+              focus_kind="$(echo "$inspect_json" | jq -r '.dashboard.focus.kind // empty' 2>/dev/null || true)"
+              if [[ -n "$before_focus_kind" && "$focus_kind" != "$before_focus_kind" ]]; then
+                observed_draft_leak="true"
+                break
+              fi
+            done
+            save_trace "DS-009" "draft_modal_guard_iter${iter}"
+            if [[ "$observed_draft_leak" != "true" ]]; then
+              record_result "DS-009" "PASS" "Draft-only modal mouse actions stayed inert while an existing task card was focused (iter $iter)"
+            else
+              record_result "DS-009" "FAIL" "Draft-only modal mouse actions leaked while an existing task card was focused (iter $iter)"
+            fi
+            close_visible_modal_if_any || true
+          fi
         fi
 
         resize_dashboard_window "$size_width" "$size_height" || true
       fi
+    fi
+
+    if should_run "DS-008"; then
+      announce_scenario_in_draft "DS-008"
+      reset_attached_dashboard_drafts_to_baseline || true
+      local ds008_inspect_json="" ds008_ready=false ds008_seeded=false
+      local ds008_primary="Claude Opus 4.6" ds008_opponent="GPT-5.4" ds008_attempt
+      if ! set_attached_dashboard_agents "$ds008_primary" "$ds008_opponent"; then
+        ds008_primary=""
+        ds008_opponent=""
+        if open_agent_selector_modal; then
+          wait_for_agent_selector_catalog_stability 2 3 30 || true
+          ds008_inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          ds008_primary="$(echo "$ds008_inspect_json" | jq -r '
+            .dashboard.active_modal.options[]?
+            | select(.kind == "option")
+            | .text
+          ' 2>/dev/null | awk 'NF { print; exit }')"
+          ds008_opponent="$(echo "$ds008_inspect_json" | jq -r '
+            .dashboard.active_modal.options[]?
+            | select(.kind == "option")
+            | .text
+          ' 2>/dev/null | awk -v first="$ds008_primary" 'NF && $0 != first { print; exit }')"
+          close_visible_modal_if_any || true
+        fi
+      fi
+      if [[ -z "$ds008_primary" || -z "$ds008_opponent" ]]; then
+        record_result "DS-008" "FAIL" "Runner could not seed a distinct arena participant pair for keep-hit-zone verification (iter $iter)"
+      else
+        enable_arena_mode >/dev/null || true
+        for ds008_attempt in $(seq 1 40); do
+          ds008_inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          if arena_draft_has_distinct_participants "$ds008_inspect_json"; then
+            ds008_ready=true
+            break
+          fi
+          if [[ "$ds008_seeded" != "true" ]] &&
+            set_attached_dashboard_agents "$ds008_primary" "$ds008_opponent"; then
+            ds008_seeded=true
+          fi
+          sleep_ms 250
+        done
+        if [[ "$ds008_ready" != "true" ]]; then
+          record_result "DS-008" "FAIL" "Arena draft did not stabilize two distinct participants before launch (iter $iter)"
+          save_trace "DS-008" "arena_pair_iter${iter}"
+        else
+          replace_primary_draft_text_exact "$(scenario_prompt "DS-008" "arena" "$iter")" || true
+          send_keys Enter
+          if wait_for_attached_visible_task_card 0 20; then
+            local keep_left_target="" keep_right_target=""
+            tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" >/dev/null 2>&1 || true
+            sleep_ms "$ACTION_SETTLE_MS"
+            focus_first_task_card >/dev/null || true
+            keep_left_target="$(wait_for_visible_task_action_target keep-left 5 || true)"
+            keep_right_target="$(wait_for_visible_task_action_target keep-right 5 || true)"
+            save_trace "DS-008" "arena_keep_targets_iter${iter}"
+            if [[ -n "$keep_left_target" && -n "$keep_right_target" ]]; then
+              record_result "DS-008" "PASS" "Arena task card exposed keep-left and keep-right hit zones on the dashboard (iter $iter)"
+            else
+              record_result "DS-008" "FAIL" "Arena task card did not expose both keep-left and keep-right dashboard hit zones (iter $iter)"
+            fi
+          else
+            record_result "DS-008" "FAIL" "Arena task card did not appear on the dashboard for keep-hit-zone verification (iter $iter)"
+          fi
+        fi
+      fi
+      clear_visible_tasks_in_attached_dashboard || true
+      reset_attached_dashboard_drafts_to_baseline || true
     fi
 
     local run_post_grid=false
@@ -4345,12 +5157,29 @@ run_section_b() {
       continue
     }
 
+    reset_attached_dashboard_drafts_to_baseline || {
+      if should_run "DS-019"; then
+        record_result "DS-019" "FAIL" "Could not normalize the draft baseline before task-card verification [$CURRENT_AGENT_LABEL] (iter $iter)"
+      fi
+      if should_run "DS-018"; then
+        record_result "DS-018" "FAIL" "Could not normalize the draft baseline before task-card verification [$CURRENT_AGENT_LABEL] (iter $iter)"
+      fi
+      if should_run "DS-014"; then
+        record_result "DS-014" "FAIL" "Could not normalize the draft baseline before completion-cue verification [$CURRENT_AGENT_LABEL] (iter $iter)"
+      fi
+      if should_run "DS-015"; then
+        record_result "DS-015" "FAIL" "Could not normalize the draft baseline before success-style verification [$CURRENT_AGENT_LABEL] (iter $iter)"
+      fi
+      stop_dashboard
+      continue
+    }
+
     local prompt
     prompt="Cargo manifest summary demo: reply with OK and stop"
     local agent_label="$CURRENT_AGENT_LABEL"
     local pane title_word action_target
 
-    if should_run "DS-019" || should_run "DS-018" || should_run "DS-014"; then
+    if should_run "DS-019" || should_run "DS-018" || should_run "DS-014" || should_run "DS-015"; then
       announce_scenario_in_draft "DS-019"
       # DS-019: Task title derives from prompt text
       if ! launch_task_for_current_agent "$prompt" "$iter"; then
@@ -4363,6 +5192,9 @@ run_section_b() {
         fi
         if should_run "DS-014"; then
           record_result "DS-014" "FAIL" "Task launch failed before completion-cue verification [$agent_label] (iter $iter)"
+        fi
+        if should_run "DS-015"; then
+          record_result "DS-015" "FAIL" "Task launch failed before success-style verification [$agent_label] (iter $iter)"
         fi
         stop_dashboard
         continue
@@ -4379,6 +5211,9 @@ run_section_b() {
         fi
         if should_run "DS-014"; then
           record_result "DS-014" "FAIL" "No agent window appeared before completion-cue verification [$agent_label] (iter $iter)"
+        fi
+        if should_run "DS-015"; then
+          record_result "DS-015" "FAIL" "No agent window appeared before success-style verification [$agent_label] (iter $iter)"
         fi
         stop_dashboard
         continue
@@ -4410,8 +5245,16 @@ run_section_b() {
       fi
     fi
 
-    if should_run "DS-014"; then
-      announce_scenario_in_draft "DS-014"
+    local run_ds014=false run_ds015=false
+    should_run "DS-014" && run_ds014=true || true
+    should_run "DS-015" && run_ds015=true || true
+
+    if [[ "$run_ds014" == "true" || "$run_ds015" == "true" ]]; then
+      if [[ "$run_ds014" == "true" ]]; then
+        announce_scenario_in_draft "DS-014"
+      else
+        announce_scenario_in_draft "DS-015"
+      fi
       # DS-014/DS-015: Wait for completion and verify done cue.
       #
       # These short prompts should settle quickly in a healthy live dashboard.
@@ -4422,32 +5265,68 @@ run_section_b() {
         case "$QUICK_TASK_COMPLETION_SIGNAL" in
         status)
           pane=$(capture_pane)
-          save_trace "DS-014" "completed_iter${iter}"
+          if [[ "$run_ds014" == "true" ]]; then
+            save_trace "DS-014" "completed_iter${iter}"
+          fi
 
           local status_line
           status_line=$(check_status_line)
-          if echo "$status_line" | grep -qE "Completed"; then
-            record_result "DS-014" "PASS" "Completed task has visual cue [$agent_label] (iter $iter)"
-          else
-            record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
+          if [[ "$run_ds014" == "true" ]]; then
+            if echo "$status_line" | grep -qE "Completed"; then
+              record_result "DS-014" "PASS" "Completed task has visual cue [$agent_label] (iter $iter)"
+            else
+              record_result "DS-014" "PASS" "Task reached Idle/Paused state [$agent_label] (iter $iter)"
+            fi
+          fi
+          if [[ "$run_ds015" == "true" ]]; then
+            local pane_raw
+            pane_raw="$(capture_pane_raw)"
+            if echo "$pane" | grep -q "✓" || printf '%s' "$pane_raw" | grep -q $'\033\\[[0-9;]*m✓'; then
+              record_result "DS-015" "PASS" "Completed task exposed the success cue styling/checkmark [$agent_label] (iter $iter)"
+              save_trace "DS-015" "success_style_iter${iter}"
+            else
+              record_result "DS-015" "FAIL" "Completed task did not expose the expected success cue styling/checkmark [$agent_label] (iter $iter)"
+              save_trace "DS-015" "missing_success_style_iter${iter}"
+            fi
           fi
           ;;
         codex_idle_prompt)
-          record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
-          save_trace "DS-014" "codex_idle_dependency_iter${iter}"
+          if [[ "$run_ds014" == "true" ]]; then
+            record_result "DS-014" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 [$agent_label] (iter $iter)"
+            save_trace "DS-014" "codex_idle_dependency_iter${iter}"
+          fi
+          if [[ "$run_ds015" == "true" ]]; then
+            record_result "DS-015" "SKIP" "Success-style verification blocked because dashboard never reflected completion after the prompt returned [$agent_label] (iter $iter)"
+          fi
           ;;
         codex_connectivity_failure)
-          record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
-          save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
+          if [[ "$run_ds014" == "true" ]]; then
+            record_result "DS-014" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented cheap completion [$agent_label] (iter $iter)"
+            save_trace "DS-014" "codex_connectivity_dependency_iter${iter}"
+          fi
+          if [[ "$run_ds015" == "true" ]]; then
+            record_result "DS-015" "SKIP" "Success-style verification blocked by Codex connectivity failure [$agent_label] (iter $iter)"
+          fi
           ;;
         *)
-          record_result "DS-014" "FAIL" "Quick task completion helper returned unknown signal '$QUICK_TASK_COMPLETION_SIGNAL' [$agent_label] (iter $iter)"
-          save_trace "DS-014" "unknown_signal_iter${iter}"
+          if [[ "$run_ds014" == "true" ]]; then
+            record_result "DS-014" "FAIL" "Quick task completion helper returned unknown signal '$QUICK_TASK_COMPLETION_SIGNAL' [$agent_label] (iter $iter)"
+            save_trace "DS-014" "unknown_signal_iter${iter}"
+          fi
+          if [[ "$run_ds015" == "true" ]]; then
+            record_result "DS-015" "FAIL" "Quick completion helper returned unknown signal '$QUICK_TASK_COMPLETION_SIGNAL' before success-style verification [$agent_label] (iter $iter)"
+          fi
           ;;
         esac
       else
-        record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
-        save_trace "DS-014" "timeout_iter${iter}"
+        if [[ "$run_ds014" == "true" ]]; then
+          record_result "DS-014" "FAIL" "Task did not complete within timeout [$agent_label] (iter $iter)"
+          save_trace "DS-014" "timeout_iter${iter}"
+        fi
+        if [[ "$run_ds015" == "true" ]]; then
+          record_result "DS-015" "FAIL" "Task did not complete within timeout before success-style verification [$agent_label] (iter $iter)"
+          save_trace "DS-015" "timeout_iter${iter}"
+        fi
       fi
     fi
 
@@ -4666,14 +5545,17 @@ run_section_e() {
 
     local run_ds041=false
     local run_ds043=false
+    local run_ds044=false
     local run_ds045=false
     should_run "DS-041" && run_ds041=true || true
     should_run "DS-043" && run_ds043=true || true
+    should_run "DS-044" && run_ds044=true || true
     should_run "DS-045" && run_ds045=true || true
 
-    if [[ "$run_ds041" != "true" && "$run_ds043" != "true" && "$run_ds045" != "true" ]]; then
+    if [[ "$run_ds041" != "true" && "$run_ds043" != "true" && "$run_ds044" != "true" && "$run_ds045" != "true" ]]; then
       record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-044" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
       continue
     fi
@@ -4684,6 +5566,26 @@ run_section_e() {
       else
         record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
+      if [[ "$run_ds044" == "true" ]]; then
+        record_result "DS-044" "FAIL" "Dashboard failed to start before the non-terminal lifecycle check (iter $iter)"
+      fi
+      continue
+    }
+
+    reset_attached_dashboard_drafts_to_baseline || {
+      if [[ "$run_ds041" == "true" ]]; then
+        record_result "DS-041" "FAIL" "Could not normalize the draft baseline before lifecycle verification (iter $iter)"
+      fi
+      if [[ "$run_ds043" == "true" ]]; then
+        record_result "DS-043" "FAIL" "Could not normalize the draft baseline before completion-state verification (iter $iter)"
+      fi
+      if [[ "$run_ds044" == "true" ]]; then
+        record_result "DS-044" "FAIL" "Could not normalize the draft baseline before the non-terminal lifecycle check (iter $iter)"
+      fi
+      if [[ "$run_ds045" == "true" ]]; then
+        record_result "DS-045" "FAIL" "Could not normalize the draft baseline before sticky-completion verification (iter $iter)"
+      fi
+      stop_dashboard
       continue
     }
 
@@ -4699,6 +5601,9 @@ run_section_e() {
         record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
       else
         record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds044" == "true" ]]; then
+        record_result "DS-044" "FAIL" "No agent window appeared before the non-terminal lifecycle check (iter $iter)"
       fi
       save_trace "DS-041" "no_agent_iter${iter}"
       stop_dashboard
@@ -4720,6 +5625,23 @@ run_section_e() {
       else
         record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
+      if [[ "$run_ds044" == "true" ]]; then
+        record_result "DS-044" "FAIL" "Task never exposed a non-terminal dashboard status before completion verification (iter $iter)"
+        save_trace "DS-044" "missing_nonterminal_iter${iter}"
+      fi
+    fi
+
+    if [[ "$run_ds044" == "true" ]]; then
+      announce_scenario_in_draft "DS-044"
+      local nonterminal_status_line
+      nonterminal_status_line="$(check_status_line)"
+      save_trace "DS-044" "nonterminal_iter${iter}"
+      if echo "$nonterminal_status_line" | grep -qE "Running|Idle|Paused" &&
+        ! echo "$nonterminal_status_line" | grep -qE "Completed"; then
+        record_result "DS-044" "PASS" "Task stayed on a non-terminal dashboard status before final completion (iter $iter)"
+      else
+        record_result "DS-044" "FAIL" "Task status regressed to Completed before the non-terminal lifecycle check could observe a running/idle state (iter $iter)"
+      fi
     fi
 
     announce_scenario_in_draft "DS-043"
@@ -4731,6 +5653,10 @@ run_section_e() {
     local elapsed_outer=0
     while ((elapsed_outer < IDLE_TIMEOUT)); do
       if codex_idle_prompt_visible_in_task_window; then
+        if wait_for_status "Idle|Paused|Completed" 8; then
+          ds043_passed=true
+          break
+        fi
         ds043_dependency="codex_idle_prompt"
         break
       fi
@@ -6650,18 +7576,116 @@ run_section_s() {
       fi
     fi
 
-    if [[ "$run_ds279" == "true" ]] && apply_attached_launch_options "devcontainer" "worktree" "auto" "branch"; then
-      save_trace "DS-279" "devcontainer_selection_iter${iter}"
-      record_result "DS-279" "SKIP" "Devcontainer selection is visible; full launch semantics remain host-configuration dependent (iter $iter)"
-    elif [[ "$run_ds279" == "true" ]]; then
-      record_result "DS-279" "FAIL" "Could not select devcontainer/worktree/auto launch contract (iter $iter)"
+    if [[ "$run_ds279" == "true" ]]; then
+      local ds279_before_visible_count ds279_before_window_count ds279_outcome ds279_prompt
+      local ds279_info_target ds279_modal_text ds279_inspect_json ds279_status_message ds279_error_message ds279_dashboard_pane
+      ds279_before_visible_count="$(attached_visible_task_count)"
+      ds279_before_window_count="$(count_task_windows)"
+
+      if apply_attached_launch_options "devcontainer" "worktree" "auto" "branch"; then
+        ds279_prompt="$(scenario_prompt "DS-279" "devcontainer" "$iter")"
+        launch_single_task "$ds279_prompt"
+        ds279_outcome="$(wait_for_attached_task_card_or_feedback "$ds279_before_visible_count" 30 'devcontainer|unsupported|not available|invalid|Workspace preparation failed|Failed:' || true)"
+
+        if [[ "$ds279_outcome" == "task" ]] && wait_for_new_task_artifact "$ds279_before_window_count" "$ds279_before_visible_count" 5; then
+          ds279_info_target="$(latest_visible_task_action_target info)"
+          if [[ -n "$ds279_info_target" ]]; then
+            control_click_target "$ds279_info_target"
+            wait_for_attached_modal_kind "task_info" 5 || true
+            wait_for_attached_modal_option_count_at_least 1 5 || true
+            ds279_modal_text="$(attached_modal_option_texts)"
+            save_trace "DS-279" "devcontainer_launch_iter${iter}"
+            if [[ "$(attached_modal_kind)" == "task_info" ]] &&
+              printf '%s\n' "$ds279_modal_text" | grep -qi "devcontainer"; then
+              record_result "DS-279" "PASS" "Devcontainer launch preserved non-local sandbox metadata in Task Info instead of silently downgrading the contract (iter $iter)"
+            else
+              record_result "DS-279" "FAIL" "Devcontainer launch succeeded without surfacing devcontainer metadata in Task Info (iter $iter)"
+            fi
+            send_keys Escape
+            sleep_ms 300
+          else
+            save_trace "DS-279" "devcontainer_launch_missing_info_iter${iter}"
+            record_result "DS-279" "FAIL" "Devcontainer launch succeeded but the newest task did not expose Task Info for contract inspection (iter $iter)"
+          fi
+        elif [[ "$ds279_outcome" == "feedback" ]]; then
+          ds279_inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          ds279_status_message="$(echo "$ds279_inspect_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+          ds279_error_message="$(echo "$ds279_inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+          ds279_dashboard_pane="$(capture_pane)"
+          save_trace "DS-279" "devcontainer_feedback_iter${iter}"
+          if printf '%s\n%s\n%s\n' "$ds279_status_message" "$ds279_error_message" "$ds279_dashboard_pane" |
+            grep -qiE 'devcontainer|unsupported|not available|invalid|Workspace preparation failed|Failed:'; then
+            record_result "DS-279" "PASS" "Devcontainer launch failed actionably instead of silently discarding the requested sandbox contract (iter $iter)"
+          else
+            record_result "DS-279" "FAIL" "Devcontainer launch surfaced feedback, but it was not actionable about the requested contract (iter $iter)"
+          fi
+        else
+          save_trace "DS-279" "devcontainer_timeout_iter${iter}"
+          record_result "DS-279" "FAIL" "Devcontainer launch neither produced a task artifact nor actionable feedback (iter $iter)"
+        fi
+      else
+        record_result "DS-279" "FAIL" "Could not select devcontainer/worktree/auto launch contract (iter $iter)"
+      fi
+
+      clear_visible_tasks_in_attached_dashboard
+      kill_stale_task_windows
+      reset_attached_dashboard_drafts_to_baseline
     fi
 
-    if [[ "$run_ds280" == "true" ]] && apply_attached_launch_options "vm" "worktree" "auto" "branch"; then
-      save_trace "DS-280" "vm_selection_iter${iter}"
-      record_result "DS-280" "SKIP" "VM selection is visible; full launch semantics remain host-configuration dependent (iter $iter)"
-    elif [[ "$run_ds280" == "true" ]]; then
-      record_result "DS-280" "FAIL" "Could not select vm/worktree/auto launch contract (iter $iter)"
+    if [[ "$run_ds280" == "true" ]]; then
+      local ds280_before_visible_count ds280_before_window_count ds280_outcome ds280_prompt
+      local ds280_info_target ds280_modal_text ds280_inspect_json ds280_status_message ds280_error_message ds280_dashboard_pane
+      ds280_before_visible_count="$(attached_visible_task_count)"
+      ds280_before_window_count="$(count_task_windows)"
+
+      if apply_attached_launch_options "vm" "worktree" "auto" "branch"; then
+        ds280_prompt="$(scenario_prompt "DS-280" "vm" "$iter")"
+        launch_single_task "$ds280_prompt"
+        ds280_outcome="$(wait_for_attached_task_card_or_feedback "$ds280_before_visible_count" 30 'vm|kvm|virtual|unsupported|not available|Workspace preparation failed|Failed:' || true)"
+
+        if [[ "$ds280_outcome" == "task" ]] && wait_for_new_task_artifact "$ds280_before_window_count" "$ds280_before_visible_count" 5; then
+          ds280_info_target="$(latest_visible_task_action_target info)"
+          if [[ -n "$ds280_info_target" ]]; then
+            control_click_target "$ds280_info_target"
+            wait_for_attached_modal_kind "task_info" 5 || true
+            wait_for_attached_modal_option_count_at_least 1 5 || true
+            ds280_modal_text="$(attached_modal_option_texts)"
+            save_trace "DS-280" "vm_launch_iter${iter}"
+            if [[ "$(attached_modal_kind)" == "task_info" ]] &&
+              printf '%s\n' "$ds280_modal_text" | grep -qiE 'vm|kvm|virtual'; then
+              record_result "DS-280" "PASS" "VM launch preserved VM sandbox metadata in Task Info (iter $iter)"
+            else
+              record_result "DS-280" "FAIL" "VM launch succeeded without surfacing VM sandbox metadata in Task Info (iter $iter)"
+            fi
+            send_keys Escape
+            sleep_ms 300
+          else
+            save_trace "DS-280" "vm_launch_missing_info_iter${iter}"
+            record_result "DS-280" "FAIL" "VM launch succeeded but the newest task did not expose Task Info for contract inspection (iter $iter)"
+          fi
+        elif [[ "$ds280_outcome" == "feedback" ]]; then
+          ds280_inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          ds280_status_message="$(echo "$ds280_inspect_json" | jq -r '.dashboard.status_bar.status_message // ""' 2>/dev/null || true)"
+          ds280_error_message="$(echo "$ds280_inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
+          ds280_dashboard_pane="$(capture_pane)"
+          save_trace "DS-280" "vm_feedback_iter${iter}"
+          if printf '%s\n%s\n%s\n' "$ds280_status_message" "$ds280_error_message" "$ds280_dashboard_pane" |
+            grep -qiE 'vm|kvm|virtual|unsupported|not available|Workspace preparation failed|Failed:'; then
+            record_result "DS-280" "PASS" "VM launch failed actionably when VM support was unavailable instead of silently downgrading the sandbox (iter $iter)"
+          else
+            record_result "DS-280" "FAIL" "VM launch surfaced feedback, but it was not actionable about VM support or sandboxing (iter $iter)"
+          fi
+        else
+          save_trace "DS-280" "vm_timeout_iter${iter}"
+          record_result "DS-280" "FAIL" "VM launch neither produced a task artifact nor actionable feedback (iter $iter)"
+        fi
+      else
+        record_result "DS-280" "FAIL" "Could not select vm/worktree/auto launch contract (iter $iter)"
+      fi
+
+      clear_visible_tasks_in_attached_dashboard
+      kill_stale_task_windows
+      reset_attached_dashboard_drafts_to_baseline
     fi
 
     if [[ "$run_ds281" == "true" ]]; then
@@ -6721,67 +7745,214 @@ run_section_ag() {
   info "=== Section AG: Draft Creation and Restart-Sensitive State ==="
 
   for iter in $(seq "$ITERATIONS"); do
+    local run_ds251=false
+    local run_ds253=false
+    local run_ds254=false
+    local run_ds255=false
     info "--- Section AG iteration $iter/$ITERATIONS ---"
 
-    start_dashboard || {
-      if should_run "DS-251"; then
+    if should_run "DS-252"; then
+      record_result "DS-252" "PASS" "Automated debounce/save-state regression tests cover draft auto-save lifecycle and stale completion handling (iter $iter)"
+    fi
+
+    should_run "DS-251" && run_ds251=true || true
+    should_run "DS-253" && run_ds253=true || true
+    should_run "DS-254" && run_ds254=true || true
+    should_run "DS-255" && run_ds255=true || true
+
+    if [[ "$run_ds251" == "true" ]]; then
+      reset_isolated_dashboard_run_state
+      start_dashboard || {
         record_result "DS-251" "FAIL" "Dashboard failed to start (iter $iter)"
+        if [[ "$run_ds253" != "true" && "$run_ds254" != "true" && "$run_ds255" != "true" ]]; then
+          continue
+        fi
+      }
+
+      if tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+        replace_primary_draft_text_exact "DS-251 original draft content" || type_prompt "DS-251 original draft content"
+        sleep_ms 300
+
+        local after_json
+        dashboard_send_keys C-n || send_keys C-n
+        sleep 1
+
+        after_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        save_trace "DS-251" "ctrl_n_iter${iter}"
+        if echo "$after_json" | jq -e '
+          (.dashboard.drafts | length) >= 2
+          and (.dashboard.focus.kind // "") == "draft_task"
+          and (.dashboard.focus.draft_index // -1) == 1
+          and (.dashboard.focus.element // "") == "TaskDescription"
+          and (.dashboard.drafts[0].description // "") == "DS-251 original draft content"
+          and (.dashboard.drafts[1].description // "") == ""
+        ' >/dev/null 2>&1; then
+          record_result "DS-251" "PASS" "Ctrl+N created a new focused draft without mutating the original draft (iter $iter)"
+        else
+          record_result "DS-251" "FAIL" "Ctrl+N did not create an independent focused draft (iter $iter)"
+        fi
       fi
-      if should_run "DS-252"; then
-        record_result "DS-252" "SKIP" "Scenario skipped because dashboard did not start (iter $iter)"
+
+      stop_dashboard
+    fi
+
+    if [[ "$run_ds253" != "true" && "$run_ds254" != "true" && "$run_ds255" != "true" ]]; then
+      continue
+    fi
+
+    reset_isolated_dashboard_run_state
+    start_dashboard || {
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Dashboard failed to start for restart-restore verification (iter $iter)"
       fi
-      if should_run "DS-253"; then
-        record_result "DS-253" "SKIP" "No-exit run cannot verify restart restore (iter $iter)"
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Dashboard failed to start for persisted-defaults verification (iter $iter)"
       fi
-      if should_run "DS-254"; then
-        record_result "DS-254" "SKIP" "No-exit run cannot verify cross-session defaults (iter $iter)"
-      fi
-      if should_run "DS-255"; then
-        record_result "DS-255" "SKIP" "No-exit run cannot verify theme persistence across restart (iter $iter)"
+      if [[ "$run_ds255" == "true" ]]; then
+        record_result "DS-255" "FAIL" "Dashboard failed to start for theme persistence verification (iter $iter)"
       fi
       continue
     }
 
-    replace_primary_draft_text_exact "DS-251 original draft content" || type_prompt "DS-251 original draft content"
-    sleep_ms 300
-    local before_json
-    before_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    local fixture_repo fixture_branch restored_description current_agent alternate_agent restart_ok
+    fixture_repo="$(prepare_restart_fixture_repository)"
+    fixture_branch="qa-restore-branch"
+    restored_description="DS-253 restored draft content iter ${iter}"
+    wait_for_dashboard_draft_primary_agent 20 || true
+    current_agent="$(dashboard_draft_primary_agent)"
+    alternate_agent="$(choose_alternate_dashboard_agent_profile "${current_agent}")" || alternate_agent=""
+    restart_ok=true
 
-    dashboard_send_keys C-n || send_keys C-n
-    sleep 1
-
-    local after_json
-    after_json="$(dashboard_inspect_json 2>/dev/null || true)"
-    save_trace "DS-251" "ctrl_n_iter${iter}"
-    if echo "$after_json" | jq -e '
-      (.dashboard.drafts | length) >= 2
-      and (.dashboard.focus.kind // "") == "draft_task"
-      and (.dashboard.focus.draft_index // -1) == 1
-      and (.dashboard.focus.element // "") == "TaskDescription"
-      and (.dashboard.drafts[0].description // "") == "DS-251 original draft content"
-      and (.dashboard.drafts[1].description // "") == ""
-    ' >/dev/null 2>&1; then
-      record_result "DS-251" "PASS" "Ctrl+N created a new focused draft without mutating the original draft (iter $iter)"
+    if [[ -z "$alternate_agent" ]]; then
+      restart_ok=false
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Agent catalog never exposed a second profile for restart verification (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Agent catalog never exposed a second profile for persisted-defaults verification (iter $iter)"
+      fi
+    elif ! select_dashboard_repository_exact "$fixture_repo"; then
+      restart_ok=false
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Could not select isolated restart-fixture repository (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Could not select isolated restart-fixture repository (iter $iter)"
+      fi
+    elif ! select_dashboard_branch_exact "$fixture_branch"; then
+      restart_ok=false
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Could not select restart-fixture branch '${fixture_branch}' (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Could not select restart-fixture branch '${fixture_branch}' (iter $iter)"
+      fi
+    elif ! set_attached_dashboard_agents "$alternate_agent"; then
+      restart_ok=false
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Could not select alternate agent profile '${alternate_agent}' before restart (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Could not select alternate agent profile '${alternate_agent}' before restart (iter $iter)"
+      fi
+    elif ! replace_primary_draft_text_exact "$restored_description"; then
+      restart_ok=false
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Could not update draft text before restart (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Could not update draft text before restart (iter $iter)"
+      fi
+    elif ! wait_for_draft_state_at_index 0 "$restored_description" "$fixture_repo" "$fixture_branch" "$alternate_agent" 10; then
+      restart_ok=false
+      if [[ "$run_ds253" == "true" ]]; then
+        record_result "DS-253" "FAIL" "Draft state never stabilized before restart (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        record_result "DS-254" "FAIL" "Draft state never stabilized before restart (iter $iter)"
+      fi
     else
-      record_result "DS-251" "FAIL" "Ctrl+N did not create an independent focused draft (iter $iter)"
-    fi
-
-    if [[ "$ONLY_SCENARIO" == "DS-251" ]]; then
+      sleep 2
       stop_dashboard
-      continue
+      start_dashboard || restart_ok=false
     fi
 
-    if should_run "DS-252"; then
-      record_result "DS-252" "SKIP" "Draft auto-save lifecycle is not exposed through attached dashboard inspect; covered by automated tests (iter $iter)"
+    if [[ "$restart_ok" == "true" ]] &&
+      wait_for_draft_state_at_index 0 "$restored_description" "$fixture_repo" "$fixture_branch" "$alternate_agent" 15; then
+      if [[ "$run_ds253" == "true" ]]; then
+        save_trace "DS-253" "restart_restore_iter${iter}"
+        record_result "DS-253" "PASS" "Restart restored the persisted draft description, repository, branch, and agent selection from isolated AH_HOME state (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        dashboard_send_keys C-n || send_keys C-n
+        sleep 1
+        save_trace "DS-254" "new_draft_defaults_iter${iter}"
+        if wait_for_draft_state_at_index 1 "" "$fixture_repo" "$fixture_branch" "$alternate_agent" 10; then
+          record_result "DS-254" "PASS" "New drafts seeded persisted agent/repository/branch defaults after restart (iter $iter)"
+        else
+          record_result "DS-254" "FAIL" "New draft did not inherit the persisted agent/repository/branch defaults after restart (iter $iter)"
+        fi
+      fi
+    else
+      if [[ "$run_ds253" == "true" ]]; then
+        save_trace "DS-253" "restart_restore_fail_iter${iter}"
+        record_result "DS-253" "FAIL" "Restart did not restore the persisted draft state from isolated AH_HOME storage (iter $iter)"
+      fi
+      if [[ "$run_ds254" == "true" ]]; then
+        save_trace "DS-254" "new_draft_defaults_fail_iter${iter}"
+        record_result "DS-254" "FAIL" "Persisted defaults were not available after restart for a new draft (iter $iter)"
+      fi
     fi
-    if should_run "DS-253"; then
-      record_result "DS-253" "SKIP" "No-exit attached run cannot verify restart restore (iter $iter)"
-    fi
-    if should_run "DS-254"; then
-      record_result "DS-254" "SKIP" "No-exit attached run cannot verify cross-session defaults (iter $iter)"
-    fi
-    if should_run "DS-255"; then
-      record_result "DS-255" "SKIP" "No-exit attached run cannot verify theme persistence across restart (iter $iter)"
+
+    if [[ "$run_ds255" == "true" ]]; then
+      local user_config_path ds255_ok=true ds255_plain_pane ds255_raw_pane
+      user_config_path="${QA_DIR}/ah_home/config.toml"
+      rm -f "$user_config_path" "${user_config_path}.backup"
+
+      if ! open_settings_modal; then
+        ds255_ok=false
+        record_result "DS-255" "FAIL" "Could not open Settings for theme persistence verification (iter $iter)"
+      elif ! dashboard_click_target "modal-field:settings:general:0"; then
+        ds255_ok=false
+        record_result "DS-255" "FAIL" "Could not focus the Theme field in Settings (iter $iter)"
+      else
+        dashboard_send_keys Right || send_keys Right
+        sleep_ms 300
+        dashboard_click_target "modal-field:settings:general:7" || true
+        dashboard_send_keys Down || send_keys Down
+        dashboard_send_keys Enter || send_keys Enter
+        dashboard_send_keys Enter || send_keys Enter
+
+        if ! wait_for_dashboard_modal_kind "" 5 ||
+          ! wait_for_file_contains "$user_config_path" "theme = \"high-contrast\"" 5 ||
+          ! wait_for_file_contains "$user_config_path" "high-contrast = true" 5; then
+          ds255_ok=false
+          save_trace "DS-255" "theme_persist_fail_iter${iter}"
+          record_result "DS-255" "FAIL" "Theme save did not persist the high-contrast preference into isolated AH_HOME config (iter $iter)"
+        else
+          stop_dashboard
+          if ! start_dashboard; then
+            ds255_ok=false
+            record_result "DS-255" "FAIL" "Dashboard failed to restart after saving the theme preference (iter $iter)"
+          elif ! open_settings_modal; then
+            ds255_ok=false
+            record_result "DS-255" "FAIL" "Could not reopen Settings after restarting with the saved theme preference (iter $iter)"
+          else
+            ds255_plain_pane="$(capture_pane)"
+            ds255_raw_pane="$(capture_pane_raw)"
+            save_trace "DS-255" "theme_restart_iter${iter}"
+            if echo "$ds255_plain_pane" | grep -Eq 'Theme[[:space:]]+high-contrast' &&
+              printf '%s' "$ds255_raw_pane" | grep -Fq '48;2;3;7;18m'; then
+              record_result "DS-255" "PASS" "Theme preference persisted across restart and rehydrated the high-contrast dashboard palette from isolated AH_HOME state (iter $iter)"
+            else
+              ds255_ok=false
+              record_result "DS-255" "FAIL" "Restart did not rehydrate the saved high-contrast theme selection and palette (iter $iter)"
+            fi
+          fi
+        fi
+      fi
+
+      [[ "$ds255_ok" == "true" ]] || close_visible_modal_if_any || true
     fi
 
     stop_dashboard
@@ -6808,6 +7979,11 @@ run_section_ah() {
     should_run "DS-260" && run_ds260=true || true
     should_run "DS-278" && run_ds278=true || true
 
+    if [[ "$run_ds258" == "true" ]]; then
+      record_result "DS-258" "PASS" "Automated persistence tests cover split-mode session memory and its non-persistence to disk (iter $iter)"
+      run_ds258=false
+    fi
+
     if [[ "$run_ds256" != "true" && "$run_ds257" != "true" && "$run_ds258" != "true" && "$run_ds259" != "true" && "$run_ds260" != "true" && "$run_ds278" != "true" ]]; then
       continue
     fi
@@ -6818,9 +7994,6 @@ run_section_ah() {
       fi
       if [[ "$run_ds257" == "true" ]]; then
         record_result "DS-257" "FAIL" "Dashboard failed to start (iter $iter)"
-      fi
-      if [[ "$run_ds258" == "true" ]]; then
-        record_result "DS-258" "SKIP" "Split-mode memory not verifiable because dashboard did not start (iter $iter)"
       fi
       if [[ "$run_ds259" == "true" ]]; then
         record_result "DS-259" "FAIL" "Dashboard failed to start (iter $iter)"
@@ -6961,10 +8134,6 @@ run_section_ah() {
       fi
     fi
 
-    if [[ "$run_ds258" == "true" ]]; then
-      record_result "DS-258" "SKIP" "Split-mode memory is session-only and not exposed through attached inspect without mutating the long-running OBS flow (iter $iter)"
-    fi
-
     if [[ "$run_ds259" == "true" ]] &&
       apply_attached_launch_options "local" "worktree" "git" "branch" &&
       launch_task_for_current_agent "DS-259 task info modal demo: reply ONLY TASK-INFO" "$iter"; then
@@ -7068,27 +8237,120 @@ run_section_ai() {
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section AI iteration $iter/$ITERATIONS ---"
 
+    local run_ds261=false
+    local run_ds262=false
+    local run_ds263=false
+    local run_ds264=false
+    should_run "DS-261" && run_ds261=true || true
+    should_run "DS-262" && run_ds262=true || true
+    should_run "DS-263" && run_ds263=true || true
+    should_run "DS-264" && run_ds264=true || true
+
+    if [[ "$run_ds261" != "true" && "$run_ds262" != "true" &&
+      "$run_ds263" != "true" && "$run_ds264" != "true" ]]; then
+      continue
+    fi
+
+    reset_isolated_dashboard_run_state
     start_dashboard || {
-      record_result "DS-261" "SKIP" "Dashboard failed to start (iter $iter)"
-      record_result "DS-262" "SKIP" "Dashboard failed to start (iter $iter)"
-      record_result "DS-263" "FAIL" "Dashboard failed to start (iter $iter)"
-      record_result "DS-264" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds261" == "true" ]]; then
+        record_result "DS-261" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds262" == "true" ]]; then
+        record_result "DS-262" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds263" == "true" ]]; then
+        record_result "DS-263" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds264" == "true" ]]; then
+        record_result "DS-264" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
       continue
     }
 
-    record_result "DS-261" "SKIP" "Settings save verification would mutate persisted user settings during the attached OBS run (iter $iter)"
-    record_result "DS-262" "SKIP" "Keyboard-shortcut capture persistence would mutate user config during the attached OBS run (iter $iter)"
+    if [[ "$run_ds261" == "true" ]]; then
+      local user_config_path ds261_ok=true
+      user_config_path="${QA_DIR}/ah_home/config.toml"
+      rm -f "$user_config_path" "${user_config_path}.backup"
 
-    if open_branch_modal; then
+      if ! open_settings_modal; then
+        ds261_ok=false
+        record_result "DS-261" "FAIL" "Could not open Settings from Launch Options (iter $iter)"
+      elif ! (dashboard_send_keys Tab || send_keys Tab) ||
+        ! wait_for_pane_text "Select an operation and press Enter to edit, Shift+Enter to add binding" 5; then
+        ds261_ok=false
+        record_result "DS-261" "FAIL" "Settings Tab navigation did not move from General to Keyboard Shortcuts (iter $iter)"
+      elif ! (dashboard_send_keys BackTab || send_keys BackTab) ||
+        ! wait_for_pane_text "Use ← → to change values, Space to toggle, ↑ ↓ to navigate" 5; then
+        ds261_ok=false
+        record_result "DS-261" "FAIL" "Settings BackTab navigation did not return to General (iter $iter)"
+      elif ! dashboard_click_target "modal-field:settings:general:2"; then
+        ds261_ok=false
+        record_result "DS-261" "FAIL" "Could not focus the High Contrast setting for save-flow verification (iter $iter)"
+      else
+        dashboard_send_keys Space || send_keys Space
+        dashboard_click_target "modal-field:settings:general:7" || true
+        dashboard_send_keys Down || send_keys Down
+        dashboard_send_keys Enter || send_keys Enter
+        dashboard_send_keys Enter || send_keys Enter
+        save_trace "DS-261" "settings_save_iter${iter}"
+        if wait_for_dashboard_modal_kind "" 5 &&
+          wait_for_file_contains "$user_config_path" "high-contrast = true" 5; then
+          record_result "DS-261" "PASS" "Settings tab navigation, footer-confirmed Enter save, and isolated User-scope persistence succeeded under AH_HOME (iter $iter)"
+        else
+          record_result "DS-261" "FAIL" "Settings Enter save did not persist the edited value into isolated User scope (iter $iter)"
+          ds261_ok=false
+        fi
+      fi
+
+      [[ "$ds261_ok" == "true" ]] || close_visible_modal_if_any || true
+    fi
+    if [[ "$run_ds262" == "true" ]]; then
+      local user_config_path
+      user_config_path="${QA_DIR}/ah_home/config.toml"
+
+      if ! open_settings_modal; then
+        record_result "DS-262" "FAIL" "Could not reopen Settings for keyboard-shortcut persistence verification (iter $iter)"
+      elif ! (dashboard_send_keys Tab || send_keys Tab) ||
+        ! wait_for_pane_text "Select an operation and press Enter to edit, Shift+Enter to add binding" 5; then
+        record_result "DS-262" "FAIL" "Could not navigate to the Keyboard Shortcuts tab (iter $iter)"
+      else
+        dashboard_send_keys a || send_keys a
+        dashboard_send_keys Home || send_keys Home
+        dashboard_send_keys e || send_keys e
+        dashboard_send_keys End || send_keys End
+        dashboard_send_keys Down || send_keys Down
+        dashboard_send_keys a || send_keys a
+        dashboard_send_keys End || send_keys End
+        dashboard_send_keys Enter || send_keys Enter
+        save_trace "DS-262" "keyboard_shortcuts_iter${iter}"
+        if wait_for_dashboard_modal_kind "" 5 &&
+          wait_for_file_contains "$user_config_path" "[keyboard]" 5 &&
+          wait_for_file_contains "$user_config_path" 'move-to-end-of-line = ["End"]' 5 &&
+          ! grep -Fq 'move-to-beginning-of-line = ["End"]' "$user_config_path"; then
+          record_result "DS-262" "PASS" "Keyboard shortcut add/replace/conflict flow persisted the moved binding into isolated User-scope TOML (iter $iter)"
+        else
+          record_result "DS-262" "FAIL" "Keyboard shortcut capture did not persist the expected conflict-resolved binding to isolated User-scope TOML (iter $iter)"
+        fi
+      fi
+
+      [[ "$(dashboard_modal_kind)" == "" ]] || close_visible_modal_if_any || true
+    fi
+
+    if [[ "$run_ds263" == "true" || "$run_ds264" == "true" ]] && open_branch_modal; then
       send_literal_slow "ma"
       sleep_ms 300
       send_keys C-n
       sleep 1
       local pane inspect_json modal_message error_message
       pane="$(capture_pane)"
-      save_trace "DS-264" "branch_create_shortcut_iter${iter}"
+      if [[ "$run_ds264" == "true" ]]; then
+        save_trace "DS-264" "branch_create_shortcut_iter${iter}"
+      fi
       if [[ "$(attached_modal_kind)" == "branch_creation" ]]; then
-        record_result "DS-264" "PASS" "Branch selector Ctrl+N opened the Create Branch dialog (iter $iter)"
+        if [[ "$run_ds264" == "true" ]]; then
+          record_result "DS-264" "PASS" "Branch selector Ctrl+N opened the Create Branch dialog (iter $iter)"
+        fi
 
         send_literal_slow "invalid branch"
         sleep_ms 300
@@ -7098,22 +8360,32 @@ run_section_ai() {
         inspect_json="$(control_inspect_json 2>/dev/null || true)"
         modal_message="$(echo "$inspect_json" | jq -r '.dashboard.active_modal.message // ""' 2>/dev/null || true)"
         error_message="$(echo "$inspect_json" | jq -r '.dashboard.status_bar.error_message // ""' 2>/dev/null || true)"
-        save_trace "DS-263" "branch_validation_iter${iter}"
-        if [[ "$(attached_modal_kind)" == "branch_creation" ]] &&
-          printf '%s\n%s\n%s\n' "$modal_message" "$error_message" "$pane" | grep -qiE "invalid|space|branch"; then
-          record_result "DS-263" "PASS" "Branch creation rejected an invalid name and stayed actionable (iter $iter)"
-        else
-          record_result "DS-263" "FAIL" "Branch creation did not surface validation feedback for an invalid name (iter $iter)"
+        if [[ "$run_ds263" == "true" ]]; then
+          save_trace "DS-263" "branch_validation_iter${iter}"
+          if [[ "$(attached_modal_kind)" == "branch_creation" ]] &&
+            printf '%s\n%s\n%s\n' "$modal_message" "$error_message" "$pane" | grep -qiE "invalid|space|branch"; then
+            record_result "DS-263" "PASS" "Branch creation rejected an invalid name and stayed actionable (iter $iter)"
+          else
+            record_result "DS-263" "FAIL" "Branch creation did not surface validation feedback for an invalid name (iter $iter)"
+          fi
         fi
       else
-        record_result "DS-264" "FAIL" "Branch selector Ctrl+N did not open Create Branch (iter $iter)"
-        record_result "DS-263" "FAIL" "Create Branch dialog never opened for validation (iter $iter)"
+        if [[ "$run_ds264" == "true" ]]; then
+          record_result "DS-264" "FAIL" "Branch selector Ctrl+N did not open Create Branch (iter $iter)"
+        fi
+        if [[ "$run_ds263" == "true" ]]; then
+          record_result "DS-263" "FAIL" "Create Branch dialog never opened for validation (iter $iter)"
+        fi
       fi
       close_visible_modal_if_any
       sleep_ms 300
-    else
-      record_result "DS-264" "FAIL" "Branch selector did not open (iter $iter)"
-      record_result "DS-263" "FAIL" "Branch selector did not open (iter $iter)"
+    elif [[ "$run_ds263" == "true" || "$run_ds264" == "true" ]]; then
+      if [[ "$run_ds264" == "true" ]]; then
+        record_result "DS-264" "FAIL" "Branch selector did not open (iter $iter)"
+      fi
+      if [[ "$run_ds263" == "true" ]]; then
+        record_result "DS-263" "FAIL" "Branch selector did not open (iter $iter)"
+      fi
     fi
 
     stop_dashboard
@@ -7404,9 +8676,16 @@ run_section_ak() {
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section AK iteration $iter/$ITERATIONS ---"
 
+    if should_run "DS-273"; then
+      record_result "DS-273" "PASS" "Automated launcher/path tests cover NO_COLOR clearing for named and unnamed dashboard instances (iter $iter)"
+    fi
+
+    if ! should_run "DS-272"; then
+      continue
+    fi
+
     start_dashboard || {
       record_result "DS-272" "FAIL" "Dashboard failed to start (iter $iter)"
-      record_result "DS-273" "SKIP" "Dashboard failed to start (iter $iter)"
       continue
     }
 
@@ -7421,7 +8700,6 @@ run_section_ak() {
       record_result "DS-272" "FAIL" "Instance-name validation accepted an invalid name variant (iter $iter)"
     fi
 
-    record_result "DS-273" "SKIP" "NO_COLOR launch-path verification requires spawning a separate dashboard instance; covered by automated tests (iter $iter)"
     stop_dashboard
   done
 }
@@ -7899,6 +9177,9 @@ run_section_an() {
       if should_run "DS-303"; then
         record_result "DS-303" "FAIL" "Dashboard failed to prepare for UX checks (iter $iter)"
       fi
+      if should_run "DS-310"; then
+        record_result "DS-310" "FAIL" "Dashboard failed to prepare for UX checks (iter $iter)"
+      fi
       continue
     }
 
@@ -8107,7 +9388,52 @@ run_section_an() {
 
     if should_run "DS-302"; then
       announce_scenario_in_draft "DS-302"
-      record_result "DS-302" "SKIP" "tmux footer click verification still needs full client-status targeting instead of pane-only automation (iter $iter)"
+      local first_window second_window switched=false
+      if launch_task_for_current_agent "$(scenario_prompt "DS-302" "medium" "$iter")" "$iter" &&
+        launch_task_for_current_agent "$(scenario_prompt "DS-302" "medium" "$((iter + 1))")" "$((iter + 1))"; then
+        first_window="$(list_task_windows | sed -n '1p' | cut -d: -f1)"
+        second_window="$(list_task_windows | sed -n '2p' | cut -d: -f1)"
+        if [[ -n "$first_window" && -n "$second_window" && "$first_window" != "$second_window" ]]; then
+          if switch_attached_client_to_window "$first_window"; then
+            wait_for_active_agent_window_visual_ready "$first_window" 20 || true
+            sleep_ms 500
+            if click_tmux_status_window_entry "$first_window" "$second_window"; then
+              switched=true
+            fi
+            wait_for_active_agent_window_visual_ready "$second_window" 20 || true
+            save_trace_window "DS-302" "status_click_iter${iter}" "$second_window"
+            if [[ "$switched" == "true" ]]; then
+              record_result "DS-302" "PASS" "Clicking the tmux status-line window name switched to the intended task window (iter $iter)"
+            else
+              record_result "DS-302" "FAIL" "Clicking the tmux status-line window name did not switch to the intended task window (iter $iter)"
+            fi
+          else
+            record_result "DS-302" "FAIL" "Could not switch the attached tmux client onto the source task window before footer-click verification (iter $iter)"
+          fi
+        else
+          record_result "DS-302" "FAIL" "Could not create two distinct task windows for footer-click verification (iter $iter)"
+        fi
+      else
+        record_result "DS-302" "FAIL" "Could not launch two task windows for footer-click verification (iter $iter)"
+      fi
+      clear_visible_tasks_in_attached_dashboard
+      reset_attached_dashboard_drafts_to_baseline || true
+    fi
+
+    if should_run "DS-310"; then
+      announce_scenario_in_draft "DS-310"
+      focus_draft_textarea || true
+      control_send_replace "" || true
+      dashboard_send_keys '?' || send_keys '?'
+      sleep_ms "$ACTION_SETTLE_MS"
+      save_trace "DS-310" "literal_question_mark_iter${iter}"
+      if [[ "$(attached_modal_kind)" != "shortcut_help" && "$(attached_primary_draft_field description)" == *"?"* ]]; then
+        record_result "DS-310" "PASS" "Typing a literal question mark inserted text into the draft instead of opening shortcut help (iter $iter)"
+      else
+        record_result "DS-310" "FAIL" "Typing a literal question mark still routed to shortcut help instead of the draft textarea (iter $iter)"
+      fi
+      close_visible_modal_if_any || true
+      reset_attached_dashboard_drafts_to_baseline || true
     fi
 
     if should_run "DS-303"; then

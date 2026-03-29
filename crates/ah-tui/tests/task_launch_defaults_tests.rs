@@ -584,6 +584,28 @@ fn render_dashboard(view_model: &mut ViewModel, width: u16, height: u16, theme: 
     framed_ascii(&buffer)
 }
 
+fn active_modal_option_texts(view_model: &ViewModel) -> Vec<String> {
+    view_model
+        .active_modal
+        .as_ref()
+        .map(|modal| {
+            modal
+                .filtered_options
+                .iter()
+                .filter_map(|option| match option {
+                    ah_tui::view_model::agents_selector_model::FilteredOption::Option {
+                        text,
+                        ..
+                    } => Some(text.clone()),
+                    ah_tui::view_model::agents_selector_model::FilteredOption::Separator {
+                        ..
+                    } => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 #[allow(clippy::disallowed_methods)]
 async fn default_launch_options_request_interactive_execution() {
@@ -675,6 +697,251 @@ async fn default_launch_options_request_interactive_execution() {
     assert!(
         !captured.output_config().non_interactive,
         "expected output_config.non_interactive=false (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn mouse_launch_surfaces_saved_devcontainer_contract_in_task_info() {
+    let (mut log, log_path) =
+        common::create_test_log("mouse_launch_surfaces_saved_devcontainer_contract_in_task_info");
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.4".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Codex gpt-5.4".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let mut options =
+        ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+            &vm.settings,
+        );
+    options.sandbox_profile = "devcontainer".to_string();
+    options.working_copy_mode = "worktree".to_string();
+    options.fs_snapshots = "auto".to_string();
+    options.devcontainer_path = ".devcontainer/devcontainer.json".to_string();
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo;
+    card.branch = "main".to_string();
+    card.selected_agents = vec![agent];
+    card.description
+        .insert_str("Verify saved devcontainer launch contract in Task Info");
+    card.advanced_options = Some(options);
+
+    vm.perform_mouse_action(ah_tui::view_model::MouseAction::LaunchTask);
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed unexpectedly (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "captured sandbox_profile={:?} devcontainer_path={:?}",
+        captured.sandbox_profile(),
+        captured.devcontainer_path()
+    )
+    .expect("write log");
+
+    assert_eq!(
+        captured.sandbox_profile(),
+        Some("devcontainer"),
+        "expected launch params to preserve the saved devcontainer profile (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured.devcontainer_path(),
+        Some(".devcontainer/devcontainer.json"),
+        "expected launch params to preserve the saved devcontainer ref (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.task_cards.len(),
+        1,
+        "expected a launched task card to be created immediately (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    let remapped_session_id = "session-devcontainer-live-001".to_string();
+    let original_task_id = vm.task_cards[0].lock().expect("task card lock").id.clone();
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: original_task_id,
+        session_ids: vec![remapped_session_id.clone()],
+    })
+    .expect("task session remap should succeed");
+    if let Ok(mut task_card) = vm.task_cards[0].lock() {
+        task_card.id = remapped_session_id.clone();
+        task_card.task.id = remapped_session_id;
+        task_card.info.sandbox_profile = None;
+        task_card.info.sandbox_detail = None;
+        task_card.launch_command = None;
+    }
+    assert!(
+        vm.open_task_info_for_index(0),
+        "expected Task Info to open for the launched task card (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let texts = active_modal_option_texts(&vm);
+    writeln!(log, "task info lines: {:?}", texts).expect("write log");
+
+    assert!(
+        texts.iter().any(|line| line.contains("Sandbox Profile")),
+        "expected Task Info to render the sandbox section (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("devcontainer")),
+        "expected Task Info to surface the devcontainer profile (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        texts.iter().any(|line| line.contains(".devcontainer/devcontainer.json")),
+        "expected Task Info to surface the saved devcontainer reference (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn mouse_launch_surfaces_saved_vm_contract_in_task_info() {
+    let (mut log, log_path) =
+        common::create_test_log("mouse_launch_surfaces_saved_vm_contract_in_task_info");
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.4".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Codex gpt-5.4".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let mut options =
+        ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+            &vm.settings,
+        );
+    options.sandbox_profile = "vm".to_string();
+    options.working_copy_mode = "worktree".to_string();
+    options.fs_snapshots = "auto".to_string();
+    options.allow_vms = true;
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo;
+    card.branch = "main".to_string();
+    card.selected_agents = vec![agent];
+    card.description.insert_str("Verify saved VM launch contract in Task Info");
+    card.advanced_options = Some(options);
+
+    vm.perform_mouse_action(ah_tui::view_model::MouseAction::LaunchTask);
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed unexpectedly (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "captured sandbox_profile={:?} allow_vms={:?}",
+        captured.sandbox_profile(),
+        captured.allow_vms()
+    )
+    .expect("write log");
+
+    assert_eq!(
+        captured.sandbox_profile(),
+        Some("vm"),
+        "expected launch params to preserve the saved vm profile (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured.allow_vms(),
+        Some(true),
+        "expected launch params to preserve allow_vms=true (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        vm.task_cards.len(),
+        1,
+        "expected a launched task card to be created immediately (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    let remapped_session_id = "session-vm-live-001".to_string();
+    let original_task_id = vm.task_cards[0].lock().expect("task card lock").id.clone();
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: original_task_id,
+        session_ids: vec![remapped_session_id.clone()],
+    })
+    .expect("task session remap should succeed");
+    if let Ok(mut task_card) = vm.task_cards[0].lock() {
+        task_card.id = remapped_session_id.clone();
+        task_card.task.id = remapped_session_id;
+        task_card.info.sandbox_profile = None;
+        task_card.info.sandbox_detail = None;
+        task_card.launch_command = None;
+    }
+    assert!(
+        vm.open_task_info_for_index(0),
+        "expected Task Info to open for the launched task card (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let texts = active_modal_option_texts(&vm);
+    writeln!(log, "task info lines: {:?}", texts).expect("write log");
+
+    assert!(
+        texts.iter().any(|line| line.contains("Sandbox Profile")),
+        "expected Task Info to render the sandbox section (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("vm")),
+        "expected Task Info to surface the vm profile (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("vm access: enabled")),
+        "expected Task Info to surface the VM sandbox detail (log: {})",
         common::format_log_hint(&log_path, &mut log)
     );
 }

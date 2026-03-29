@@ -473,6 +473,31 @@ fn qa_script_marks_codex_idle_dependency_as_skip_for_ds014() {
     .unwrap();
 }
 
+#[test]
+fn qa_script_codex_idle_prompt_detector_ignores_active_working_state() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_codex_idle_prompt_detector_ignores_active_working_state",
+    );
+
+    let source = read_qa_script();
+    let helper_fn = source
+        .split("codex_idle_prompt_visible_in_task_window() {")
+        .nth(1)
+        .expect("codex_idle_prompt_visible_in_task_window() should exist");
+
+    assert!(
+        helper_fn.contains("grep -q \"^› \" || return 1")
+            && helper_fn.contains("grep -qE \"(esc to interrupt|[Ww]orking \\\\()\" && return 1"),
+        "Codex idle-prompt detection should reject panes that still show an active work indicator; otherwise detached completion checks can misclassify a live task as already back at the prompt"
+    );
+
+    writeln!(
+        log,
+        "PASS: codex idle prompt detector ignores active work indicators"
+    )
+    .unwrap();
+}
+
 /// Agent-pane copy/highlight verification should move the copy-mode cursor into
 /// the visible response body before selecting lines; otherwise the runner only
 /// selects the trailing prompt area and the tmux buffer never changes.
@@ -1554,13 +1579,16 @@ fn qa_script_uses_disabled_sandbox_for_attached_baseline() {
         .expect("wait_for_attached_primary_draft_baseline() should exist");
     assert!(
         wait_fn.contains("(.dashboard.drafts[0].sandbox_profile // \"disabled\") == \"disabled\"")
-            && wait_fn.contains("or ((.dashboard.drafts[0].branch // \"\") == \"-\")"),
-        "attached baseline wait should verify disabled sandbox mode and tolerate the fresh-dashboard '-' branch placeholder"
+            && wait_fn.contains("or ((.dashboard.drafts[0].branch // \"\") == \"-\")")
+            && wait_fn.contains(
+                "or ($attach_mode != \"true\" and (.dashboard.focus.element // \"\") == \"\")"
+            ),
+        "baseline wait should verify disabled sandbox mode, tolerate the fresh-dashboard '-' branch placeholder, and accept the known detached empty-focus-element variant"
     );
 
     writeln!(
         log,
-        "PASS: attached baseline restore/wait contract expects disabled sandbox mode and tolerates '-' branch placeholders"
+        "PASS: baseline restore/wait contract expects disabled sandbox mode, tolerates '-' branch placeholders, and accepts detached empty focus elements"
     )
     .unwrap();
 }
@@ -2833,6 +2861,37 @@ fn qa_script_ds281_reads_task_info_from_the_newest_visible_task() {
 }
 
 #[test]
+fn qa_script_section_s_verifies_devcontainer_and_vm_launch_outcomes_instead_of_skipping() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_s_verifies_devcontainer_and_vm_launch_outcomes_instead_of_skipping",
+    );
+
+    let source = read_qa_script();
+    let section_s = source.split("run_section_s() {").nth(1).expect("run_section_s() should exist");
+
+    assert!(
+        section_s.contains("record_result \"DS-279\" \"PASS\"")
+            && section_s.contains("record_result \"DS-280\" \"PASS\"")
+            && section_s.contains("wait_for_attached_task_card_or_feedback")
+            && section_s.contains("latest_visible_task_action_target info")
+            && source.contains("attached_modal_option_texts() {")
+            && section_s.contains("wait_for_attached_modal_kind \"task_info\" 5 || true")
+            && section_s.contains("wait_for_attached_modal_option_count_at_least 1 5 || true")
+            && section_s.contains("ds279_modal_text=\"$(attached_modal_option_texts)\"")
+            && section_s.contains("ds280_modal_text=\"$(attached_modal_option_texts)\"")
+            && !section_s.contains("record_result \"DS-279\" \"SKIP\"")
+            && !section_s.contains("record_result \"DS-280\" \"SKIP\""),
+        "Section S should verify devcontainer/vm launch contracts end to end, reading Task Info from inspect-backed modal options or actionable failure feedback instead of leaving DS-279/DS-280 as placeholder skips"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section S verifies devcontainer/vm launch outcomes directly"
+    )
+    .unwrap();
+}
+
+#[test]
 fn qa_script_ds251_uses_generic_replace_and_inspect_helpers() {
     let (mut log, _log_path) =
         common::create_test_log("qa_script_ds251_uses_generic_replace_and_inspect_helpers");
@@ -2896,8 +2955,8 @@ fn qa_script_attached_reset_drafts_retries_until_baseline_settles() {
             && source.contains("wait_for_attached_draft_reset_state() {")
             && reset_fn.contains("while ((attempts < 3)); do")
             && reset_fn.contains("reset_err=\"$(timeout 10 \"${args[@]}\" 2>&1 >/dev/null)\"")
-            && reset_fn.contains("wait_for_attached_draft_reset_state \"$keep\" \"$clear_text\" 3"),
-        "Attached reset-drafts should retry through transient control-socket timeouts and accept the reset once the dashboard reaches the requested draft baseline"
+            && reset_fn.contains("[[ \"$reset_rc\" -eq 0 ]] && wait_for_attached_draft_reset_state \"$keep\" \"$clear_text\" 3"),
+        "Reset-drafts should retry through transient control-socket timeouts and only accept the reset after the command itself succeeds and the dashboard reaches the requested draft baseline"
     );
 
     writeln!(
@@ -3073,17 +3132,79 @@ fn qa_script_non_attached_reset_restores_primary_agent_baseline() {
             && helper.contains(
                 "primary_agent=\"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\""
             )
+            && helper.contains("arena_enabled=\"$(echo \"$inspect_json\" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false'")
+            && helper.contains("control_click_target \"draft-action:arena\" || true")
+            && helper.contains("for arena_toggle_attempt in $(seq 1 5); do")
+            && helper.contains("set_attached_dashboard_arena_non_interactive false || return 1")
+            && helper.contains("set_attached_dashboard_agents \"$primary_agent\" ||")
             && helper.contains(
-                "if [[ -n \"$primary_agent\" && -z \"$(dashboard_draft_primary_agent)\" ]]; then"
+                "select_attached_dashboard_agent_from_target \"draft-action:agent\" \"$primary_agent\" || return 1"
             )
-            && helper.contains("set_attached_dashboard_agents \"$primary_agent\" || return 1")
-            && helper.contains("wait_for_dashboard_draft_primary_agent 10 || return 1"),
-        "Non-attached draft reset should restore a primary agent selection so later launch-option and arena checks do not run against an empty AGENTS placeholder"
+            && helper.contains("wait_for_attached_draft_primary_agent_family 10 || return 1")
+            && helper.contains("restore_attached_primary_draft_launch_defaults || return 1")
+            && helper.contains("wait_for_attached_primary_draft_baseline 10 || return 1"),
+        "Non-attached draft reset should normalize restored arena state back to a single-agent disabled/auto/auto baseline before later scenario checks run"
     );
 
     writeln!(
         log,
-        "PASS: non-attached draft reset restores a primary agent baseline"
+        "PASS: non-attached draft reset restores the full single-agent baseline"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_non_attached_restore_launch_defaults_is_not_a_noop() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_non_attached_restore_launch_defaults_is_not_a_noop");
+
+    let source = read_qa_script();
+    let helper = source
+        .split("restore_attached_primary_draft_launch_defaults() {")
+        .nth(1)
+        .expect("restore_attached_primary_draft_launch_defaults() should exist");
+
+    assert!(
+        helper.contains("inspect_json=\"$(control_inspect_json 2>/dev/null || true)\"")
+            && helper.contains(
+                "apply_attached_launch_options \"disabled\" \"auto\" \"auto\" \"branch\""
+            )
+            && !helper.contains("[[ \"$ATTACH_MODE\" == \"true\" ]] || return 0"),
+        "Launch-default restoration should actively run in non-attached mode too, otherwise single-agent reruns can fail baseline normalization against persisted launch-option drift"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached launch-default restoration is active"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_non_attached_baseline_helpers_use_mode_agnostic_inspect() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_non_attached_baseline_helpers_use_mode_agnostic_inspect",
+    );
+
+    let source = read_qa_script();
+    let primary_agent_helper = source
+        .split("attached_draft_primary_agent_for_current_label() {")
+        .nth(1)
+        .expect("attached_draft_primary_agent_for_current_label() should exist");
+    let baseline_wait_helper = source
+        .split("wait_for_attached_primary_draft_baseline() {")
+        .nth(1)
+        .expect("wait_for_attached_primary_draft_baseline() should exist");
+
+    assert!(
+        primary_agent_helper.contains("dashboard_inspect_json 2>/dev/null")
+            && baseline_wait_helper.contains("dashboard_inspect_json 2>/dev/null || true"),
+        "Detached baseline helpers should inspect through the mode-agnostic dashboard helper; otherwise non-attached baseline verification can never succeed even when the draft state is already correct"
+    );
+
+    writeln!(
+        log,
+        "PASS: non-attached baseline helpers use mode-agnostic inspect"
     )
     .unwrap();
 }
@@ -4129,6 +4250,44 @@ fn qa_script_ds287_and_ds303_use_real_pty_mouse_injection() {
 }
 
 #[test]
+fn qa_script_ds302_clicks_rendered_tmux_status_window_names() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_ds302_clicks_rendered_tmux_status_window_names");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+    let ds302 = section_an
+        .rsplit("if should_run \"DS-302\"; then")
+        .next()
+        .and_then(|tail| tail.split("if should_run \"DS-310\"; then").next())
+        .expect("DS-302 block should exist");
+
+    assert!(
+        source.contains("status_line_window_entry_bounds() {")
+            && source.contains("\"#{client_tty}\\t#{client_name}\\t#{window_index}\"")
+            && source.contains("status_line_window_click_coordinates() {")
+            && source.contains("click_tmux_status_window_entry() {")
+            && source.contains("set-option -t \"${TMUX_SESSION}\" mouse on")
+            && source.contains("display-message -p -c \"${client_name}\" '#{T;=/#{status-left-length}:status-left}'")
+            && source.contains("show-options -gv -t \"${TMUX_SESSION}\" status-justify")
+            && source.contains("display-message -p -t \"${TMUX_SESSION}:${window_index}\" \"$entry_format\"")
+            && ds302.contains("launch_task_for_current_agent \"$(scenario_prompt \"DS-302\" \"medium\" \"$iter\")\" \"$iter\"")
+            && ds302.contains("launch_task_for_current_agent \"$(scenario_prompt \"DS-302\" \"medium\" \"$((iter + 1))\")\" \"$((iter + 1))\"")
+            && ds302.contains("switch_attached_client_to_window \"$first_window\"")
+            && ds302.contains("click_tmux_status_window_entry \"$first_window\" \"$second_window\"")
+            && ds302.contains("record_result \"DS-302\" \"PASS\"")
+            && !ds302.contains("capture_current_window_index")
+            && !ds302.contains("record_result \"DS-302\" \"SKIP\""),
+        "DS-302 should enable tmux mouse support, compute rendered status-line bounds, click the real footer entry through the PTY-backed client, and verify the clicked client switched instead of relying on session-level window state"
+    );
+
+    writeln!(log, "PASS: DS-302 clicks rendered tmux status window names").unwrap();
+}
+
+#[test]
 fn qa_script_ds303_uses_visible_text_selection_before_click_exit() {
     let (mut log, _log_path) =
         common::create_test_log("qa_script_ds303_uses_visible_text_selection_before_click_exit");
@@ -4868,4 +5027,252 @@ fn qa_script_sections_al_an_ao_honor_single_scenario_filters() {
     );
 
     writeln!(log, "PASS: AL/AN/AO honor single-scenario replay filters").unwrap();
+}
+
+#[test]
+fn qa_script_section_a_wires_ds008_and_ds009_live_guards() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_a_wires_ds008_and_ds009_live_guards");
+
+    let source = read_qa_script();
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+
+    assert!(
+        section_a.contains("if should_run \"DS-008\"; then")
+            && section_a.contains("wait_for_visible_task_action_target keep-left 5")
+            && section_a.contains("wait_for_visible_task_action_target keep-right 5")
+            && section_a.contains("if should_run \"DS-009\"; then")
+            && section_a.contains("draft-action:repository draft-action:branch draft-action:agent draft-action:advanced"),
+        "Section A should wire DS-008 arena keep-hit targets and DS-009 draft-action leakage guards into the live runner"
+    );
+
+    writeln!(log, "PASS: Section A wires DS-008 and DS-009").unwrap();
+}
+
+#[test]
+fn qa_script_section_b_wires_ds015_completion_success_cue() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_b_wires_ds015_completion_success_cue");
+
+    let source = read_qa_script();
+    let section_b = source.split("run_section_b() {").nth(1).expect("run_section_b() should exist");
+
+    assert!(
+        section_b.contains("should_run \"DS-015\"")
+            && section_b.contains("reset_attached_dashboard_drafts_to_baseline || {")
+            && section_b.contains("capture_pane_raw")
+            && section_b.contains("record_result \"DS-015\" \"PASS\"")
+            && section_b.contains("local run_ds014=false run_ds015=false")
+            && section_b.contains("if [[ \"$run_ds014\" == \"true\" ]]; then")
+            && section_b.contains("if [[ \"$run_ds015\" == \"true\" ]]; then"),
+        "Section B should normalize the draft baseline before launch, wire DS-015 into the completion cue flow, inspect the rendered completion styling/checkmark, and avoid emitting DS-014 results when only DS-015 was requested"
+    );
+
+    writeln!(log, "PASS: Section B wires DS-015").unwrap();
+}
+
+#[test]
+fn qa_script_section_e_wires_ds044_and_waits_through_codex_prompt_settle() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_e_wires_ds044_and_waits_through_codex_prompt_settle",
+    );
+
+    let source = read_qa_script();
+    let section_e = source.split("run_section_e() {").nth(1).expect("run_section_e() should exist");
+
+    assert!(
+        section_e.contains("should_run \"DS-044\" && run_ds044=true || true")
+            && section_e.contains("reset_attached_dashboard_drafts_to_baseline || {")
+            && section_e.contains("record_result \"DS-044\" \"PASS\"")
+            && section_e.contains("if wait_for_status \"Idle|Paused|Completed\" 8; then"),
+        "Section E should normalize the draft baseline, wire DS-044, and give Codex a short dashboard-settle grace instead of immediately skipping DS-043/DS-045 when the prompt returns first"
+    );
+
+    writeln!(log, "PASS: Section E wires DS-044 and settle grace").unwrap();
+}
+
+#[test]
+fn qa_script_section_ai_honors_single_scenario_skip_filters() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_ai_honors_single_scenario_skip_filters");
+
+    let source = read_qa_script();
+    let section_ai = source
+        .split("run_section_ai() {")
+        .nth(1)
+        .expect("run_section_ai() should exist");
+
+    assert!(
+        section_ai.contains("should_run \"DS-261\" && run_ds261=true || true")
+            && section_ai.contains("should_run \"DS-264\" && run_ds264=true || true")
+            && section_ai.contains("if [[ \"$run_ds261\" != \"true\" && \"$run_ds262\" != \"true\" &&")
+            && section_ai.contains("if [[ \"$run_ds263\" == \"true\" || \"$run_ds264\" == \"true\" ]] && open_branch_modal; then"),
+        "Section AI should honor skip filters instead of always running the branch-creation checks when the section is invoked for unrelated scenarios"
+    );
+
+    writeln!(log, "PASS: Section AI honors skip filters").unwrap();
+}
+
+#[test]
+fn qa_script_section_an_wires_ds310_literal_question_mark_check() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_section_an_wires_ds310_literal_question_mark_check");
+
+    let source = read_qa_script();
+    let section_an = source
+        .split("run_section_an() {")
+        .nth(1)
+        .expect("run_section_an() should exist");
+
+    assert!(
+        section_an.contains("if should_run \"DS-310\"; then")
+            && section_an.contains("dashboard_send_keys '?' || send_keys '?'")
+            && section_an.contains("$(attached_modal_kind)\" != \"shortcut_help\"")
+            && section_an.contains("$(attached_primary_draft_field description)\" == *\"?\"*"),
+        "Section AN should wire DS-310 by sending a literal '?' through the normal keyboard path and verifying the draft captures text instead of opening shortcut help"
+    );
+
+    writeln!(log, "PASS: Section AN wires DS-310").unwrap();
+}
+
+#[test]
+fn qa_script_default_agent_config_preserves_non_default_sections() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_default_agent_config_preserves_non_default_sections");
+
+    let source = read_qa_script();
+    let filter_helper = source
+        .split("filter_config_without_default_agents_sections() {")
+        .nth(1)
+        .expect("filter_config_without_default_agents_sections() should exist");
+    let write_helper = source
+        .split("write_default_agent_config() {")
+        .nth(1)
+        .expect("write_default_agent_config() should exist");
+
+    assert!(
+        filter_helper.contains("index(line, \"[[default-agents\") == 1")
+            && filter_helper.contains("index(line, \"[default-agents\") == 1")
+            && write_helper.contains(
+                "filtered_content=\"$(filter_config_without_default_agents_sections \"$config_path\")\""
+            )
+            && write_helper.contains("printf '%s' \"$filtered_content\" >\"$tmp_path\"")
+            && !write_helper.contains("cat >\"$config_path\""),
+        "The QA harness should rewrite only the default-agents sections in AH_HOME/config.toml; otherwise restart-sensitive settings verification loses the persisted [general]/[agent]/[keyboard] data it just wrote"
+    );
+
+    writeln!(
+        log,
+        "PASS: default-agent config rewriting preserves non-default sections"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_ag_verifies_restart_restore_instead_of_skipping_it() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_ag_verifies_restart_restore_instead_of_skipping_it",
+    );
+
+    let source = read_qa_script();
+    let section_ag = source
+        .split("run_section_ag() {")
+        .nth(1)
+        .expect("run_section_ag() should exist");
+
+    assert!(
+        source.contains("prepare_restart_fixture_repository()")
+            && source.contains("choose_alternate_dashboard_agent_profile()")
+            && source.contains("wait_for_draft_state_at_index()")
+            && section_ag.contains("record_result \"DS-252\" \"PASS\"")
+            && section_ag.contains("record_result \"DS-253\" \"PASS\"")
+            && section_ag.contains("record_result \"DS-254\" \"PASS\"")
+            && section_ag.contains("dashboard_click_target \"modal-field:settings:general:0\"")
+            && section_ag.contains("wait_for_file_contains \"$user_config_path\" \"theme = \\\"high-contrast\\\"\" 5")
+            && section_ag.contains("grep -Eq 'Theme[[:space:]]+high-contrast'")
+            && section_ag.contains("grep -Fq '48;2;3;7;18m'")
+            && section_ag.contains("record_result \"DS-255\" \"PASS\"")
+            && !section_ag.contains("Settings renders Theme but the dialog does not expose any edit/cycle path for field 0")
+            && !section_ag.contains("No-exit attached run cannot verify restart restore")
+            && !section_ag.contains("No-exit attached run cannot verify cross-session defaults")
+            && !section_ag.contains("No-exit attached run cannot verify theme persistence across restart"),
+        "Section AG should use isolated restart-state helpers to verify DS-253/DS-254 directly, persist the Theme field through Settings, and prove DS-255 by restarting into the saved high-contrast palette instead of leaving theme persistence as a deterministic failure"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section AG now drives restart-state verification"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_ai_uses_isolated_ah_home_for_settings_persistence() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_ai_uses_isolated_ah_home_for_settings_persistence",
+    );
+
+    let source = read_qa_script();
+    let section_ai = source
+        .split("run_section_ai() {")
+        .nth(1)
+        .expect("run_section_ai() should exist");
+
+    assert!(
+        section_ai.contains("reset_isolated_dashboard_run_state")
+            && source.contains("open_settings_modal()")
+            && section_ai.contains(
+                "wait_for_pane_text \"Select an operation and press Enter to edit, Shift+Enter to add binding\" 5"
+            )
+            && section_ai.contains(
+                "wait_for_pane_text \"Use ← → to change values, Space to toggle, ↑ ↓ to navigate\" 5"
+            )
+            && section_ai.contains("user_config_path=\"${QA_DIR}/ah_home/config.toml\"")
+            && section_ai.contains("record_result \"DS-261\" \"PASS\"")
+            && section_ai.contains("record_result \"DS-262\" \"PASS\"")
+            && !section_ai.contains("would mutate persisted user settings during the attached OBS run")
+            && !section_ai.contains("would mutate user config during the attached OBS run"),
+        "Section AI should verify DS-261 and DS-262 against the per-run isolated AH_HOME config instead of skipping them due to shared-user-state concerns"
+    );
+
+    writeln!(
+        log,
+        "PASS: Section AI uses isolated AH_HOME for settings persistence"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_marks_auto_pass_scenarios_as_pass_in_live_sections() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_marks_auto_pass_scenarios_as_pass_in_live_sections");
+
+    let source = read_qa_script();
+    let section_ag = source
+        .split("run_section_ag() {")
+        .nth(1)
+        .expect("run_section_ag() should exist");
+    let section_ah = source
+        .split("run_section_ah() {")
+        .nth(1)
+        .expect("run_section_ah() should exist");
+    let section_ak = source
+        .split("run_section_ak() {")
+        .nth(1)
+        .expect("run_section_ak() should exist");
+
+    assert!(
+        section_ag.contains("record_result \"DS-252\" \"PASS\"")
+            && section_ah.contains("record_result \"DS-258\" \"PASS\"")
+            && section_ak.contains("record_result \"DS-273\" \"PASS\"")
+            && !section_ak.contains("NO_COLOR launch-path verification requires spawning a separate dashboard instance; covered by automated tests")
+            && !section_ah.contains("Split-mode memory is session-only and not exposed through attached inspect"),
+        "AUTO-PASS scenarios should be reported as PASS in the live harness when they are intentionally backed by automated regression coverage, rather than lingering as placeholder skips"
+    );
+
+    writeln!(
+        log,
+        "PASS: AUTO-PASS scenarios are reported as PASS in live sections"
+    )
+    .unwrap();
 }

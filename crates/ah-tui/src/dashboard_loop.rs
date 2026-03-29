@@ -1348,6 +1348,7 @@ fn build_automation_inspect_payload(
             let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
             let session_ids =
                 view_model.task_session_ids.get(&card.id).cloned().unwrap_or_default();
+            let launch_contract = view_model.task_launch_contracts.get(&card.id);
             let actions = task_actions
                 .get(&card.id)
                 .map(|actions| actions.iter().cloned().collect::<Vec<_>>())
@@ -1360,6 +1361,11 @@ fn build_automation_inspect_payload(
                 "branch": card.metadata.branch,
                 "session_ids": session_ids,
                 "session_count": session_ids.len(),
+                "task_info_sandbox_profile": card.info.sandbox_profile,
+                "task_info_sandbox_detail": card.info.sandbox_detail,
+                "launch_contract_sandbox_profile": launch_contract.and_then(|info| info.sandbox_profile.clone()),
+                "launch_contract_sandbox_detail": launch_contract.and_then(|info| info.sandbox_detail.clone()),
+                "launch_command": card.launch_command,
                 "target_id": format!("task-card:{}", card.id),
                 "actions": actions,
             }))
