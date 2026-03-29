@@ -184,6 +184,7 @@ fn main() {
         "link-to-dir-eperm-ops" => special::test_link_to_dir_eperm_ops(test_args),
         "link-exdev-ops" => special::test_link_exdev_ops(test_args),
         "link-emlink-ops" => special::test_link_emlink_ops(test_args),
+        "mkfifo-error-matrix-ops" => special::test_mkfifo_error_matrix_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
