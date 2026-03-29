@@ -167,6 +167,11 @@ fn main() {
         "eacces-write-parent-ops" => special::test_eacces_write_parent_ops(test_args),
         "eperm-non-owner-matrix-ops" => special::test_eperm_non_owner_matrix_ops(test_args),
         "sticky-bit-matrix-ops" => special::test_sticky_bit_matrix_ops(test_args),
+        "rename-einval-parent-ops" => special::test_rename_einval_parent_ops(test_args),
+        "rename-dotdot-update-ops" => special::test_rename_dotdot_update_ops(test_args),
+        "rename-hardlink-dest-ops" => special::test_rename_hardlink_dest_ops(test_args),
+        "rename-ctime-ops" => special::test_rename_ctime_ops(test_args),
+        "rename-eisdir-ops" => special::test_rename_eisdir_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

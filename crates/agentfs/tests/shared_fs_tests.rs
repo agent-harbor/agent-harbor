@@ -660,3 +660,8 @@ fs_test!(
     "eperm-non-owner-matrix-ops"
 );
 fs_test!(test_sticky_bit_matrix_ops, "sticky-bit-matrix-ops");
+fs_test!(test_rename_einval_parent_ops, "rename-einval-parent-ops");
+fs_test!(test_rename_dotdot_update_ops, "rename-dotdot-update-ops");
+fs_test!(test_rename_hardlink_dest_ops, "rename-hardlink-dest-ops");
+fs_test!(test_rename_ctime_ops, "rename-ctime-ops");
+fs_test!(test_rename_eisdir_ops, "rename-eisdir-ops");
