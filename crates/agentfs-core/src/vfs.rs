@@ -1369,10 +1369,11 @@ impl FsCore {
     fn validate_symlink_target(target: &str) -> FsResult<()> {
         use std::path::Component;
 
+        // Symlink targets may be absolute or relative; POSIX imposes no
+        // restriction on the target path — it need not even exist.
+        // We only reject `..` (parent-dir) traversal and Windows-style
+        // drive/UNC prefixes, which have no meaning inside the VFS.
         let target_path = Path::new(target);
-        if target_path.is_absolute() {
-            return Err(FsError::AccessDenied);
-        }
         for component in target_path.components() {
             if matches!(component, Component::ParentDir | Component::Prefix(_)) {
                 return Err(FsError::AccessDenied);

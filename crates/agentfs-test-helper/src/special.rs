@@ -25677,3 +25677,5 @@ pub fn test_suid_sgid_chown_clear_ops(args: &[String]) {
 
     println!("All SUID/SGID chown-clear tests completed successfully!");
 }
+
+pub use crate::gap_ops::test_parent_dir_timestamp_ops;

@@ -700,3 +700,4 @@ fs_test!(
     "suid-sgid-truncate-clear-ops"
 );
 fs_test!(test_suid_sgid_chown_clear_ops, "suid-sgid-chown-clear-ops");
+fs_test!(test_parent_dir_timestamp_ops, "parent-dir-timestamp-ops");
