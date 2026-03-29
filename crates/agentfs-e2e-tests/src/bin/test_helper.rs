@@ -176,6 +176,11 @@ fn main() {
         "open-creat-eacces-parent-ops" => special::test_open_creat_eacces_parent_ops(test_args),
         "open-fifo-nonblock-ops" => special::test_open_fifo_nonblock_ops(test_args),
         "large-file-2gb-ops" => special::test_large_file_2gb_ops(test_args),
+        "utimensat-symlink-follow-ops" => special::test_utimensat_symlink_follow_ops(test_args),
+        "timestamp-ordering-ops" => special::test_timestamp_ordering_ops(test_args),
+        "timestamp-subsecond-ops" => special::test_timestamp_subsecond_ops(test_args),
+        "timestamp-y2038-ops" => special::test_timestamp_y2038_ops(test_args),
+        "ctime-no-update-on-failure-ops" => special::test_ctime_no_update_on_failure_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

@@ -672,3 +672,14 @@ fs_test!(
 );
 fs_test!(test_open_fifo_nonblock_ops, "open-fifo-nonblock-ops");
 fs_test!(test_large_file_2gb_ops, "large-file-2gb-ops");
+fs_test!(
+    test_utimensat_symlink_follow_ops,
+    "utimensat-symlink-follow-ops"
+);
+fs_test!(test_timestamp_ordering_ops, "timestamp-ordering-ops");
+fs_test!(test_timestamp_subsecond_ops, "timestamp-subsecond-ops");
+fs_test!(test_timestamp_y2038_ops, "timestamp-y2038-ops");
+fs_test!(
+    test_ctime_no_update_on_failure_ops,
+    "ctime-no-update-on-failure-ops"
+);
