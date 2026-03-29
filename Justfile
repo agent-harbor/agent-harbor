@@ -1322,6 +1322,14 @@ test-spell-checking:
 check-test-environment *args:
     scripts/check-test-environment.sh {{args}}
 
+# Set up a persistent FSKit test mount for fast test runs (macOS, no sudo)
+setup-fskit-test-mount:
+    scripts/setup-fskit-test-mount.sh
+
+# Tear down the persistent FSKit test mount
+teardown-fskit-test-mount:
+    scripts/setup-fskit-test-mount.sh --teardown
+
 # Create reusable file-backed filesystems for testing ZFS and Btrfs providers
 # This sets up persistent test environments in ~/.cache/agent-harbor
 create-test-filesystems:
@@ -2829,6 +2837,9 @@ deploy-fskit-extension-dev:
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
+    @echo "🔄 Restarting fskitd to clear extension blacklist..."
+    sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd
+    @sleep 2
     @echo "🔧 Enabling FSKit extension..."
     cargo run -p ah-cli -- system enable-extensions
     @echo ""
@@ -2853,6 +2864,9 @@ deploy-fskit-extension:
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
+    @echo "🔄 Restarting fskitd to clear extension blacklist..."
+    sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd
+    @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
     @echo "⏳ Waiting for app to register with LaunchServices..."
