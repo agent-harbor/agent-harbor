@@ -2261,3 +2261,24 @@ requires a live dashboard control socket` followed by tmux session loss).
 ### Wired But Still Needing A Fresh Clean Rerun
 
 `DS-307`
+
+### Next Unwired Candidate Pack After User Skip Trim (`2026-03-29`)
+
+- The previously proposed `25`-scenario not-yet-wired pack is now trimmed by
+  user request to skip:
+  `DS-047`, `DS-048`, `DS-069`, `DS-072`, `DS-082`
+- The remaining next-pack candidate IDs are:
+  `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-042`, `DS-050`,
+  `DS-051`, `DS-053`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`,
+  `DS-068`, `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
+- Verification basis for the trimmed remainder:
+  - direct branch check confirms every one of those `20` IDs is absent from the
+    current dual-mode live surfaces:
+    `scripts/qa-dashboard-live.sh` and
+    `tests/scenarios/tui-live-qa/wave1_manual_attach.yaml`
+  - because the same live runner defines both current non-attached and attached
+    scenario execution, absence from those two surfaces means the pack is not
+    yet wired in either current mode
+  - several of the IDs still have legacy single-mode trace-loop evidence or
+    source-level regression coverage elsewhere in the repo, but they are not
+    part of the current canonical attached/non-attached live-runner pack yet
