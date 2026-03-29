@@ -25712,4 +25712,5 @@ pub use crate::gap_ops::test_chown_enoent_ops;
 pub use crate::gap_ops::test_ctime_comprehensive_ops;
 pub use crate::gap_ops::test_open_perm_eacces_ops;
 pub use crate::gap_ops::test_parent_dir_timestamp_ops;
+pub use crate::gap_ops::test_symlink_as_target_ops;
 pub use crate::gap_ops::test_truncate_timestamp_perm_ops;

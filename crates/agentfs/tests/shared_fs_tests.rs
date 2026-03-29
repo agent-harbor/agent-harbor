@@ -708,3 +708,4 @@ fs_test!(
     test_truncate_timestamp_perm_ops,
     "truncate-timestamp-perm-ops"
 );
+fs_test!(test_symlink_as_target_ops, "symlink-as-target-ops");
