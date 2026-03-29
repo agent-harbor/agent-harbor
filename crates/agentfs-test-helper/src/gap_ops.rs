@@ -762,3 +762,88 @@ pub fn test_ctime_comprehensive_ops(args: &[String]) {
 
     println!("All ctime-comprehensive operations tests completed successfully!");
 }
+
+pub fn test_chown_enoent_ops(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: chown-enoent-ops <test_directory>");
+        std::process::exit(1);
+    }
+
+    let base = &args[0];
+
+    unsafe {
+        // ── Test 1: chown on nonexistent file → ENOENT ──
+        {
+            let path = format!("{}/chown_enoent_t1_nonexistent", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let ret = libc::chown(c_path.as_ptr(), u32::MAX, u32::MAX);
+            if ret == 0 {
+                eprintln!(
+                    "Test 1 FAILED: chown on nonexistent file should return ENOENT but succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::ENOENT {
+                eprintln!(
+                    "Test 1 FAILED: expected ENOENT ({}), got errno={} for chown on nonexistent file",
+                    libc::ENOENT,
+                    errno
+                );
+                std::process::exit(1);
+            }
+            println!("Test 1: chown on nonexistent file returned ENOENT - PASSED");
+        }
+
+        // ── Test 2: lchown on nonexistent file → ENOENT ──
+        {
+            let path = format!("{}/chown_enoent_t2_nonexistent", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let ret = libc::lchown(c_path.as_ptr(), u32::MAX, u32::MAX);
+            if ret == 0 {
+                eprintln!(
+                    "Test 2 FAILED: lchown on nonexistent file should return ENOENT but succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::ENOENT {
+                eprintln!(
+                    "Test 2 FAILED: expected ENOENT ({}), got errno={} for lchown on nonexistent file",
+                    libc::ENOENT,
+                    errno
+                );
+                std::process::exit(1);
+            }
+            println!("Test 2: lchown on nonexistent file returned ENOENT - PASSED");
+        }
+
+        // ── Test 3: chown with nonexistent parent dir → ENOENT ──
+        {
+            let path = format!("{}/chown_enoent_t3_noparent/file", base);
+            let c_path = std::ffi::CString::new(path.as_str()).unwrap();
+
+            let ret = libc::chown(c_path.as_ptr(), u32::MAX, u32::MAX);
+            if ret == 0 {
+                eprintln!(
+                    "Test 3 FAILED: chown with nonexistent parent should return ENOENT but succeeded"
+                );
+                std::process::exit(1);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno != libc::ENOENT {
+                eprintln!(
+                    "Test 3 FAILED: expected ENOENT ({}), got errno={} for chown with nonexistent parent",
+                    libc::ENOENT,
+                    errno
+                );
+                std::process::exit(1);
+            }
+            println!("Test 3: chown with nonexistent parent returned ENOENT - PASSED");
+        }
+    }
+
+    println!("All chown-enoent operations tests completed successfully!");
+}

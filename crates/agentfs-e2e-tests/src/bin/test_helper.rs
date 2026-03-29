@@ -194,6 +194,7 @@ fn main() {
         "suid-sgid-chown-clear-ops" => special::test_suid_sgid_chown_clear_ops(test_args),
         "parent-dir-timestamp-ops" => special::test_parent_dir_timestamp_ops(test_args),
         "ctime-comprehensive-ops" => special::test_ctime_comprehensive_ops(test_args),
+        "chown-enoent-ops" => special::test_chown_enoent_ops(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

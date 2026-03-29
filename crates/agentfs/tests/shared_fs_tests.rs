@@ -702,3 +702,4 @@ fs_test!(
 fs_test!(test_suid_sgid_chown_clear_ops, "suid-sgid-chown-clear-ops");
 fs_test!(test_parent_dir_timestamp_ops, "parent-dir-timestamp-ops");
 fs_test!(test_ctime_comprehensive_ops, "ctime-comprehensive-ops");
+fs_test!(test_chown_enoent_ops, "chown-enoent-ops");

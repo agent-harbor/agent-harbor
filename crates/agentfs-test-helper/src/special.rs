@@ -20994,13 +20994,25 @@ pub fn test_enametoolong_matrix_ops(args: &[String]) {
             libc::chmod(c_long_name.as_ptr(), 0o644)
         );
 
-        // 11. truncate
+        // 11. chown
+        check_enametoolong!(
+            "chown with 256-char name",
+            libc::chown(c_long_name.as_ptr(), u32::MAX, u32::MAX)
+        );
+
+        // 12. lchown
+        check_enametoolong!(
+            "lchown with 256-char name",
+            libc::lchown(c_long_name.as_ptr(), u32::MAX, u32::MAX)
+        );
+
+        // 13. truncate
         check_enametoolong!(
             "truncate with 256-char name",
             libc::truncate(c_long_name.as_ptr(), 0) as libc::c_int
         );
 
-        // 12. stat
+        // 14. stat
         {
             let mut st: libc::stat = std::mem::zeroed();
             check_enametoolong!(
@@ -21076,13 +21088,25 @@ pub fn test_enametoolong_matrix_ops(args: &[String]) {
                     libc::chmod(c_long_total.as_ptr(), 0o644)
                 );
 
-                // 23. truncate with path > PATH_MAX
+                // 23. chown with path > PATH_MAX
+                check_enametoolong!(
+                    "chown with path > PATH_MAX",
+                    libc::chown(c_long_total.as_ptr(), u32::MAX, u32::MAX)
+                );
+
+                // 24. lchown with path > PATH_MAX
+                check_enametoolong!(
+                    "lchown with path > PATH_MAX",
+                    libc::lchown(c_long_total.as_ptr(), u32::MAX, u32::MAX)
+                );
+
+                // 25. truncate with path > PATH_MAX
                 check_enametoolong!(
                     "truncate with path > PATH_MAX",
                     libc::truncate(c_long_total.as_ptr(), 0) as libc::c_int
                 );
 
-                // 24. stat with path > PATH_MAX
+                // 26. stat with path > PATH_MAX
                 {
                     let mut st: libc::stat = std::mem::zeroed();
                     check_enametoolong!(
@@ -25684,5 +25708,6 @@ pub fn test_suid_sgid_chown_clear_ops(args: &[String]) {
     println!("All SUID/SGID chown-clear tests completed successfully!");
 }
 
+pub use crate::gap_ops::test_chown_enoent_ops;
 pub use crate::gap_ops::test_ctime_comprehensive_ops;
 pub use crate::gap_ops::test_parent_dir_timestamp_ops;
