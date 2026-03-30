@@ -464,3 +464,34 @@ fn ctrl_slash_opens_shortcut_help_from_textarea_focus() {
         "Ctrl+/ should open shortcut help even from the draft textarea (log: {log_hint})"
     );
 }
+
+#[test]
+fn literal_question_mark_in_draft_textarea_inserts_text_instead_of_opening_shortcut_help() {
+    let (mut log, log_path) =
+        common::create_test_log("literal_question_mark_in_draft_textarea_inserts_text");
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+
+    let key = KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    vm.handle_key_event(key);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(
+        log,
+        "modal_state={:?} draft_text={:?}",
+        vm.modal_state,
+        vm.draft_cards[0].description.lines()
+    )
+    .expect("write log");
+
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Typing a literal question mark in the draft textarea should not open shortcut help (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.draft_cards[0].description.lines().join("\n"),
+        "?",
+        "Typing a literal question mark in the draft textarea should insert '?' into the draft (log: {log_hint})"
+    );
+}

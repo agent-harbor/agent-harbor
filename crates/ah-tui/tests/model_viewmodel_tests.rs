@@ -767,6 +767,50 @@ mod viewmodel_tests {
         }
     }
 
+    /// Verifies the regular Tick message path drives auto-save debounce.
+    #[test]
+    fn viewmodel_tick_message_triggers_auto_save_for_dirty_draft() {
+        let (mut vm, ui_rx) = create_test_view_model_with_channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = runtime.enter();
+
+        vm.focus_element = DashboardFocusState::DraftTask(0);
+        vm.handle_char_input('T');
+
+        if let Some(card) = vm.draft_cards.get_mut(0) {
+            card.auto_save_timer =
+                Some(std::time::Instant::now() - std::time::Duration::from_millis(600));
+        }
+
+        vm.update(Msg::Tick).expect("tick update succeeds");
+
+        let card = &vm.draft_cards[0];
+        assert_eq!(card.save_state, DraftSaveState::Saving);
+        assert!(card.pending_save_request_id.is_some());
+
+        runtime.block_on(async { tokio::task::yield_now().await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            runtime.block_on(async { tokio::task::yield_now().await });
+            if let Ok(msg) = ui_rx.try_recv() {
+                vm.update(msg).expect("apply auto-save completion");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("Expected auto-save completion message from Tick-driven save");
+            }
+        }
+
+        let card = &vm.draft_cards[0];
+        assert_eq!(card.save_state, DraftSaveState::Saved);
+        assert!(card.auto_save_timer.is_none());
+        assert_eq!(card.dirty_generation, card.last_saved_generation);
+        assert!(card.pending_save_request_id.is_none());
+    }
+
     /// Verifies save completion updates state when generation matches.
     #[test]
     fn auto_save_completion_updates_saved_state_for_matching_generation() {

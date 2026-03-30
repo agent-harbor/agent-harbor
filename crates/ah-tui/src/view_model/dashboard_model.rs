@@ -66,7 +66,7 @@ use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
     SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
-    TaskMetadataViewModel,
+    TaskMetadataViewModel, build_task_info_modal_lines,
 };
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
@@ -1472,38 +1472,7 @@ impl ViewModel {
                         };
                     }
 
-                    // Enrich task info for the info modal using launch parameters
-                    // and current settings.
-                    //
-                    // - working_dir / project_workspace / source_branch are
-                    //   initialized inside create_task_card_from_execution
-                    // - working_copy_mode reflects the core WorkingCopyMode used
-                    //   for this launch (Snapshots vs InPlace)
-                    // - fs_snapshot_mode comes from the advanced fs_snapshots
-                    //   option when present, otherwise from agent defaults in
-                    //   Settings when available
-                    // - target_branch comes from launch parameters when set
-                    let working_copy_mode_label = format!("{:?}", base_params.working_copy_mode());
-                    task_card.info.working_copy_mode = Some(working_copy_mode_label);
-
-                    if let Some(fs_snapshots) = base_params.fs_snapshots() {
-                        let value = fs_snapshots.trim();
-                        if !value.is_empty() {
-                            task_card.info.fs_snapshot_mode = Some(value.to_string());
-                        }
-                    } else if let Some(provider) = &self.settings.agent_fs_snapshots_provider {
-                        let value = provider.trim();
-                        if !value.is_empty() {
-                            task_card.info.fs_snapshot_mode = Some(value.to_string());
-                        }
-                    }
-
-                    if let Some(target_branch) = base_params.target_branch() {
-                        let value = target_branch.trim();
-                        if !value.is_empty() {
-                            task_card.info.target_branch = Some(value.to_string());
-                        }
-                    }
+                    task_card.info.apply_launch_contract(&base_params, &self.settings);
 
                     let task_card_arc = Arc::new(Mutex::new(task_card));
                     self.task_cards.insert(0, task_card_arc.clone());
@@ -3022,11 +2991,12 @@ impl ViewModel {
             }
             Msg::Tick => {
                 // Handle periodic updates (activity simulation, etc.)
+                let auto_save_changed = self.handle_tick();
                 let had_activity_changes = self.update_active_task_activities();
 
                 // Autocomplete updates are handled synchronously now
 
-                if had_activity_changes {
+                if auto_save_changed || had_activity_changes {
                     self.needs_redraw = true;
                 }
             }
@@ -3567,6 +3537,10 @@ impl ViewModel {
                                         settings_dialog.apply_changes(&self.settings);
                                     self.settings = updated_settings;
                                 }
+                                self.word_wrap_enabled = settings_dialog.general.word_wrap;
+                                self.tui_config.theme = Some(settings_dialog.general.theme.clone());
+                                self.tui_config.high_contrast =
+                                    Some(settings_dialog.general.high_contrast);
                                 // Best-effort persistence; errors are logged but
                                 // do not crash the TUI.
                                 if let Err(err) = settings_dialog.save_to_scope(&self.settings) {
@@ -3608,6 +3582,9 @@ impl ViewModel {
                         let updated_settings = settings_dialog.apply_changes(&self.settings);
                         self.settings = updated_settings;
                     }
+                    self.word_wrap_enabled = settings_dialog.general.word_wrap;
+                    self.tui_config.theme = Some(settings_dialog.general.theme.clone());
+                    self.tui_config.high_contrast = Some(settings_dialog.general.high_contrast);
                     self.close_modal();
                     return true;
                 }
@@ -6261,6 +6238,14 @@ impl ViewModel {
                     None, // TODO: Pass actual project root path
                 ),
             );
+
+            if let Some(dialog) = self.settings_dialog.as_mut() {
+                dialog.general.theme = self.tui_config.theme.clone().unwrap_or_else(|| {
+                    crate::view_model::settings_dialog::DEFAULT_THEME_NAME.to_string()
+                });
+                dialog.general.word_wrap = self.word_wrap_enabled;
+                dialog.general.high_contrast = self.tui_config.high_contrast.unwrap_or(false);
+            }
         }
 
         self.active_modal = create_modal_view_model(
@@ -6298,66 +6283,7 @@ impl ViewModel {
             Ok(guard) => guard,
             Err(_) => return false,
         };
-
-        // Prepare user-facing values with sensible fallbacks
-        let working_copy_mode_value =
-            card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
-        let fs_snapshot_mode_value =
-            card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
-        let agent_value = card.info.agent.as_deref();
-        let model_value = card.info.model.as_deref();
-        // Use actual task working_dir if available, otherwise fall back to card.info.working_dir
-        let working_dir_raw = card
-            .task
-            .working_dir
-            .as_ref()
-            .and_then(|p| p.to_str())
-            .or(card.info.working_dir.as_deref())
-            .unwrap_or("<not available>");
-        // Replace home directory with ~ for display
-        let working_dir_value = if let Ok(home) = std::env::var("HOME") {
-            working_dir_raw.replace(&home, "~")
-        } else {
-            working_dir_raw.to_string()
-        };
-        let repo_value = card.info.project_workspace.as_deref().unwrap_or("<not available>");
-        // Use task ID for Working Branch (the unique branch created for this task)
-        let working_branch_value = &card.id;
-        let base_branch_value = card.info.source_branch.as_deref().unwrap_or("<not available>");
-
-        let mut lines: Vec<String> = Vec::new();
-
-        // Group 1: Sandbox Configuration (two-column: labels on top, values below)
-        lines.push("⚙️ Working Copy Mode:              💾 FS Snapshot Mode:".to_string());
-        lines.push(format!(
-            "\t{:<35}\t{}",
-            working_copy_mode_value, fs_snapshot_mode_value
-        ));
-
-        // Group 2: Execution Configuration (two-column: labels on top, values below)
-        if agent_value.is_some() || model_value.is_some() {
-            lines.push(String::new()); // spacing
-            lines.push("🤖 Agent:                          🧠 Model:".to_string());
-            let agent_display = agent_value.unwrap_or("<not available>");
-            let model_display = model_value.unwrap_or("<not available>");
-            lines.push(format!("\t{:<35}\t{}", agent_display, model_display));
-        }
-
-        // Group 3: Working Directory (single column: label on top, value below)
-        lines.push(String::new()); // spacing
-        lines.push("📁 Working Directory:".to_string());
-        lines.push(format!("\t{}", working_dir_value));
-
-        // Group 4: Repository Information (single column: label on top, value below each)
-        lines.push(String::new()); // spacing
-        lines.push("📦 Repo:".to_string());
-        lines.push(format!("\t{}", repo_value));
-        lines.push(String::new()); // spacing
-        lines.push("🛠️ Working Branch:".to_string());
-        lines.push(format!("\t{}", working_branch_value));
-        lines.push(String::new()); // spacing
-        lines.push("🌿 Base Branch:".to_string());
-        lines.push(format!("\t{}{{ESC_HINT}}", base_branch_value));
+        let (lines, working_dir_raw) = build_task_info_modal_lines(&card);
 
         let filtered_options: Vec<FilteredOption> = lines
             .into_iter()
@@ -6371,10 +6297,7 @@ impl ViewModel {
         self.modal_state = ModalState::TaskInfo;
         self.active_modal = Some(ModalViewModel {
             title: "Task Information".to_string(),
-            // Use the raw working directory value for copy operations so
-            // the clipboard receives the actual path instead of the
-            // display-friendly version with home replacement.
-            input_value: working_dir_raw.to_string(),
+            input_value: working_dir_raw,
             filtered_options,
             selected_index: 0,
             modal_type: ModalType::TaskInfo,
@@ -6597,6 +6520,10 @@ impl ViewModel {
             .map(|repo| repo.id)
             .collect();
 
+        if !draft_infos.is_empty() && self.has_only_startup_placeholder_draft() {
+            self.draft_cards.clear();
+        }
+
         // Only add draft cards from TaskManager if we don't already have any draft cards
         if self.draft_cards.is_empty() {
             // Convert draft TaskInfo to draft cards with embedded tasks
@@ -6652,6 +6579,7 @@ impl ViewModel {
             self.task_cards.insert(0, task_card_arc);
             self.rebuild_task_search_filter();
         }
+        self.update_footer();
 
         // UI is already updated since we pushed the cards directly
 
@@ -6659,6 +6587,17 @@ impl ViewModel {
         // spawned event consumers. The main thread doesn't need to get receivers for them.
 
         Ok(())
+    }
+
+    fn has_only_startup_placeholder_draft(&self) -> bool {
+        let [card] = self.draft_cards.as_slice() else {
+            return false;
+        };
+
+        card.description.lines().iter().all(|line| line.trim().is_empty())
+            && card.dirty_generation == 0
+            && card.last_saved_generation == 0
+            && card.pending_save_request_id.is_none()
     }
 
     /// Get the currently focused draft card (mutable reference)
