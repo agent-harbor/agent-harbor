@@ -24,6 +24,7 @@ use std::io::Write;
 
 /// Path to the QA script relative to the workspace root.
 const QA_SCRIPT_RELATIVE: &str = "scripts/qa-dashboard-live.sh";
+const MANUAL_ATTACH_WAVE_RELATIVE: &str = "tests/scenarios/tui-live-qa/wave1_manual_attach.yaml";
 
 /// Read the QA script source, searching upward from the test binary's location
 /// to find the workspace root (identified by `Cargo.toml` at the root).
@@ -40,6 +41,23 @@ fn read_qa_script() -> String {
         panic!(
             "Failed to read QA script at {}: {}",
             script_path.display(),
+            e
+        )
+    })
+}
+
+fn read_manual_attach_wave() -> String {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .ancestors()
+        .find(|p| p.join("Cargo.toml").exists() && p.join(MANUAL_ATTACH_WAVE_RELATIVE).exists())
+        .expect("could not find workspace root containing the manual-attach wave file");
+
+    let wave_path = workspace_root.join(MANUAL_ATTACH_WAVE_RELATIVE);
+    std::fs::read_to_string(&wave_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read manual-attach wave file at {}: {}",
+            wave_path.display(),
             e
         )
     })
@@ -898,15 +916,18 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
             && reset_fn.contains("if [[ \"$ATTACH_MODE\" != \"true\" ]]; then")
             && reset_fn.contains("wait_for_attached_draft_reset_state 1 true 3 || return 1")
             && reset_fn.contains("restore_attached_primary_draft_launch_defaults")
-            && reset_fn.contains("primary_agent=\"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\"")
+            && source.contains("dashboard_baseline_primary_agent() {")
+            && source.contains("wait_for_dashboard_selected_agent_count() {")
+            && reset_fn.contains("primary_agent=\"$(dashboard_baseline_primary_agent || true)\"")
             && reset_fn.contains("set_attached_dashboard_agents \"$primary_agent\"")
             && reset_fn.contains(
                 "select_attached_dashboard_agent_from_target \"draft-action:agent\" \"$primary_agent\""
             )
             && reset_fn.contains("wait_for_attached_draft_primary_agent_family 10")
+            && reset_fn.contains("wait_for_dashboard_selected_agent_count 0 10 || return 1")
             && reset_fn.contains("clear_visible_tasks_in_attached_dashboard")
             && reset_fn.contains("wait_for_attached_primary_draft_baseline 10"),
-        "baseline reset should clear drafts in both modes, and in attached mode it should explicitly restore the exact primary agent, reapply launch defaults, clear leftover task cards, and wait for the draft to settle"
+        "baseline reset should clear drafts in both modes, derive the primary agent through the shared default-config helper, fall back to an empty selection when defaults are intentionally disabled, reapply launch defaults, and wait for the draft to settle"
     );
     assert!(
         !reset_fn.contains("normalize_attached_primary_draft_state || true")
@@ -921,6 +942,35 @@ fn qa_script_restores_launch_defaults_during_attached_baseline_reset() {
     writeln!(
         log,
         "PASS: baseline reset clears drafts in both modes and restores the attached baseline exactly"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_section_c_attached_reset_can_preserve_empty_agent_selection() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_section_c_attached_reset_can_preserve_empty_agent_selection",
+    );
+
+    let source = read_qa_script();
+    let reset_fn = source
+        .split("reset_attached_dashboard_drafts_to_baseline() {")
+        .nth(1)
+        .expect("reset_attached_dashboard_drafts_to_baseline() should exist");
+
+    assert!(
+        source.contains("dashboard_baseline_primary_agent() {")
+            && source
+                .contains("if [[ \"${DEFAULT_AGENT_CONFIG_MODE:-single}\" == \"none\" ]]; then")
+            && reset_fn.contains("primary_agent=\"$(dashboard_baseline_primary_agent || true)\"")
+            && reset_fn.contains("if [[ -n \"$primary_agent\" ]]; then")
+            && reset_fn.contains("wait_for_dashboard_selected_agent_count 0 10 || return 1"),
+        "Section C parity requires attached baseline reset to honor DEFAULT_AGENT_CONFIG_MODE=none so DS-022/DS-023 can start from the same empty-agent draft state as non-attached reruns"
+    );
+
+    writeln!(
+        log,
+        "PASS: attached baseline reset can preserve an empty agent selection for Section C"
     )
     .unwrap();
 }
@@ -2331,9 +2381,9 @@ fn qa_script_section_p_waits_for_stable_participants_without_launch_option_mutat
 }
 
 #[test]
-fn qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard() {
+fn qa_script_attached_stop_dashboard_only_kills_managed_sessions() {
     let (mut log, _log_path) =
-        common::create_test_log("qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard");
+        common::create_test_log("qa_script_attached_stop_dashboard_only_kills_managed_sessions");
 
     let source = read_qa_script();
     let stop_fn = source
@@ -2343,14 +2393,17 @@ fn qa_script_attached_stop_dashboard_no_longer_reprepares_dashboard() {
 
     assert!(
         stop_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
+            && stop_fn.contains("if managed_attach_should_own_dashboard; then")
+            && stop_fn.contains("info \"Stopping managed attached dashboard '${ATTACH_NAME}'\"")
+            && stop_fn.contains("kill_dashboard_tmux_session")
             && stop_fn.contains("Leaving attached dashboard '${ATTACH_NAME}' running; the next start_dashboard call will re-prepare it")
             && !stop_fn.contains("prepare_attached_dashboard || true"),
-        "Attached stop_dashboard should return immediately without a second prepare cycle and leave shared attached-client cleanup to the end of the run"
+        "Attached stop_dashboard should restart QA-owned attached sessions for restart-sensitive coverage, while preserving the old reuse-in-place behavior for manually managed dashboards"
     );
 
     writeln!(
         log,
-        "PASS: attached stop_dashboard returns immediately without a second prepare"
+        "PASS: attached stop_dashboard distinguishes managed and reused sessions"
     )
     .unwrap();
 }
@@ -2370,8 +2423,10 @@ fn qa_script_attached_cleanup_runs_once_at_exit() {
     assert!(
         cleanup_fn.contains("if [[ \"$ATTACH_MODE\" == \"true\" ]]; then")
             && cleanup_fn.contains("stop_ephemeral_attached_tmux_client")
+            && cleanup_fn.contains("if managed_attach_should_own_dashboard; then")
+            && cleanup_fn.contains("kill_dashboard_tmux_session")
             && main_fn.contains("trap cleanup_live_qa EXIT"),
-        "Attached live QA should keep the shared helper client alive across section boundaries and clean it up once when the script exits"
+        "Attached live QA should keep the shared helper client alive across section boundaries, and cleanup should also tear down any QA-managed attached dashboard instance on exit"
     );
 
     writeln!(log, "PASS: attached cleanup is deferred to an EXIT trap").unwrap();
@@ -2383,22 +2438,22 @@ fn qa_script_non_attached_start_reports_tmux_attach_command() {
         common::create_test_log("qa_script_non_attached_start_reports_tmux_attach_command");
 
     let source = read_qa_script();
-    let start_fn = source
-        .split("start_dashboard() {")
+    let launch_helper = source
+        .split("start_dashboard_tmux_session() {")
         .nth(1)
-        .expect("start_dashboard() should exist");
+        .expect("start_dashboard_tmux_session() should exist");
 
     assert!(
-        start_fn.contains("info \"Dashboard started successfully\"")
-            && start_fn.contains(
-                "info \"Attach any time with: tmux -L '${TMUX_SOCKET}' attach -t '${TMUX_SESSION}'\""
-            ),
-        "Non-attached dashboard starts should print the exact tmux attach command so a detached run can be inspected interactively at any point"
+        source.contains("attached_dashboard_attach_command() {")
+            && launch_helper.contains("info \"Dashboard started successfully\"")
+            && launch_helper.contains("attach_hint=\"$(attached_dashboard_attach_command)\"")
+            && launch_helper.contains("info \"Attach any time with: ${attach_hint}\""),
+        "Dashboard session bootstrap should print the exact tmux attach command through the shared attach-command helper so detached and managed-attached runs remain inspectable at any point"
     );
 
     writeln!(
         log,
-        "PASS: non-attached dashboard start reports the tmux attach command"
+        "PASS: dashboard bootstrap reports the tmux attach command"
     )
     .unwrap();
 }
@@ -3129,9 +3184,8 @@ fn qa_script_non_attached_reset_restores_primary_agent_baseline() {
 
     assert!(
         helper.contains("if [[ \"$ATTACH_MODE\" != \"true\" ]]; then")
-            && helper.contains(
-                "primary_agent=\"$(default_display_profile_for_agent_label \"$CURRENT_AGENT_LABEL\")\""
-            )
+            && source.contains("dashboard_baseline_primary_agent() {")
+            && helper.contains("primary_agent=\"$(dashboard_baseline_primary_agent || true)\"")
             && helper.contains("arena_enabled=\"$(echo \"$inspect_json\" | jq -r '.dashboard.drafts[0].arena_mode_enabled // false'")
             && helper.contains("control_click_target \"draft-action:arena\" || true")
             && helper.contains("for arena_toggle_attempt in $(seq 1 5); do")
@@ -3149,6 +3203,44 @@ fn qa_script_non_attached_reset_restores_primary_agent_baseline() {
     writeln!(
         log,
         "PASS: non-attached draft reset restores the full single-agent baseline"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_managed_attach_bootstraps_fresh_isolated_named_dashboards() {
+    let (mut log, _log_path) = common::create_test_log(
+        "qa_script_managed_attach_bootstraps_fresh_isolated_named_dashboards",
+    );
+
+    let source = read_qa_script();
+    let start_fn = source
+        .split("start_dashboard() {")
+        .nth(1)
+        .expect("start_dashboard() should exist");
+    let reset_fn = source
+        .split("reset_isolated_dashboard_run_state() {")
+        .nth(1)
+        .expect("reset_isolated_dashboard_run_state() should exist");
+
+    assert!(
+        source.contains("MANAGED_ATTACH_MODE=false")
+            && source.contains("--managed-attach)")
+            && source.contains("managed_attach_should_own_dashboard() {")
+            && source.contains("dashboard_launch_command() {")
+            && source.contains("dashboard_target+=\" --name '${ATTACH_NAME}'\"")
+            && start_fn.contains(
+                "if managed_attach_should_own_dashboard && ! attached_dashboard_session_exists; then"
+            )
+            && start_fn.contains("start_dashboard_tmux_session || return 1")
+            && reset_fn.contains("if managed_attach_should_own_dashboard; then")
+            && reset_fn.contains("kill_dashboard_tmux_session"),
+        "Coverage parity requires the attached runner to bootstrap fresh named dashboards under isolated QA state, and reset_isolated_dashboard_run_state must own that lifecycle for restart-sensitive scenarios"
+    );
+
+    writeln!(
+        log,
+        "PASS: managed attach bootstraps fresh isolated named dashboards"
     )
     .unwrap();
 }
@@ -5273,6 +5365,110 @@ fn qa_script_marks_auto_pass_scenarios_as_pass_in_live_sections() {
     writeln!(
         log,
         "PASS: AUTO-PASS scenarios are reported as PASS in live sections"
+    )
+    .unwrap();
+}
+
+#[test]
+fn qa_script_wires_trimmed_unwired_pack_into_sections_a_to_j() {
+    let (mut log, _log_path) =
+        common::create_test_log("qa_script_wires_trimmed_unwired_pack_into_sections_a_to_j");
+
+    let source = read_qa_script();
+    let section_a = source.split("run_section_a() {").nth(1).expect("run_section_a() should exist");
+    let section_c = source.split("run_section_c() {").nth(1).expect("run_section_c() should exist");
+    let section_d = source.split("run_section_d() {").nth(1).expect("run_section_d() should exist");
+    let section_e = source.split("run_section_e() {").nth(1).expect("run_section_e() should exist");
+    let section_f = source.split("run_section_f() {").nth(1).expect("run_section_f() should exist");
+    let section_g = source.split("run_section_g() {").nth(1).expect("run_section_g() should exist");
+    let section_i = source.split("run_section_i() {").nth(1).expect("run_section_i() should exist");
+    let section_j = source.split("run_section_j() {").nth(1).expect("run_section_j() should exist");
+
+    assert!(
+        section_a.contains("if should_run \"DS-008\" || should_run \"DS-013\"; then")
+            && section_a.contains("record_result \"DS-013\" \"PASS\"")
+            && section_a.contains("count_window_panes")
+            && section_c.contains("should_run \"DS-023\" && run_ds023=true || true")
+            && section_c.contains("should_run \"DS-026\" && run_ds026=true || true")
+            && section_c.contains("record_result \"DS-023\" \"PASS\"")
+            && section_c.contains("record_result \"DS-026\" \"PASS\"")
+            && section_c.contains("choose_same_family_alternate_profile")
+            && section_d.contains("record_result \"DS-034\" \"PASS\"")
+            && section_d.contains("record_result \"DS-037\" \"PASS\"")
+            && section_d.contains("wait_for_attached_modal_option_count_at_least 1 10")
+            && section_e.contains("should_run \"DS-042\" && run_ds042=true || true")
+            && section_e.contains("record_result \"DS-042\" \"PASS\"")
+            && section_f.contains("should_run \"DS-050\" && run_ds050=true || true")
+            && section_f.contains("should_run \"DS-051\" && run_ds051=true || true")
+            && section_f.contains("should_run \"DS-053\" && run_ds053=true || true")
+            && section_f.contains("launch_live_arena_task")
+            && source.contains("wait_for_visible_arena_task_readiness() {")
+            && source.contains("visible_task_has_arena_controls() {")
+            && section_f.contains("wait_for_visible_arena_task_readiness 0 20")
+            && section_f.contains("record_result \"DS-050\" \"PASS\"")
+            && section_f.contains("record_result \"DS-051\" \"PASS\"")
+            && section_f.contains("record_result \"DS-053\" \"PASS\"")
+            && section_f.contains("launch_task_for_current_agent \"$(scenario_prompt \"DS-052\" \"long\" \"$iter\")\" \"$iter\"")
+            && source.contains("interrupt_first_task_window_agent() {")
+            && source.contains("first_task_window_is_dead() {")
+            && section_f.contains("wait_for_active_agent_window_visual_ready \"$clear_task_window\" 20 || true")
+            && section_f.contains("if interrupt_first_task_window_agent; then")
+            && section_f.contains("save_trace \"DS-053\" \"after_interrupt_iter${iter}\"")
+            && section_f.contains("wait_for_visible_task_action_target clear 20")
+            && section_f.contains("record_result \"DS-053\" \"SKIP\" \"Task pane reached a terminal post-interrupt state")
+            && section_g.contains("should_run \"DS-059\" && run_ds059=true || true")
+            && section_g.contains("should_run \"DS-060\" && run_ds060=true || true")
+            && section_g.contains("should_run \"DS-061\" && run_ds061=true || true")
+            && section_g.contains("should_run \"DS-062\" && run_ds062=true || true")
+            && section_g.contains("should_run \"DS-066\" && run_ds066=true || true")
+            && section_g.contains("should_run \"DS-068\" && run_ds068=true || true")
+            && section_g.contains("tmux_single_launch_succeeds_after_arena_launch")
+            && section_g.contains("tmux_multi_session_launch_uses_dedicated_task_window")
+            && section_g.contains("arena_like_launch_fails_when_second_session_does_not_start")
+            && section_g.contains("tmux_launch_injects_selected_env_vars_into_panes")
+            && section_g.contains("delete_current_task_kills_window_discovered_from_pane_metadata")
+            && section_g.contains("tmux_mouse_enable_uses_session_for_mouse_and_window_for_history")
+            && section_i.contains("should_run \"DS-074\" && run_ds074=true || true")
+            && section_i.contains("should_run \"DS-075\" && run_ds075=true || true")
+            && section_i.contains("should_run \"DS-077\" && run_ds077=true || true")
+            && section_i.contains("tmux_repeated_single_launches_succeed_without_arena")
+            && section_i.contains("in_place_launch_uses_selected_draft_branch_as_starting_point")
+            && section_j.contains("should_run \"DS-078\" && run_ds078=true || true")
+            && section_j.contains("should_run \"DS-079\" && run_ds079=true || true")
+            && section_j.contains("./scripts/test-agentfs-sandbox.sh --test orphan_cleanup_on_restart")
+            && section_j.contains("just test-rust-single mount_and_unmount_stub_host")
+            && source.contains("--section X         Run only the specified section (A, B, C, D, E, F, G, H, I, J, K")
+            && source.contains("if should_run_section \"J\"; then run_section_j; fi"),
+        "The trimmed 20-scenario unwired pack should now be reachable from the live QA runner across Sections A/C/D/E/F/G/I/J, with Section J dispatched and the new core/AgentFS bridges explicitly wired"
+    );
+
+    writeln!(
+        log,
+        "PASS: trimmed unwired pack is wired across Sections A-J"
+    )
+    .unwrap();
+}
+
+#[test]
+fn manual_attach_wave_includes_trimmed_unwired_pack_placeholders() {
+    let (mut log, _log_path) =
+        common::create_test_log("manual_attach_wave_includes_trimmed_unwired_pack_placeholders");
+
+    let wave = read_manual_attach_wave();
+    for scenario_id in [
+        "DS-013", "DS-023", "DS-026", "DS-034", "DS-037", "DS-042", "DS-050", "DS-051", "DS-053",
+        "DS-059", "DS-060", "DS-061", "DS-062", "DS-066", "DS-068", "DS-074", "DS-075", "DS-077",
+        "DS-078", "DS-079",
+    ] {
+        assert!(
+            wave.contains(&format!("dsRefs: [{scenario_id}]")),
+            "manual-attach wave should expose placeholder wiring for {scenario_id}"
+        );
+    }
+
+    writeln!(
+        log,
+        "PASS: manual-attach wave exposes placeholders for the trimmed unwired pack"
     )
     .unwrap();
 }

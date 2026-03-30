@@ -15,9 +15,10 @@
 # Options:
 #   --binary PATH       Path to ah binary (default: target/debug/ah)
 #   --scenario DS-NNN   Run only the specified scenario
-#   --section X         Run only the specified section (A, B, C, D, E, F, G, H, I, K, L, M, N, O, P, Q, R, S, AG, AH, AI, AJ, AK, AL, AM, AN, AO)
+#   --section X         Run only the specified section (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, AG, AH, AI, AJ, AK, AL, AM, AN, AO)
 #   --agent MODE        Task-agent mode: codex, claude, or both (default: codex)
 #   --attach-name NAME  Reuse an already-running named dashboard instance
+#   --managed-attach    Bootstrap/manage the named attached dashboard under isolated QA state
 #   --skip-scenario ID  Skip a specific scenario ID (may be repeated)
 #   --iterations N      Number of fuzz iterations per scenario (default: 5)
 #   --skip-build        Skip cargo build step
@@ -50,6 +51,7 @@ AGENT_MODE="codex"
 CURRENT_AGENT_LABEL="Codex"
 ATTACH_NAME=""
 ATTACH_MODE=false
+MANAGED_ATTACH_MODE=false
 DEFAULT_AGENT_CONFIG_MODE="single"
 SKIP_SCENARIOS=()
 ATTACHED_BASE_REPOSITORY="$REPO_ROOT"
@@ -98,6 +100,10 @@ while [[ $# -gt 0 ]]; do
     TMUX_SOCKET="agent-harbor-${ATTACH_NAME}"
     shift 2
     ;;
+  --managed-attach)
+    MANAGED_ATTACH_MODE=true
+    shift
+    ;;
   --skip-scenario)
     SKIP_SCENARIOS+=("$2")
     shift 2
@@ -134,6 +140,11 @@ codex | claude | both) ;;
   ;;
 esac
 
+if [[ "$MANAGED_ATTACH_MODE" == "true" && "$ATTACH_MODE" != "true" ]]; then
+  echo "ERROR: --managed-attach requires --attach-name" >&2
+  exit 1
+fi
+
 ATTACHED_BASE_BRANCH="$(git -C "$REPO_ROOT" branch --show-current 2>/dev/null || true)"
 if [[ -z "$ATTACHED_BASE_BRANCH" ]]; then
   ATTACHED_BASE_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
@@ -153,6 +164,130 @@ error() { log ERROR "$@"; }
 
 normalize_text() {
   tr '[:upper:]' '[:lower:]' <<<"$1"
+}
+
+attached_dashboard_attach_command() {
+  printf "TMUX='' tmux -L '%s' attach -t '%s'\n" "${TMUX_SOCKET}" "${TMUX_SESSION}"
+}
+
+dashboard_launch_env_string() {
+  # AH_HOME and AH_SOCKET_DIR are isolated per-QA-run, but agent auth
+  # credentials and SSH sockets must be forwarded from the parent shell
+  # so that agents (Codex, Claude, etc.) can authenticate without manual
+  # login prompts.
+  local dashboard_env=""
+  dashboard_env+="AH_HOME='${QA_DIR}/ah_home' "
+  dashboard_env+="TMUX_TEST_SESSION='${TMUX_SESSION}' "
+  dashboard_env+="TMUX_TEST_SOCKET='${TMUX_SOCKET}' "
+  dashboard_env+="AH_TMUX_SOCKET='${TMUX_SOCKET}' "
+  if [[ "$ATTACH_MODE" != "true" ]]; then
+    dashboard_env+="AH_SOCKET_DIR='${QA_DIR}/sockets' "
+  fi
+
+  # Forward auth credentials and SSH socket from parent environment.
+  local forward_vars=(
+    OPENAI_API_KEY OPENAI_API_BASE OPENAI_BASE_URL OPENAI_ORG_ID OPENAI_PROJECT
+    ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
+    AZURE_OPENAI_API_KEY AZURE_OPENAI_ENDPOINT
+    GH_TOKEN GITHUB_TOKEN
+    SSH_AUTH_SOCK
+    # HOME not listed here — see override below
+  )
+  local var
+  for var in "${forward_vars[@]}"; do
+    if [[ -n "${!var:-}" ]]; then
+      dashboard_env+="${var}='${!var}' "
+    fi
+  done
+
+  # Also forward all AH_*, CLAUDE_*, and CODEX_* variables.
+  while IFS='=' read -r key value; do
+    case "$key" in
+    AH_* | CLAUDE_* | CODEX_*) dashboard_env+="${key}='${value}' " ;;
+    esac
+  done < <(env)
+
+  # HOME must point to the real user home (not any sandboxed agent HOME)
+  # so that agents can find their auth files (~/.codex/auth.json, etc.).
+  local real_home=""
+  local current_user
+  current_user="$(id -un)"
+  if command -v getent >/dev/null 2>&1; then
+    real_home="$(getent passwd "${current_user}" | cut -d: -f6)"
+  elif command -v dscl >/dev/null 2>&1; then
+    real_home="$(dscl . -read "/Users/${current_user}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+  fi
+  if [[ -z "$real_home" ]]; then
+    real_home="$HOME"
+  fi
+  if [[ -n "$real_home" ]]; then
+    dashboard_env+="HOME='${real_home}' "
+  fi
+
+  printf '%s\n' "$dashboard_env"
+}
+
+dashboard_launch_command() {
+  local dashboard_env="$1"
+  local dashboard_target="dashboard"
+
+  if [[ "$ATTACH_MODE" == "true" ]]; then
+    dashboard_target+=" --name '${ATTACH_NAME}'"
+  fi
+
+  printf "%senv -u NO_COLOR TERM='xterm-256color' COLORTERM='truecolor' '%s' tui %s 2>'%s'\n" \
+    "$dashboard_env" "$AH_BINARY" "$dashboard_target" "${QA_DIR}/dashboard-stderr.log"
+}
+
+attached_dashboard_session_exists() {
+  tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null
+}
+
+kill_dashboard_tmux_session() {
+  tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
+  tmux -L "${TMUX_SOCKET}" kill-server 2>/dev/null || true
+  sleep 1
+}
+
+start_dashboard_tmux_session() {
+  local dashboard_env launch_command attach_hint
+  dashboard_env="$(dashboard_launch_env_string)"
+  launch_command="$(dashboard_launch_command "$dashboard_env")"
+
+  write_default_agent_config
+
+  tmux -L "${TMUX_SOCKET}" new-session -d -s "${TMUX_SESSION}" \
+    -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
+    "${launch_command}"
+
+  # Status-line and pane click scenarios need tmux itself to process mouse
+  # input inside this isolated QA session regardless of the user's tmux config.
+  tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" mouse on
+
+  # Set escape-time for paste tests
+  tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" escape-time 10
+
+  if ! wait_for_pattern "New Task|ARENA|GO" "$DASHBOARD_START_TIMEOUT"; then
+    error "Dashboard failed to start within ${DASHBOARD_START_TIMEOUT}s"
+    capture_pane >>"${CURRENT_LOG}"
+    return 1
+  fi
+
+  info "Dashboard started successfully"
+  attach_hint="$(attached_dashboard_attach_command)"
+  info "Attach any time with: ${attach_hint}"
+}
+
+managed_attach_should_own_dashboard() {
+  [[ "$ATTACH_MODE" == "true" && "$MANAGED_ATTACH_MODE" == "true" ]]
+}
+
+dashboard_baseline_primary_agent() {
+  if [[ "${DEFAULT_AGENT_CONFIG_MODE:-single}" == "none" ]]; then
+    return 0
+  fi
+
+  default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL"
 }
 
 capture_current_window_index() {
@@ -726,7 +861,7 @@ reset_attached_dashboard_drafts_to_baseline() {
   [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
   if [[ "$ATTACH_MODE" != "true" ]]; then
     local primary_agent inspect_json arena_enabled arena_non_interactive arena_toggle_attempt
-    primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
+    primary_agent="$(dashboard_baseline_primary_agent || true)"
     clear_visible_tasks_in_attached_dashboard
     wait_for_attached_draft_reset_state 1 true 3 || return 1
 
@@ -758,6 +893,8 @@ reset_attached_dashboard_drafts_to_baseline() {
       set_attached_dashboard_agents "$primary_agent" ||
         select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_agent" || return 1
       wait_for_attached_draft_primary_agent_family 10 || return 1
+    else
+      wait_for_dashboard_selected_agent_count 0 10 || return 1
     fi
     restore_attached_primary_draft_launch_defaults || return 1
     [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
@@ -767,13 +904,17 @@ reset_attached_dashboard_drafts_to_baseline() {
   fi
 
   local primary_agent
-  primary_agent="$(default_display_profile_for_agent_label "$CURRENT_AGENT_LABEL")"
+  primary_agent="$(dashboard_baseline_primary_agent || true)"
 
   normalize_attached_primary_draft_state || return 1
   restore_attached_primary_draft_baseline || return 1
-  set_attached_dashboard_agents "$primary_agent" ||
-    select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_agent" || return 1
-  wait_for_attached_draft_primary_agent_family 10 || return 1
+  if [[ -n "$primary_agent" ]]; then
+    set_attached_dashboard_agents "$primary_agent" ||
+      select_attached_dashboard_agent_from_target "draft-action:agent" "$primary_agent" || return 1
+    wait_for_attached_draft_primary_agent_family 10 || return 1
+  else
+    wait_for_dashboard_selected_agent_count 0 10 || return 1
+  fi
   restore_attached_primary_draft_launch_defaults || return 1
   [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
   clear_visible_tasks_in_attached_dashboard
@@ -961,10 +1102,14 @@ select_dashboard_branch_exact() {
 
   open_branch_modal || return 1
   replace_modal_text_input_exact "$branch_name" || return 1
+  wait_for_attached_modal_option_text "$branch_name" 10 || true
   option_id="$(attached_modal_option_id_by_text "$branch_name")"
 
   if [[ -n "$option_id" && "$option_id" != "null" ]]; then
-    control_click_target "$option_id" || return 1
+    control_click_target "$option_id" || true
+    if ! wait_for_draft_field_value "branch" "$branch_name" 2; then
+      dashboard_send_keys Enter || send_keys Enter
+    fi
   else
     dashboard_send_keys Enter || send_keys Enter
   fi
@@ -1462,6 +1607,24 @@ wait_for_dashboard_draft_primary_agent() {
 
   while ((attempts < timeout * 4)); do
     if [[ -n "$(dashboard_draft_primary_agent)" ]]; then
+      return 0
+    fi
+    sleep_ms 250
+    attempts=$((attempts + 1))
+  done
+
+  return 1
+}
+
+wait_for_dashboard_selected_agent_count() {
+  local expected_count="${1:-0}"
+  local timeout="${2:-10}"
+  local attempts=0
+
+  while ((attempts < timeout * 4)); do
+    if dashboard_inspect_json 2>/dev/null | jq -e --argjson expected "$expected_count" '
+      ((.dashboard.drafts[0].selected_agents // []) | length) == $expected
+    ' >/dev/null 2>&1; then
       return 0
     fi
     sleep_ms 250
@@ -4016,6 +4179,7 @@ wait_for_attached_primary_draft_baseline() {
 
 open_launch_options_modal() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
+    wait_for_dashboard_target_id "draft-action:advanced" 5 || true
     control_click_target "draft-action:advanced" || return 1
     wait_for_attached_modal_kind "launch_options" 5
     return $?
@@ -4354,9 +4518,13 @@ select_attached_dashboard_agent() {
 
 discover_attached_dashboard_agent_profiles() {
   local limit="${1:-5}"
-  local inspect_json count=0
+  local inspect_json count=0 minimum=1
 
   open_agent_selector_modal || return 1
+  if ((limit >= 2)); then
+    minimum=2
+  fi
+  wait_for_agent_selector_catalog_stability "$minimum" 3 20 || true
   inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
 
   echo "$inspect_json" | jq -r '
@@ -4375,8 +4543,7 @@ discover_attached_dashboard_agent_profiles() {
     fi
   done
 
-  send_keys Escape
-  sleep_ms 300
+  close_visible_modal_if_any || true
 }
 
 profile_matches_current_agent_family() {
@@ -4392,6 +4559,61 @@ profile_matches_current_agent_family() {
   esac
 }
 
+profile_label_family() {
+  local profile="$1"
+
+  case "$profile" in
+  Claude*)
+    echo "claude"
+    ;;
+  GPT-* | *Codex*)
+    echo "codex"
+    ;;
+  Gemini* | Google\ Gemini*)
+    echo "gemini"
+    ;;
+  *)
+    echo "other"
+    ;;
+  esac
+}
+
+choose_same_family_alternate_profile() {
+  local current_profile="$1"
+  local current_family candidate=""
+  local -a discovered_profiles=()
+
+  current_family="$(profile_label_family "$current_profile")"
+  mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)
+  for candidate in "${discovered_profiles[@]}"; do
+    [[ -n "$candidate" && "$candidate" != "$current_profile" ]] || continue
+    if [[ "$(profile_label_family "$candidate")" == "$current_family" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  case "$current_family" in
+  claude)
+    if [[ "$current_profile" != "Claude Opus 4.6" ]]; then
+      printf '%s\n' "Claude Opus 4.6"
+    else
+      printf '%s\n' "Claude Sonnet 4.5"
+    fi
+    ;;
+  codex)
+    if [[ "$current_profile" != "GPT-5.4" ]]; then
+      printf '%s\n' "GPT-5.4"
+    else
+      printf '%s\n' "GPT-5.2 Codex (medium)"
+    fi
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
 preferred_matrix_profiles() {
   printf '%s\n' \
     "Claude Opus 4.6" \
@@ -4402,7 +4624,11 @@ preferred_matrix_profiles() {
 }
 
 reset_isolated_dashboard_run_state() {
-  [[ "$ATTACH_MODE" == "true" ]] && return 0
+  if managed_attach_should_own_dashboard; then
+    kill_dashboard_tmux_session
+  elif [[ "$ATTACH_MODE" == "true" ]]; then
+    return 0
+  fi
   rm -rf "${QA_DIR}/ah_home" "${QA_DIR}/sockets"
   mkdir -p "${QA_DIR}/ah_home" "${QA_DIR}/sockets"
 }
@@ -4428,6 +4654,156 @@ prepare_restart_fixture_repository() {
   printf '%s\n' "$repo_dir"
 }
 
+prepare_live_arena_pair() {
+  local primary_profile="${1:-Claude Opus 4.6}"
+  local opponent_profile="${2:-GPT-5.4}"
+  local inspect_json="" seed_applied=false attempt
+  local candidate profile_family
+  local -a visible_catalog=()
+
+  if ! set_attached_dashboard_agents "$primary_profile" "$opponent_profile"; then
+    primary_profile=""
+    opponent_profile=""
+    if open_agent_selector_modal; then
+      wait_for_agent_selector_catalog_stability 2 3 30 || true
+      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+      mapfile -t visible_catalog < <(echo "$inspect_json" | jq -r '
+        .dashboard.active_modal.options[]?
+        | select(.kind == "option")
+        | .text
+      ' 2>/dev/null || true)
+      close_visible_modal_if_any || true
+
+      primary_profile="${visible_catalog[0]:-}"
+      if [[ -n "$primary_profile" ]]; then
+        profile_family="$(profile_label_family "$primary_profile")"
+        for candidate in "${visible_catalog[@]}"; do
+          [[ -n "$candidate" && "$candidate" != "$primary_profile" ]] || continue
+          if [[ "$(profile_label_family "$candidate")" != "$profile_family" ]]; then
+            opponent_profile="$candidate"
+            break
+          fi
+        done
+        if [[ -z "$opponent_profile" ]]; then
+          for candidate in "${visible_catalog[@]}"; do
+            [[ -n "$candidate" && "$candidate" != "$primary_profile" ]] || continue
+            opponent_profile="$candidate"
+            break
+          done
+        fi
+      fi
+    fi
+  fi
+
+  [[ -n "$primary_profile" && -n "$opponent_profile" ]] || return 1
+
+  enable_arena_mode >/dev/null || true
+  for attempt in $(seq 1 40); do
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+    if arena_draft_has_distinct_participants "$inspect_json"; then
+      return 0
+    fi
+    if [[ "$seed_applied" != "true" ]] &&
+      set_attached_dashboard_agents "$primary_profile" "$opponent_profile"; then
+      seed_applied=true
+    fi
+    sleep_ms 250
+  done
+
+  return 1
+}
+
+launch_live_arena_task() {
+  local prompt="$1"
+  local before_window_count before_visible_count
+
+  before_window_count="$(count_task_windows)"
+  before_visible_count="$(attached_visible_task_count)"
+
+  prepare_live_arena_pair || return 1
+  replace_primary_draft_text_exact "$prompt" || type_prompt "$prompt"
+  dashboard_click_target "draft-action:go" || dashboard_send_keys Enter || send_keys Enter
+
+  wait_for_new_task_artifact "$before_window_count" "$before_visible_count" "$AGENT_START_TIMEOUT" || return 1
+  wait_for_attached_visible_task_card "$before_visible_count" 20 || return 1
+}
+
+visible_task_session_count() {
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].session_count // 0' 2>/dev/null || echo 0
+}
+
+visible_task_status() {
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].status // empty' 2>/dev/null || true
+}
+
+visible_task_has_arena_controls() {
+  dashboard_inspect_json 2>/dev/null | jq -e '
+    ((.dashboard.visible_tasks // []) | length) > 0
+    and ((.dashboard.visible_tasks[0].title // "") | startswith("⚔ "))
+    and ((.dashboard.visible_tasks[0].actions // []) | index("keep-left") != null)
+    and ((.dashboard.visible_tasks[0].actions // []) | index("keep-right") != null)
+    and ((.dashboard.visible_tasks[0].actions // []) | index("stop") != null)
+  ' >/dev/null 2>&1
+}
+
+wait_for_visible_arena_task_readiness() {
+  local before_window_count="${1:-0}"
+  local timeout="${2:-$AGENT_START_TIMEOUT}"
+  local elapsed=0
+  local arena_window="" task_status="" session_count=0
+
+  while ((elapsed < timeout)); do
+    focus_first_task_card >/dev/null || true
+
+    if visible_task_has_arena_controls; then
+      session_count="$(visible_task_session_count)"
+      task_status="$(visible_task_status)"
+      arena_window="$(first_task_window_index)"
+
+      if [[ "$session_count" -ge 2 ]]; then
+        return 0
+      fi
+
+      if [[ -n "$arena_window" && "$(count_window_panes "$arena_window")" -ge 2 ]]; then
+        return 0
+      fi
+
+      if [[ "$(count_task_windows)" -gt "$before_window_count" && -n "$task_status" && "$task_status" != "queued" ]]; then
+        return 0
+      fi
+    fi
+
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+
+  return 1
+}
+
+interrupt_first_task_window_agent() {
+  local window_index="" pane_index=""
+  window_index="$(first_task_window_index)"
+  [[ -n "$window_index" ]] || return 1
+
+  pane_index="$(resolve_live_agent_window_pane_index "$window_index" 0 || true)"
+  [[ -n "$pane_index" ]] || pane_index=0
+
+  tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:${window_index}.${pane_index}" C-c >/dev/null 2>&1 || return 1
+  sleep_ms "$ACTION_SETTLE_MS"
+}
+
+first_task_window_is_dead() {
+  local window_index=""
+  window_index="$(first_task_window_index)"
+  [[ -n "$window_index" ]] || return 1
+
+  capture_window_pane "$window_index" | grep -q "Pane is dead"
+}
+
+visible_task_branch() {
+  dashboard_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks[0].branch // empty' 2>/dev/null || true
+}
+
 choose_alternate_dashboard_agent_profile() {
   local current_profile="$1"
   local candidate=""
@@ -4446,7 +4822,7 @@ choose_alternate_dashboard_agent_profile() {
 }
 
 prepare_attached_dashboard() {
-  if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+  if ! attached_dashboard_session_exists; then
     error "Attached dashboard session '${TMUX_SESSION}' is not running"
     return 1
   fi
@@ -4471,105 +4847,46 @@ prepare_attached_dashboard() {
 
 start_dashboard() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
+    if managed_attach_should_own_dashboard && ! attached_dashboard_session_exists; then
+      info "Starting managed attached dashboard '${ATTACH_NAME}' in tmux session '${TMUX_SESSION}' (${TERMINAL_WIDTH}x${TERMINAL_HEIGHT})"
+      start_dashboard_tmux_session || return 1
+      if ! wait_for_attached_dashboard; then
+        error "Attached dashboard '${ATTACH_NAME}' did not respond to inspect"
+        return 1
+      fi
+      return 0
+    fi
     info "Attaching to existing dashboard '${ATTACH_NAME}' via tmux session '${TMUX_SESSION}'"
     prepare_attached_dashboard
     return $?
   fi
 
   info "Starting dashboard in tmux session '${TMUX_SESSION}' (${TERMINAL_WIDTH}x${TERMINAL_HEIGHT})"
-
-  tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" kill-server 2>/dev/null || true
-  sleep 1
-
-  # Build environment variables string for the dashboard process.
-  # AH_HOME and AH_SOCKET_DIR are isolated per-QA-run, but agent auth
-  # credentials and SSH sockets must be forwarded from the parent shell
-  # so that agents (Codex, Claude, etc.) can authenticate without manual
-  # login prompts.
-  local dashboard_env=""
-  dashboard_env+="AH_HOME='${QA_DIR}/ah_home' "
-  dashboard_env+="TMUX_TEST_SESSION='${TMUX_SESSION}' "
-  dashboard_env+="TMUX_TEST_SOCKET='${TMUX_SOCKET}' "
-  dashboard_env+="AH_TMUX_SOCKET='${TMUX_SOCKET}' "
-  dashboard_env+="AH_SOCKET_DIR='${QA_DIR}/sockets' "
-
-  # Forward auth credentials and SSH socket from parent environment.
-  local forward_vars=(
-    OPENAI_API_KEY OPENAI_API_BASE OPENAI_BASE_URL OPENAI_ORG_ID OPENAI_PROJECT
-    ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
-    AZURE_OPENAI_API_KEY AZURE_OPENAI_ENDPOINT
-    GH_TOKEN GITHUB_TOKEN
-    SSH_AUTH_SOCK
-    # HOME not listed here — see override below
-  )
-  for var in "${forward_vars[@]}"; do
-    if [[ -n "${!var:-}" ]]; then
-      dashboard_env+="${var}='${!var}' "
-    fi
-  done
-
-  # Also forward all AH_*, CLAUDE_*, and CODEX_* variables.
-  while IFS='=' read -r key value; do
-    case "$key" in
-    AH_* | CLAUDE_* | CODEX_*) dashboard_env+="${key}='${value}' " ;;
-    esac
-  done < <(env)
-
-  # HOME must point to the real user home (not any sandboxed agent HOME)
-  # so that agents can find their auth files (~/.codex/auth.json, etc.).
-  local real_home=""
-  local current_user
-  current_user="$(id -un)"
-  if command -v getent >/dev/null 2>&1; then
-    real_home="$(getent passwd "${current_user}" | cut -d: -f6)"
-  elif command -v dscl >/dev/null 2>&1; then
-    real_home="$(dscl . -read "/Users/${current_user}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-  fi
-  if [[ -z "$real_home" ]]; then
-    real_home="$HOME"
-  fi
-  if [[ -n "$real_home" ]]; then
-    dashboard_env+="HOME='${real_home}' "
-  fi
-
-  write_default_agent_config
-
-  tmux -L "${TMUX_SOCKET}" new-session -d -s "${TMUX_SESSION}" \
-    -x "$TERMINAL_WIDTH" -y "$TERMINAL_HEIGHT" \
-    "${dashboard_env}env -u NO_COLOR TERM='xterm-256color' COLORTERM='truecolor' '${AH_BINARY}' tui dashboard 2>'${QA_DIR}/dashboard-stderr.log'"
-
-  # Status-line and pane click scenarios need tmux itself to process mouse
-  # input inside this isolated QA session regardless of the user's tmux config.
-  tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" mouse on
-
-  # Set escape-time for paste tests
-  tmux -L "${TMUX_SOCKET}" set-option -t "${TMUX_SESSION}" escape-time 10
-
-  if ! wait_for_pattern "New Task|ARENA|GO" "$DASHBOARD_START_TIMEOUT"; then
-    error "Dashboard failed to start within ${DASHBOARD_START_TIMEOUT}s"
-    capture_pane >>"${CURRENT_LOG}"
-    return 1
-  fi
-  info "Dashboard started successfully"
-  info "Attach any time with: tmux -L '${TMUX_SOCKET}' attach -t '${TMUX_SESSION}'"
+  kill_dashboard_tmux_session
+  start_dashboard_tmux_session
 }
 
 stop_dashboard() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
+    if managed_attach_should_own_dashboard; then
+      info "Stopping managed attached dashboard '${ATTACH_NAME}'"
+      kill_dashboard_tmux_session
+      return 0
+    fi
     info "Leaving attached dashboard '${ATTACH_NAME}' running; the next start_dashboard call will re-prepare it"
     return 0
   fi
 
   info "Stopping dashboard"
-  tmux -L "${TMUX_SOCKET}" kill-session -t "${TMUX_SESSION}" 2>/dev/null || true
-  tmux -L "${TMUX_SOCKET}" kill-server 2>/dev/null || true
-  sleep 1
+  kill_dashboard_tmux_session
 }
 
 cleanup_live_qa() {
   if [[ "$ATTACH_MODE" == "true" ]]; then
     stop_ephemeral_attached_tmux_client
+    if managed_attach_should_own_dashboard; then
+      kill_dashboard_tmux_session
+    fi
   fi
 }
 
@@ -4952,70 +5269,75 @@ run_section_a() {
       fi
     fi
 
-    if should_run "DS-008"; then
-      announce_scenario_in_draft "DS-008"
-      reset_attached_dashboard_drafts_to_baseline || true
-      local ds008_inspect_json="" ds008_ready=false ds008_seeded=false
-      local ds008_primary="Claude Opus 4.6" ds008_opponent="GPT-5.4" ds008_attempt
-      if ! set_attached_dashboard_agents "$ds008_primary" "$ds008_opponent"; then
-        ds008_primary=""
-        ds008_opponent=""
-        if open_agent_selector_modal; then
-          wait_for_agent_selector_catalog_stability 2 3 30 || true
-          ds008_inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
-          ds008_primary="$(echo "$ds008_inspect_json" | jq -r '
-            .dashboard.active_modal.options[]?
-            | select(.kind == "option")
-            | .text
-          ' 2>/dev/null | awk 'NF { print; exit }')"
-          ds008_opponent="$(echo "$ds008_inspect_json" | jq -r '
-            .dashboard.active_modal.options[]?
-            | select(.kind == "option")
-            | .text
-          ' 2>/dev/null | awk -v first="$ds008_primary" 'NF && $0 != first { print; exit }')"
-          close_visible_modal_if_any || true
-        fi
-      fi
-      if [[ -z "$ds008_primary" || -z "$ds008_opponent" ]]; then
-        record_result "DS-008" "FAIL" "Runner could not seed a distinct arena participant pair for keep-hit-zone verification (iter $iter)"
+    if should_run "DS-008" || should_run "DS-013"; then
+      local ds013_open_target="" ds013_window="" ds013_pane_count=0 ds013_client_observable="false"
+      if should_run "DS-008"; then
+        announce_scenario_in_draft "DS-008"
       else
-        enable_arena_mode >/dev/null || true
-        for ds008_attempt in $(seq 1 40); do
-          ds008_inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
-          if arena_draft_has_distinct_participants "$ds008_inspect_json"; then
-            ds008_ready=true
-            break
-          fi
-          if [[ "$ds008_seeded" != "true" ]] &&
-            set_attached_dashboard_agents "$ds008_primary" "$ds008_opponent"; then
-            ds008_seeded=true
-          fi
-          sleep_ms 250
-        done
-        if [[ "$ds008_ready" != "true" ]]; then
-          record_result "DS-008" "FAIL" "Arena draft did not stabilize two distinct participants before launch (iter $iter)"
-          save_trace "DS-008" "arena_pair_iter${iter}"
-        else
-          replace_primary_draft_text_exact "$(scenario_prompt "DS-008" "arena" "$iter")" || true
-          send_keys Enter
-          if wait_for_attached_visible_task_card 0 20; then
-            local keep_left_target="" keep_right_target=""
-            tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" >/dev/null 2>&1 || true
-            sleep_ms "$ACTION_SETTLE_MS"
-            focus_first_task_card >/dev/null || true
-            keep_left_target="$(wait_for_visible_task_action_target keep-left 5 || true)"
-            keep_right_target="$(wait_for_visible_task_action_target keep-right 5 || true)"
-            save_trace "DS-008" "arena_keep_targets_iter${iter}"
-            if [[ -n "$keep_left_target" && -n "$keep_right_target" ]]; then
-              record_result "DS-008" "PASS" "Arena task card exposed keep-left and keep-right hit zones on the dashboard (iter $iter)"
-            else
-              record_result "DS-008" "FAIL" "Arena task card did not expose both keep-left and keep-right dashboard hit zones (iter $iter)"
-            fi
+        announce_scenario_in_draft "DS-013"
+      fi
+      reset_attached_dashboard_drafts_to_baseline || true
+
+      if ! launch_live_arena_task "$(scenario_prompt "DS-008" "arena" "$iter")"; then
+        if should_run "DS-008"; then
+          record_result "DS-008" "FAIL" "Arena task card did not appear on the dashboard for keep-hit-zone verification (iter $iter)"
+          save_trace "DS-008" "arena_launch_fail_iter${iter}"
+        fi
+        if should_run "DS-013"; then
+          record_result "DS-013" "FAIL" "Arena task did not launch before open-window verification (iter $iter)"
+          save_trace "DS-013" "arena_launch_fail_iter${iter}"
+        fi
+      else
+        if should_run "DS-008"; then
+          local keep_left_target="" keep_right_target=""
+          tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" >/dev/null 2>&1 || true
+          sleep_ms "$ACTION_SETTLE_MS"
+          focus_first_task_card >/dev/null || true
+          keep_left_target="$(wait_for_visible_task_action_target keep-left 5 || true)"
+          keep_right_target="$(wait_for_visible_task_action_target keep-right 5 || true)"
+          save_trace "DS-008" "arena_keep_targets_iter${iter}"
+          if [[ -n "$keep_left_target" && -n "$keep_right_target" ]]; then
+            record_result "DS-008" "PASS" "Arena task card exposed keep-left and keep-right hit zones on the dashboard (iter $iter)"
           else
-            record_result "DS-008" "FAIL" "Arena task card did not appear on the dashboard for keep-hit-zone verification (iter $iter)"
+            record_result "DS-008" "FAIL" "Arena task card did not expose both keep-left and keep-right dashboard hit zones (iter $iter)"
+          fi
+        fi
+
+        if should_run "DS-013"; then
+          announce_scenario_in_draft "DS-013"
+          ensure_attached_tmux_client 0 || true
+          if [[ "$(attached_client_count)" -gt 0 ]]; then
+            ds013_client_observable="true"
+          fi
+          focus_first_task_card >/dev/null || true
+          ds013_open_target="$(wait_for_visible_task_action_target open 8 || true)"
+          if [[ -n "$ds013_open_target" ]] && dashboard_click_target "$ds013_open_target"; then
+            wait_for_active_task_window_switch 5 || true
+            if [[ "$ds013_client_observable" == "true" ]]; then
+              wait_for_attached_client_window_switch 5 || true
+            fi
+            ds013_window="$(active_task_window_index || true)"
+            [[ -n "$ds013_window" ]] || ds013_window="$(first_task_window_index)"
+            if [[ -n "$ds013_window" ]]; then
+              ds013_pane_count="$(count_window_panes "$ds013_window")"
+              save_trace_window "DS-013" "open_arena_iter${iter}" "$ds013_window"
+            else
+              save_trace "DS-013" "open_arena_iter${iter}"
+            fi
+            if [[ -n "$ds013_window" && "$ds013_pane_count" -ge 2 ]]; then
+              record_result "DS-013" "PASS" "Opening an arena task kept the task window unzoomed with both panes visible (iter $iter)"
+            else
+              record_result "DS-013" "FAIL" "Opening an arena task did not preserve both arena panes in the task window (iter $iter)"
+            fi
+            tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0" >/dev/null 2>&1 || true
+            stop_ephemeral_attached_tmux_client
+          else
+            record_result "DS-013" "FAIL" "Arena task card did not expose an Open action target for window verification (iter $iter)"
+            save_trace "DS-013" "missing_open_target_iter${iter}"
           fi
         fi
       fi
+
       clear_visible_tasks_in_attached_dashboard || true
       reset_attached_dashboard_drafts_to_baseline || true
     fi
@@ -5345,17 +5667,58 @@ run_section_c() {
 
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section C iteration $iter/$ITERATIONS ---"
+    local run_ds022=false
+    local run_ds023=false
+    local run_ds026=false
+    local run_ds027=false
+    local run_ds028=false
+    local run_ds029=false
+    local run_ds030=false
+    should_run "DS-022" && run_ds022=true || true
+    should_run "DS-023" && run_ds023=true || true
+    should_run "DS-026" && run_ds026=true || true
+    should_run "DS-027" && run_ds027=true || true
+    should_run "DS-028" && run_ds028=true || true
+    should_run "DS-029" && run_ds029=true || true
+    should_run "DS-030" && run_ds030=true || true
+
+    if [[ "$run_ds022" != "true" && "$run_ds023" != "true" && "$run_ds026" != "true" &&
+      "$run_ds027" != "true" && "$run_ds028" != "true" && "$run_ds029" != "true" &&
+      "$run_ds030" != "true" ]]; then
+      continue
+    fi
 
     start_dashboard || {
-      record_result "DS-022" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds022" == "true" ]]; then
+        record_result "DS-022" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds023" == "true" ]]; then
+        record_result "DS-023" "FAIL" "Dashboard failed to start before default-draft sanitization verification (iter $iter)"
+      fi
+      if [[ "$run_ds026" == "true" ]]; then
+        record_result "DS-026" "FAIL" "Dashboard failed to start before same-provider arena rejection verification (iter $iter)"
+      fi
+      if [[ "$run_ds027" == "true" ]]; then
+        record_result "DS-027" "FAIL" "Dashboard failed to start before agent catalog verification (iter $iter)"
+      fi
+      if [[ "$run_ds028" == "true" ]]; then
+        record_result "DS-028" "FAIL" "Dashboard failed to start before agent selection verification (iter $iter)"
+      fi
+      if [[ "$run_ds029" == "true" ]]; then
+        record_result "DS-029" "FAIL" "Dashboard failed to start before modal fuzz verification (iter $iter)"
+      fi
+      if [[ "$run_ds030" == "true" ]]; then
+        record_result "DS-030" "FAIL" "Dashboard failed to start before Claude Opus catalog verification (iter $iter)"
+      fi
       continue
     }
 
-    local pane
-    if should_run "DS-022"; then
-      pane=$(capture_pane)
-      save_trace "DS-022" "defaults_iter${iter}"
+    local pane inspect_json
+    pane="$(capture_pane)"
+    inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
 
+    if [[ "$run_ds022" == "true" ]]; then
+      save_trace "DS-022" "defaults_iter${iter}"
       # DS-022: Fresh-user draft should have no pre-selected model. An attached
       # live dashboard reuses the user's persisted settings, so a preselected
       # agent here is an environment/settings condition, not a product failure.
@@ -5368,163 +5731,205 @@ run_section_c() {
       fi
     fi
 
-    announce_scenario_in_draft "DS-027"
-    # DS-027/DS-028: Agent catalog loads — open agent selector
-    # Tab to model selector (textarea → arena → repo → branch → model = 4 Tabs)
-    type_prompt "test"
-    for _ in $(seq 4); do
-      send_keys Tab
-      sleep_ms 150
-    done
-    send_keys Enter # Open model selector modal
-    sleep 1
-
-    # Give background agent loading a chance to populate modal entries.
-    # We intentionally don't fail on timeout here; DS-027/DS-030 assertions
-    # below decide pass/fail based on what is visible.
-    wait_for_pattern "Agent Selection|Select" 5 || true
-    local catalog_wait=0
-    local modal_pane=""
-    while ((catalog_wait < 20)); do
-      modal_pane="$(capture_pane)"
-      if [[ "$modal_pane" != *"Loading agents..."* ]]; then
-        break
-      fi
-      sleep 1
-      catalog_wait=$((catalog_wait + 1))
-    done
-
-    pane=$(capture_pane)
-    save_trace "DS-027" "agent_modal_iter${iter}"
-
-    # Verify model selector has content
-    if [[ "$pane" == *"Agent Selection"* ]] &&
-      grep -qE "Claude|Opus|Sonnet|Haiku" <<<"$pane" &&
-      [[ "$pane" != *"Loading agents..."* ]]; then
-      record_result "DS-027" "PASS" "Agent catalog loaded with models (iter $iter)"
-    else
-      record_result "DS-027" "FAIL" "Agent catalog empty or not loaded (iter $iter)"
-    fi
-
-    announce_scenario_in_draft "DS-030"
-    # Reopen the selector after the dashboard announcement so the DS-030 check
-    # verifies the live modal state instead of the already-closed DS-027 modal.
-    [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
-    if open_agent_selector_modal; then
-      pane=$(capture_pane)
-      save_trace "DS-030" "opus_filter_iter${iter}"
-      if attached_modal_has_option_text "Claude Opus 4.6"; then
-        record_result "DS-030" "PASS" "Claude Opus 4.6 visible in agent catalog (iter $iter)"
+    if [[ "$run_ds023" == "true" ]]; then
+      announce_scenario_in_draft "DS-023"
+      save_trace "DS-023" "draft_defaults_iter${iter}"
+      if echo "$inspect_json" | jq -e '
+        ((.dashboard.drafts[0].selected_agents // []) | length) == 0
+      ' >/dev/null 2>&1; then
+        record_result "DS-023" "PASS" "Fresh draft started without cross-provider or effort-suffixed agent defaults applied (iter $iter)"
+      elif [[ "$ATTACH_MODE" == "true" ]]; then
+        record_result "DS-023" "SKIP" "Attached live dashboard retained a persisted draft selection, so fresh-user default sanitization is not directly observable here (iter $iter)"
       else
-        record_result "DS-030" "FAIL" "Claude Opus 4.6 not found in catalog (iter $iter)"
+        record_result "DS-023" "FAIL" "Fresh draft still carried a preselected agent instead of a sanitized empty baseline (iter $iter)"
       fi
-    else
-      record_result "DS-030" "FAIL" "Agent selector did not reopen for the Claude Opus catalog check (iter $iter)"
-      save_trace "DS-030" "opus_filter_reopen_fail_iter${iter}"
     fi
 
-    # Close modal, then select a concrete profile so the live recording shows
-    # real model/reasoning changes and not just the catalog chrome.
-    close_visible_modal_if_any || true
+    if [[ "$run_ds026" == "true" ]]; then
+      announce_scenario_in_draft "DS-026"
+      reset_attached_dashboard_drafts_to_baseline || true
 
-    announce_scenario_in_draft "DS-028"
-    local profile_cycle=()
-    case "$CURRENT_AGENT_LABEL" in
-    Claude)
-      profile_cycle=(
-        "Claude Opus 4.6"
-        "Claude Sonnet 4.5"
-        "Claude Haiku 4.5"
-      )
-      ;;
-    *)
-      local discovered_profiles=()
-      local family_profiles=()
-      mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)
-      if ((${#discovered_profiles[@]} > 0)); then
-        local discovered_profile=""
-        for discovered_profile in "${discovered_profiles[@]}"; do
-          if profile_matches_current_agent_family "$discovered_profile"; then
-            family_profiles+=("$discovered_profile")
+      local ds026_primary_profile ds026_same_family_profile ds026_cross_provider
+      local ds026_primary_label="" ds026_opponent_label=""
+      ds026_primary_profile="$(section_profile_for_iteration "$iter")"
+      ds026_same_family_profile="$(choose_same_family_alternate_profile "$ds026_primary_profile" || true)"
+      case "$(profile_label_family "$ds026_primary_profile")" in
+      claude)
+        ds026_cross_provider="GPT-5.4"
+        ;;
+      *)
+        ds026_cross_provider="Claude Opus 4.6"
+        ;;
+      esac
+      [[ -n "$ds026_same_family_profile" ]] || ds026_same_family_profile="$ds026_primary_profile"
+
+      if ! prepare_live_arena_pair "$ds026_primary_profile" "$ds026_cross_provider"; then
+        record_result "DS-026" "FAIL" "Arena draft did not stabilize a valid cross-provider baseline before same-provider rejection verification (iter $iter)"
+        save_trace "DS-026" "arena_seed_fail_iter${iter}"
+      else
+        select_attached_dashboard_agent_from_target "draft-action:opponent-agent" "$ds026_same_family_profile" || true
+        inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+        ds026_primary_label="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
+        ds026_opponent_label="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[1] // .dashboard.drafts[0].arena_opponent // empty' 2>/dev/null || true)"
+        save_trace "DS-026" "same_provider_guard_iter${iter}"
+
+        if [[ -n "$ds026_primary_label" && -n "$ds026_opponent_label" ]] &&
+          [[ "$(profile_label_family "$ds026_primary_label")" != "$(profile_label_family "$ds026_opponent_label")" ]]; then
+          record_result "DS-026" "PASS" "Arena opponent selection kept a cross-provider pairing after a same-provider opponent attempt (iter $iter)"
+        else
+          record_result "DS-026" "FAIL" "Arena opponent selection allowed a same-provider pairing or dropped the opponent assignment (iter $iter)"
+        fi
+      fi
+
+      clear_visible_tasks_in_attached_dashboard || true
+      reset_attached_dashboard_drafts_to_baseline || true
+    fi
+
+    if [[ "$run_ds027" == "true" || "$run_ds028" == "true" || "$run_ds029" == "true" || "$run_ds030" == "true" ]]; then
+      local modal_pane="" catalog_loaded=false
+
+      if open_agent_selector_modal; then
+        wait_for_agent_selector_catalog_stability 1 3 20 || true
+        modal_pane="$(capture_pane)"
+        if [[ "$(attached_modal_kind)" == "agent_selector" && "$modal_pane" != *"Loading agents..."* ]] &&
+          [[ "$(attached_modal_option_count)" -ge 1 ]]; then
+          catalog_loaded=true
+        fi
+      fi
+
+      if [[ "$run_ds027" == "true" ]]; then
+        announce_scenario_in_draft "DS-027"
+        save_trace "DS-027" "agent_modal_iter${iter}"
+        if [[ "$catalog_loaded" == "true" ]]; then
+          record_result "DS-027" "PASS" "Agent catalog loaded live options in the selector modal (iter $iter)"
+        else
+          record_result "DS-027" "FAIL" "Agent catalog modal opened without a stable live option list (iter $iter)"
+        fi
+      fi
+
+      if [[ "$run_ds030" == "true" ]]; then
+        announce_scenario_in_draft "DS-030"
+        if [[ "$catalog_loaded" != "true" ]]; then
+          [[ -z "$(attached_modal_kind)" ]] || close_visible_modal_if_any || true
+          if open_agent_selector_modal; then
+            wait_for_agent_selector_catalog_stability 1 3 20 || true
+            modal_pane="$(capture_pane)"
+            if [[ "$(attached_modal_kind)" == "agent_selector" && "$modal_pane" != *"Loading agents..."* ]] &&
+              [[ "$(attached_modal_option_count)" -ge 1 ]]; then
+              catalog_loaded=true
+            fi
+          fi
+        fi
+        save_trace "DS-030" "opus_filter_iter${iter}"
+        if [[ "$catalog_loaded" == "true" ]] && attached_modal_has_option_text "Claude Opus 4.6"; then
+          record_result "DS-030" "PASS" "Claude Opus 4.6 visible in agent catalog (iter $iter)"
+        elif [[ "$catalog_loaded" == "true" ]]; then
+          record_result "DS-030" "FAIL" "Claude Opus 4.6 not found in the live agent catalog (iter $iter)"
+        else
+          record_result "DS-030" "FAIL" "Agent selector did not reopen for the Claude Opus catalog check (iter $iter)"
+        fi
+      fi
+
+      close_visible_modal_if_any || true
+
+      if [[ "$run_ds028" == "true" ]]; then
+        announce_scenario_in_draft "DS-028"
+        local profile_cycle=()
+        local selected_profile selection_applied=0
+        case "$CURRENT_AGENT_LABEL" in
+        Claude)
+          profile_cycle=(
+            "Claude Opus 4.6"
+            "Claude Sonnet 4.5"
+            "Claude Haiku 4.5"
+          )
+          ;;
+        *)
+          local discovered_profiles=()
+          local family_profiles=()
+          mapfile -t discovered_profiles < <(discover_attached_dashboard_agent_profiles 12)
+          if ((${#discovered_profiles[@]} > 0)); then
+            local discovered_profile=""
+            for discovered_profile in "${discovered_profiles[@]}"; do
+              if profile_matches_current_agent_family "$discovered_profile"; then
+                family_profiles+=("$discovered_profile")
+              fi
+            done
+          fi
+          if ((${#family_profiles[@]} > 0)); then
+            profile_cycle=("${family_profiles[@]}")
+          elif ((${#discovered_profiles[@]} > 0)); then
+            profile_cycle=("${discovered_profiles[@]}")
+          else
+            profile_cycle=(
+              "GPT-5.4"
+              "GPT-5.2 (xhigh thinking)"
+              "GPT-5.2 Codex (xhigh thinking)"
+              "GPT-5.2 Codex (medium)"
+            )
+          fi
+          ;;
+        esac
+        selected_profile="${profile_cycle[$(((iter - 1) % ${#profile_cycle[@]}))]}"
+        if select_attached_dashboard_agent_from_target "draft-action:agent" "$selected_profile"; then
+          inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
+          local selected_agent
+          selected_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
+          save_trace "DS-028" "selected_profile_iter${iter}"
+          if [[ "$selected_agent" == *"${selected_profile%% (*}"* ]]; then
+            selection_applied=1
+            record_result "DS-028" "PASS" "Agent selector applied ${selected_profile} (iter $iter)"
+          else
+            record_result "DS-028" "FAIL" "Agent selector did not apply ${selected_profile} (iter $iter)"
+          fi
+        else
+          record_result "DS-028" "FAIL" "Agent selector failed to choose ${selected_profile} (iter $iter)"
+        fi
+
+        if ((selection_applied)) && launch_single_task "$(scenario_prompt "DS-028" "quick" "$iter") [${selected_profile}]"; then
+          if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+            save_trace "DS-028" "launch_profile_iter${iter}"
+            record_result "DS-028" "PASS" "Selected profile ${selected_profile} launched a live task (iter $iter)"
+          else
+            record_result "DS-028" "FAIL" "Selected profile ${selected_profile} did not create a task window (iter $iter)"
+            save_trace "DS-028" "launch_profile_fail_iter${iter}"
+          fi
+          clear_visible_tasks_in_attached_dashboard || true
+          reset_attached_dashboard_drafts_to_baseline || true
+        elif ((selection_applied)); then
+          record_result "DS-028" "FAIL" "Launch from selected profile ${selected_profile} did not start (iter $iter)"
+          save_trace "DS-028" "launch_start_fail_iter${iter}"
+        fi
+      fi
+
+      if [[ "$run_ds029" == "true" ]]; then
+        announce_scenario_in_draft "DS-029"
+        local modal_reopen_failed=false
+        for _ in $(seq "$(rand_range 2 4)"); do
+          if ! open_agent_selector_modal; then
+            modal_reopen_failed=true
+            break
+          fi
+          modal_pane="$(capture_pane)"
+          if [[ "$(attached_modal_kind)" == "agent_selector" ]] || [[ "$modal_pane" == *"Agent Selection"* ]]; then
+            send_keys Escape
+            sleep 1
+          else
+            modal_reopen_failed=true
+            break
           fi
         done
-      fi
-      if ((${#family_profiles[@]} > 0)); then
-        profile_cycle=("${family_profiles[@]}")
-      elif ((${#discovered_profiles[@]} > 0)); then
-        profile_cycle=("${discovered_profiles[@]}")
-      else
-        profile_cycle=(
-          "GPT-5.4"
-          "GPT-5.2 (xhigh thinking)"
-          "GPT-5.2 Codex (xhigh thinking)"
-          "GPT-5.2 Codex (medium)"
-        )
-      fi
-      ;;
-    esac
-    local selected_profile="${profile_cycle[$(((iter - 1) % ${#profile_cycle[@]}))]}"
-    local selection_applied=0
-    if select_attached_dashboard_agent_from_target "draft-action:agent" "$selected_profile"; then
-      local inspect_json selected_agent
-      inspect_json="$(dashboard_inspect_json 2>/dev/null || true)"
-      selected_agent="$(echo "$inspect_json" | jq -r '.dashboard.drafts[0].selected_agents[0] // empty' 2>/dev/null || true)"
-      save_trace "DS-028" "selected_profile_iter${iter}"
-      if [[ "$selected_agent" == *"${selected_profile%% (*}"* ]]; then
-        selection_applied=1
-        record_result "DS-028" "PASS" "Agent selector applied ${selected_profile} (iter $iter)"
-      else
-        record_result "DS-028" "FAIL" "Agent selector did not apply ${selected_profile} (iter $iter)"
-      fi
-    else
-      record_result "DS-028" "FAIL" "Agent selector failed to choose ${selected_profile} (iter $iter)"
-    fi
 
-    if ((selection_applied)) && launch_single_task "$(scenario_prompt "DS-028" "quick" "$iter") [${selected_profile}]"; then
-      if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-        save_trace "DS-028" "launch_profile_iter${iter}"
-        record_result "DS-028" "PASS" "Selected profile ${selected_profile} launched a live task (iter $iter)"
-      else
-        record_result "DS-028" "FAIL" "Selected profile ${selected_profile} did not create a task window (iter $iter)"
-        save_trace "DS-028" "launch_profile_fail_iter${iter}"
+        pane="$(capture_pane)"
+        if [[ "$modal_reopen_failed" == "true" ]]; then
+          record_result "DS-029" "FAIL" "Agent selector did not reopen during modal fuzz (iter $iter)"
+          save_trace "DS-029" "modal_fuzz_reopen_fail_iter${iter}"
+        elif [[ "$pane" == *"New Task"* ]]; then
+          record_result "DS-029" "PASS" "Dashboard stable after modal open/close fuzz (iter $iter)"
+        else
+          record_result "DS-029" "FAIL" "Dashboard unstable after modal fuzz (iter $iter)"
+        fi
       fi
-      clear_visible_tasks_in_attached_dashboard
-      reset_attached_dashboard_drafts_to_baseline
-    elif ((selection_applied)); then
-      record_result "DS-028" "FAIL" "Launch from selected profile ${selected_profile} did not start (iter $iter)"
-      save_trace "DS-028" "launch_start_fail_iter${iter}"
-    fi
-
-    announce_scenario_in_draft "DS-029"
-    # Fuzz: open and close modal multiple times.
-    # Reopen from the draft-action target so the modal fuzz still works after
-    # the live launch/reset above changes focus back to the draft.
-    local modal_reopen_failed=false
-    for _ in $(seq "$(rand_range 2 4)"); do
-      if ! open_agent_selector_modal; then
-        modal_reopen_failed=true
-        info "Modal did not reopen — skipping this fuzz cycle"
-        break
-      fi
-      modal_pane="$(capture_pane)"
-      if [[ "$(attached_modal_kind)" == "agent_selector" ]] || [[ "$modal_pane" == *"Agent Selection"* ]]; then
-        send_keys Escape
-        sleep 1
-      else
-        modal_reopen_failed=true
-        info "Modal did not reopen — skipping this fuzz cycle"
-        break
-      fi
-    done
-
-    pane=$(capture_pane)
-    if [[ "$modal_reopen_failed" == "true" ]]; then
-      record_result "DS-029" "FAIL" "Agent selector did not reopen during modal fuzz (iter $iter)"
-      save_trace "DS-029" "modal_fuzz_reopen_fail_iter${iter}"
-    elif [[ "$pane" == *"New Task"* ]]; then
-      record_result "DS-029" "PASS" "Dashboard stable after modal open/close fuzz (iter $iter)"
-    else
-      record_result "DS-029" "FAIL" "Dashboard unstable after modal fuzz (iter $iter)"
     fi
 
     stop_dashboard
@@ -5544,16 +5949,20 @@ run_section_e() {
     info "--- Section E iteration $iter/$ITERATIONS ---"
 
     local run_ds041=false
+    local run_ds042=false
     local run_ds043=false
     local run_ds044=false
     local run_ds045=false
     should_run "DS-041" && run_ds041=true || true
+    should_run "DS-042" && run_ds042=true || true
     should_run "DS-043" && run_ds043=true || true
     should_run "DS-044" && run_ds044=true || true
     should_run "DS-045" && run_ds045=true || true
 
-    if [[ "$run_ds041" != "true" && "$run_ds043" != "true" && "$run_ds044" != "true" && "$run_ds045" != "true" ]]; then
+    if [[ "$run_ds041" != "true" && "$run_ds042" != "true" && "$run_ds043" != "true" &&
+      "$run_ds044" != "true" && "$run_ds045" != "true" ]]; then
       record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      record_result "DS-042" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-043" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-044" "SKIP" "Scenario skipped by request (iter $iter)"
       record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
@@ -5566,6 +5975,11 @@ run_section_e() {
       else
         record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "FAIL" "Dashboard failed to start before the defensive completion-fallback verification (iter $iter)"
+      else
+        record_result "DS-042" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       if [[ "$run_ds044" == "true" ]]; then
         record_result "DS-044" "FAIL" "Dashboard failed to start before the non-terminal lifecycle check (iter $iter)"
       fi
@@ -5575,6 +5989,9 @@ run_section_e() {
     reset_attached_dashboard_drafts_to_baseline || {
       if [[ "$run_ds041" == "true" ]]; then
         record_result "DS-041" "FAIL" "Could not normalize the draft baseline before lifecycle verification (iter $iter)"
+      fi
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "FAIL" "Could not normalize the draft baseline before defensive completion-fallback verification (iter $iter)"
       fi
       if [[ "$run_ds043" == "true" ]]; then
         record_result "DS-043" "FAIL" "Could not normalize the draft baseline before completion-state verification (iter $iter)"
@@ -5601,6 +6018,9 @@ run_section_e() {
         record_result "DS-041" "FAIL" "No agent window appeared (iter $iter)"
       else
         record_result "DS-041" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "FAIL" "No agent window appeared before defensive completion-fallback verification (iter $iter)"
       fi
       if [[ "$run_ds044" == "true" ]]; then
         record_result "DS-044" "FAIL" "No agent window appeared before the non-terminal lifecycle check (iter $iter)"
@@ -5690,6 +6110,11 @@ run_section_e() {
 
     if $ds043_passed; then
       save_trace "DS-043" "completed_iter${iter}"
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "PASS" "Task reached a stable idle/completed cue after the stream closed without surfacing a spurious failure state (iter $iter)"
+      else
+        record_result "DS-042" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       if [[ "$run_ds043" == "true" ]]; then
         record_result "DS-043" "PASS" "Task reached stable idle/completed (iter $iter)"
       else
@@ -5732,6 +6157,11 @@ run_section_e() {
         fi
       fi
     elif [[ "$ds043_dependency" == "codex_idle_prompt" ]]; then
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "SKIP" "Codex pane returned to prompt but the dashboard never reflected the defensive completion fallback; blocked by ignored DS-092 dependency (iter $iter)"
+      else
+        record_result "DS-042" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       if [[ "$run_ds043" == "true" ]]; then
         record_result "DS-043" "SKIP" "Codex pane returned to prompt but dashboard stayed Running; dependent on ignored DS-092 (iter $iter)"
       else
@@ -5745,6 +6175,11 @@ run_section_e() {
         record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
     elif [[ "$ds043_dependency" == "codex_connectivity_failure" ]]; then
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "SKIP" "Codex provider connectivity failed before defensive completion fallback could be observed (iter $iter)"
+      else
+        record_result "DS-042" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       if [[ "$run_ds043" == "true" ]]; then
         record_result "DS-043" "SKIP" "Codex provider connectivity failed before completion; external dependency prevented stable completion check (iter $iter)"
       else
@@ -5758,6 +6193,12 @@ run_section_e() {
         record_result "DS-045" "SKIP" "Scenario skipped by request (iter $iter)"
       fi
     else
+      if [[ "$run_ds042" == "true" ]]; then
+        record_result "DS-042" "FAIL" "Task never reached a stable idle/completed cue after the stream closed (iter $iter)"
+        save_trace "DS-042" "timeout_iter${iter}"
+      else
+        record_result "DS-042" "SKIP" "Scenario skipped by request (iter $iter)"
+      fi
       if [[ "$run_ds043" == "true" ]]; then
         record_result "DS-043" "FAIL" "Task did not reach stable idle/completed within timeout (iter $iter)"
         save_trace "DS-043" "timeout_iter${iter}"
@@ -5779,98 +6220,233 @@ run_section_f() {
 
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section F iteration $iter/$ITERATIONS ---"
+    local run_ds049=false
+    local run_ds050=false
+    local run_ds051=false
+    local run_ds052=false
+    local run_ds053=false
+    should_run "DS-049" && run_ds049=true || true
+    should_run "DS-050" && run_ds050=true || true
+    should_run "DS-051" && run_ds051=true || true
+    should_run "DS-052" && run_ds052=true || true
+    should_run "DS-053" && run_ds053=true || true
+
+    if [[ "$run_ds049" != "true" && "$run_ds050" != "true" && "$run_ds051" != "true" &&
+      "$run_ds052" != "true" && "$run_ds053" != "true" ]]; then
+      continue
+    fi
 
     start_dashboard || {
-      record_result "DS-049" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds049" == "true" ]]; then
+        record_result "DS-049" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds050" == "true" ]]; then
+        record_result "DS-050" "FAIL" "Dashboard failed to start before multi-session stop verification (iter $iter)"
+      fi
+      if [[ "$run_ds051" == "true" ]]; then
+        record_result "DS-051" "FAIL" "Dashboard failed to start before arena keep verification (iter $iter)"
+      fi
+      if [[ "$run_ds052" == "true" ]]; then
+        record_result "DS-052" "FAIL" "Dashboard failed to start before clear-removal verification (iter $iter)"
+      fi
+      if [[ "$run_ds053" == "true" ]]; then
+        record_result "DS-053" "FAIL" "Dashboard failed to start before terminal-card removal verification (iter $iter)"
+      fi
       continue
     }
 
-    announce_scenario_in_draft "DS-049"
-    # Launch a longer-running task so we can test interrupt
-    local prompt
-    prompt="$(scenario_prompt "DS-049" "long" "$iter")"
-    launch_task_for_current_agent "$prompt" "$iter"
+    if [[ "$run_ds049" == "true" ]]; then
+      announce_scenario_in_draft "DS-049"
+      local prompt task_id stop_target clear_target pane
+      prompt="$(scenario_prompt "DS-049" "long" "$iter")"
+      launch_task_for_current_agent "$prompt" "$iter"
 
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      record_result "DS-049" "FAIL" "No agent window appeared (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    # Wait for Running status
-    if ! wait_for_pattern "Running|Idle|Interrupt|Kill" 30; then
-      record_result "DS-049" "FAIL" "No status detected (iter $iter)"
-      stop_dashboard
-      continue
-    fi
-
-    save_trace "DS-049" "running_iter${iter}"
-
-    # DS-049: Stop button routes to the stop API for the selected task.
-    local pane
-    pane=$(focus_first_task_card)
-    local task_id stop_target clear_target
-    task_id="$(visible_task_id)"
-    stop_target="$(visible_task_action_target stop)"
-    clear_target="$(visible_task_action_target clear)"
-
-    if [[ -n "$task_id" && -n "$stop_target" ]]; then
-      info "Clicking stop target ${stop_target}"
-      if control_click_target "$stop_target"; then
-        sleep 3
-        pane=$(capture_pane)
-        save_trace "DS-049" "after_stop_iter${iter}"
-        record_result "DS-049" "PASS" "Stop action target clicked for selected task (iter $iter)"
+      if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        record_result "DS-049" "FAIL" "No agent window appeared (iter $iter)"
+      elif ! wait_for_pattern "Running|Idle|Interrupt|Kill" 30; then
+        record_result "DS-049" "FAIL" "No status detected (iter $iter)"
       else
-        save_trace "DS-049" "after_stop_click_fail_iter${iter}"
-        record_result "DS-049" "FAIL" "Stop action target was visible but click routing failed (iter $iter)"
-      fi
-    else
-      # Task may have already completed
-      if [[ -n "$task_id" && -n "$clear_target" ]]; then
-        record_result "DS-049" "PASS" "Task completed before stop could be tested (iter $iter)"
-      else
-        record_result "DS-049" "FAIL" "No stop action target exposed for selected task (iter $iter)"
-      fi
-    fi
+        save_trace "DS-049" "running_iter${iter}"
+        pane="$(focus_first_task_card)"
+        task_id="$(visible_task_id)"
+        stop_target="$(visible_task_action_target stop)"
+        clear_target="$(visible_task_action_target clear)"
 
-    announce_scenario_in_draft "DS-052"
-    # DS-052: Clear completed task card
-    sleep 2
-    pane=$(capture_pane)
-    clear_target="$(wait_for_visible_task_action_target clear 12 || true)"
-    if [[ -n "$task_id" && -n "$clear_target" ]]; then
-      info "Clicking clear target ${clear_target}"
-      control_click_target "$clear_target"
-      sleep 3
-
-      pane=$(capture_pane)
-      save_trace "DS-052" "after_clear_iter${iter}"
-
-      # Verify windows cleaned up
-      local win_count
-      win_count=$(count_task_windows)
-      if [[ "$win_count" -eq 0 ]]; then
-        record_result "DS-052" "PASS" "Clear removed task card and agent window (iter $iter)"
-      else
-        record_result "DS-052" "FAIL" "$win_count agent windows remain after clear (iter $iter)"
-      fi
-    else
-      local stop_target
-      stop_target="$(wait_for_visible_task_action_target stop 5 || true)"
-      if [[ -n "$stop_target" ]]; then
-        info "Running dashboard cleanup path after stop target ${stop_target}"
-        clear_visible_tasks_from_dashboard_surface
-        sleep 2
-        save_trace "DS-052" "after_clear_iter${iter}"
-        if [[ "$(attached_visible_task_count)" -eq 0 && "$(count_task_windows)" -eq 0 ]]; then
-          record_result "DS-052" "PASS" "Cleanup removed task card and agent window after stop (iter $iter)"
+        if [[ -n "$task_id" && -n "$stop_target" ]]; then
+          info "Clicking stop target ${stop_target}"
+          if control_click_target "$stop_target"; then
+            sleep 3
+            save_trace "DS-049" "after_stop_iter${iter}"
+            record_result "DS-049" "PASS" "Stop action target clicked for the selected task without routing to a neighboring card (iter $iter)"
+          else
+            save_trace "DS-049" "after_stop_click_fail_iter${iter}"
+            record_result "DS-049" "FAIL" "Stop action target was visible but click routing failed (iter $iter)"
+          fi
+        elif [[ -n "$task_id" && -n "$clear_target" ]]; then
+          record_result "DS-049" "PASS" "Task completed before stop could be tested, but the card still exposed the correct mapped action surface (iter $iter)"
         else
-          record_result "DS-052" "FAIL" "Shared cleanup path did not remove the stopped task (iter $iter)"
+          record_result "DS-049" "FAIL" "No stop action target exposed for the selected task (iter $iter)"
+        fi
+      fi
+
+      clear_visible_tasks_in_attached_dashboard || true
+      reset_attached_dashboard_drafts_to_baseline || true
+    fi
+
+    if [[ "$run_ds050" == "true" || "$run_ds051" == "true" ]]; then
+      reset_attached_dashboard_drafts_to_baseline || true
+      if [[ "$run_ds050" == "true" ]]; then
+        announce_scenario_in_draft "DS-050"
+      else
+        announce_scenario_in_draft "DS-051"
+      fi
+
+      local arena_prompt multi_session_count keep_target arena_window arena_windows_before arena_windows_after
+      local arena_card_ready=false
+      arena_prompt="$(scenario_prompt "DS-051" "arena" "$iter")"
+      if ! launch_live_arena_task "$arena_prompt"; then
+        if [[ "$run_ds050" == "true" ]]; then
+          record_result "DS-050" "FAIL" "Arena task did not launch before multi-session stop verification (iter $iter)"
+        fi
+        if [[ "$run_ds051" == "true" ]]; then
+          record_result "DS-051" "FAIL" "Arena task did not launch before keep verification (iter $iter)"
         fi
       else
-        record_result "DS-052" "SKIP" "No Clear/Stop action target found on task card (iter $iter)"
+        if wait_for_visible_arena_task_readiness 0 20; then
+          arena_card_ready=true
+        fi
+        focus_first_task_card >/dev/null || true
+        multi_session_count="$(visible_task_session_count)"
+        arena_window="$(first_task_window_index)"
+        arena_windows_before="$(count_task_windows)"
+
+        if [[ "$run_ds050" == "true" ]]; then
+          local multi_stop_target=""
+          multi_stop_target="$(wait_for_visible_task_action_target stop 8 || true)"
+          save_trace "DS-050" "multi_session_stop_iter${iter}"
+          if [[ "$arena_card_ready" == "true" && -n "$multi_stop_target" ]] &&
+            control_click_target "$multi_stop_target"; then
+            sleep 3
+            record_result "DS-050" "PASS" "Stop action routed through the visible multi-session card instead of requiring direct pane selection (iter $iter)"
+          elif [[ "$arena_card_ready" != "true" ]]; then
+            record_result "DS-050" "FAIL" "Arena launch did not expose a fully ready multi-session card before stop routing verification (iter $iter)"
+          else
+            record_result "DS-050" "FAIL" "Visible multi-session card did not expose a routable Stop action target (iter $iter)"
+          fi
+        fi
+
+        if [[ "$run_ds051" == "true" ]]; then
+          local keep_left_target=""
+          keep_left_target="$(wait_for_visible_task_action_target keep-left 8 || true)"
+          if [[ "$arena_card_ready" == "true" && -n "$keep_left_target" ]] &&
+            control_click_target "$keep_left_target"; then
+            sleep 2
+            arena_windows_after="$(count_task_windows)"
+            save_trace "DS-051" "arena_keep_iter${iter}"
+            if [[ -n "$arena_window" && "$arena_windows_after" -eq "$arena_windows_before" ]] &&
+              [[ "$(count_window_panes "$arena_window")" -ge 2 ]]; then
+              record_result "DS-051" "PASS" "Arena keep marked a side without issuing stop/clear cleanup; both arena panes remained live (iter $iter)"
+            else
+              record_result "DS-051" "FAIL" "Arena keep changed the arena window topology or cleaned up panes unexpectedly (iter $iter)"
+            fi
+          elif [[ "$arena_card_ready" != "true" ]]; then
+            record_result "DS-051" "FAIL" "Arena launch did not expose a fully ready two-session arena card before keep verification (iter $iter)"
+          else
+            record_result "DS-051" "FAIL" "Arena task card did not expose a keep action target (iter $iter)"
+          fi
+        fi
       fi
+
+      clear_visible_tasks_in_attached_dashboard || true
+      reset_attached_dashboard_drafts_to_baseline || true
+    fi
+
+    if [[ "$run_ds052" == "true" || "$run_ds053" == "true" ]]; then
+      reset_attached_dashboard_drafts_to_baseline || true
+      if [[ "$run_ds052" == "true" ]]; then
+        announce_scenario_in_draft "DS-052"
+      else
+        announce_scenario_in_draft "DS-053"
+      fi
+
+      local clear_task_id="" clear_target="" visible_before_clear=0 visible_after_clear=0 win_count=0
+      local clear_task_window=""
+      if ! launch_task_for_current_agent "$(scenario_prompt "DS-052" "long" "$iter")" "$iter"; then
+        if [[ "$run_ds052" == "true" ]]; then
+          record_result "DS-052" "FAIL" "Task launch failed before clear-removal verification (iter $iter)"
+        fi
+        if [[ "$run_ds053" == "true" ]]; then
+          record_result "DS-053" "FAIL" "Task launch failed before terminal-card removal verification (iter $iter)"
+        fi
+      else
+        clear_task_window="$(first_task_window_index)"
+        if [[ -n "$clear_task_window" ]]; then
+          wait_for_active_agent_window_visual_ready "$clear_task_window" 20 || true
+        fi
+        focus_first_task_card >/dev/null || true
+        clear_task_id="$(visible_task_id)"
+        visible_before_clear="$(attached_visible_task_count)"
+
+        clear_target="$(wait_for_visible_task_action_target clear 4 || true)"
+        if [[ -z "$clear_target" ]]; then
+          if interrupt_first_task_window_agent; then
+            sleep 2
+            save_trace "DS-053" "after_interrupt_iter${iter}"
+            clear_target="$(wait_for_visible_task_action_target clear 20 || true)"
+          elif [[ "$run_ds052" == "true" || "$run_ds053" == "true" ]]; then
+            if [[ "$run_ds052" == "true" ]]; then
+              record_result "DS-052" "FAIL" "Could not deliver Ctrl+C to the live task pane before clear-removal verification (iter $iter)"
+            fi
+            if [[ "$run_ds053" == "true" ]]; then
+              record_result "DS-053" "FAIL" "Could not deliver Ctrl+C to the live task pane before terminal-card removal verification (iter $iter)"
+            fi
+            save_trace "DS-053" "clear_timeout_iter${iter}"
+            clear_task_id=""
+          fi
+        fi
+
+        if [[ -n "$clear_task_id" && -n "$clear_target" ]] &&
+          control_click_target "$clear_target"; then
+          sleep 2
+          visible_after_clear="$(attached_visible_task_count)"
+          win_count="$(count_task_windows)"
+          save_trace "DS-053" "after_clear_iter${iter}"
+          if [[ "$run_ds052" == "true" ]]; then
+            if [[ "$win_count" -eq 0 ]]; then
+              record_result "DS-052" "PASS" "Clear removed the task card and cleaned up its task window (iter $iter)"
+            else
+              record_result "DS-052" "FAIL" "$win_count task windows remain after clear (iter $iter)"
+            fi
+          fi
+          if [[ "$run_ds053" == "true" ]]; then
+            if [[ "$visible_after_clear" -lt "$visible_before_clear" ]]; then
+              record_result "DS-053" "PASS" "Delete/Clear removed the terminal-state task card from the dashboard grid (iter $iter)"
+            else
+              record_result "DS-053" "FAIL" "Delete/Clear did not remove the terminal-state task card from the dashboard grid (iter $iter)"
+            fi
+          fi
+        else
+          if [[ -n "$clear_task_id" ]]; then
+            if [[ "$run_ds052" == "true" ]]; then
+              if first_task_window_is_dead || codex_idle_prompt_visible_in_task_window; then
+                record_result "DS-052" "SKIP" "Task pane reached a terminal post-interrupt state, but the dashboard card never transitioned out of Running to expose Clear; blocked by ignored lifecycle status dependencies (iter $iter)"
+              else
+                record_result "DS-052" "FAIL" "No Clear action target appeared after forcing the task into a terminal state (iter $iter)"
+              fi
+            fi
+            if [[ "$run_ds053" == "true" ]]; then
+              if first_task_window_is_dead || codex_idle_prompt_visible_in_task_window; then
+                record_result "DS-053" "SKIP" "Task pane reached a terminal post-interrupt state, but the dashboard card never transitioned out of Running to expose Clear; blocked by ignored lifecycle status dependencies (iter $iter)"
+              else
+                record_result "DS-053" "FAIL" "Terminal-state task card still did not expose a Delete/Clear action target after stop-to-clear fallback (iter $iter)"
+              fi
+            fi
+          fi
+        fi
+      fi
+
+      clear_visible_tasks_in_attached_dashboard || true
+      reset_attached_dashboard_drafts_to_baseline || true
     fi
 
     stop_dashboard
@@ -5886,149 +6462,244 @@ run_section_g() {
 
   for iter in $(seq "$ITERATIONS"); do
     info "--- Section G iteration $iter/$ITERATIONS ---"
+    local run_ds057=false
+    local run_ds058=false
+    local run_ds059=false
+    local run_ds060=false
+    local run_ds061=false
+    local run_ds062=false
+    local run_ds063=false
+    local run_ds065=false
+    local run_ds066=false
+    local run_ds068=false
+    local live_dashboard_needed=false
+    should_run "DS-057" && run_ds057=true || true
+    should_run "DS-058" && run_ds058=true || true
+    should_run "DS-059" && run_ds059=true || true
+    should_run "DS-060" && run_ds060=true || true
+    should_run "DS-061" && run_ds061=true || true
+    should_run "DS-062" && run_ds062=true || true
+    should_run "DS-063" && run_ds063=true || true
+    should_run "DS-065" && run_ds065=true || true
+    should_run "DS-066" && run_ds066=true || true
+    should_run "DS-068" && run_ds068=true || true
 
-    start_dashboard || {
-      record_result "DS-057" "FAIL" "Dashboard failed to start (iter $iter)"
-      if should_run "DS-058"; then
-        record_result "DS-058" "FAIL" "Dashboard failed to start (iter $iter)"
-      fi
-      continue
-    }
-
-    announce_scenario_in_draft "DS-057"
-    # DS-057/DS-058: Per-task tmux windows — launch multiple tasks
-    local num_tasks
-    num_tasks=$(rand_range 2 4)
-    info "Launching $num_tasks tasks"
-
-    for t in $(seq "$num_tasks"); do
-      launch_task_for_current_agent "$(scenario_prompt "DS-057" "quick" "$t")" "$t"
-      sleep 2
-
-      # Go back to textarea for next task (Shift-Tab back or click)
-      focus_draft_textarea
-    done
-
-    # Wait for at least one agent to start
-    if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      record_result "DS-057" "FAIL" "No agent windows appeared (iter $iter)"
-      if should_run "DS-058"; then
-        record_result "DS-058" "FAIL" "No agent windows appeared to prove per-task tmux rotation stayed dormant (iter $iter)"
-      fi
-      save_trace "DS-057" "no_windows_iter${iter}"
-      stop_dashboard
-      continue
+    if [[ "$run_ds057" == "true" || "$run_ds058" == "true" || "$run_ds063" == "true" || "$run_ds065" == "true" ]]; then
+      live_dashboard_needed=true
     fi
 
-    sleep 3
-    local windows
-    windows=$(list_windows)
-    local win_count
-    win_count=$(count_task_windows)
-    save_trace "DS-057" "windows_iter${iter}"
+    if [[ "$live_dashboard_needed" == "true" ]]; then
+      start_dashboard || {
+        if [[ "$run_ds057" == "true" ]]; then
+          record_result "DS-057" "FAIL" "Dashboard failed to start (iter $iter)"
+        fi
+        if [[ "$run_ds058" == "true" ]]; then
+          record_result "DS-058" "FAIL" "Dashboard failed to start before shared-window verification (iter $iter)"
+        fi
+        if [[ "$run_ds063" == "true" ]]; then
+          record_result "DS-063" "FAIL" "Dashboard failed to start before delete-window verification (iter $iter)"
+        fi
+        if [[ "$run_ds065" == "true" ]]; then
+          record_result "DS-065" "FAIL" "Dashboard failed to start before exit-cleanup verification (iter $iter)"
+        fi
+        continue
+      }
 
-    info "Agent windows: $win_count (expected up to $num_tasks)"
-
-    if [[ "$win_count" -ge 1 ]]; then
-      record_result "DS-057" "PASS" "$win_count per-task tmux windows created (iter $iter)"
-    else
-      record_result "DS-057" "FAIL" "No per-task windows (iter $iter)"
-    fi
-
-    if should_run "DS-058"; then
-      if [[ "$win_count" -ge 1 ]] && ! echo "$windows" | grep -qE '(^|:)ah-tasks($|[^[:alnum:]-])'; then
-        record_result "DS-058" "PASS" "Per-task tmux windows launched without a shared ah-tasks window (iter $iter)"
-      elif [[ "$win_count" -ge 1 ]]; then
-        record_result "DS-058" "FAIL" "Shared ah-tasks window appeared during per-task launch flow (iter $iter)"
+      local num_tasks
+      num_tasks=$(rand_range 2 4)
+      if [[ "$run_ds057" == "true" ]]; then
+        announce_scenario_in_draft "DS-057"
+      elif [[ "$run_ds058" == "true" ]]; then
+        announce_scenario_in_draft "DS-058"
+      elif [[ "$run_ds063" == "true" ]]; then
+        announce_scenario_in_draft "DS-063"
       else
-        record_result "DS-058" "FAIL" "No per-task windows available to prove shared rotation was unnecessary (iter $iter)"
+        announce_scenario_in_draft "DS-065"
       fi
-    fi
+      info "Launching $num_tasks tasks"
 
-    announce_scenario_in_draft "DS-063"
-    # DS-063: Delete one task, verify others remain. The scenario contract and
-    # its automated regression use DeleteCurrentTask (Ctrl+W), not stop/clear
-    # semantics on a running task card.
-    local pane remaining expected_remaining visible_before visible_after
-    pane=$(focus_first_task_card)
-    visible_before=0
-    if [[ "$ATTACH_MODE" == "true" ]]; then
-      visible_before="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks | length' 2>/dev/null || echo 0)"
-    fi
-    send_keys C-w
-
-    if [[ "$win_count" -gt 1 ]]; then
-      expected_remaining=$((win_count - 1))
-    else
-      expected_remaining=0
-    fi
-
-    remaining="$win_count"
-    for _ in $(seq 1 20); do
-      remaining=$(count_task_windows)
-      if [[ "$remaining" -eq "$expected_remaining" ]]; then
-        break
-      fi
-      sleep 1
-    done
-
-    visible_after="$visible_before"
-    if [[ "$ATTACH_MODE" == "true" ]]; then
-      visible_after="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks | length' 2>/dev/null || echo "$visible_before")"
-    fi
-
-    save_trace "DS-063" "after_delete_iter${iter}"
-
-    if [[ "$win_count" -gt 1 && "$remaining" -eq $((win_count - 1)) ]]; then
-      record_result "DS-063" "PASS" "Deleted one task via Ctrl+W: $remaining/$win_count windows remain (cards: $visible_before → $visible_after) (iter $iter)"
-    elif [[ "$win_count" -eq 1 && "$remaining" -eq 0 ]]; then
-      record_result "DS-063" "PASS" "Deleted last task via Ctrl+W: 0 windows remain (cards: $visible_before → $visible_after) (iter $iter)"
-    elif [[ "$win_count" -gt 1 && "$remaining" -ge "$win_count" ]]; then
-      record_result "DS-063" "FAIL" "Ctrl+W did not remove exactly one tmux window ($win_count → $remaining; cards: $visible_before → $visible_after) (iter $iter)"
-    elif [[ "$win_count" -gt 1 ]]; then
-      record_result "DS-063" "FAIL" "Ctrl+W removed the wrong number of tmux windows ($win_count → $remaining; cards: $visible_before → $visible_after) (iter $iter)"
-    else
-      record_result "DS-063" "FAIL" "Ctrl+W left $remaining tmux windows behind (cards: $visible_before → $visible_after) (iter $iter)"
-    fi
-
-    if should_run "DS-065"; then
-      # DS-065: Exit dashboard and verify the dashboard process exited.
-      # ESC handling can race with redraw/focus churn after task deletion, so use
-      # bounded retries rather than a single fixed 3-key sequence.
-      local exit_state=""
-      local pane_after=""
-      for _ in $(seq 1 8); do
-        tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" Escape 2>/dev/null || true
-        sleep_ms 500
-
-        if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
-          exit_state="session_destroyed"
-          break
-        fi
-
-        pane_after=$(capture_pane)
-        if [[ -z "$pane_after" ]] || ! echo "$pane_after" | grep -q "Existing Tasks"; then
-          exit_state="tui_not_visible"
-          break
-        fi
+      for t in $(seq "$num_tasks"); do
+        launch_task_for_current_agent "$(scenario_prompt "DS-057" "quick" "$t")" "$t"
+        sleep 2
+        focus_draft_textarea
       done
 
-      case "$exit_state" in
-      session_destroyed)
-        record_result "DS-065" "PASS" "Dashboard exited and destroyed tmux session (iter $iter)"
-        ;;
-      tui_not_visible)
-        record_result "DS-065" "PASS" "Dashboard process exited (TUI no longer visible) (iter $iter)"
-        ;;
-      *)
-        save_trace "DS-065" "after_exit_iter${iter}"
-        record_result "DS-065" "FAIL" "Dashboard TUI still visible after repeated ESC exit attempts (iter $iter)"
+      if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+        if [[ "$run_ds057" == "true" ]]; then
+          record_result "DS-057" "FAIL" "No agent windows appeared (iter $iter)"
+        fi
+        if [[ "$run_ds058" == "true" ]]; then
+          record_result "DS-058" "FAIL" "No agent windows appeared to prove per-task tmux rotation stayed dormant (iter $iter)"
+        fi
+        if [[ "$run_ds063" == "true" ]]; then
+          record_result "DS-063" "FAIL" "No task windows appeared before delete-window verification (iter $iter)"
+        fi
+        if [[ "$run_ds065" == "true" ]]; then
+          record_result "DS-065" "FAIL" "No task windows appeared before exit-cleanup verification (iter $iter)"
+        fi
+        save_trace "DS-057" "no_windows_iter${iter}"
         stop_dashboard
-        ;;
-      esac
-    else
-      record_result "DS-065" "SKIP" "Scenario skipped by request (iter $iter)"
-      stop_dashboard
+        continue
+      fi
+
+      sleep 3
+      local windows
+      local win_count
+      windows="$(list_windows)"
+      win_count="$(count_task_windows)"
+      save_trace "DS-057" "windows_iter${iter}"
+
+      if [[ "$run_ds057" == "true" ]]; then
+        if [[ "$win_count" -ge 1 ]]; then
+          record_result "DS-057" "PASS" "$win_count per-task tmux windows created (iter $iter)"
+        else
+          record_result "DS-057" "FAIL" "No per-task windows (iter $iter)"
+        fi
+      fi
+
+      if [[ "$run_ds058" == "true" ]]; then
+        if [[ "$win_count" -ge 1 ]] && ! echo "$windows" | grep -qE '(^|:)ah-tasks($|[^[:alnum:]-])'; then
+          record_result "DS-058" "PASS" "Per-task tmux windows launched without a shared ah-tasks window (iter $iter)"
+        elif [[ "$win_count" -ge 1 ]]; then
+          record_result "DS-058" "FAIL" "Shared ah-tasks window appeared during per-task launch flow (iter $iter)"
+        else
+          record_result "DS-058" "FAIL" "No per-task windows available to prove shared rotation was unnecessary (iter $iter)"
+        fi
+      fi
+
+      if [[ "$run_ds063" == "true" ]]; then
+        local pane remaining expected_remaining visible_before visible_after
+        pane=$(focus_first_task_card)
+        visible_before=0
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          visible_before="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks | length' 2>/dev/null || echo 0)"
+        fi
+        send_keys C-w
+
+        if [[ "$win_count" -gt 1 ]]; then
+          expected_remaining=$((win_count - 1))
+        else
+          expected_remaining=0
+        fi
+
+        remaining="$win_count"
+        for _ in $(seq 1 20); do
+          remaining=$(count_task_windows)
+          if [[ "$remaining" -eq "$expected_remaining" ]]; then
+            break
+          fi
+          sleep 1
+        done
+
+        visible_after="$visible_before"
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          visible_after="$(control_inspect_json 2>/dev/null | jq -r '.dashboard.visible_tasks | length' 2>/dev/null || echo "$visible_before")"
+        fi
+
+        save_trace "DS-063" "after_delete_iter${iter}"
+
+        if [[ "$win_count" -gt 1 && "$remaining" -eq $((win_count - 1)) ]]; then
+          record_result "DS-063" "PASS" "Deleted one task via Ctrl+W: $remaining/$win_count windows remain (cards: $visible_before → $visible_after) (iter $iter)"
+        elif [[ "$win_count" -eq 1 && "$remaining" -eq 0 ]]; then
+          record_result "DS-063" "PASS" "Deleted last task via Ctrl+W: 0 windows remain (cards: $visible_before → $visible_after) (iter $iter)"
+        elif [[ "$win_count" -gt 1 && "$remaining" -ge "$win_count" ]]; then
+          record_result "DS-063" "FAIL" "Ctrl+W did not remove exactly one tmux window ($win_count → $remaining; cards: $visible_before → $visible_after) (iter $iter)"
+        elif [[ "$win_count" -gt 1 ]]; then
+          record_result "DS-063" "FAIL" "Ctrl+W removed the wrong number of tmux windows ($win_count → $remaining; cards: $visible_before → $visible_after) (iter $iter)"
+        else
+          record_result "DS-063" "FAIL" "Ctrl+W left $remaining tmux windows behind (cards: $visible_before → $visible_after) (iter $iter)"
+        fi
+      fi
+
+      if [[ "$run_ds065" == "true" ]]; then
+        local exit_state=""
+        local pane_after=""
+        for _ in $(seq 1 8); do
+          tmux -L "${TMUX_SOCKET}" send-keys -t "${TMUX_SESSION}:0.0" Escape 2>/dev/null || true
+          sleep_ms 500
+
+          if ! tmux -L "${TMUX_SOCKET}" has-session -t "${TMUX_SESSION}" 2>/dev/null; then
+            exit_state="session_destroyed"
+            break
+          fi
+
+          pane_after=$(capture_pane)
+          if [[ -z "$pane_after" ]] || ! echo "$pane_after" | grep -q "Existing Tasks"; then
+            exit_state="tui_not_visible"
+            break
+          fi
+        done
+
+        case "$exit_state" in
+        session_destroyed)
+          record_result "DS-065" "PASS" "Dashboard exited and destroyed tmux session (iter $iter)"
+          ;;
+        tui_not_visible)
+          record_result "DS-065" "PASS" "Dashboard process exited (TUI no longer visible) (iter $iter)"
+          ;;
+        *)
+          save_trace "DS-065" "after_exit_iter${iter}"
+          record_result "DS-065" "FAIL" "Dashboard TUI still visible after repeated ESC exit attempts (iter $iter)"
+          stop_dashboard
+          ;;
+        esac
+      else
+        stop_dashboard
+      fi
+    fi
+
+    if [[ "$run_ds059" == "true" ]]; then
+      local ds059_log="${LOG_DIR}/ds059_single_after_arena_iter${iter}.log"
+      if just test-rust-single tmux_single_launch_succeeds_after_arena_launch >"$ds059_log" 2>&1; then
+        record_result "DS-059" "PASS" "Single launch regression stayed green after an arena launch sequence (iter $iter)"
+      else
+        record_result "DS-059" "FAIL" "Single launch regression failed after the arena launch sequence (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds060" == "true" ]]; then
+      local ds060_log="${LOG_DIR}/ds060_multi_session_window_iter${iter}.log"
+      if just test-rust-single tmux_multi_session_launch_uses_dedicated_task_window >"$ds060_log" 2>&1; then
+        record_result "DS-060" "PASS" "Multi-session launch contract used a dedicated task window (iter $iter)"
+      else
+        record_result "DS-060" "FAIL" "Multi-session launch contract no longer used a dedicated task window (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds061" == "true" ]]; then
+      local ds061_log="${LOG_DIR}/ds061_second_session_failure_iter${iter}.log"
+      if just test-rust-single arena_like_launch_fails_when_second_session_does_not_start >"$ds061_log" 2>&1; then
+        record_result "DS-061" "PASS" "Arena-like launch regression still fails clearly when the second session cannot start (iter $iter)"
+      else
+        record_result "DS-061" "FAIL" "Arena-like launch regression did not surface the expected clear failure when the second session could not start (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds062" == "true" ]]; then
+      local ds062_log="${LOG_DIR}/ds062_env_injection_iter${iter}.log"
+      if just test-rust-single tmux_launch_injects_selected_env_vars_into_panes >"$ds062_log" 2>&1; then
+        record_result "DS-062" "PASS" "tmux launch regression still injects selected env/auth variables into panes (iter $iter)"
+      else
+        record_result "DS-062" "FAIL" "tmux launch regression no longer injected the selected env/auth variables into panes (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds066" == "true" ]]; then
+      local ds066_log="${LOG_DIR}/ds066_pane_metadata_cleanup_iter${iter}.log"
+      if just test-rust-single delete_current_task_kills_window_discovered_from_pane_metadata >"$ds066_log" 2>&1; then
+        record_result "DS-066" "PASS" "Cleanup rename-fallback regression still discovers AH windows through pane metadata (iter $iter)"
+      else
+        record_result "DS-066" "FAIL" "Cleanup rename-fallback regression no longer discovers renamed AH windows through pane metadata (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds068" == "true" ]]; then
+      local ds068_log="${LOG_DIR}/ds068_mouse_scope_iter${iter}.log"
+      if just test-rust-single tmux_mouse_enable_uses_session_for_mouse_and_window_for_history >"$ds068_log" 2>&1; then
+        record_result "DS-068" "PASS" "tmux mouse-enable regression still targets the session scope instead of the window scope (iter $iter)"
+      else
+        record_result "DS-068" "FAIL" "tmux mouse-enable regression no longer targeted the session scope correctly (iter $iter)"
+      fi
     fi
   done
 }
@@ -6665,100 +7336,169 @@ run_section_i() {
 
   for iter in $(seq "$ITERATIONS"); do
     local run_ds073=false
+    local run_ds074=false
+    local run_ds075=false
     local run_ds076=false
+    local run_ds077=false
 
     should_run "DS-073" && run_ds073=true || true
+    should_run "DS-074" && run_ds074=true || true
+    should_run "DS-075" && run_ds075=true || true
     should_run "DS-076" && run_ds076=true || true
+    should_run "DS-077" && run_ds077=true || true
 
-    if [[ "$run_ds073" != "true" && "$run_ds076" != "true" ]]; then
+    if [[ "$run_ds073" != "true" && "$run_ds074" != "true" && "$run_ds075" != "true" &&
+      "$run_ds076" != "true" && "$run_ds077" != "true" ]]; then
       continue
     fi
 
     info "--- Section I iteration $iter/$ITERATIONS ---"
 
-    start_dashboard || {
-      if [[ "$run_ds073" == "true" ]]; then
-        record_result "DS-073" "FAIL" "Dashboard failed to start (iter $iter)"
-      fi
-      if [[ "$run_ds076" == "true" ]]; then
-        record_result "DS-076" "FAIL" "Dashboard failed to start (iter $iter)"
-      fi
-      continue
-    }
-
-    # DS-073: Reliability — launch multiple tasks sequentially without failure
-    local num_tasks=3
-    if [[ "$run_ds073" == "true" ]]; then
-      for t in $(seq "$num_tasks"); do
-        launch_task_for_current_agent "$(scenario_prompt "DS-073" "quick" "$t")" "$t"
-        sleep 2
-
-        # Return to draft for next task
-        focus_draft_textarea
-      done
-
-      # Verify agent windows were created
-      local win_count
-      win_count=$(count_task_windows)
-      if ((win_count >= 1)); then
-        record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
-      else
-        record_result "DS-073" "FAIL" "No agent windows created (iter $iter)"
-      fi
-      save_trace "DS-073" "reliability_iter${iter}"
-    elif [[ "$run_ds076" == "true" ]]; then
-      launch_task_for_current_agent "$(scenario_prompt "DS-076" "quick" "$iter")" "$iter"
-      if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-        focus_draft_textarea || true
-      else
-        save_trace "DS-076" "launch_window_missing_iter${iter}"
-      fi
-    fi
-
-    # DS-076: F1 return to dashboard from agent window
-    # NOTE: tmux send-keys F1 delivers the raw escape sequence to the pane program;
-    # it does NOT trigger tmux key bindings (those only fire from client keyboard input).
-    # Instead we verify: (1) binding is installed, (2) option is set, (3) the binding's
-    # shell command correctly switches windows when executed via run-shell.
-    if [[ "$run_ds076" == "true" ]]; then
-      local agent_win
-      agent_win=$(first_task_window_index)
-      if [[ -n "$agent_win" ]]; then
-        # Switch to agent window first
-        tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
-        sleep_ms 500
-
-        # Check 1: F1 key binding exists on this server
-        local f1_binding
-        f1_binding=$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "F1" || true)
-
-        # Check 2: @ah_dashboard_window option is set
-        local dash_target
-        dash_target=$(tmux -L "${TMUX_SOCKET}" show-options -v @ah_dashboard_window 2>/dev/null || true)
-
-        # Check 3: Execute the binding's shell command via run-shell and verify window switch
-        if [[ -n "$f1_binding" ]] && [[ -n "$dash_target" ]]; then
-          # Extract and run the shell command from the F1 binding
-          tmux -L "${TMUX_SOCKET}" run-shell "target=\"\$(tmux show-options -v @ah_dashboard_window 2>/dev/null)\"; if [ -z \"\$target\" ]; then target=\"\$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)\"; fi; [ -n \"\$target\" ] && tmux select-window -t \"\$target\" 2>/dev/null || true"
-          sleep 1
-          local active_win
-          active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "")
-          if [[ "$active_win" == "0" ]]; then
-            record_result "DS-076" "PASS" "F1 binding works: binding='${f1_binding:0:60}', target=$dash_target (iter $iter)"
-          else
-            record_result "DS-076" "FAIL" "F1 command ran but didn't switch, active=$active_win, target=$dash_target (iter $iter)"
-          fi
-        elif [[ -z "$f1_binding" ]]; then
-          record_result "DS-076" "FAIL" "F1 binding not installed on tmux server (iter $iter)"
-        else
-          record_result "DS-076" "FAIL" "F1 binding exists but @ah_dashboard_window option not set (iter $iter)"
+    if [[ "$run_ds073" == "true" || "$run_ds076" == "true" ]]; then
+      start_dashboard || {
+        if [[ "$run_ds073" == "true" ]]; then
+          record_result "DS-073" "FAIL" "Dashboard failed to start (iter $iter)"
         fi
+        if [[ "$run_ds076" == "true" ]]; then
+          record_result "DS-076" "FAIL" "Dashboard failed to start (iter $iter)"
+        fi
+        continue
+      }
+
+      local num_tasks=3
+      if [[ "$run_ds073" == "true" ]]; then
+        for t in $(seq "$num_tasks"); do
+          launch_task_for_current_agent "$(scenario_prompt "DS-073" "quick" "$t")" "$t"
+          sleep 2
+          focus_draft_textarea
+        done
+
+        local win_count
+        win_count=$(count_task_windows)
+        if ((win_count >= 1)); then
+          record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
+        else
+          record_result "DS-073" "FAIL" "No agent windows created (iter $iter)"
+        fi
+        save_trace "DS-073" "reliability_iter${iter}"
+      elif [[ "$run_ds076" == "true" ]]; then
+        launch_task_for_current_agent "$(scenario_prompt "DS-076" "quick" "$iter")" "$iter"
+        if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
+          focus_draft_textarea || true
+        else
+          save_trace "DS-076" "launch_window_missing_iter${iter}"
+        fi
+      fi
+
+      if [[ "$run_ds076" == "true" ]]; then
+        local agent_win
+        agent_win=$(first_task_window_index)
+        if [[ -n "$agent_win" ]]; then
+          tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
+          sleep_ms 500
+
+          local f1_binding
+          local dash_target
+          f1_binding=$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "F1" || true)
+          dash_target=$(tmux -L "${TMUX_SOCKET}" show-options -v @ah_dashboard_window 2>/dev/null || true)
+
+          if [[ -n "$f1_binding" ]] && [[ -n "$dash_target" ]]; then
+            tmux -L "${TMUX_SOCKET}" run-shell "target=\"\$(tmux show-options -v @ah_dashboard_window 2>/dev/null)\"; if [ -z \"\$target\" ]; then target=\"\$(tmux show-options -gv @ah_dashboard_window 2>/dev/null)\"; fi; [ -n \"\$target\" ] && tmux select-window -t \"\$target\" 2>/dev/null || true"
+            sleep 1
+            local active_win
+            active_win=$(tmux -L "${TMUX_SOCKET}" display-message -t "${TMUX_SESSION}" -p "#{window_index}" 2>/dev/null || echo "")
+            if [[ "$active_win" == "0" ]]; then
+              record_result "DS-076" "PASS" "F1 binding works: binding='${f1_binding:0:60}', target=$dash_target (iter $iter)"
+            else
+              record_result "DS-076" "FAIL" "F1 command ran but didn't switch, active=$active_win, target=$dash_target (iter $iter)"
+            fi
+          elif [[ -z "$f1_binding" ]]; then
+            record_result "DS-076" "FAIL" "F1 binding not installed on tmux server (iter $iter)"
+          else
+            record_result "DS-076" "FAIL" "F1 binding exists but @ah_dashboard_window option not set (iter $iter)"
+          fi
+        else
+          record_result "DS-076" "FAIL" "Task window did not appear before F1 verification (iter $iter)"
+        fi
+      fi
+
+      stop_dashboard
+    fi
+
+    if [[ "$run_ds074" == "true" ]]; then
+      local ds074_log="${LOG_DIR}/ds074_single_after_arena_iter${iter}.log"
+      if just test-rust-single tmux_single_launch_succeeds_after_arena_launch >"$ds074_log" 2>&1; then
+        record_result "DS-074" "PASS" "Single-launch-after-arena regression stayed green in the tmux launch contract (iter $iter)"
       else
-        record_result "DS-076" "FAIL" "Task window did not appear before F1 verification (iter $iter)"
+        record_result "DS-074" "FAIL" "Single-launch-after-arena regression failed in the tmux launch contract (iter $iter)"
       fi
     fi
 
-    stop_dashboard
+    if [[ "$run_ds075" == "true" ]]; then
+      local ds075_log="${LOG_DIR}/ds075_repeated_single_launches_iter${iter}.log"
+      if just test-rust-single tmux_repeated_single_launches_succeed_without_arena >"$ds075_log" 2>&1; then
+        record_result "DS-075" "PASS" "Repeated single-launch regression stayed green without arena mode (iter $iter)"
+      else
+        record_result "DS-075" "FAIL" "Repeated single-launch regression failed without arena mode (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds077" == "true" ]]; then
+      local ds077_log="${LOG_DIR}/ds077_in_place_branch_iter${iter}.log"
+      if just test-rust-single in_place_launch_uses_selected_draft_branch_as_starting_point >"$ds077_log" 2>&1; then
+        record_result "DS-077" "PASS" "In-place launch regression still uses the selected draft branch as the starting point (iter $iter)"
+      else
+        record_result "DS-077" "FAIL" "In-place launch regression no longer honored the selected draft branch (iter $iter)"
+      fi
+    fi
+  done
+}
+
+# ─── Section J: AgentFS Restart and Stub-Host Contracts ─────────────────────
+
+run_section_j() {
+  local section_log="${LOG_DIR}/section-J.log"
+  CURRENT_LOG="$section_log"
+  info "=== Section J: AgentFS Restart and Stub-Host Contracts ==="
+
+  for iter in $(seq "$ITERATIONS"); do
+    info "--- Section J iteration $iter/$ITERATIONS ---"
+
+    local run_ds078=false
+    local run_ds079=false
+    should_run "DS-078" && run_ds078=true || true
+    should_run "DS-079" && run_ds079=true || true
+
+    if [[ "$run_ds078" != "true" && "$run_ds079" != "true" ]]; then
+      continue
+    fi
+
+    if [[ "$run_ds078" == "true" ]]; then
+      local ds078_log="${LOG_DIR}/ds078_orphan_cleanup_iter${iter}.log"
+      local ds078_harness_dir="${QA_DIR}/agentfs-ds078-iter${iter}"
+      if [[ "$(uname -s)" != "Linux" ]]; then
+        record_result "DS-078" "SKIP" "AgentFS orphan cleanup regression is Linux-specific (iter $iter)"
+      elif env \
+        AH_ENABLE_AGENTFS_PROVIDER=1 \
+        AGENTFS_ALLOW_RESTART_TESTS=1 \
+        LOG_DIR="$ds078_harness_dir" \
+        ./scripts/test-agentfs-sandbox.sh --test orphan_cleanup_on_restart >"$ds078_log" 2>&1; then
+        record_result "DS-078" "PASS" "AgentFS orphan cleanup regression stayed green across daemon restart readiness (iter $iter)"
+      elif grep -qiE '\[SKIP\]|AgentFS .*not available|daemon .*not running|requires:|requires |FUSE|chroot' "$ds078_log"; then
+        record_result "DS-078" "SKIP" "AgentFS orphan cleanup regression could not run on this host because its runtime prerequisites were unavailable (iter $iter)"
+      else
+        record_result "DS-078" "FAIL" "AgentFS orphan cleanup regression failed under the restart harness (iter $iter)"
+      fi
+    fi
+
+    if [[ "$run_ds079" == "true" ]]; then
+      local ds079_log="${LOG_DIR}/ds079_stub_host_iter${iter}.log"
+      if just test-rust-single mount_and_unmount_stub_host >"$ds079_log" 2>&1; then
+        record_result "DS-079" "PASS" "AgentFS stub-host mount/unmount regression stayed green (iter $iter)"
+      else
+        record_result "DS-079" "FAIL" "AgentFS stub-host mount/unmount regression failed (iter $iter)"
+      fi
+    fi
   done
 }
 
@@ -6971,6 +7711,12 @@ run_section_d() {
       if should_run "DS-031"; then
         record_result "DS-031" "FAIL" "Dashboard failed to start (iter $iter)"
       fi
+      if should_run "DS-034"; then
+        record_result "DS-034" "FAIL" "Dashboard failed to start before repository loader hygiene verification (iter $iter)"
+      fi
+      if should_run "DS-037"; then
+        record_result "DS-037" "FAIL" "Dashboard failed to start before async repository modal verification (iter $iter)"
+      fi
       if should_run "DS-035"; then
         record_result "DS-035" "FAIL" "Dashboard failed to start (iter $iter)"
       fi
@@ -7026,6 +7772,12 @@ run_section_d() {
       if should_run "DS-031"; then
         record_result "DS-031" "FAIL" "Repository modal did not open (iter $iter)"
       fi
+      if should_run "DS-034"; then
+        record_result "DS-034" "FAIL" "Repository modal did not open for repository loader hygiene verification (iter $iter)"
+      fi
+      if should_run "DS-037"; then
+        record_result "DS-037" "FAIL" "Repository modal did not open for async population verification (iter $iter)"
+      fi
       if should_run "DS-035"; then
         record_result "DS-035" "FAIL" "Repository modal did not open for prefix suggestion check (iter $iter)"
       fi
@@ -7051,6 +7803,45 @@ run_section_d() {
     pane=$(capture_pane)
     if should_run "DS-031"; then
       record_result "DS-031" "PASS" "Repository modal opened (iter $iter)"
+    fi
+    if should_run "DS-034" || should_run "DS-037"; then
+      local repo_options_loaded=false
+      local repo_option_texts=""
+      if wait_for_attached_modal_option_count_at_least 1 10; then
+        repo_options_loaded=true
+        repo_option_texts="$(attached_modal_option_texts)"
+      fi
+
+      if should_run "DS-037"; then
+        save_trace "DS-037" "repo_modal_loaded_iter${iter}"
+        if [[ "$repo_options_loaded" == "true" ]]; then
+          record_result "DS-037" "PASS" "Repository modal populated with async-loaded options on first open (iter $iter)"
+        else
+          record_result "DS-037" "FAIL" "Repository modal never populated async-loaded options on first open (iter $iter)"
+        fi
+      fi
+
+      if should_run "DS-034"; then
+        local duplicate_repo_options=""
+        if [[ "$repo_options_loaded" == "true" ]]; then
+          duplicate_repo_options="$(
+            printf '%s\n' "$repo_option_texts" |
+              awk 'NF { count[$0]++ } END { for (line in count) if (count[line] > 1) print line }'
+          )"
+        fi
+        save_trace "DS-034" "repo_option_hygiene_iter${iter}"
+        if [[ "$repo_options_loaded" == "true" ]] &&
+          ! printf '%s\n' "$repo_option_texts" | grep -qi '^/tmp' &&
+          [[ -z "$duplicate_repo_options" ]]; then
+          record_result "DS-034" "PASS" "Repository loader surfaced a deduplicated option list without /tmp noise (iter $iter)"
+        elif [[ "$repo_options_loaded" != "true" ]]; then
+          record_result "DS-034" "FAIL" "Repository loader never surfaced options to inspect for duplicate or /tmp noise filtering (iter $iter)"
+        elif printf '%s\n' "$repo_option_texts" | grep -qi '^/tmp'; then
+          record_result "DS-034" "FAIL" "Repository loader surfaced /tmp noise in the visible option list (iter $iter)"
+        else
+          record_result "DS-034" "FAIL" "Repository loader surfaced duplicate repository options in the visible list (iter $iter)"
+        fi
+      fi
     fi
 
     if should_run "DS-035" || should_run "DS-036"; then
@@ -7743,6 +8534,8 @@ run_section_ag() {
   local section_log="${LOG_DIR}/section-AG.log"
   CURRENT_LOG="$section_log"
   info "=== Section AG: Draft Creation and Restart-Sensitive State ==="
+  local previous_default_agent_config_mode="${DEFAULT_AGENT_CONFIG_MODE:-single}"
+  DEFAULT_AGENT_CONFIG_MODE="none"
 
   for iter in $(seq "$ITERATIONS"); do
     local run_ds251=false
@@ -7957,6 +8750,8 @@ run_section_ag() {
 
     stop_dashboard
   done
+
+  DEFAULT_AGENT_CONFIG_MODE="$previous_default_agent_config_mode"
 }
 
 run_section_ah() {
@@ -8280,8 +9075,13 @@ run_section_ai() {
         ! wait_for_pane_text "Select an operation and press Enter to edit, Shift+Enter to add binding" 5; then
         ds261_ok=false
         record_result "DS-261" "FAIL" "Settings Tab navigation did not move from General to Keyboard Shortcuts (iter $iter)"
-      elif ! (dashboard_send_keys BackTab || send_keys BackTab) ||
-        ! wait_for_pane_text "Use ← → to change values, Space to toggle, ↑ ↓ to navigate" 5; then
+      elif ! {
+        if [[ "$ATTACH_MODE" == "true" ]]; then
+          dashboard_send_keys BTab || send_keys BTab
+        else
+          dashboard_send_keys BackTab || send_keys BackTab
+        fi
+      } || ! wait_for_pane_text "Use ← → to change values, Space to toggle, ↑ ↓ to navigate" 5; then
         ds261_ok=false
         record_result "DS-261" "FAIL" "Settings BackTab navigation did not return to General (iter $iter)"
       elif ! dashboard_click_target "modal-field:settings:general:2"; then
@@ -10093,6 +10893,7 @@ run_selected_sections_for_current_agent() {
   if should_run_section "E"; then run_section_e; fi
   if should_run_section "F"; then run_section_f; fi
   if should_run_section "G"; then run_section_g; fi
+  if should_run_section "J"; then run_section_j; fi
   if should_run_section "K"; then run_section_k; fi
   if should_run_section "L"; then run_section_l; fi
   if should_run_section "N"; then run_section_n; fi

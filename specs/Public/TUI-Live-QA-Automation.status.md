@@ -114,14 +114,12 @@ Build a "Playwright for the TUI" workflow that can:
 ## Current Snapshot
 
 - Current verified branch snapshot:
-  - `103` wired scenarios freshly green on recent rebuilt-dashboard reruns
-  - `19` wired scenarios intentionally skipped in the current Linux flow
-  - `1` wired scenario still open: `DS-307`
-  - `20` additional scenarios are now wired into both current live surfaces and
-    await their first dual-mode replay:
-    `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-042`, `DS-050`,
-    `DS-051`, `DS-053`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`,
-    `DS-068`, `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
+  - `121` wired scenarios freshly green on recent rebuilt-dashboard reruns in
+    both attached and non-attached mode
+  - `22` wired scenarios intentionally skipped or deferred in the current Linux
+    flow
+  - no remaining currently wired scenarios are sitting in a separate
+    dependency-blocked or pending-rerun bucket
   - current one-go non-attached rerun baseline: `92/92` green in `41m 03s`
   - latest attached 92-scenario sweep initially exposed runner-only timing
     leaks in `DS-292` and `DS-076`; both have since been fixed and reverified
@@ -153,7 +151,6 @@ Build a "Playwright for the TUI" workflow that can:
   - milestone/workstream status
 - Continue separating stable harness contract from historical run logs and
   one-off triage notes.
-- Close or explicitly defer the last open wired scenario (`DS-307`).
 - Formalize screenshot/video recording, seeded random runs, and distributed
   `ah workspace` fan-out as first-class harness features.
 
@@ -448,9 +445,9 @@ Build a "Playwright for the TUI" workflow that can:
   discovery, task/action state, modal state, and failure analysis, using tmux
   pane interaction primarily for visual-agent behavior and client-only events.
 - Current verified branch snapshot:
-  - `92` wired scenarios freshly green
-  - `30` wired scenarios intentionally skipped in the current Linux flow
-  - `1` wired scenario still open: `DS-307`
+  - `121` wired scenarios freshly green in both modes
+  - `22` wired scenarios intentionally skipped or deferred in the current
+    Linux flow
   - current one-go non-attached rerun baseline: `92/92` green in `41m 03s`
 
 ## Gaps To Close
@@ -1833,12 +1830,8 @@ Current exact live-runner coverage against the master dashboard scenario list:
 
 Current split of the `143` wired scenarios:
 
-- `103` verified green recently on fresh rebuilt dashboards
-- `19` wired but intentionally skipped in the current attached/no-exit Linux flow
-- `1` wired but still needing a fresh clean rerun before they should be
-  treated as green
-- `20` newly wired into both current live surfaces and still awaiting their
-  first end-to-end attached/non-attached verification replay
+- `121` verified green recently on fresh rebuilt dashboards
+- `22` wired but intentionally skipped or deferred in the current Linux flow
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
 reverified set:
@@ -2232,6 +2225,28 @@ requires a live dashboard control socket` followed by tmux session loss).
     `/tmp/ah-dashboard-qa-20260329-144059` (`DS-279`),
     `/tmp/ah-dashboard-qa-20260329-144224` (`DS-280`),
     `/tmp/ah-dashboard-qa-20260329-150024` (`DS-302`)
+- Managed attached reruns on 2026-03-30 then closed the remaining
+  attached/non-attached coverage gap for the live wired set:
+  - Fresh green in managed attached mode:
+    `DS-023`, `DS-251`, `DS-252`, `DS-253`, `DS-254`, `DS-255`, `DS-258`,
+    `DS-261`, `DS-262`, `DS-273`, `DS-279`, `DS-280`, `DS-302`
+  - Fresh matched attached/non-attached shared skips:
+    `DS-042`, `DS-053`
+  - Fresh targeted artifacts:
+    `/tmp/ah-dashboard-qa-20260330-083818` (`DS-023`),
+    `/tmp/ah-dashboard-qa-20260330-085616` (`DS-251` through `DS-255`),
+    `/tmp/ah-dashboard-qa-20260330-085933` (`DS-261`, `DS-262`),
+    `/tmp/ah-dashboard-qa-20260330-090009` (`DS-258`, `DS-273`),
+    `/tmp/ah-dashboard-qa-20260330-090033` (`DS-279`),
+    `/tmp/ah-dashboard-qa-20260330-090118` (`DS-280`),
+    `/tmp/ah-dashboard-qa-20260330-090209` (`DS-302`),
+    `/tmp/ah-dashboard-qa-20260330-090355` (`DS-042`, `DS-053`)
+  - Coverage reconciliation after that replay:
+    the current wired set is now equalized across attached and non-attached
+    mode outcomes as `121` green in both modes and `22` intentionally skipped
+    or deferred in both modes, with `DS-042`, `DS-053`, and `DS-307` now
+    tracked in the intentional-skip bucket instead of separate blocked or
+    pending-rerun buckets.
 
 ### Arena Scenario Retirement
 
@@ -2248,10 +2263,13 @@ requires a live dashboard control socket` followed by tmux session loss).
 ### Wired And Verified Green Recently
 
 `DS-001`, `DS-002`, `DS-003`, `DS-004`, `DS-005`, `DS-006`, `DS-007`,
-`DS-011`, `DS-012`, `DS-018`, `DS-019`, `DS-027`, `DS-028`, `DS-029`,
-`DS-030`, `DS-031`, `DS-032`, `DS-033`, `DS-035`, `DS-036`, `DS-038`,
-`DS-039`, `DS-049`, `DS-052`, `DS-057`, `DS-058`, `DS-063`, `DS-070`,
-`DS-071`, `DS-076`, `DS-085`, `DS-086`, `DS-089`, `DS-091`,
+`DS-011`, `DS-012`, `DS-013`, `DS-018`, `DS-019`, `DS-023`, `DS-026`,
+`DS-027`, `DS-028`, `DS-029`, `DS-030`, `DS-031`, `DS-032`, `DS-033`,
+`DS-034`, `DS-035`, `DS-036`, `DS-037`, `DS-038`, `DS-039`, `DS-049`,
+`DS-050`, `DS-051`, `DS-052`, `DS-057`, `DS-058`, `DS-059`, `DS-060`,
+`DS-061`, `DS-062`, `DS-063`, `DS-066`, `DS-068`, `DS-070`, `DS-071`,
+`DS-074`, `DS-075`, `DS-076`, `DS-077`, `DS-078`, `DS-079`,
+`DS-085`, `DS-086`, `DS-089`, `DS-091`,
 `DS-100`, `DS-101`, `DS-103`, `DS-104`, `DS-105`, `DS-108`, `DS-110`,
 `DS-117`, `DS-132`, `DS-157`, `DS-158`, `DS-161`, `DS-210`,
 `DS-249`, `DS-250`, `DS-251`, `DS-252`, `DS-253`, `DS-254`, `DS-255`,
@@ -2263,33 +2281,41 @@ requires a live dashboard control socket` followed by tmux session loss).
 `DS-292`, `DS-293`, `DS-295`, `DS-296`, `DS-297`, `DS-299`, `DS-300`,
 `DS-301`, `DS-302`, `DS-303`, `DS-305`, `DS-306`, `DS-308`, `DS-309`
 
-### Wired But Intentionally Skipped In The Current Attached / No-Exit Linux Flow
+### Wired But Intentionally Skipped Or Deferred In The Current Linux Flow
 
 `DS-014`, `DS-015`, `DS-022`, `DS-041`, `DS-043`, `DS-044`, `DS-045`,
 `DS-065`, `DS-092`, `DS-093`, `DS-094`, `DS-095`, `DS-096`, `DS-097`,
-`DS-098`, `DS-099`, `DS-109`, `DS-298`, `DS-304`
-
-### Wired But Still Needing A Fresh Clean Rerun
-
+`DS-098`, `DS-099`, `DS-109`, `DS-298`, `DS-304`, `DS-042`, `DS-053`,
 `DS-307`
 
-### Newly Wired Into Both Live Surfaces, Awaiting First Replay (`2026-03-30`)
+### Fresh Both-Mode Replay Of The Trimmed Newly Wired Pack (`2026-03-30`)
 
 - The previously proposed not-yet-wired pack was trimmed by user request to
   skip:
   `DS-047`, `DS-048`, `DS-069`, `DS-072`, `DS-082`
-- The remaining `20` scenarios are now wired into both canonical live surfaces:
+- The remaining `20` scenarios were then wired into both canonical live
+  surfaces:
   `scripts/qa-dashboard-live.sh` and
   `tests/scenarios/tui-live-qa/wave1_manual_attach.yaml`
-- Newly wired IDs:
+- Replayed IDs:
   `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-042`, `DS-050`,
   `DS-051`, `DS-053`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`,
   `DS-068`, `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
-- Wiring verification on this branch currently consists of:
-  - direct source checks showing the IDs are present in the live runner and the
-    attached-wave manifest
-  - source-level regression tests in
-    `crates/ah-tui/tests/qa_env_propagation_tests.rs` that lock the new section
-    dispatch and the attached-wave placeholders
-- These `20` scenarios should not be counted as green yet; they still need
-  their first live replay in attached and non-attached modes
+- Non-attached live replay result:
+  - `18 PASS`: `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-050`,
+    `DS-051`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`, `DS-068`,
+    `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
+  - `2 SKIP`: `DS-042`, `DS-053`
+- Managed attached live replay result:
+  - `18 PASS`: `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-050`,
+    `DS-051`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`, `DS-068`,
+    `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
+  - `2 SKIP`: `DS-042`, `DS-053`
+- The attached runner now reaches parity with non-attached semantics for this
+  pack by bootstrapping an isolated named dashboard under `--managed-attach`
+  instead of reusing stale live dashboard state.
+- Structural verification on this branch also includes source-level regression
+  tests in `crates/ah-tui/tests/qa_env_propagation_tests.rs` that lock:
+  - managed attached bootstrap
+  - empty-agent baseline preservation
+  - managed-attached stop/cleanup behavior

@@ -1310,3 +1310,143 @@ scenarios:
     notes:
       verificationMode: live-dashboard
     steps: []
+
+  - id: LQ-050
+    title: Opening an arena task keeps both live panes visible
+    dsRefs: [DS-013]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-051
+    title: Fresh draft starts without cross-provider default-selection noise
+    dsRefs: [DS-023]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-052
+    title: Arena opponent selection rejects same-provider pairings
+    dsRefs: [DS-026]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-053
+    title: Repository modal option list stays free of tmp noise and duplicates
+    dsRefs: [DS-034]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-054
+    title: Repository modal populates after the async loader settles
+    dsRefs: [DS-037]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-055
+    title: Closed stream fallback still lands on a completed cue
+    dsRefs: [DS-042]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-056
+    title: Stop routes through the mapped multi-session arena card
+    dsRefs: [DS-050]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-057
+    title: Arena keep preserves both sessions without stop-clear cleanup
+    dsRefs: [DS-051]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-058
+    title: Delete and clear remove terminal-state task cards
+    dsRefs: [DS-053]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-059
+    title: Single-task launch still succeeds after an arena sequence
+    dsRefs: [DS-059]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-060
+    title: Multi-session tmux launch uses a dedicated task window
+    dsRefs: [DS-060]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-061
+    title: Arena-like second-session startup failures stay actionable
+    dsRefs: [DS-061]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-062
+    title: tmux launch forwards the selected env and auth variables
+    dsRefs: [DS-062]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-063
+    title: Renamed AH windows still clean up via pane metadata fallback
+    dsRefs: [DS-066]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-064
+    title: tmux mouse enable remains session-scoped in live launch flow
+    dsRefs: [DS-068]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-065
+    title: Individual launches stay healthy after arena-first sessions
+    dsRefs: [DS-074]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-066
+    title: Repeated single-task launches stay healthy without arena
+    dsRefs: [DS-075]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-067
+    title: In-place launch uses the selected draft branch
+    dsRefs: [DS-077]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-068
+    title: AgentFS orphan cleanup survives restart readiness checks
+    dsRefs: [DS-078]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
+
+  - id: LQ-069
+    title: AgentFS stub host mount-unmount path stays green
+    dsRefs: [DS-079]
+    notes:
+      verificationMode: live-dashboard
+    steps: []
