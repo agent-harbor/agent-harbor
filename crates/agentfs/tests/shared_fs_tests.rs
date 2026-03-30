@@ -99,17 +99,21 @@ macro_rules! require_test_helper {
 /// Counter for generating unique test subdirectory names within a pre-existing mount.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Well-known path for the pre-existing FSKit test filesystem.
+/// Well-known path for the pre-existing FSKit InMemory test filesystem.
 /// Created by `just create-test-filesystems` and persisted across test runs.
 const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
 
-/// Check if a pre-existing FSKit mount is available and usable.
+/// Well-known path for the pre-existing FSKit BumpAllocator test filesystem.
+/// Created by `just create-test-filesystems` with kernel-assisted I/O enabled.
+const PREEXISTING_FSKIT_BUMP_MOUNT: &str = ".cache/agent-harbor/fskit_bump_mount";
+
+/// Check if a pre-existing FSKit mount is available at the given relative path.
 ///
-/// Returns the mount point path if `~/.cache/agent-harbor/fskit_mount` exists and
-/// is an actual FSKit mount (verified via the `mount` command output).
-fn try_preexisting_fskit_mount() -> Option<PathBuf> {
+/// Returns the mount point path if `~/<relative_path>` exists and is an actual
+/// FSKit mount (verified via the `mount` command output).
+fn try_preexisting_fskit_mount_at(relative_path: &str) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
-    let mount_point = home.join(PREEXISTING_FSKIT_MOUNT);
+    let mount_point = home.join(relative_path);
     if !mount_point.exists() {
         return None;
     }
@@ -153,12 +157,17 @@ struct TestSetup {
 impl TestSetup {
     /// Set up a test environment for the given transport.
     ///
-    /// For FSKit with InMemory backstore, prefers the pre-existing mount from
-    /// `just create-test-filesystems` (~0ms) over creating a fresh mount (~5-10s).
+    /// For FSKit, prefers the pre-existing mount from `just create-test-filesystems`
+    /// (~0ms) over creating a fresh mount (~5-10s). Supports both InMemory and
+    /// BumpAllocator pre-existing mounts.
     async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
-        // FSKit + InMemory: try pre-existing mount for near-instant setup
-        if matches!(transport, Transport::FSKit) && matches!(backstore, BackstoreConfig::InMemory) {
-            if let Some(mount_point) = try_preexisting_fskit_mount() {
+        // FSKit: try pre-existing mount for near-instant setup
+        if matches!(transport, Transport::FSKit) {
+            let mount_path = match backstore {
+                BackstoreConfig::InMemory => PREEXISTING_FSKIT_MOUNT,
+                BackstoreConfig::BumpAllocator => PREEXISTING_FSKIT_BUMP_MOUNT,
+            };
+            if let Some(mount_point) = try_preexisting_fskit_mount_at(mount_path) {
                 let subdir = create_test_subdir(&mount_point)?;
                 return Ok(Self {
                     working_dir: subdir,

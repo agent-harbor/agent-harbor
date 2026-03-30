@@ -6514,6 +6514,47 @@ impl FsCore {
         Ok(())
     }
 
+    /// Create a new BumpAllocator backstore backed by a temporary file.
+    ///
+    /// Creates a temp file of `capacity_bytes` and switches the storage backend
+    /// to BumpAllocator mode. This is useful when the caller cannot provide
+    /// a device path (e.g., FSKit sandbox prevents opening raw devices).
+    ///
+    /// This should only be called on a freshly created FsCore before any data
+    /// has been written, as existing in-memory data will not be migrated.
+    pub fn create_backstore_bump_allocator(
+        &mut self,
+        capacity_bytes: u64,
+        block_size: u64,
+    ) -> FsResult<()> {
+        tracing::info!(
+            "create_backstore_bump_allocator: capacity_bytes={}, block_size={}",
+            capacity_bytes,
+            block_size
+        );
+        let temp_file =
+            tempfile::Builder::new().prefix("agentfs-bump-").suffix(".raw").tempfile()?;
+        let path = temp_file.path().to_path_buf();
+        tracing::info!("create_backstore_bump_allocator: temp file at {:?}", path);
+        // Persist the temp file (prevent auto-deletion) so the mmap stays valid.
+        temp_file.persist(&path).map_err(std::io::Error::other)?;
+        tracing::info!("create_backstore_bump_allocator: creating BumpAllocatorBackend::from_size");
+        let backend = crate::bump_allocator::BumpAllocatorBackend::from_size(
+            path.clone(),
+            capacity_bytes,
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: path,
+            block_size,
+        };
+        tracing::info!(
+            "create_backstore_bump_allocator: SUCCESS — backstore switched to BumpAllocator"
+        );
+        Ok(())
+    }
+
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
         // Fix 5: chmod follows symlinks - resolve the symlink target first

@@ -35,11 +35,11 @@ fi
 
 # Clean up FSKit/AgentFS (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  echo "Cleaning up FSKit/AgentFS test filesystem..."
+  echo "Cleaning up FSKit/AgentFS test filesystems..."
 
-  # Unmount if mounted
+  # --- Clean up InMemory mount ---
   if mount | grep -q "$FSKIT_MOUNT_POINT"; then
-    echo "Unmounting FSKit filesystem..."
+    echo "Unmounting FSKit InMemory filesystem..."
     if ! umount "$FSKIT_MOUNT_POINT" 2>/dev/null; then
       echo "Normal unmount failed, trying force unmount..."
       if ! umount -f "$FSKIT_MOUNT_POINT" 2>/dev/null; then
@@ -48,23 +48,44 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     fi
   fi
 
-  # Detach disk device if it exists
   if [ -f "$FSKIT_DEVICE_FILE" ]; then
     DISK_DEVICE=$(cat "$FSKIT_DEVICE_FILE" 2>/dev/null || echo "")
     if [ -n "$DISK_DEVICE" ] && diskutil info "$DISK_DEVICE" >/dev/null 2>&1; then
-      echo "Detaching disk device $DISK_DEVICE..."
+      echo "Detaching InMemory disk device $DISK_DEVICE..."
       hdiutil detach "$DISK_DEVICE" 2>/dev/null || true
     fi
     rm -f "$FSKIT_DEVICE_FILE"
   fi
 
-  # Remove mount point
   if [ -d "$FSKIT_MOUNT_POINT" ]; then
     rmdir "$FSKIT_MOUNT_POINT" 2>/dev/null || true
   fi
-
-  # Remove backing file
   rm -f "$FSKIT_FILE"
+
+  # --- Clean up BumpAllocator mount ---
+  if mount | grep -q "$FSKIT_BUMP_MOUNT_POINT"; then
+    echo "Unmounting FSKit BumpAllocator filesystem..."
+    if ! umount "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
+      echo "Normal unmount failed, trying force unmount..."
+      if ! umount -f "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
+        echo "ERROR: Failed to unmount $FSKIT_BUMP_MOUNT_POINT — skipping directory cleanup" >&2
+      fi
+    fi
+  fi
+
+  if [ -f "$FSKIT_BUMP_DEVICE_FILE" ]; then
+    BUMP_DEVICE=$(cat "$FSKIT_BUMP_DEVICE_FILE" 2>/dev/null || echo "")
+    if [ -n "$BUMP_DEVICE" ] && diskutil info "$BUMP_DEVICE" >/dev/null 2>&1; then
+      echo "Detaching BumpAllocator disk device $BUMP_DEVICE..."
+      hdiutil detach "$BUMP_DEVICE" 2>/dev/null || true
+    fi
+    rm -f "$FSKIT_BUMP_DEVICE_FILE"
+  fi
+
+  if [ -d "$FSKIT_BUMP_MOUNT_POINT" ]; then
+    rmdir "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
+  fi
+  rm -f "$FSKIT_BUMP_FILE"
 fi
 
 # Remove files (only if no filesystems are still mounted under it)

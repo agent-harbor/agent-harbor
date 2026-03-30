@@ -413,6 +413,53 @@ pub(crate) mod fskit_impl {
         Err(AgentFsError::SetupTimeout(timeout_duration))
     }
 
+    /// Configure the BumpAllocator backstore on an active FSKit mount.
+    ///
+    /// Writes the `user.afs.backstore` extended attribute on the mount root,
+    /// which the Swift FSKit extension intercepts and uses to call
+    /// `af_set_backstore_create()` FFI, creating a temp-file-backed bump
+    /// allocator. Uses "capacity" mode because the FSKit extension sandbox
+    /// prevents opening raw device paths directly.
+    async fn configure_backstore_xattr(
+        mount_point: &std::path::Path,
+        _device_path: &str,
+    ) -> Result<(), AgentFsError> {
+        // Use capacity mode: Rust creates a temp file internally.
+        // The sparse_device_size_mb from config determines the capacity;
+        // default to 200MB which matches the backing image size.
+        let capacity_bytes: u64 = 200 * 1024 * 1024;
+        let json = format!(r#"{{"capacity":{},"block_size":4096}}"#, capacity_bytes);
+        debug!(
+            "Setting backstore xattr on {}: {}",
+            mount_point.display(),
+            json
+        );
+
+        let output = Command::new("xattr")
+            .arg("-w")
+            .arg("user.afs.backstore")
+            .arg(&json)
+            .arg(mount_point.as_os_str())
+            .output()
+            .await
+            .map_err(|e| {
+                AgentFsError::MountFailed(format!(
+                    "Failed to run xattr to configure backstore: {}",
+                    e
+                ))
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentFsError::MountFailed(format!(
+                "Failed to set backstore xattr: {}",
+                stderr
+            )));
+        }
+
+        Ok(())
+    }
+
     /// FSKit-based AgentFS mode for macOS 15.4+.
     ///
     /// Manages the full mount lifecycle:
@@ -527,7 +574,21 @@ pub(crate) mod fskit_impl {
                 device_path
             );
 
-            // Step 9: Store state for teardown.
+            // Step 9: Configure BumpAllocator backstore if requested.
+            // This sets the `user.afs.backstore` xattr on the mount root, which
+            // the Swift extension handles by calling af_set_backstore() FFI to
+            // switch the FsCore from InMemory to BumpAllocator mode.
+            if config.use_bump_allocator {
+                if let Err(e) = configure_backstore_xattr(&mount_point, &device_path).await {
+                    warn!("Failed to configure BumpAllocator backstore: {}", e);
+                    unmount(&mount_point).await;
+                    detach_device(&device_path).await;
+                    return Err(e);
+                }
+                info!("BumpAllocator backstore configured on {}", device_path);
+            }
+
+            // Step 10: Store state for teardown.
             let result_path = mount_point.clone();
             *self.state.lock().unwrap() = Some(FSKitState {
                 mount_point,
@@ -536,7 +597,7 @@ pub(crate) mod fskit_impl {
                 _temp_dir: temp_dir,
             });
 
-            // Step 10: Return the mount point as the working directory.
+            // Step 11: Return the mount point as the working directory.
             Ok(SetupResult::new(result_path))
         }
 

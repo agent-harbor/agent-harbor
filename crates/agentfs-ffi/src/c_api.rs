@@ -255,6 +255,48 @@ pub unsafe extern "C" fn af_set_backstore(
     }
 }
 
+/// Create a BumpAllocator backstore with an internally-managed temp file.
+///
+/// This is the sandbox-safe alternative to `af_set_backstore` — it does not
+/// require the caller to open a device path. A temporary backing file of
+/// `capacity_bytes` is created automatically.
+///
+/// # Parameters
+/// - `fs`: Handle to the FsCore instance
+/// - `capacity_bytes`: Size of the backing file in bytes
+/// - `block_size`: Block alignment size in bytes (typically 4096)
+#[no_mangle]
+pub unsafe extern "C" fn af_set_backstore_create(
+    fs: AfFs,
+    capacity_bytes: u64,
+    block_size: u64,
+) -> AfResult {
+    tracing::info!(
+        "af_set_backstore_create: fs={}, capacity_bytes={}, block_size={}",
+        fs,
+        capacity_bytes,
+        block_size
+    );
+    let mut instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get_mut(&fs) {
+        Some(c) => c,
+        None => {
+            tracing::error!("af_set_backstore_create: invalid fs handle {}", fs);
+            return AfResult::AfErrInval;
+        }
+    };
+    match core.create_backstore_bump_allocator(capacity_bytes, block_size) {
+        Ok(()) => {
+            tracing::info!("af_set_backstore_create: SUCCESS");
+            AfResult::AfOk
+        }
+        Err(e) => {
+            tracing::error!("af_set_backstore_create: FAILED: {:?}", e);
+            fs_error_to_af_result(&e)
+        }
+    }
+}
+
 /// Classification of paths in the synthetic branch directory structure.
 ///
 /// The FSKit mount exposes branches as `/branches/<16-hex-id>/...` paths.

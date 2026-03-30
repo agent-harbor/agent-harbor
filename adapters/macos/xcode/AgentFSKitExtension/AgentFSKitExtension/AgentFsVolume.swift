@@ -94,6 +94,9 @@ func af_set_overlay_root(_ fs: UInt64, _ lower_root: UnsafePointer<CChar>?) -> I
 @_silgen_name("af_set_backstore")
 func af_set_backstore(_ fs: UInt64, _ device_path: UnsafePointer<CChar>?, _ block_size: UInt64) -> Int32
 
+@_silgen_name("af_set_backstore_create")
+func af_set_backstore_create(_ fs: UInt64, _ capacity_bytes: UInt64, _ block_size: UInt64) -> Int32
+
 /// Physical extent on the backing block device.
 struct AfBlockExtent {
     var device_offset: UInt64
@@ -359,13 +362,21 @@ class AgentFsVolume: FSVolume {
         // Create root item with fixed attributes
         self.root = AgentFsItem.createRoot()
 
+        // Each mount gets a unique volume UUID so multiple simultaneous
+        // FSKit mounts (e.g. InMemory + BumpAllocator) don't collide.
         super.init(
-            volumeID: FSVolume.Identifier(uuid: Constants.volumeIdentifier),
+            volumeID: FSVolume.Identifier(uuid: UUID()),
             volumeName: FSFileName(string: "AgentHarborFS")
         )
 
         // Pre-cache the root item so lookups return the same object
         itemCache[FSItem.Identifier.rootDirectory.rawValue] = self.root
+    }
+
+    deinit {
+        if let handle = coreHandle {
+            agentfs_bridge_core_destroy(handle)
+        }
     }
 
     /// Attempt to resolve the caller identity from FSKit's thread-local audit token.
@@ -1975,28 +1986,54 @@ extension AgentFsVolume: FSVolume.XattrOperations {
             return
         }
         // Handle backstore configuration: user.afs.backstore
-        // Value format: JSON with "device_path" and optional "block_size" fields.
+        //
+        // Two modes:
+        //   {"device_path":"...", "block_size":4096}  — open existing device/file
+        //   {"capacity":209715200, "block_size":4096}  — create temp file (sandbox-safe)
         if nameStr == AgentFsVolume.backstoreXattr {
             guard let data = value else {
+                AgentFsVolume.debugLog("setXattr backstore: EINVAL (no data)")
                 throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
             }
             let jsonStr = String(decoding: data, as: UTF8.self)
-            AgentFsVolume.debugLog("setXattr backstore: json=\(jsonStr)")
-            // Parse JSON to extract device_path and block_size
+            AgentFsVolume.debugLog("setXattr backstore: json=\(jsonStr), dataLen=\(data.count)")
             guard let jsonData = jsonStr.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-                  let devicePath = json["device_path"] as? String else {
+                  let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                AgentFsVolume.debugLog("setXattr backstore: EINVAL (JSON parse failed)")
                 throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
             }
-            let blockSize = (json["block_size"] as? UInt64) ?? 4096
-            let handleId = coreHandleId
-            let rc = devicePath.withCString { cPath in
-                af_set_backstore(handleId, cPath, blockSize)
+            AgentFsVolume.debugLog("setXattr backstore: parsed keys=\(json.keys.sorted()), values=\(json)")
+            // NSNumber from JSON may not cast directly to UInt64; use NSNumber intermediary
+            let blockSize: UInt64
+            if let bs = json["block_size"] as? NSNumber {
+                blockSize = bs.uint64Value
+            } else {
+                blockSize = 4096
             }
-            AgentFsVolume.debugLog("setXattr backstore: result=\(rc)")
+            let handleId = coreHandleId
+            AgentFsVolume.debugLog("setXattr backstore: handleId=\(handleId), blockSize=\(blockSize)")
+            let rc: Int32
+            if let devicePath = json["device_path"] as? String {
+                // Mode 1: open existing device/file by path
+                AgentFsVolume.debugLog("setXattr backstore: mode=device_path, path=\(devicePath)")
+                rc = devicePath.withCString { cPath in
+                    af_set_backstore(handleId, cPath, blockSize)
+                }
+            } else if let capacityNum = json["capacity"] as? NSNumber {
+                // Mode 2: create a temp-file-backed bump allocator (sandbox-safe)
+                let capacity = capacityNum.uint64Value
+                AgentFsVolume.debugLog("setXattr backstore: mode=capacity, capacity=\(capacity)")
+                rc = af_set_backstore_create(handleId, capacity, blockSize)
+            } else {
+                AgentFsVolume.debugLog("setXattr backstore: EINVAL (no device_path or capacity in JSON)")
+                throw fs_errorForPOSIXError(POSIXError.EINVAL.rawValue)
+            }
+            AgentFsVolume.debugLog("setXattr backstore: FFI result=\(rc)")
             if rc != 0 {
+                AgentFsVolume.debugLog("setXattr backstore: returning EIO for rc=\(rc)")
                 throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
             }
+            AgentFsVolume.debugLog("setXattr backstore: SUCCESS")
             return
         }
         var nameBytes = [UInt8](name.data)

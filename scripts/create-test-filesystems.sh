@@ -269,6 +269,96 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
         fi
       fi
     fi
+
+    # --- FSKit BumpAllocator mount (kernel-assisted I/O) ---
+    echo ""
+    echo "Setting up FSKit/AgentFS BumpAllocator test filesystem..."
+
+    # Create bump allocator backing image if it doesn't exist
+    if [ ! -f "$FSKIT_BUMP_FILE" ]; then
+      echo "Creating 200MB FSKit BumpAllocator backing image..."
+      mkfile -n 200m "$FSKIT_BUMP_FILE"
+    else
+      echo "FSKit BumpAllocator backing image already exists."
+    fi
+
+    # Check if already mounted
+    if mount | grep -q "$FSKIT_BUMP_MOUNT_POINT"; then
+      echo "FSKit BumpAllocator filesystem already mounted at $FSKIT_BUMP_MOUNT_POINT"
+    else
+      echo "Attaching BumpAllocator disk image and mounting FSKit filesystem..."
+
+      # Attach the disk image as raw disk
+      BUMP_DISK_DEVICE=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$FSKIT_BUMP_FILE" 2>/dev/null | awk '/\/dev\/disk[0-9]+/ {print $1}')
+
+      if [ -z "$BUMP_DISK_DEVICE" ]; then
+        echo "❌ Error: Failed to attach BumpAllocator disk image"
+      else
+        echo "✅ BumpAllocator disk attached as: $BUMP_DISK_DEVICE"
+
+        # Save the disk device path for cleanup
+        echo "$BUMP_DISK_DEVICE" >"$FSKIT_BUMP_DEVICE_FILE"
+
+        # Create mount point
+        mkdir -p "$FSKIT_BUMP_MOUNT_POINT"
+
+        # Mount with FSKit
+        FSKIT_BUMP_MOUNTED=false
+        if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$BUMP_DISK_DEVICE" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
+          FSKIT_BUMP_MOUNTED=true
+        else
+          echo "⚠️  First mount attempt failed, retrying..."
+          sleep 2
+          if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$BUMP_DISK_DEVICE" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
+            FSKIT_BUMP_MOUNTED=true
+          fi
+        fi
+
+        if $FSKIT_BUMP_MOUNTED; then
+          echo "✅ FSKit BumpAllocator filesystem mounted at $FSKIT_BUMP_MOUNT_POINT"
+
+          # Set ownership on mount point
+          sudo chown "$USER:$GID" "$FSKIT_BUMP_MOUNT_POINT"
+
+          # Configure BumpAllocator backstore via xattr.
+          # Uses "capacity" mode: Rust creates a temp-file-backed bump allocator
+          # internally (sandbox-safe — the extension can't open raw devices by path).
+          # 200MB = 209715200 bytes
+          BUMP_CAPACITY=209715200
+
+          # Wait a moment for the filesystem to be fully ready
+          echo "Waiting for filesystem to stabilize before configuring backstore..."
+          sleep 2
+
+          XATTR_JSON="{\"capacity\":$BUMP_CAPACITY,\"block_size\":4096}"
+          echo "Setting backstore xattr: $XATTR_JSON on $FSKIT_BUMP_MOUNT_POINT"
+          XATTR_OUTPUT=$(xattr -w user.afs.backstore "$XATTR_JSON" "$FSKIT_BUMP_MOUNT_POINT" 2>&1)
+          XATTR_RC=$?
+          echo "xattr exit code: $XATTR_RC"
+          if [ -n "$XATTR_OUTPUT" ]; then
+            echo "xattr output: $XATTR_OUTPUT"
+          fi
+
+          if [ $XATTR_RC -eq 0 ]; then
+            echo "✅ BumpAllocator backstore configured (${BUMP_CAPACITY} bytes)"
+          else
+            echo "⚠️  Warning: Failed to configure BumpAllocator backstore via xattr (rc=$XATTR_RC)"
+            echo "   The mount is active but using InMemory backstore as fallback"
+            echo ""
+            echo "   Checking recent FSKit extension logs:"
+            log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 30s --style compact 2>/dev/null | tail -20 || true
+          fi
+
+          echo "✅ FSKit BumpAllocator test filesystem created and mounted"
+        else
+          echo "❌ Error: Failed to mount FSKit BumpAllocator filesystem"
+          echo "   Check system logs: log show --predicate 'subsystem == \"com.agentharbor.AgentHarborFS\"' --last 1m"
+          # Clean up disk device
+          hdiutil detach "$BUMP_DISK_DEVICE" 2>/dev/null || true
+          rm -f "$FSKIT_BUMP_DEVICE_FILE"
+        fi
+      fi
+    fi
   fi
 else
   echo "FSKit setup skipped on $(uname -s) (macOS only)."
