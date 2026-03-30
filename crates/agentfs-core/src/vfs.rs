@@ -1242,6 +1242,15 @@ impl FsCore {
         path: &Path,
         user_opt: Option<User>,
     ) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
+        // PATH_MAX validation (1024 on macOS, 4096 on Linux)
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
         let branches = self.branches.lock().unwrap();
         let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
         let mut current_node_id = branch.root_id;
@@ -3806,9 +3815,34 @@ impl FsCore {
     /// On Unix, this returns a raw file descriptor; on Windows, this would return a HANDLE.
     #[cfg(unix)]
     pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<i64, String> {
+        self.fd_open_inner(pid, path, flags, _mode, 0)
+    }
+
+    fn fd_open_inner(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        _mode: u32,
+        symlink_depth: u32,
+    ) -> Result<i64, String> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if symlink_depth > MAX_SYMLINK_DEPTH {
+            return Err("Too many levels of symbolic links".to_string());
+        }
+
         // Only support interpose mode
         if !self.config.interpose.enabled {
             return Err("Interpose mode not enabled".to_string());
+        }
+
+        // PATH_MAX validation
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(format!("{:?}", FsError::NameTooLong));
         }
 
         // Convert host path to VFS-relative path
@@ -3878,24 +3912,37 @@ impl FsCore {
                 let nofollow = (flags & platform::O_NOFOLLOW) != 0;
 
                 // If the resolved node is a symlink, follow it by resolving the target
-                let effective_vfs_path = {
+                {
                     let nodes = self.nodes.lock().unwrap();
                     if let Some(node) = nodes.get(&node_id) {
                         if let NodeKind::Symlink { target } = &node.kind {
                             if nofollow {
                                 return Err("Too many levels of symbolic links".to_string());
                             }
-                            // Resolve symlink target relative to the symlink's parent directory
-                            let parent = vfs_path.parent().unwrap_or(Path::new("/"));
-                            let resolved = parent.join(target);
-                            std::borrow::Cow::Owned(resolved)
-                        } else {
-                            vfs_path.clone()
+                            // Follow the symlink by recursively opening the target.
+                            // For absolute targets in interpose mode, the target is
+                            // a host path that fd_open already knows how to handle.
+                            let target_path = if Path::new(target).is_absolute() {
+                                PathBuf::from(target)
+                            } else {
+                                // Relative target: resolve relative to symlink's parent
+                                // Use the *host* path's parent so interpose path
+                                // normalization works correctly.
+                                let parent = path.parent().unwrap_or(Path::new("/"));
+                                parent.join(target)
+                            };
+                            drop(nodes);
+                            return self.fd_open_inner(
+                                pid,
+                                &target_path,
+                                flags,
+                                _mode,
+                                symlink_depth + 1,
+                            );
                         }
-                    } else {
-                        vfs_path.clone()
                     }
-                };
+                }
+                let effective_vfs_path = vfs_path.clone();
 
                 // File exists in upper layer - open directly from backstore
                 if let Some(backstore) = &self.backstore {
@@ -4046,6 +4093,27 @@ impl FsCore {
                                         return Err(format!("Failed to resolve parent: {:?}", e));
                                     }
                                 };
+
+                                // Check parent directory write permission for O_CREAT
+                                if self.config.security.enforce_posix_permissions {
+                                    if let Some(user) = self.user_for_process(&pid_struct) {
+                                        let nodes = self.nodes.lock().unwrap();
+                                        if let Some(parent_node) = nodes.get(&parent_node_id) {
+                                            if !self.allowed_for_user(
+                                                parent_node,
+                                                &user,
+                                                false,
+                                                true,
+                                                true,
+                                            ) {
+                                                return Err(format!(
+                                                    "O_CREAT in parent directory: {:?}",
+                                                    FsError::AccessDenied
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
 
                                 // Create the file node
                                 let file_node_id = self.allocate_node_id();
@@ -5106,7 +5174,7 @@ impl FsCore {
         let (node_id, parent_info) = self.resolve_path(pid, path)?;
 
         let Some((parent_id, name)) = parent_info else {
-            return Err(FsError::InvalidArgument); // Can't remove root
+            return Err(FsError::Busy); // Can't rmdir the root / mount point
         };
 
         let node = {
@@ -6911,8 +6979,13 @@ impl FsCore {
         times: Option<(TimespecData, TimespecData)>,
         flags: u32,
     ) -> FsResult<()> {
-        let _ = flags; // unused in simplified version
-        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nofollow = (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0;
+        let node_id = if nofollow {
+            let (nid, _) = self.resolve_path(pid, path)?;
+            nid
+        } else {
+            self.resolve_following_symlinks(pid, path, 0)?
+        };
         self.update_node_times_with_specs(pid, node_id, times)
     }
 
@@ -7663,8 +7736,11 @@ impl FsCore {
         drop(nodes);
 
         // Check if the link path already exists
-        if self.path_exists(pid, new_path)? {
-            return Err(FsError::AlreadyExists);
+        match self.path_exists(pid, new_path) {
+            Ok(true) => return Err(FsError::AlreadyExists),
+            Ok(false) => {}
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
         }
 
         // Get parent directory of new path
@@ -7871,7 +7947,7 @@ impl FsCore {
         let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
 
         let Some((parent_id, name)) = parent_info else {
-            return Err(FsError::InvalidArgument); // Can't remove root
+            return Err(FsError::Busy); // Can't rmdir the root / mount point
         };
 
         let node = {

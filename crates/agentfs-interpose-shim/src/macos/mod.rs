@@ -127,7 +127,8 @@ fn daemon_error_to_errno(error_msg: &str) -> c_int {
     // Match FsError display strings from the daemon (e.g. "stat failed: not found")
     if error_msg.contains("not found") || error_msg.contains("No such file or directory") {
         libc::ENOENT
-    } else if error_msg.contains("bad file descriptor") {
+    } else if error_msg.contains("bad file descriptor") || error_msg.contains("Bad file descriptor")
+    {
         libc::EBADF
     } else if error_msg.contains("read-only filesystem")
         || error_msg.contains("Write operations not yet supported")
@@ -168,6 +169,7 @@ fn daemon_error_to_errno(error_msg: &str) -> c_int {
     } else if error_msg.contains("not implemented") {
         libc::ENOSYS
     } else if error_msg.contains("invalid argument")
+        || error_msg.contains("Invalid argument")
         || error_msg.contains("name not allowed")
         || error_msg.contains("InvalidArgument")
     {
@@ -3524,7 +3526,20 @@ mod interpose {
 
             match send_fstat_request_typed(fd) {
                 Ok(stat_data) => {
-                    // Convert StatData to libc::stat
+                    // In interpose mode, writes bypass the VFS and go directly
+                    // to the backstore file via the kernel. Get the real file
+                    // size from the actual fd to account for untracked writes.
+                    let real_size = {
+                        let mut real_st: libc::stat = unsafe { std::mem::zeroed() };
+                        if stackable_hooks::call_next!(fd, &mut real_st as *mut _) == 0 {
+                            real_st.st_size as u64
+                        } else {
+                            stat_data.st_size
+                        }
+                    };
+
+                    // Convert StatData to libc::stat, using VFS metadata for
+                    // mode/uid/gid/times but real file size from kernel.
                     let libc_stat = libc::stat {
                         st_dev: stat_data.st_dev as i32,
                         st_ino: stat_data.st_ino,
@@ -3533,7 +3548,7 @@ mod interpose {
                         st_uid: stat_data.st_uid,
                         st_gid: stat_data.st_gid,
                         st_rdev: stat_data.st_rdev as i32,
-                        st_size: stat_data.st_size as i64,
+                        st_size: real_size as i64,
                         st_blksize: stat_data.st_blksize as i32,
                         st_blocks: stat_data.st_blocks as i64,
                         st_atime: stat_data.st_atime as i64,
@@ -4547,6 +4562,10 @@ mod interpose {
 
             match send_rename_request(c_old_path, c_new_path) {
                 Ok(()) => {
+                    // Also rename on real filesystem to keep it in sync.
+                    let saved_errno = unsafe { *libc::__error() };
+                    stackable_hooks::call_next!(old_path, new_path);
+                    unsafe { *libc::__error() = saved_errno };
                     log_message("rename succeeded");
                     0 // Success
                 }
@@ -4579,6 +4598,9 @@ mod interpose {
 
             match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
                 Ok(()) => {
+                    let saved_errno = unsafe { *libc::__error() };
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+                    unsafe { *libc::__error() = saved_errno };
                     log_message("renameat succeeded");
                     0 // Success
                 }
@@ -4611,6 +4633,9 @@ mod interpose {
 
             match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
                 Ok(()) => {
+                    let saved_errno = unsafe { *libc::__error() };
+                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    unsafe { *libc::__error() = saved_errno };
                     log_message("renameatx_np succeeded");
                     0 // Success
                 }
@@ -4863,6 +4888,12 @@ mod interpose {
 
             match send_mkdir_request(c_path, mode) {
                 Ok(()) => {
+                    // Also create the directory on the real filesystem so that
+                    // chdir and other kernel-level operations can see it.
+                    // Ignore errors — the VFS is the source of truth.
+                    let saved_errno = unsafe { *libc::__error() };
+                    stackable_hooks::call_next!(path, mode);
+                    unsafe { *libc::__error() = saved_errno };
                     log_message("mkdir succeeded");
                     0 // Success
                 }
@@ -4896,6 +4927,10 @@ mod interpose {
 
             match send_rmdir_request(c_path) {
                 Ok(()) => {
+                    // Also remove from real filesystem to stay in sync.
+                    let saved_errno = unsafe { *libc::__error() };
+                    stackable_hooks::call_next!(path);
+                    unsafe { *libc::__error() = saved_errno };
                     log_message("rmdir succeeded");
                     0 // Success
                 }
@@ -4927,6 +4962,10 @@ mod interpose {
 
             match send_mkdirat_request(dirfd, c_path, mode) {
                 Ok(()) => {
+                    // Also create on real filesystem for chdir compatibility.
+                    let saved_errno = unsafe { *libc::__error() };
+                    stackable_hooks::call_next!(dirfd, path, mode);
+                    unsafe { *libc::__error() = saved_errno };
                     log_message("mkdirat succeeded");
                     0 // Success
                 }

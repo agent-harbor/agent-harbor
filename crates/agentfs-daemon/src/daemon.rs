@@ -3123,10 +3123,10 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                 (original_flags & agentfs_core::platform::O_WRONLY) != 0;
                             let has_rdwr = (original_flags & agentfs_core::platform::O_RDWR) != 0;
                             if !has_write && !has_rdwr {
-                                // Opened read-only: ftruncate should fail with EINVAL
+                                // Opened read-only: ftruncate should fail with EBADF
                                 let response = Response::error(
-                                    "ftruncate failed: Bad file descriptor".to_string(),
-                                    Some(libc::EINVAL as u32),
+                                    "ftruncate failed: bad file descriptor".to_string(),
+                                    Some(libc::EBADF as u32),
                                 );
                                 send_response(&mut stream, &response);
                                 continue;

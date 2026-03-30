@@ -153,10 +153,20 @@ pub const O_NOFOLLOW: u32 = 0o0400000; // Default to Linux value
 
 /// Special "file descriptor" representing the current working directory.
 /// Used with *at() functions (openat, fstatat, etc.).
+#[cfg(target_os = "macos")]
+pub const AT_FDCWD: i64 = -2;
+#[cfg(target_os = "linux")]
 pub const AT_FDCWD: i64 = -100;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const AT_FDCWD: i64 = -100; // Default to Linux value
 
 /// Do not follow symbolic links (for *at() functions).
+#[cfg(target_os = "macos")]
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x20;
+#[cfg(target_os = "linux")]
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100; // Default to Linux value
 
 // =============================================================================
 // Timestamp Special Values
@@ -164,10 +174,20 @@ pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 // Reference: POSIX.1-2017 <sys/stat.h> (utimensat)
 
 /// Set timestamp to current time (used with utimensat).
+#[cfg(target_os = "macos")]
+pub const UTIME_NOW: i64 = -1;
+#[cfg(target_os = "linux")]
 pub const UTIME_NOW: i64 = 0x3fffffff;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const UTIME_NOW: i64 = 0x3fffffff; // Default to Linux value
 
 /// Do not change this timestamp (used with utimensat).
+#[cfg(target_os = "macos")]
+pub const UTIME_OMIT: i64 = -2;
+#[cfg(target_os = "linux")]
 pub const UTIME_OMIT: i64 = 0x3ffffffe;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const UTIME_OMIT: i64 = 0x3ffffffe; // Default to Linux value
 
 // =============================================================================
 // Helper Functions
