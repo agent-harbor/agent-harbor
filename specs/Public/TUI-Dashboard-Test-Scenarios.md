@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-03-25
+last_updated: 2026-03-30
 
 ---
 
@@ -20,6 +20,22 @@ Maintenance rule:
 - For every bug/regression/issue fix, add at least one scenario entry here.
 - If automated, include test name + file.
 - If manual/pending, include exact repro expectations and why it is still manual.
+
+Verification layer policy:
+
+- This file is the canonical product-contract list, not the backlog for a
+  single automation runner.
+- Every scenario should eventually have the cheapest durable verification path
+  that can prove the contract reliably.
+- Prefer Rust/unit/integration coverage for deterministic UI/model/state
+  behavior.
+- Reserve the live dashboard runner for contracts that depend on real tmux
+  behavior, real agent/auth/provider behavior, real workspace/launcher
+  behavior, or real capture/artifact fidelity.
+- Keep `GAP` rows explicit when the product contract is still incomplete or no
+  reliable automation layer exists yet.
+- When adding a new scenario, note the intended durable verification layer if
+  it is not obvious from the scenario text and linked test.
 
 Legend:
 

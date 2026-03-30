@@ -142,6 +142,44 @@ Build a "Playwright for the TUI" workflow that can:
     next-steps discipline, and a sharper separation between current state and
     historical triage
 
+## Current Strategy Shift
+
+- The short-term goal is no longer to expand live coverage just by wiring more
+  `DS-*` rows into `scripts/qa-dashboard-live.sh`.
+- The live runner is now treated as the integration-risk verification layer:
+  its job is to exercise real tmux behavior, real agent/auth behavior, real
+  workspace/provider behavior, and real capture/artifact fidelity.
+- The master dashboard scenario catalog remains the product contract, but the
+  live runner is not the canonical home for the whole catalog.
+- Scenario-count growth is not a primary success metric from this point
+  forward. Bug-finding yield, reproducibility, and regression graduation are
+  the primary metrics instead.
+- Exploratory and soak execution remain planned, but they are intentionally
+  deferred until after the live-pack scope freeze and verification-layer split
+  are recorded in the docs.
+
+## Frozen Live Pack Criteria
+
+- Keep a scenario in the live pack only when the contract depends on one or
+  more of these:
+  - real tmux/window/focus/mouse-handoff behavior
+  - real agent/auth/lifecycle behavior
+  - real workspace/provider/launcher behavior
+  - real arena multi-agent live behavior
+  - real capture/artifact fidelity
+- Treat deterministic UI/model/state logic as Rust-owned by default, even when
+  the scenario also has historical live notes.
+- The current intended live families are:
+  - tmux launch, cleanup, focus, and handoff behavior
+  - cross-provider auth and lifecycle checks
+  - workspace/provider launch matrix and recovery behavior
+  - arena live flows and multi-agent routing behavior
+  - live catalog/completeness checks against authenticated environments
+  - full-frame capture fidelity
+- Fresh-start/default-state live smoke coverage may remain for a small sanity
+  subset, but it should stay intentionally small and must not become a second
+  full catalog.
+
 ## Current Next Steps
 
 - Keep the top of this file focused on:
@@ -149,10 +187,20 @@ Build a "Playwright for the TUI" workflow that can:
   - immediate next steps
   - key source files
   - milestone/workstream status
+- Record and maintain the frozen live-pack scope instead of continuing to grow
+  live coverage for deterministic scenario families.
 - Continue separating stable harness contract from historical run logs and
   one-off triage notes.
-- Formalize screenshot/video recording, seeded random runs, and distributed
-  `ah workspace` fan-out as first-class harness features.
+- Classify scenario families by cheapest durable verification layer:
+  - Rust regression by default
+  - live-only when the contract cannot be proven deterministically
+  - justified `GAP` when the product contract is still incomplete
+- Defer implementation work on exploratory `random(seed)` mode, soak profiles,
+  bug-bundle generation, and novelty triage until after the live-pack freeze
+  and verification-layer policy are codified.
+- After that freeze is in place, treat exploratory and soak execution as the
+  next feature wave rather than wiring additional deterministic rows into the
+  live runner.
 
 ## Key Source Files
 
