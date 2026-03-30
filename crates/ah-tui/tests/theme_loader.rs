@@ -50,6 +50,28 @@ fn respects_high_contrast_flag() {
     assert_eq!(theme.border_focused, Color::Rgb(59, 130, 246));
 }
 
+/// Verifies that built-in theme aliases resolve without treating them as file paths.
+#[test]
+fn resolves_builtin_theme_aliases() {
+    let default_cfg = TuiConfig {
+        theme: Some("catppuccin-mocha".to_string()),
+        ..Default::default()
+    };
+    let default_theme = Theme::from_tui_config(&default_cfg).expect("default alias should parse");
+
+    assert_eq!(default_theme.bg, Theme::default().bg);
+
+    let high_contrast_cfg = TuiConfig {
+        theme: Some("high-contrast".to_string()),
+        ..Default::default()
+    };
+    let high_contrast_theme =
+        Theme::from_tui_config(&high_contrast_cfg).expect("high-contrast alias should parse");
+
+    assert_eq!(high_contrast_theme.bg, Theme::high_contrast().bg);
+    assert_eq!(high_contrast_theme.primary, Theme::high_contrast().primary);
+}
+
 /// Verifies that spinner sequences and definitions are correctly parsed from a theme file,
 /// including both simple string frames and complex frames with custom durations.
 #[test]

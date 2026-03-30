@@ -22,11 +22,47 @@ use ah_tui::view_model::{
 };
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use tempfile::tempdir;
 
 /// Helper to create a default settings object for testing
 fn create_test_settings() -> Settings {
     Settings::default()
+}
+
+static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn env_lock() -> &'static Mutex<()> {
+    ENV_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            std::env::set_var(self.key, previous);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
 }
 
 /// Verifies that the settings dialog initializes with the General tab active and User scope as default.
@@ -218,6 +254,8 @@ fn test_scope_display_names() {
 fn test_config_path_resolution_user() {
     let (mut log, log_path) = common::create_test_log("config_path_user");
     let log_hint = log_path.display().to_string();
+    let _env_guard = env_lock().lock().expect("env lock");
+    let _ah_home_guard = EnvVarGuard::unset("AH_HOME");
 
     let scope = ConfigurationScope::User;
     let path = scope.config_path(None);
@@ -236,6 +274,28 @@ fn test_config_path_resolution_user() {
     assert!(
         path.to_string_lossy().ends_with("config.toml"),
         "Should end with config.toml (log: {log_hint})"
+    );
+}
+
+/// Verifies that the User scope honors AH_HOME so settings and harness restarts resolve the same config file.
+#[test]
+fn test_config_path_resolution_user_prefers_ah_home() {
+    let (mut log, log_path) = common::create_test_log("config_path_user_prefers_ah_home");
+    let log_hint = log_path.display().to_string();
+    let _env_guard = env_lock().lock().expect("env lock");
+    let temp_dir = tempdir().expect("create temp dir");
+    let ah_home = temp_dir.path().join("ah-home");
+    let _ah_home_guard = EnvVarGuard::set("AH_HOME", &ah_home.display().to_string());
+
+    let scope = ConfigurationScope::User;
+    let path = scope.config_path(None);
+
+    writeln!(log, "User config path with AH_HOME: {:?}", path).expect("write log");
+
+    assert_eq!(
+        path,
+        Some(ah_home.join("config.toml")),
+        "User config path should resolve under AH_HOME (log: {log_hint})"
     );
 }
 
@@ -1276,6 +1336,110 @@ fn test_save_to_scope_persists_general_options() {
     );
 }
 
+/// Verifies that cycling the Theme field flips between the built-in palettes and keeps
+/// the high-contrast flag synchronized with that choice.
+#[test]
+fn test_cycle_general_theme_field_updates_high_contrast_state() {
+    let (mut log, log_path) = common::create_test_log("cycle_general_theme_field");
+    let log_hint = log_path.display().to_string();
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+    state.general.selected_field = 0;
+
+    state.cycle_current_field(true);
+    writeln!(
+        log,
+        "After first theme cycle: theme={}, high_contrast={}",
+        state.general.theme, state.general.high_contrast
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.general.theme, "high-contrast",
+        "Theme field should cycle to the built-in high-contrast preset (log: {log_hint})"
+    );
+    assert!(
+        state.general.high_contrast,
+        "Selecting the high-contrast theme should synchronize the boolean flag (log: {log_hint})"
+    );
+
+    state.cycle_current_field(true);
+    writeln!(
+        log,
+        "After second theme cycle: theme={}, high_contrast={}",
+        state.general.theme, state.general.high_contrast
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.general.theme, "catppuccin-mocha",
+        "Theme field should cycle back to the default preset (log: {log_hint})"
+    );
+    assert!(
+        !state.general.high_contrast,
+        "Returning to the default theme should clear high_contrast (log: {log_hint})"
+    );
+}
+
+/// Verifies that SettingsDialogState reloads persisted general-theme fields from TOML when
+/// the selected config scope points at an existing project config file.
+#[test]
+fn test_load_from_settings_reads_general_theme_from_toml() {
+    let (mut log, log_path) = common::create_test_log("load_general_theme_from_toml");
+    let log_hint = log_path.display().to_string();
+
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+    let config_path = project_root.join(".agents").join("config.toml");
+    std::fs::create_dir_all(
+        config_path.parent().expect("project config should have a parent directory"),
+    )
+    .expect("create config dir");
+    std::fs::write(
+        &config_path,
+        r#"[general]
+theme = "high-contrast"
+high-contrast = true
+card-height = 17
+word-wrap = false
+"#,
+    )
+    .expect("write project config");
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+    state.config_scope = ConfigurationScope::Project;
+    state.load_from_settings(&settings);
+
+    writeln!(
+        log,
+        "Reloaded general settings: theme={}, high_contrast={}, card_height={}, word_wrap={}",
+        state.general.theme,
+        state.general.high_contrast,
+        state.general.card_height,
+        state.general.word_wrap
+    )
+    .expect("write log");
+
+    assert_eq!(
+        state.general.theme, "high-contrast",
+        "Reload should hydrate the saved theme alias from TOML (log: {log_hint})"
+    );
+    assert!(
+        state.general.high_contrast,
+        "Reload should restore the high-contrast flag from TOML (log: {log_hint})"
+    );
+    assert_eq!(
+        state.general.card_height, 17,
+        "Reload should restore card-height from TOML (log: {log_hint})"
+    );
+    assert!(
+        !state.general.word_wrap,
+        "Reload should restore word-wrap from TOML (log: {log_hint})"
+    );
+}
+
 /// Verifies that the dialog state stores and returns the provided project root path correctly.
 #[test]
 fn test_state_has_project_root() {
@@ -1387,6 +1551,46 @@ fn test_save_to_scope_repo_user_scope_persists_under_project_root() {
     assert!(
         contents.contains("theme = \"repo-user-theme\""),
         "Repo-user config should persist theme (log: {log_hint})"
+    );
+}
+
+/// Verifies that saving to the User scope writes into AH_HOME/config.toml when AH_HOME is set.
+#[test]
+fn test_save_to_scope_user_scope_writes_under_ah_home() {
+    let (mut log, log_path) = common::create_test_log("save_scope_user_ah_home");
+    let log_hint = log_path.display().to_string();
+    let _env_guard = env_lock().lock().expect("env lock");
+    let temp_dir = tempdir().expect("create temp dir");
+    let ah_home = temp_dir.path().join("ah-home");
+    let _ah_home_guard = EnvVarGuard::set("AH_HOME", &ah_home.display().to_string());
+
+    let settings = create_test_settings();
+    let mut state = SettingsDialogState::new(&settings, None);
+    state.config_scope = ConfigurationScope::User;
+    state.general.high_contrast = true;
+    state.general.word_wrap = false;
+
+    state
+        .save_to_scope(&settings)
+        .expect("save_to_scope should succeed for user scope");
+
+    let config_path = ah_home.join("config.toml");
+    let contents =
+        std::fs::read_to_string(&config_path).expect("should be able to read AH_HOME config");
+
+    writeln!(log, "User config contents:\n{}", contents).expect("write log");
+
+    assert!(
+        config_path.exists(),
+        "User config should be written under AH_HOME (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("high-contrast = true"),
+        "User config should persist general settings under AH_HOME (log: {log_hint})"
+    );
+    assert!(
+        contents.contains("word-wrap = false"),
+        "User config should persist word-wrap under AH_HOME (log: {log_hint})"
     );
 }
 

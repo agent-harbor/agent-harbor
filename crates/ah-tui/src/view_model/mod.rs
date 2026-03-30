@@ -101,7 +101,7 @@ pub use settings_dialog::{
 pub use task_entry::{SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel};
 pub use task_execution::{
     AgentActivityRow, TaskCardType, TaskExecutionFocusState, TaskExecutionInfoViewModel,
-    TaskExecutionViewModel, TaskMetadataViewModel,
+    TaskExecutionViewModel, TaskMetadataViewModel, build_task_info_modal_lines,
 };
 pub use token_usage::TokenUsageVM;
 

@@ -354,8 +354,18 @@ impl Theme {
             Theme::default()
         };
 
-        if let Some(path) = config.theme.as_ref() {
-            theme = theme.merge_overrides_from_file(path)?;
+        if let Some(selection) = config.theme.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            match selection.to_ascii_lowercase().as_str() {
+                "default" | "catppuccin-mocha" | "catppuccin_mocha" => {
+                    theme = Theme::default();
+                }
+                "high-contrast" | "high_contrast" | "blocksense-light" | "blocksense_light" => {
+                    theme = Theme::high_contrast();
+                }
+                _ => {
+                    theme = theme.merge_overrides_from_file(selection)?;
+                }
+            }
         }
 
         theme.apply_terminal_quirks();

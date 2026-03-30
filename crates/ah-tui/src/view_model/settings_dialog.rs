@@ -17,10 +17,32 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::error;
 
+pub const DEFAULT_THEME_NAME: &str = "catppuccin-mocha";
+pub const HIGH_CONTRAST_THEME_NAME: &str = "high-contrast";
+
+fn normalize_theme_name(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_THEME_NAME.to_string();
+    }
+
+    match trimmed.to_ascii_lowercase().as_str() {
+        "default" | "catppuccin-mocha" | "catppuccin_mocha" => DEFAULT_THEME_NAME.to_string(),
+        "high-contrast" | "high_contrast" | "blocksense-light" | "blocksense_light" => {
+            HIGH_CONTRAST_THEME_NAME.to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn is_high_contrast_theme(value: &str) -> bool {
+    normalize_theme_name(value) == HIGH_CONTRAST_THEME_NAME
+}
+
 /// Configuration scope determines which configuration file to write to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigurationScope {
-    /// User-level configuration: ~/.config/agent-harbor/config.toml
+    /// User-level configuration resolved via config-core path discovery.
     User,
     /// Project-level configuration: <repo>/.agents/config.toml
     Project,
@@ -71,16 +93,7 @@ impl ConfigurationScope {
     /// Get the configuration file path for this scope
     pub fn config_path(&self, project_root: Option<&PathBuf>) -> Option<PathBuf> {
         match self {
-            ConfigurationScope::User => {
-                // Use std::env instead of dirs crate
-                std::env::var("HOME").ok().map(|home| {
-                    let mut p = PathBuf::from(home);
-                    p.push(".config");
-                    p.push("agent-harbor");
-                    p.push("config.toml");
-                    p
-                })
-            }
+            ConfigurationScope::User => Some(config_core::paths::discover_paths(None).user),
             ConfigurationScope::Project => {
                 project_root.map(|root| root.join(".agents").join("config.toml"))
             }
@@ -193,7 +206,7 @@ impl Default for GeneralTabState {
             // Keep this in sync with the fields rendered in `render_general_tab`
             // (crates/ah-tui/src/view/dialogs.rs).
             field_count: 8,
-            theme: "catppuccin-mocha".to_string(),
+            theme: DEFAULT_THEME_NAME.to_string(),
             font_style: FontStyle::Unicode,
             high_contrast: false,
             workspace_terms_menu: true,
@@ -526,11 +539,9 @@ impl SettingsDialogState {
 
     /// Load settings into dialog state
     pub fn load_from_settings(&mut self, settings: &Settings) {
-        // Load general settings from Settings struct where available
-        // Theme, high_contrast, card_height and word_wrap are driven by TuiConfig
-        // and persisted via the TOML that this dialog writes, but they do not yet
-        // have direct representations in Settings. For now we synchronize only the
-        // fields that are plumbed through Settings and used by the TUI at runtime.
+        // Load general settings from Settings where available, then overlay the
+        // persisted `[general]` TOML values for fields that are still owned by
+        // TuiConfig rather than Settings.
 
         // Activity lines (number of activity rows shown for tasks)
         self.general.activity_lines = settings.activity_rows() as u16;
@@ -543,6 +554,9 @@ impl SettingsDialogState {
 
         // Workspace terms autocomplete menu toggle
         self.general.workspace_terms_menu = settings.workspace_terms_menu();
+
+        // Load general UI settings from TOML config.
+        self.load_general_settings_from_toml();
 
         // Load active agents
         if let Some(agents) = &settings.default_agents {
@@ -581,6 +595,108 @@ impl SettingsDialogState {
         self.keyboard.operation_count = Self::keyboard_operations_for_tab().len();
 
         self.has_unsaved_changes = false;
+    }
+
+    /// Load general UI settings from TOML configuration files.
+    fn load_general_settings_from_toml(&mut self) {
+        use std::fs;
+
+        if let Some(config_path) = self.config_scope.config_path(self.project_root.as_ref()) {
+            if config_path.exists() {
+                match fs::read_to_string(&config_path) {
+                    Ok(content) => match toml::from_str::<toml::Value>(&content) {
+                        Ok(toml_value) => self.load_general_settings_from_toml_value(&toml_value),
+                        Err(e) => {
+                            error!(
+                                "Failed to parse TOML config at {}: {}",
+                                config_path.display(),
+                                e
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        error!(
+                            "Failed to read TOML config at {}: {}",
+                            config_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_general_settings_from_toml_value(&mut self, toml_value: &toml::Value) {
+        let Some(general_table) = toml_value.get("general").and_then(|value| value.as_table())
+        else {
+            return;
+        };
+
+        if let Some(theme) = general_table.get("theme").and_then(|value| value.as_str()) {
+            self.general.theme = normalize_theme_name(theme);
+        }
+
+        if let Some(font_style) = general_table.get("font-style").and_then(|value| value.as_str()) {
+            self.general.font_style = match font_style {
+                "nerd-font" => FontStyle::NerdFont,
+                "ascii" => FontStyle::Ascii,
+                _ => FontStyle::Unicode,
+            };
+        }
+
+        if let Some(high_contrast) = general_table
+            .get("high-contrast")
+            .or_else(|| general_table.get("high_contrast"))
+            .and_then(|value| value.as_bool())
+        {
+            self.general.high_contrast = high_contrast;
+        } else if is_high_contrast_theme(&self.general.theme) {
+            self.general.high_contrast = true;
+        }
+
+        if let Some(activity_lines) = general_table
+            .get("activity-lines")
+            .or_else(|| general_table.get("activity_lines"))
+            .and_then(|value| value.as_integer())
+        {
+            self.general.activity_lines = activity_lines.clamp(1, 99) as u16;
+        }
+
+        if let Some(card_height) = general_table
+            .get("card-height")
+            .or_else(|| general_table.get("card_height"))
+            .and_then(|value| value.as_integer())
+        {
+            self.general.card_height = card_height.clamp(4, 120) as u16;
+        }
+
+        if let Some(dialog_style) = general_table
+            .get("dialog-style")
+            .or_else(|| general_table.get("dialog_style"))
+            .and_then(|value| value.as_str())
+        {
+            self.general.dialog_style = match dialog_style {
+                "modal" => SelectionDialogStyle::Modal,
+                "inline" => SelectionDialogStyle::Inline,
+                _ => SelectionDialogStyle::Default,
+            };
+        }
+
+        if let Some(workspace_terms_menu) = general_table
+            .get("workspace-terms-menu")
+            .or_else(|| general_table.get("workspace_terms_menu"))
+            .and_then(|value| value.as_bool())
+        {
+            self.general.workspace_terms_menu = workspace_terms_menu;
+        }
+
+        if let Some(word_wrap) = general_table
+            .get("word-wrap")
+            .or_else(|| general_table.get("word_wrap"))
+            .and_then(|value| value.as_bool())
+        {
+            self.general.word_wrap = word_wrap;
+        }
     }
 
     /// Load agent settings from TOML configuration files
@@ -806,6 +922,21 @@ impl SettingsDialogState {
         self.active_tab = self.active_tab.previous();
     }
 
+    fn set_theme_selection(&mut self, theme: impl Into<String>) {
+        let theme = normalize_theme_name(&theme.into());
+        self.general.theme = theme.clone();
+        self.general.high_contrast = is_high_contrast_theme(&theme);
+    }
+
+    fn cycle_theme_selection(&mut self, _forward: bool) {
+        let next_theme = if is_high_contrast_theme(&self.general.theme) {
+            DEFAULT_THEME_NAME
+        } else {
+            HIGH_CONTRAST_THEME_NAME
+        };
+        self.set_theme_selection(next_theme);
+    }
+
     /// Navigate up within the current tab
     pub fn navigate_up(&mut self) {
         if self.scope_selector_focused {
@@ -886,6 +1017,9 @@ impl SettingsDialogState {
 
         match self.active_tab {
             SettingsTab::General => match self.general.selected_field {
+                0 => {
+                    self.cycle_theme_selection(forward);
+                }
                 1 => {
                     // Font style cycling
                     self.general.font_style = match self.general.font_style {
@@ -900,6 +1034,11 @@ impl SettingsDialogState {
                 2 => {
                     // High contrast toggle
                     self.general.high_contrast = !self.general.high_contrast;
+                    self.general.theme = if self.general.high_contrast {
+                        HIGH_CONTRAST_THEME_NAME.to_string()
+                    } else {
+                        DEFAULT_THEME_NAME.to_string()
+                    };
                 }
                 3 => {
                     // Activity Lines: increment/decrement by 1 (bounded)
@@ -1794,9 +1933,17 @@ impl SettingsDialogState {
     /// Toggle or edit the selected field in General tab
     fn toggle_or_edit_general_field(&mut self) {
         match self.general.selected_field {
+            0 => {
+                self.cycle_theme_selection(true);
+            }
             2 => {
                 // High Contrast
                 self.general.high_contrast = !self.general.high_contrast;
+                self.general.theme = if self.general.high_contrast {
+                    HIGH_CONTRAST_THEME_NAME.to_string()
+                } else {
+                    DEFAULT_THEME_NAME.to_string()
+                };
             }
             6 => {
                 // Word Wrap
