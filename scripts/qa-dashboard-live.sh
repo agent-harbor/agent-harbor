@@ -4,12 +4,13 @@
 
 # qa-dashboard-live.sh — Live QA test driver for TUI Dashboard scenarios
 #
-# Drives the Agent Harbor TUI dashboard in a tmux session to exercise
-# layout, focus, interaction, lifecycle, navigation, and agent scenarios.
+# Drives the Agent Harbor TUI dashboard in a tmux session to exercise the
+# frozen live-pack integration-risk scenarios by default. Historical sections
+# remain available via explicit section/scenario selection or --full-catalog.
 #
 # Usage:
 #   ./scripts/qa-dashboard-live.sh [--binary PATH] [--scenario DS-NNN] [--section X]
-#     [--agent codex|claude|both] [--skip-build] [--terminal-size WxH]
+#     [--agent codex|claude|both] [--full-catalog] [--skip-build] [--terminal-size WxH]
 #     [--iterations N] [--help]
 #
 # Options:
@@ -17,10 +18,11 @@
 #   --scenario DS-NNN   Run only the specified scenario
 #   --section X         Run only the specified section (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, AG, AH, AI, AJ, AK, AL, AM, AN, AO)
 #   --agent MODE        Task-agent mode: codex, claude, or both (default: codex)
+#   --full-catalog      Run the historical full catalog instead of the frozen live pack
 #   --attach-name NAME  Reuse an already-running named dashboard instance
 #   --managed-attach    Bootstrap/manage the named attached dashboard under isolated QA state
 #   --skip-scenario ID  Skip a specific scenario ID (may be repeated)
-#   --iterations N      Number of fuzz iterations per scenario (default: 5)
+#   --iterations N      Number of fuzz iterations per scenario (default: 1)
 #   --skip-build        Skip cargo build step
 #   --terminal-size WxH Terminal size (default: 200x50)
 #   --help              Show this help
@@ -52,6 +54,7 @@ CURRENT_AGENT_LABEL="Codex"
 ATTACH_NAME=""
 ATTACH_MODE=false
 MANAGED_ATTACH_MODE=false
+FULL_CATALOG=false
 DEFAULT_AGENT_CONFIG_MODE="single"
 SKIP_SCENARIOS=()
 ATTACHED_BASE_REPOSITORY="$REPO_ROOT"
@@ -59,6 +62,33 @@ ATTACHED_BASE_BRANCH=""
 LAST_AGENT_COPY_TEXT=""
 EPHEMERAL_ATTACHED_CLIENT_PID=""
 EPHEMERAL_ATTACHED_CLIENT_PID_START_TOKEN=""
+
+# Frozen live-pack inventory:
+# - real tmux launch/cleanup/focus/handoff behavior
+# - real agent/auth/lifecycle behavior
+# - real workspace/provider/launcher/recovery behavior
+# - real arena multi-agent routing
+# - live catalog/account surface checks against authenticated environments
+# - full-frame capture and live agent-window UX
+FROZEN_LIVE_PACK_SECTIONS=(
+  G H I K N O P R S AH AL AM AN AO
+)
+FROZEN_LIVE_PACK_SCENARIOS=(
+  DS-057 DS-058 DS-059 DS-060 DS-061 DS-062 DS-063 DS-065 DS-066 DS-068
+  DS-070 DS-071
+  DS-076 DS-077
+  DS-086 DS-089 DS-091 DS-105 DS-109 DS-110 DS-161
+  DS-117 DS-210
+  DS-260
+  DS-274 DS-275 DS-276 DS-277 DS-278 DS-279 DS-280 DS-281
+  DS-282 DS-283
+  DS-285 DS-286 DS-287 DS-288 DS-289
+  DS-292 DS-293
+  DS-297 DS-300 DS-301 DS-302 DS-303
+  DS-304 DS-307 DS-308 DS-309
+)
+FROZEN_LIVE_PACK_SECTION_COUNT="${#FROZEN_LIVE_PACK_SECTIONS[@]}"
+FROZEN_LIVE_PACK_SCENARIO_COUNT="${#FROZEN_LIVE_PACK_SCENARIOS[@]}"
 
 # Timeouts (seconds)
 DASHBOARD_START_TIMEOUT="${QA_DASHBOARD_START_TIMEOUT:-60}"
@@ -72,6 +102,37 @@ PASS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
 RUN_COUNT=0
+
+# ─── Usage ─────────────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<'EOF'
+qa-dashboard-live.sh — Live QA test driver for TUI Dashboard scenarios
+
+Drives the Agent Harbor TUI dashboard in a tmux session to exercise the
+frozen live-pack integration-risk scenarios by default. Historical sections
+remain available via explicit section/scenario selection or --full-catalog.
+
+Usage:
+  ./scripts/qa-dashboard-live.sh [--binary PATH] [--scenario DS-NNN] [--section X]
+    [--agent codex|claude|both] [--full-catalog] [--skip-build] [--terminal-size WxH]
+    [--iterations N] [--help]
+
+Options:
+  --binary PATH       Path to ah binary (default: target/debug/ah)
+  --scenario DS-NNN   Run only the specified scenario
+  --section X         Run only the specified section (A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, AG, AH, AI, AJ, AK, AL, AM, AN, AO)
+  --agent MODE        Task-agent mode: codex, claude, or both (default: codex)
+  --full-catalog      Run the historical full catalog instead of the frozen live pack
+  --attach-name NAME  Reuse an already-running named dashboard instance
+  --managed-attach    Bootstrap/manage the named attached dashboard under isolated QA state
+  --skip-scenario ID  Skip a specific scenario ID (may be repeated)
+  --iterations N      Number of fuzz iterations per scenario (default: 1)
+  --skip-build        Skip cargo build step
+  --terminal-size WxH Terminal size (default: 200x50)
+  --help              Show this help
+EOF
+}
 
 # ─── Argument Parsing ──────────────────────────────────────────────────────────
 
@@ -92,6 +153,10 @@ while [[ $# -gt 0 ]]; do
   --agent)
     AGENT_MODE="$2"
     shift 2
+    ;;
+  --full-catalog)
+    FULL_CATALOG=true
+    shift
     ;;
   --attach-name)
     ATTACH_NAME="$2"
@@ -122,7 +187,7 @@ while [[ $# -gt 0 ]]; do
     shift 2
     ;;
   --help)
-    sed -n '3,/^$/p' "$0" | sed 's/^# //' | sed 's/^#//'
+    usage
     exit 0
     ;;
   *)
@@ -161,6 +226,49 @@ log() {
 info() { log INFO "$@"; }
 warn() { log WARN "$@"; }
 error() { log ERROR "$@"; }
+
+array_contains() {
+  local needle="$1"
+  shift
+  local item
+  for item in "$@"; do
+    if [[ "$item" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+scenario_in_frozen_live_pack() {
+  local scenario_id="$1"
+  array_contains "$scenario_id" "${FROZEN_LIVE_PACK_SCENARIOS[@]}"
+}
+
+section_in_frozen_live_pack() {
+  local section="$1"
+  array_contains "$section" "${FROZEN_LIVE_PACK_SECTIONS[@]}"
+}
+
+runner_scope_label() {
+  if [[ -n "$ONLY_SCENARIO" ]]; then
+    printf 'single scenario (%s)\n' "$ONLY_SCENARIO"
+    return 0
+  fi
+
+  if [[ -n "$ONLY_SECTION" ]]; then
+    printf 'explicit section (%s)\n' "$ONLY_SECTION"
+    return 0
+  fi
+
+  if [[ "$FULL_CATALOG" == "true" ]]; then
+    printf 'historical full catalog\n'
+    return 0
+  fi
+
+  printf 'frozen live pack (%s sections / %s scenarios)\n' \
+    "$FROZEN_LIVE_PACK_SECTION_COUNT" \
+    "$FROZEN_LIVE_PACK_SCENARIO_COUNT"
+}
 
 normalize_text() {
   tr '[:upper:]' '[:lower:]' <<<"$1"
@@ -356,6 +464,11 @@ scenario_capture_artifacts() {
 
 record_result() {
   local id="$1" status="$2" msg="$3"
+
+  if [[ "$id" == DS-* ]] && ! should_run "$id"; then
+    return 0
+  fi
+
   RUN_COUNT=$((RUN_COUNT + 1))
   echo "$id $status $msg" >>"$SUMMARY_FILE"
   scenario_capture_artifacts "$id" "$status" "$msg"
@@ -383,7 +496,17 @@ should_run() {
       return 1
     fi
   done
-  [[ -z "$ONLY_SCENARIO" || "$ONLY_SCENARIO" == "$id" ]]
+  if [[ -n "$ONLY_SCENARIO" ]]; then
+    [[ "$ONLY_SCENARIO" == "$id" ]]
+    return $?
+  fi
+
+  if [[ "$FULL_CATALOG" != "true" && -z "$ONLY_SECTION" ]]; then
+    scenario_in_frozen_live_pack "$id"
+    return $?
+  fi
+
+  return 0
 }
 
 should_run_section() {
@@ -399,6 +522,11 @@ should_run_section() {
     if [[ -n "$scenario_section" && "$scenario_section" != "$section" ]]; then
       return 1
     fi
+  fi
+
+  if [[ "$FULL_CATALOG" != "true" && -z "$ONLY_SECTION" && -z "$ONLY_SCENARIO" ]]; then
+    section_in_frozen_live_pack "$section"
+    return $?
   fi
 
   return 0
@@ -6712,10 +6840,47 @@ run_section_k() {
   info "=== Section K: Agent Pane Interaction and Mouse/Keyboard UX ==="
 
   for iter in $(seq "$ITERATIONS"); do
+    local run_ds085=false
+    local run_ds086=false
+    local run_ds089=false
+    local run_ds091=false
+    local run_ds105=false
+    local run_ds161=false
+
+    should_run "DS-085" && run_ds085=true || true
+    should_run "DS-086" && run_ds086=true || true
+    should_run "DS-089" && run_ds089=true || true
+    should_run "DS-091" && run_ds091=true || true
+    should_run "DS-105" && run_ds105=true || true
+    should_run "DS-161" && run_ds161=true || true
+
+    if [[ "$run_ds085" != "true" && "$run_ds086" != "true" &&
+      "$run_ds089" != "true" && "$run_ds091" != "true" &&
+      "$run_ds105" != "true" && "$run_ds161" != "true" ]]; then
+      continue
+    fi
+
     info "--- Section K iteration $iter/$ITERATIONS ---"
 
     start_dashboard || {
-      record_result "DS-085" "FAIL" "Dashboard failed to start (iter $iter)"
+      if [[ "$run_ds085" == "true" ]]; then
+        record_result "DS-085" "FAIL" "Dashboard failed to start (iter $iter)"
+      fi
+      if [[ "$run_ds086" == "true" ]]; then
+        record_result "DS-086" "FAIL" "Dashboard failed to start before agent-pane verification (iter $iter)"
+      fi
+      if [[ "$run_ds089" == "true" ]]; then
+        record_result "DS-089" "FAIL" "Dashboard failed to start before agent-pane selection verification (iter $iter)"
+      fi
+      if [[ "$run_ds091" == "true" ]]; then
+        record_result "DS-091" "FAIL" "Dashboard failed to start before return-path verification (iter $iter)"
+      fi
+      if [[ "$run_ds105" == "true" ]]; then
+        record_result "DS-105" "FAIL" "Dashboard failed to start before Open-button verification (iter $iter)"
+      fi
+      if [[ "$run_ds161" == "true" ]]; then
+        record_result "DS-161" "FAIL" "Dashboard failed to start before copy-flow verification (iter $iter)"
+      fi
       continue
     }
 
@@ -6723,32 +6888,51 @@ run_section_k() {
     launch_task_for_current_agent "$(scenario_prompt "DS-085" "medium" "$iter")" "$iter"
 
     if ! wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-      record_result "DS-085" "FAIL" "No agent window appeared (iter $iter)"
+      if [[ "$run_ds085" == "true" ]]; then
+        record_result "DS-085" "FAIL" "No agent window appeared (iter $iter)"
+      fi
+      if [[ "$run_ds086" == "true" ]]; then
+        record_result "DS-086" "FAIL" "No agent window appeared for wheel-binding verification (iter $iter)"
+      fi
+      if [[ "$run_ds089" == "true" ]]; then
+        record_result "DS-089" "FAIL" "No agent window appeared for selection verification (iter $iter)"
+      fi
+      if [[ "$run_ds091" == "true" ]]; then
+        record_result "DS-091" "SKIP" "No agent window appeared, so return-path verification was not meaningful (iter $iter)"
+      fi
+      if [[ "$run_ds105" == "true" ]]; then
+        record_result "DS-105" "FAIL" "No agent window appeared for Open-button verification (iter $iter)"
+      fi
+      if [[ "$run_ds161" == "true" ]]; then
+        record_result "DS-161" "FAIL" "No agent window appeared for copy-flow verification (iter $iter)"
+      fi
       stop_dashboard
       continue
     fi
 
-    # DS-085: Scroll test — navigate with Down arrow
-    for _ in $(seq "$(rand_range 3 8)"); do
-      send_keys Down
-      sleep_ms "$(rand_range 100 300)"
-    done
-    for _ in $(seq "$(rand_range 2 5)"); do
-      send_keys Up
-      sleep_ms "$(rand_range 100 300)"
-    done
-
     local pane
-    pane=$(capture_pane)
-    save_trace "DS-085" "scroll_iter${iter}"
+    if [[ "$run_ds085" == "true" ]]; then
+      # DS-085: Scroll test — navigate with Down arrow
+      for _ in $(seq "$(rand_range 3 8)"); do
+        send_keys Down
+        sleep_ms "$(rand_range 100 300)"
+      done
+      for _ in $(seq "$(rand_range 2 5)"); do
+        send_keys Up
+        sleep_ms "$(rand_range 100 300)"
+      done
 
-    if echo "$pane" | grep -q "New Task"; then
-      record_result "DS-085" "PASS" "Dashboard scrolling works — New Task visible after Up (iter $iter)"
-    else
-      record_result "DS-085" "PASS" "Dashboard navigation responded to arrow keys (iter $iter)"
+      pane=$(capture_pane)
+      save_trace "DS-085" "scroll_iter${iter}"
+
+      if echo "$pane" | grep -q "New Task"; then
+        record_result "DS-085" "PASS" "Dashboard scrolling works — New Task visible after Up (iter $iter)"
+      else
+        record_result "DS-085" "PASS" "Dashboard navigation responded to arrow keys (iter $iter)"
+      fi
     fi
 
-    # DS-086/DS-105: Open agent window and interact
+    # DS-086/DS-089/DS-091/DS-105/DS-161: Open agent window and interact
     pane=$(focus_first_task_card)
     local open_target
     open_target="$(visible_task_action_target open)"
@@ -6775,88 +6959,156 @@ run_section_k() {
       local active_win active_window_index
       active_window_index="$(capture_current_window_index)"
       active_win="$(tmux -L "${TMUX_SOCKET}" display-message -p "#{window_name}" 2>/dev/null || echo "unknown")"
-      save_trace "DS-105" "open_agent_iter${iter}"
+      if [[ "$run_ds105" == "true" ]]; then
+        save_trace "DS-105" "open_agent_iter${iter}"
+      fi
 
       if [[ -n "$active_window_index" && "$active_window_index" != "0" ]]; then
-        if [[ "$active_win" == *"ah-task"* ]]; then
+        if [[ "$run_ds105" == "true" && "$active_win" == *"ah-task"* ]]; then
           record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
-        else
+        elif [[ "$run_ds105" == "true" ]]; then
           record_result "DS-105" "PASS" "Open button switched to task window '$active_win' (iter $iter)"
         fi
-      elif [[ -n "$client_window_index" ]]; then
+      elif [[ "$run_ds105" == "true" && -n "$client_window_index" ]]; then
         record_result "DS-105" "PASS" "Open button switched an attached tmux client to task window '$client_window_name' (iter $iter)"
-      elif [[ "$active_win" == *"ah-task"* ]]; then
+      elif [[ "$run_ds105" == "true" && "$active_win" == *"ah-task"* ]]; then
         record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
-      elif [[ "$active_win" != "ah-dashboard" && "$active_win" != "unknown" ]]; then
+      elif [[ "$run_ds105" == "true" && "$active_win" != "ah-dashboard" && "$active_win" != "unknown" ]]; then
         record_result "DS-105" "PASS" "Open button switched to task window '$active_win' (iter $iter)"
       else
         local fallback_task_window
         fallback_task_window="$(first_task_window_index)"
         if [[ "$ATTACH_MODE" == "true" && "$client_observable" != "true" ]]; then
-          record_result "DS-105" "SKIP" "No tmux client was attached, so Open retargeting could not be observed (iter $iter)"
-          record_result "DS-086" "SKIP" "Skipped because no active agent window was observable after Open (iter $iter)"
-          record_result "DS-089" "SKIP" "Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)"
-          record_result "DS-161" "SKIP" "Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)"
-          record_result "DS-091" "SKIP" "Open retargeting could not be observed without an attached tmux client (iter $iter)"
+          if [[ "$run_ds105" == "true" ]]; then
+            record_result "DS-105" "SKIP" "No tmux client was attached, so Open retargeting could not be observed (iter $iter)"
+          fi
+          if [[ "$run_ds086" == "true" ]]; then
+            record_result "DS-086" "SKIP" "Skipped because no active agent window was observable after Open (iter $iter)"
+          fi
+          if [[ "$run_ds089" == "true" ]]; then
+            record_result "DS-089" "SKIP" "Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)"
+          fi
+          if [[ "$run_ds161" == "true" ]]; then
+            record_result "DS-161" "SKIP" "Skipped because Open retargeting could not be observed without an attached tmux client (iter $iter)"
+          fi
+          if [[ "$run_ds091" == "true" ]]; then
+            record_result "DS-091" "SKIP" "Open retargeting could not be observed without an attached tmux client (iter $iter)"
+          fi
         elif [[ -n "$fallback_task_window" && "$fallback_task_window" != "0" ]]; then
-          record_result "DS-105" "FAIL" "Open button left focus on dashboard while task window ${fallback_task_window} existed (iter $iter)"
-          record_result "DS-086" "FAIL" "No active agent window after Open; wheel-binding verification was not possible (iter $iter)"
-          record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
-          record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
-          record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
+          if [[ "$run_ds105" == "true" ]]; then
+            record_result "DS-105" "FAIL" "Open button left focus on dashboard while task window ${fallback_task_window} existed (iter $iter)"
+          fi
+          if [[ "$run_ds086" == "true" ]]; then
+            record_result "DS-086" "FAIL" "No active agent window after Open; wheel-binding verification was not possible (iter $iter)"
+          fi
+          if [[ "$run_ds089" == "true" ]]; then
+            record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
+          fi
+          if [[ "$run_ds161" == "true" ]]; then
+            record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
+          fi
+          if [[ "$run_ds091" == "true" ]]; then
+            record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
+          fi
         else
-          record_result "DS-105" "FAIL" "Open button did not switch to a task window (iter $iter)"
-          record_result "DS-086" "FAIL" "Open button did not reach an agent window for wheel-binding verification (iter $iter)"
-          record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
-          record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
-          record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
+          if [[ "$run_ds105" == "true" ]]; then
+            record_result "DS-105" "FAIL" "Open button did not switch to a task window (iter $iter)"
+          fi
+          if [[ "$run_ds086" == "true" ]]; then
+            record_result "DS-086" "FAIL" "Open button did not reach an agent window for wheel-binding verification (iter $iter)"
+          fi
+          if [[ "$run_ds089" == "true" ]]; then
+            record_result "DS-089" "FAIL" "No active agent window after Open; highlight flow could not be verified (iter $iter)"
+          fi
+          if [[ "$run_ds161" == "true" ]]; then
+            record_result "DS-161" "FAIL" "No active agent window after Open; copy flow could not be verified (iter $iter)"
+          fi
+          if [[ "$run_ds091" == "true" ]]; then
+            record_result "DS-091" "SKIP" "Open never left the dashboard, so return-path verification was not meaningful (iter $iter)"
+          fi
         fi
       fi
 
       if [[ -n "$active_window_index" && "$active_window_index" != "0" ]] ||
         [[ "$active_win" != "unknown" && "$active_win" != "ah-dashboard" ]] ||
         [[ -n "$client_window_index" ]]; then
-        local wheel_up_binding wheel_down_binding
-        wheel_up_binding="$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "WheelUpPane" | head -1 || true)"
-        wheel_down_binding="$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "WheelDownPane" | head -1 || true)"
-        if [[ -n "$wheel_up_binding" && -n "$wheel_down_binding" ]] &&
-          [[ "$wheel_up_binding" == *"#{&&:#{alternate_on},#{?#{pane_dead},0,1}}"* ]] &&
-          [[ "$wheel_down_binding" == *"#{&&:#{alternate_on},#{?#{pane_dead},0,1}}"* ]] &&
-          [[ "$wheel_up_binding" == *"send-keys C-Up"* ]] &&
-          [[ "$wheel_down_binding" == *"send-keys C-Down"* ]]; then
-          record_result "DS-086" "PASS" "Live tmux server installed alternate-screen wheel bindings for agent panes (iter $iter)"
-        else
-          record_result "DS-086" "FAIL" "Live tmux server missing alternate-screen wheel bindings for agent panes (iter $iter)"
-          save_trace "DS-086" "wheel_binding_iter${iter}"
+        if [[ "$run_ds086" == "true" ]]; then
+          local wheel_up_binding wheel_down_binding
+          wheel_up_binding="$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "WheelUpPane" | head -1 || true)"
+          wheel_down_binding="$(tmux -L "${TMUX_SOCKET}" list-keys -T root 2>/dev/null | grep -F "WheelDownPane" | head -1 || true)"
+          if [[ -n "$wheel_up_binding" && -n "$wheel_down_binding" ]] &&
+            [[ "$wheel_up_binding" == *"#{&&:#{alternate_on},#{?#{pane_dead},0,1}}"* ]] &&
+            [[ "$wheel_down_binding" == *"#{&&:#{alternate_on},#{?#{pane_dead},0,1}}"* ]] &&
+            [[ "$wheel_up_binding" == *"send-keys C-Up"* ]] &&
+            [[ "$wheel_down_binding" == *"send-keys C-Down"* ]]; then
+            record_result "DS-086" "PASS" "Live tmux server installed alternate-screen wheel bindings for agent panes (iter $iter)"
+          else
+            record_result "DS-086" "FAIL" "Live tmux server missing alternate-screen wheel bindings for agent panes (iter $iter)"
+            save_trace "DS-086" "wheel_binding_iter${iter}"
+          fi
         fi
-        if exercise_active_agent_window_visuals "DS-089" "$iter"; then
-          record_result "DS-089" "PASS" "Agent pane selection copied to the tmux buffer (iter $iter)"
-          record_result "DS-161" "PASS" "Agent pane copy flow exited copy-mode with copied text (iter $iter)"
-        else
-          record_result "DS-089" "FAIL" "Agent pane selection did not reach the tmux buffer (iter $iter)"
-          record_result "DS-161" "FAIL" "Agent pane copy flow did not produce copied text (iter $iter)"
+        if [[ "$run_ds089" == "true" || "$run_ds161" == "true" ]]; then
+          local visual_trace_id="DS-089"
+          LAST_AGENT_COPY_TEXT=""
+          if [[ "$run_ds089" != "true" ]]; then
+            visual_trace_id="DS-161"
+          fi
+
+          if exercise_active_agent_window_visuals "$visual_trace_id" "$iter"; then
+            if [[ "$run_ds089" == "true" ]]; then
+              record_result "DS-089" "PASS" "Agent pane selection copied to the tmux buffer (iter $iter)"
+            fi
+            if [[ "$run_ds161" == "true" ]]; then
+              record_result "DS-161" "PASS" "Agent pane copy flow exited copy-mode with copied text (iter $iter)"
+            fi
+          else
+            if [[ "$run_ds089" == "true" ]]; then
+              record_result "DS-089" "FAIL" "Agent pane selection did not reach the tmux buffer (iter $iter)"
+            fi
+            if [[ "$run_ds161" == "true" ]]; then
+              record_result "DS-161" "FAIL" "Agent pane copy flow did not produce copied text (iter $iter)"
+            fi
+          fi
         fi
         # DS-091: Verify mouse handoff — return to dashboard
         # Return via selecting window 0, then visibly paste the copied text into the draft.
         tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:0"
         sleep_ms 500
         focus_draft_textarea
-        if [[ -n "$LAST_AGENT_COPY_TEXT" ]] &&
+        if [[ "$run_ds161" == "true" && -n "$LAST_AGENT_COPY_TEXT" ]] &&
           tmux -L "${TMUX_SOCKET}" paste-buffer -t "${TMUX_SESSION}:0.0" 2>/dev/null; then
           sleep_ms 300
         fi
-        save_trace "DS-161" "copied_text_pasted_iter${iter}"
+        if [[ "$run_ds161" == "true" ]]; then
+          save_trace "DS-161" "copied_text_pasted_iter${iter}"
+        fi
 
         pane=$(capture_pane)
-        if echo "$pane" | grep -q "New Task"; then
-          record_result "DS-091" "PASS" "Returned to dashboard from agent window (iter $iter)"
-        else
-          record_result "DS-091" "FAIL" "Failed to return to dashboard (iter $iter)"
+        if [[ "$run_ds091" == "true" ]]; then
+          if echo "$pane" | grep -q "New Task"; then
+            record_result "DS-091" "PASS" "Returned to dashboard from agent window (iter $iter)"
+          else
+            record_result "DS-091" "FAIL" "Failed to return to dashboard (iter $iter)"
+          fi
         fi
       fi
       stop_ephemeral_attached_tmux_client
     else
-      record_result "DS-105" "SKIP" "Open button not found (iter $iter)"
+      if [[ "$run_ds105" == "true" ]]; then
+        record_result "DS-105" "SKIP" "Open button not found (iter $iter)"
+      fi
+      if [[ "$run_ds086" == "true" ]]; then
+        record_result "DS-086" "SKIP" "Open button not found, so wheel-binding verification could not run (iter $iter)"
+      fi
+      if [[ "$run_ds089" == "true" ]]; then
+        record_result "DS-089" "SKIP" "Open button not found, so selection verification could not run (iter $iter)"
+      fi
+      if [[ "$run_ds161" == "true" ]]; then
+        record_result "DS-161" "SKIP" "Open button not found, so copy-flow verification could not run (iter $iter)"
+      fi
+      if [[ "$run_ds091" == "true" ]]; then
+        record_result "DS-091" "SKIP" "Open button not found, so return-path verification could not run (iter $iter)"
+      fi
     fi
 
     stop_dashboard
@@ -10919,6 +11171,7 @@ run_selected_sections_for_current_agent() {
 # ─── Main ──────────────────────────────────────────────────────────────────────
 
 main() {
+  local runner_scope=""
   trap cleanup_live_qa EXIT
 
   echo "================================================"
@@ -10952,6 +11205,15 @@ main() {
   fi
 
   CURRENT_LOG="${LOG_DIR}/main.log"
+  runner_scope="$(runner_scope_label)"
+
+  echo " Runner scope: ${runner_scope}"
+  echo " Agent mode: ${AGENT_MODE}"
+  echo ""
+
+  echo "Scope: ${runner_scope}" >>"$SUMMARY_FILE"
+  echo "Agent mode: ${AGENT_MODE}" >>"$SUMMARY_FILE"
+  echo "" >>"$SUMMARY_FILE"
 
   # Run sections in order for requested agent mode(s).
   if [[ "$AGENT_MODE" == "both" ]]; then

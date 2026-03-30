@@ -127,6 +127,10 @@ Build a "Playwright for the TUI" workflow that can:
 - Current runner reality:
   - attached and non-attached execution both work for the current verified
     packs
+  - the default `scripts/qa-dashboard-live.sh` invocation now executes the
+    frozen live pack only; use `--full-catalog` to opt back into the
+    historical full-catalog sweep and `--section` / `--scenario` for targeted
+    legacy reruns
   - non-attached runs remain attachable later via the recorded tmux attach
     command
   - some non-attached steps still rely on an ephemeral attached client bridge
@@ -180,6 +184,56 @@ Build a "Playwright for the TUI" workflow that can:
   subset, but it should stay intentionally small and must not become a second
   full catalog.
 
+## Frozen Live Pack Inventory
+
+- Default `scripts/qa-dashboard-live.sh` execution now targets a frozen live
+  pack of `14` sections / `50` scenarios. Historical broad sweeps remain
+  available via `--full-catalog`, but they are no longer the default path.
+- Default-kept live families:
+  - `G` tmux launch, focus, and cleanup:
+    `DS-057`, `DS-058`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-063`,
+    `DS-065`, `DS-066`, `DS-068`
+  - `H` cross-provider auth and live reliability:
+    `DS-070`, `DS-071`
+  - `I` known live-only scenario gaps:
+    `DS-076`, `DS-077`
+  - `K` agent-pane interaction and mouse/keyboard UX:
+    `DS-086`, `DS-089`, `DS-091`, `DS-105`
+  - `N` navigation and focus management:
+    `DS-109`
+  - `O` button clickability:
+    `DS-110`, `DS-161`
+  - `P` arena mode lifecycle:
+    `DS-117`, `DS-210`
+  - `AH` advanced launch options and task info:
+    `DS-260`
+  - `S` workspace/provider launch matrix:
+    `DS-274`, `DS-275`, `DS-276`, `DS-277`, `DS-278`, `DS-279`, `DS-280`,
+    `DS-281`
+  - `R` same-task isolated environment checks:
+    `DS-282`, `DS-283`
+  - `AL` extended arena live coverage:
+    `DS-285`, `DS-286`, `DS-287`, `DS-288`, `DS-289`
+  - `AM` live catalog/account surface:
+    `DS-292`, `DS-293`
+  - `AN` live dashboard/agent-window UX gaps:
+    `DS-297`, `DS-300`, `DS-301`, `DS-302`, `DS-303`
+  - `AO` repository/capture/handoff gaps:
+    `DS-304`, `DS-307`, `DS-308`, `DS-309`
+- Demoted from default live execution:
+  - deterministic layout, selector, and default-state families in sections
+    `A` through `F`, `J`, `L`, `M`, `AG`, `AI`, `AJ`, `AK`, and `Q`
+  - deterministic rows inside mixed sections such as `DS-290`, `DS-295`,
+    `DS-296`, `DS-298`, `DS-299`, `DS-305`, and `DS-306`
+  - these remain callable explicitly for historical reruns, but they should
+    graduate to Rust regression coverage or stay explicit `GAP` rows rather
+    than re-entering the default live pack
+- Catalog reconciliation note:
+  - `DS-291` and `DS-294` still exist in the historical shell runner, but they
+    are absent from `specs/Public/TUI-Dashboard-Test-Scenarios.md`
+  - both remain excluded from the default frozen pack until the canonical
+    scenario catalog is reconciled
+
 ## Current Next Steps
 
 - Keep the top of this file focused on:
@@ -187,20 +241,21 @@ Build a "Playwright for the TUI" workflow that can:
   - immediate next steps
   - key source files
   - milestone/workstream status
-- Record and maintain the frozen live-pack scope instead of continuing to grow
-  live coverage for deterministic scenario families.
+- Maintain the frozen live-pack scope and only widen it when a scenario is
+  truly live-only under the verification-layer policy.
 - Continue separating stable harness contract from historical run logs and
   one-off triage notes.
 - Classify scenario families by cheapest durable verification layer:
   - Rust regression by default
   - live-only when the contract cannot be proven deterministically
   - justified `GAP` when the product contract is still incomplete
-- Defer implementation work on exploratory `random(seed)` mode, soak profiles,
-  bug-bundle generation, and novelty triage until after the live-pack freeze
-  and verification-layer policy are codified.
-- After that freeze is in place, treat exploratory and soak execution as the
-  next feature wave rather than wiring additional deterministic rows into the
-  live runner.
+- Reconcile historical-only runner rows such as `DS-291` and `DS-294` with the
+  canonical scenario catalog or remove them from the historical shell runner.
+- Promote demoted deterministic families into Rust-owned regression coverage so
+  the live runner stops carrying them as historical-only shell logic.
+- Treat exploratory `random(seed)` mode, soak profiles, bug-bundle generation,
+  and novelty triage as the next feature wave now that the frozen live-pack
+  boundary is codified.
 
 ## Key Source Files
 
@@ -214,6 +269,10 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- On 2026-03-30, the default `scripts/qa-dashboard-live.sh` scope was narrowed
+  to the frozen live pack (`14` sections / `50` scenarios). Historical broad
+  sweeps remain available via `--full-catalog`, and `DS-291` / `DS-294` were
+  left out of the default pack pending canonical catalog reconciliation.
 - On 2026-03-30, `DS-023` was corrected to preserve provider-native effort
   suffixes while still sanitizing mixed-provider default selections. The
   automated regression now keeps model ids such as `gpt-5.2-codex/<effort>`
