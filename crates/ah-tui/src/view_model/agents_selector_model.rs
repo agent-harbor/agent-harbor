@@ -5178,29 +5178,6 @@ pub struct ViewModel {
 }
 
 impl ViewModel {
-    fn normalize_model_id_for_launch(model_id: &str) -> &str {
-        let trimmed = model_id.trim();
-        let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
-
-        let Some((base, suffix)) = normalized.split_once('/') else {
-            return normalized;
-        };
-
-        // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
-        // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
-        // reject these model ids, so we normalize to the base id.
-        if base.starts_with("gpt-")
-            && matches!(
-                suffix,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-            )
-        {
-            return base;
-        }
-
-        normalized
-    }
-
     fn sanitize_default_agents_for_draft(mut agents: Vec<AgentChoice>) -> Vec<AgentChoice> {
         let Some(primary) = agents.first() else {
             return agents;
@@ -5211,13 +5188,6 @@ impl ViewModel {
         // implicitly start in arena mode.
         let primary_software = primary.agent.software;
         agents.retain(|candidate| candidate.agent.software == primary_software);
-
-        for agent in &mut agents {
-            let normalized = Self::normalize_model_id_for_launch(&agent.model).to_string();
-            if normalized != agent.model {
-                agent.model = normalized;
-            }
-        }
 
         agents
     }

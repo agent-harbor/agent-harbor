@@ -1,7 +1,7 @@
 ---
 title: TUI Live QA Automation - Implementation Plan and Status
 started: 2026-03-24
-last_updated: 2026-03-29
+last_updated: 2026-03-30
 ---
 
 # TUI Live QA Automation - Implementation Plan and Status
@@ -114,9 +114,14 @@ Build a "Playwright for the TUI" workflow that can:
 ## Current Snapshot
 
 - Current verified branch snapshot:
-  - `92` wired scenarios freshly green
-  - `30` wired scenarios intentionally skipped in the current Linux flow
+  - `103` wired scenarios freshly green on recent rebuilt-dashboard reruns
+  - `19` wired scenarios intentionally skipped in the current Linux flow
   - `1` wired scenario still open: `DS-307`
+  - `20` additional scenarios are now wired into both current live surfaces and
+    await their first dual-mode replay:
+    `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-042`, `DS-050`,
+    `DS-051`, `DS-053`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`,
+    `DS-068`, `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
   - current one-go non-attached rerun baseline: `92/92` green in `41m 03s`
   - latest attached 92-scenario sweep initially exposed runner-only timing
     leaks in `DS-292` and `DS-076`; both have since been fixed and reverified
@@ -164,6 +169,10 @@ Build a "Playwright for the TUI" workflow that can:
 
 ## Recent Progress
 
+- On 2026-03-30, `DS-023` was corrected to preserve provider-native effort
+  suffixes while still sanitizing mixed-provider default selections. The
+  automated regression now keeps model ids such as `gpt-5.2-codex/<effort>`
+  intact while clamping the default draft back to a single provider.
 - The rebuilt attached-dashboard rerun on 2026-03-27 closed the last live
   blockers in the fresh 32-scenario wired pack except `DS-307`.
 - Fresh rebuilt live dashboards confirmed `DS-288`, `DS-297`, `DS-308`, and
@@ -1819,15 +1828,17 @@ Interpretation:
 Current exact live-runner coverage against the master dashboard scenario list:
 
 - master-list scenarios: `303`
-- live-runner wired scenarios: `123`
-- not yet wired into the live runner: `180`
+- live-runner wired scenarios: `143`
+- not yet wired into the live runner: `160`
 
-Current split of the `123` wired scenarios:
+Current split of the `143` wired scenarios:
 
 - `103` verified green recently on fresh rebuilt dashboards
 - `19` wired but intentionally skipped in the current attached/no-exit Linux flow
 - `1` wired but still needing a fresh clean rerun before they should be
   treated as green
+- `20` newly wired into both current live surfaces and still awaiting their
+  first end-to-end attached/non-attached verification replay
 
 Fresh rebuilt dashboards with repeated green confirmation for the currently
 reverified set:
@@ -2262,23 +2273,23 @@ requires a live dashboard control socket` followed by tmux session loss).
 
 `DS-307`
 
-### Next Unwired Candidate Pack After User Skip Trim (`2026-03-29`)
+### Newly Wired Into Both Live Surfaces, Awaiting First Replay (`2026-03-30`)
 
-- The previously proposed `25`-scenario not-yet-wired pack is now trimmed by
-  user request to skip:
+- The previously proposed not-yet-wired pack was trimmed by user request to
+  skip:
   `DS-047`, `DS-048`, `DS-069`, `DS-072`, `DS-082`
-- The remaining next-pack candidate IDs are:
+- The remaining `20` scenarios are now wired into both canonical live surfaces:
+  `scripts/qa-dashboard-live.sh` and
+  `tests/scenarios/tui-live-qa/wave1_manual_attach.yaml`
+- Newly wired IDs:
   `DS-013`, `DS-023`, `DS-026`, `DS-034`, `DS-037`, `DS-042`, `DS-050`,
   `DS-051`, `DS-053`, `DS-059`, `DS-060`, `DS-061`, `DS-062`, `DS-066`,
   `DS-068`, `DS-074`, `DS-075`, `DS-077`, `DS-078`, `DS-079`
-- Verification basis for the trimmed remainder:
-  - direct branch check confirms every one of those `20` IDs is absent from the
-    current dual-mode live surfaces:
-    `scripts/qa-dashboard-live.sh` and
-    `tests/scenarios/tui-live-qa/wave1_manual_attach.yaml`
-  - because the same live runner defines both current non-attached and attached
-    scenario execution, absence from those two surfaces means the pack is not
-    yet wired in either current mode
-  - several of the IDs still have legacy single-mode trace-loop evidence or
-    source-level regression coverage elsewhere in the repo, but they are not
-    part of the current canonical attached/non-attached live-runner pack yet
+- Wiring verification on this branch currently consists of:
+  - direct source checks showing the IDs are present in the live runner and the
+    attached-wave manifest
+  - source-level regression tests in
+    `crates/ah-tui/tests/qa_env_propagation_tests.rs` that lock the new section
+    dispatch and the attached-wave placeholders
+- These `20` scenarios should not be counted as green yet; they still need
+  their first live replay in attached and non-attached modes

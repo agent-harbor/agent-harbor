@@ -121,9 +121,9 @@ Legend:
 - `DS-022` New draft defaults to non-arena with no pre-selected agent/model for fresh users. `AUTO-PASS`
   Test: `test_dashboard_default_draft_is_single_codex` (`crates/ah-tui/tests/dashboard_defaults_tests.rs`)
   Live QA: Fresh launch shows `AGENTS` placeholder (no pre-selected model). Auto-select on catalog load is covered by DS-237.
-- `DS-023` Default draft sanitizes cross-provider defaults and effort suffixes. `AUTO-PASS`
-  Test: `test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suffixes` (`crates/ah-tui/tests/dashboard_defaults_tests.rs`)
-  Live QA: Agent Selection modal shows clean model names without effort suffixes or cross-provider artifacts.
+- `DS-023` Default draft sanitizes cross-provider defaults while preserving provider-native effort suffixes. `AUTO-PASS`
+  Test: `test_dashboard_default_draft_sanitizes_cross_provider_defaults_but_preserves_effort_suffixes` (`crates/ah-tui/tests/dashboard_defaults_tests.rs`)
+  Live QA: Agent Selection modal shows clean single-provider defaults without cross-provider artifacts, while provider-native effort suffixes remain intact.
 - `DS-024` Arena opponent defaults prefer Claude Opus for Codex primary. `AUTO-PASS`
   Test: `arena_opponent_prefers_claude_opus_when_available` (`crates/ah-tui/tests/arena_opponent_defaults_tests.rs`)
   Note: Arena mode disabled per plan. Automated test covers this behavior.

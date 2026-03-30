@@ -1093,10 +1093,10 @@ fn ds212_arena_card_sword_prefix() {
 // C) Defaults, Models — additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// DS-023: Fresh user draft starts with no pre-selected agent.
+/// DS-022: Fresh user draft starts with no pre-selected agent.
 /// The user must open the agent picker to choose a model before launching.
 #[test]
-fn ds023_default_draft_has_valid_model() {
+fn ds022_default_draft_has_no_preselected_agent() {
     let mut harness = harness(120, 32);
     harness.initial_render();
 

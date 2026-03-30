@@ -8,29 +8,6 @@ use ah_domain_types::{
 use ah_mux_core::SplitMode;
 use serde::{Deserialize, Serialize};
 
-fn normalize_model_id_for_launch(model_id: &str) -> &str {
-    let trimmed = model_id.trim();
-    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
-
-    let Some((base, suffix)) = normalized.split_once('/') else {
-        return normalized;
-    };
-
-    // Codex ACP and other OpenAI clients may advertise reasoning-effort variants via
-    // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
-    // reject these model ids, so we normalize to the base id.
-    if base.starts_with("gpt-")
-        && matches!(
-            suffix,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
-        )
-    {
-        return base;
-    }
-
-    normalized
-}
-
 /// Font style for displaying symbols and icons
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum FontStyle {
@@ -1969,14 +1946,7 @@ impl Settings {
                 serde_json::from_value::<Vec<AgentChoice>>(default_agents_config.clone())
             {
                 if !agents.is_empty() {
-                    let mut normalized_agents = agents;
-                    for agent in &mut normalized_agents {
-                        let normalized = normalize_model_id_for_launch(&agent.model).to_string();
-                        if normalized != agent.model {
-                            agent.model = normalized;
-                        }
-                    }
-                    settings.default_agents = Some(normalized_agents);
+                    settings.default_agents = Some(agents);
                 }
             }
         }
@@ -2462,7 +2432,7 @@ mod tests {
 
     #[test]
     fn test_resolve_configured_agent_software_noop_when_default_agents_set() {
-        let explicit = vec![make_agent(AgentSoftware::Gemini, "pro")];
+        let explicit = vec![make_agent(AgentSoftware::Codex, "gpt-5.2-codex/xhigh")];
         let mut settings = Settings {
             default_agents: Some(explicit.clone()),
             configured_agent_software: Some(vec![AgentSoftware::Claude]),
@@ -2479,7 +2449,11 @@ mod tests {
         // default_agents should be unchanged — explicit config takes precedence
         let resolved = settings.default_agents.unwrap();
         assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].agent.software, AgentSoftware::Gemini);
+        assert_eq!(resolved[0].agent.software, AgentSoftware::Codex);
+        assert_eq!(
+            resolved[0].model, "gpt-5.2-codex/xhigh",
+            "explicit default agent ids should remain unchanged, including provider-native effort suffixes"
+        );
     }
 
     #[test]

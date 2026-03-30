@@ -43,8 +43,9 @@ fn test_dashboard_default_draft_is_single_codex() {
 }
 
 #[test]
-fn test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suffixes() {
-    let (mut log, log_path) = common::create_test_log("dashboard_default_draft_sanitizes_defaults");
+fn test_dashboard_default_draft_sanitizes_cross_provider_defaults_but_preserves_effort_suffixes() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_default_draft_preserves_effort_suffixes");
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     let mut settings = Settings::default();
@@ -101,12 +102,12 @@ fn test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suf
         "expected Codex as primary after sanitization (log: {log_hint})",
     );
     assert_eq!(
-        primary.model, "gpt-5.2-codex",
-        "expected effort suffix to be stripped from Codex default model id (log: {log_hint})",
+        primary.model, "gpt-5.2-codex/xhigh",
+        "expected provider-native effort suffix to be preserved on the Codex default model id (log: {log_hint})",
     );
     assert!(
-        !primary.model.contains('/'),
-        "expected sanitized Codex model id to avoid effort suffixes (log: {log_hint})",
+        primary.model.contains('/'),
+        "expected preserved Codex model id to retain its effort suffix after cross-provider sanitization (log: {log_hint})",
     );
 }
 
