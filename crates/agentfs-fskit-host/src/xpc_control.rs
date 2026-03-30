@@ -211,6 +211,7 @@ impl XpcControlService {
             }
             Request::BranchList(_) => self.handle_branch_list().await,
             Request::Rmdir(_) => todo!("Rmdir not implemented for XPC control"),
+            Request::Mkfifo(_) | Request::Mkfifoat(_) => todo!("Mkfifo not implemented for XPC control"),
         }
     }
 

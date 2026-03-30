@@ -111,7 +111,9 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         | Request::QueryDoorbellIdent((version, _))
         | Request::FsEventBroadcast((version, _))
         | Request::WatchDrainEvents((version, _))
-        | Request::Rmdir((version, _)) => {
+        | Request::Rmdir((version, _))
+        | Request::Mkfifo((version, _))
+        | Request::Mkfifoat((version, _)) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -229,6 +231,8 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::FsEventBroadcast(_)
         | Response::WatchDrainEvents(_)
         | Response::Rmdir(_)
+        | Response::Mkfifo(_)
+        | Response::Mkfifoat(_)
         | Response::Error(_) => Ok(()),
     }
 }

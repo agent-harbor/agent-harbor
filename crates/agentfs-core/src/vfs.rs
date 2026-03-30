@@ -1276,13 +1276,35 @@ impl FsCore {
                 std::borrow::Cow::Borrowed(path)
             };
 
-        let components: Vec<&str> = effective_path
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => s.to_str(),
-                _ => None,
-            })
-            .collect();
+        // Build a list of resolved components, handling ".." by walking up
+        enum PathComponent<'a> {
+            Normal(&'a str),
+            ParentDir,
+        }
+        let mut components: Vec<PathComponent<'_>> = Vec::new();
+        for c in effective_path.components() {
+            match c {
+                std::path::Component::Normal(s) => {
+                    if let Some(s_str) = s.to_str() {
+                        // Fix 1: NAME_MAX validation - reject component names > 255 bytes
+                        if s_str.len() > 255 {
+                            return Err(FsError::NameTooLong);
+                        }
+                        components.push(PathComponent::Normal(s_str));
+                    }
+                }
+                std::path::Component::ParentDir => {
+                    // Fix 7: handle ".." by popping the last Normal component if possible
+                    // (logical resolution, like shell `cd`)
+                    if let Some(PathComponent::Normal(_)) = components.last() {
+                        components.pop();
+                    } else {
+                        components.push(PathComponent::ParentDir);
+                    }
+                }
+                _ => {} // RootDir, CurDir, Prefix - skip
+            }
+        }
 
         if components.is_empty() {
             // Root directory
@@ -1296,52 +1318,66 @@ impl FsCore {
         }
         let mut parent_node_id = None;
         let mut parent_name = None;
+        // Track parent stack for ".." traversal
+        let mut parent_stack: Vec<NodeId> = Vec::new();
 
+        let total = components.len();
         for (i, component) in components.iter().enumerate() {
-            let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+            match component {
+                PathComponent::ParentDir => {
+                    // Walk up to parent - pop from parent stack if possible
+                    if let Some(prev_parent) = parent_stack.pop() {
+                        parent_node_id = parent_stack.last().copied();
+                        parent_name = None; // We don't track name for ".." traversal
+                        current_node_id = prev_parent;
+                    }
+                    // else: already at root, stay at root (like real filesystems)
+                    if i == total - 1 {
+                        return Ok((
+                            current_node_id,
+                            parent_node_id.map(|p| (p, "..".to_string())),
+                        ));
+                    }
+                }
+                PathComponent::Normal(comp) => {
+                    let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
 
-            match &node.kind {
-                NodeKind::Directory { children } => {
-                    if self.config.security.enforce_posix_permissions {
-                        if let Some(user) = &user_opt {
-                            if !self.allowed_for_user(node, user, false, false, true) {
-                                return Err(FsError::AccessDenied);
+                    match &node.kind {
+                        NodeKind::Directory { children } => {
+                            if self.config.security.enforce_posix_permissions {
+                                if let Some(user) = &user_opt {
+                                    if !self.allowed_for_user(node, user, false, false, true) {
+                                        return Err(FsError::AccessDenied);
+                                    }
+                                }
+                            }
+                            if let Some(child_id) = children.get(*comp) {
+                                if i == total - 1 {
+                                    // Last component
+                                    return Ok((
+                                        *child_id,
+                                        Some((current_node_id, comp.to_string())),
+                                    ));
+                                } else {
+                                    parent_stack.push(current_node_id);
+                                    parent_node_id = Some(current_node_id);
+                                    parent_name = Some(comp.to_string());
+                                    current_node_id = *child_id;
+                                }
+                            } else {
+                                return Err(FsError::NotFound);
                             }
                         }
-                    }
-                    if let Some(child_id) = children.get(*component) {
-                        if i == components.len() - 1 {
-                            // Last component
-                            return Ok((*child_id, Some((current_node_id, component.to_string()))));
-                        } else {
-                            parent_node_id = Some(current_node_id);
-                            parent_name = Some(component.to_string());
-                            current_node_id = *child_id;
+                        NodeKind::File { .. } => {
+                            // current_node_id is a file from a previous iteration;
+                            // we cannot look up any child inside a file.
+                            return Err(FsError::NotADirectory);
                         }
-                    } else {
-                        return Err(FsError::NotFound);
-                    }
-                }
-                NodeKind::File { .. } => {
-                    if i == components.len() - 1 {
-                        // Last component is a file
-                        return Ok((
-                            current_node_id,
-                            Some((current_node_id, component.to_string())),
-                        ));
-                    } else {
-                        return Err(FsError::NotADirectory);
-                    }
-                }
-                NodeKind::Symlink { .. } => {
-                    if i == components.len() - 1 {
-                        // Last component is a symlink
-                        return Ok((
-                            current_node_id,
-                            Some((current_node_id, component.to_string())),
-                        ));
-                    } else {
-                        return Err(FsError::NotADirectory);
+                        NodeKind::Symlink { .. } => {
+                            // current_node_id is a symlink from a previous iteration;
+                            // we cannot traverse into an unresolved symlink.
+                            return Err(FsError::NotADirectory);
+                        }
                     }
                 }
             }
@@ -3817,21 +3853,38 @@ impl FsCore {
                     return Err("File exists".to_string());
                 }
 
-                // Check if the resolved node is a directory
+                // Check if the resolved node is a directory and enforce permissions
                 {
                     let nodes = self.nodes.lock().unwrap();
                     if let Some(node) = nodes.get(&node_id) {
                         if matches!(&node.kind, NodeKind::Directory { .. }) && write {
                             return Err("Is a directory".to_string());
                         }
+                        // Enforce POSIX file permissions for the requested access mode
+                        if self.config.security.enforce_posix_permissions {
+                            let user_opt = self.user_for_process(&pid_struct);
+                            if let Some(user) = user_opt {
+                                let allowed =
+                                    self.allowed_for_user(node, &user, read, write, false);
+                                if !allowed {
+                                    return Err("Permission denied".to_string());
+                                }
+                            }
+                        }
                     }
                 }
+
+                // Fix 3: O_NOFOLLOW - if set and node is a symlink, return ELOOP
+                let nofollow = (flags & platform::O_NOFOLLOW) != 0;
 
                 // If the resolved node is a symlink, follow it by resolving the target
                 let effective_vfs_path = {
                     let nodes = self.nodes.lock().unwrap();
                     if let Some(node) = nodes.get(&node_id) {
                         if let NodeKind::Symlink { target } = &node.kind {
+                            if nofollow {
+                                return Err("Too many levels of symbolic links".to_string());
+                            }
                             // Resolve symlink target relative to the symlink's parent directory
                             let parent = vfs_path.parent().unwrap_or(Path::new("/"));
                             let resolved = parent.join(target);
@@ -3998,6 +4051,17 @@ impl FsCore {
                                 let file_node_id = self.allocate_node_id();
                                 let (now_sec, now_nsec) = Self::current_time_components();
 
+                                // Use the creating process's identity for ownership
+                                let (file_uid, file_gid) =
+                                    if let Some(user) = self.user_for_process(&pid_struct) {
+                                        (user.uid, user.gid)
+                                    } else {
+                                        (
+                                            self.config.security.default_uid,
+                                            self.config.security.default_gid,
+                                        )
+                                    };
+
                                 let file_node = Node {
                                     id: file_node_id,
                                     kind: NodeKind::File {
@@ -4014,8 +4078,8 @@ impl FsCore {
                                         birthtime_nsec: now_nsec,
                                     },
                                     mode: 0o644,
-                                    uid: self.config.security.default_uid,
-                                    gid: self.config.security.default_gid,
+                                    uid: file_uid,
+                                    gid: file_gid,
                                     special_kind: None,
                                     xattrs: HashMap::new(),
                                     acls: HashMap::new(),
@@ -4902,14 +4966,19 @@ impl FsCore {
 
     // Directory operations
     pub fn mkdir(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Get parent directory and validate name length first
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        // NAME_MAX validation - reject component names > 255 bytes
+        if dir_name.len() > 255 {
+            return Err(FsError::NameTooLong);
+        }
+
         // Check if the path already exists
         if self.path_exists(pid, path)? {
             return Err(FsError::AlreadyExists);
         }
-
-        // Get parent directory
-        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
-        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
@@ -6379,7 +6448,8 @@ impl FsCore {
 
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
-        let (node_id, _) = self.resolve_path(pid, path)?;
+        // Fix 5: chmod follows symlinks - resolve the symlink target first
+        let node_id = self.resolve_following_symlinks(pid, path, 0)?;
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
         let new_mode = self.sanitize_mode_change(pid, node, mode)?;
@@ -6437,6 +6507,37 @@ impl FsCore {
         // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
         // stat() follows symlinks, so if the resolved node is a symlink, follow the target
         self.stat_follow_symlinks(pid, path, 0)
+    }
+
+    /// Resolve a path to a NodeId, following symlinks (up to max depth to prevent loops)
+    fn resolve_following_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<NodeId> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let symlink_target = {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get(&node_id) {
+                if let NodeKind::Symlink { target } = &node.kind {
+                    Some(target.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(target) = symlink_target {
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let resolved = parent.join(&target);
+            self.resolve_following_symlinks(pid, &resolved, depth + 1)
+        } else {
+            Ok(node_id)
+        }
     }
 
     /// Stat with symlink following (up to max depth to prevent loops)
@@ -6839,8 +6940,11 @@ impl FsCore {
                         stream.size = length;
                     }
                 } else if length > 0 {
-                    let content = vec![0u8; length as usize];
-                    let content_id = self.storage.allocate(&content)?;
+                    // Allocate an empty stream and set the metadata size.
+                    // The backstore file (if any) holds the actual sparse data on disk;
+                    // the VFS only needs to track the logical size without allocating
+                    // potentially huge amounts of memory for zero-fill.
+                    let content_id = self.storage.allocate(&[])?;
                     streams.insert("".to_string(), StreamState::new(content_id, length));
                 } else {
                     let content_id = self.storage.allocate(&[])?;
@@ -6870,6 +6974,18 @@ impl FsCore {
     pub fn ftruncate(&self, _pid: &PID, handle_id: HandleId, length: u64) -> FsResult<()> {
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        // Fix 6: Check that the handle was opened with write permission
+        // POSIX specifies EINVAL (or EBADF) for ftruncate on a read-only fd
+        match &handle.kind {
+            HandleType::File { options, .. } => {
+                if !options.write {
+                    return Err(FsError::InvalidArgument);
+                }
+            }
+            HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+        }
+
         let node_id = handle.node_id;
         let handle_path = handle.path.clone();
         drop(handles);
@@ -7300,6 +7416,35 @@ impl FsCore {
 
     /// Rename a node from old path to new path. Fails if destination exists.
     pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
+        // Fix 2: Reject rename of "." or ".." as final component
+        if let Some(old_name) = old.file_name().and_then(|n| n.to_str()) {
+            if old_name == "." || old_name == ".." {
+                return Err(FsError::InvalidArgument);
+            }
+        } else {
+            // No file_name means path ends in ".." or is root-like
+            let last = old.components().next_back();
+            if matches!(
+                last,
+                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
+            ) {
+                return Err(FsError::InvalidArgument);
+            }
+        }
+        if let Some(new_name) = new.file_name().and_then(|n| n.to_str()) {
+            if new_name == "." || new_name == ".." {
+                return Err(FsError::InvalidArgument);
+            }
+        } else {
+            let last = new.components().next_back();
+            if matches!(
+                last,
+                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
+            ) {
+                return Err(FsError::InvalidArgument);
+            }
+        }
+
         if old == new {
             return Ok(());
         }
@@ -7501,8 +7646,13 @@ impl FsCore {
 
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
-        // Resolve the source file
-        let (node_id, _) = self.resolve_path(pid, old_path)?;
+        // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
+        let source_result = self.resolve_path(pid, old_path);
+        let (node_id, _) = match source_result {
+            Ok(r) => r,
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        };
         let nodes = self.nodes.lock().unwrap();
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
@@ -7525,7 +7675,11 @@ impl FsCore {
             .ok_or(FsError::InvalidName)?
             .to_string();
 
-        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+        let (parent_id, _) = match self.resolve_path(pid, parent_path) {
+            Ok(r) => r,
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        };
 
         // Permission checks
         if self.config.security.enforce_posix_permissions {
@@ -8053,8 +8207,11 @@ impl FsCore {
                         stream.size = length;
                     }
                 } else if length > 0 {
-                    let content = vec![0u8; length as usize];
-                    let content_id = self.storage.allocate(&content)?;
+                    // Allocate an empty stream and set the metadata size.
+                    // The backstore file (if any) holds the actual sparse data on disk;
+                    // the VFS only needs to track the logical size without allocating
+                    // potentially huge amounts of memory for zero-fill.
+                    let content_id = self.storage.allocate(&[])?;
                     streams.insert("".to_string(), StreamState::new(content_id, length));
                 } else {
                     let content_id = self.storage.allocate(&[])?;

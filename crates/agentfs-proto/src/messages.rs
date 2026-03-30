@@ -110,6 +110,8 @@ pub enum Request {
     DaemonStateFilesystem(DaemonStateFilesystemRequest),  // dummy data - for testing
     DaemonStateBackstore(DaemonStateBackstoreRequest),    // version - for testing
     Rmdir((Vec<u8>, RmdirRequest)),                       // (version, request)
+    Mkfifo((Vec<u8>, MkfifoRequest)),                     // (version, request)
+    Mkfifoat((Vec<u8>, MkfifoatRequest)),                 // (version, request)
 }
 
 /// Response union - operation-specific success responses or errors
@@ -211,6 +213,8 @@ pub enum Response {
     DaemonState(DaemonStateResponseWrapper),
     Error(ErrorResponse),
     Rmdir(RmdirResponse),
+    Mkfifo(MkfifoResponse),
+    Mkfifoat(MkfifoatResponse),
 }
 
 /// Error response
@@ -817,6 +821,28 @@ pub struct RmdirRequest {
 /// Rmdir response payload (empty on success)
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct RmdirResponse {}
+
+/// Mkfifo request payload
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct MkfifoRequest {
+    pub path: Vec<u8>,
+    pub mode: u32,
+}
+
+/// Mkfifo response payload (empty on success)
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct MkfifoResponse {}
+
+/// Mkfifoat request payload
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct MkfifoatRequest {
+    pub path: Vec<u8>,
+    pub mode: u32,
+}
+
+/// Mkfifoat response payload (empty on success)
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct MkfifoatResponse {}
 
 /// Mkdir request payload
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -2108,6 +2134,26 @@ impl Request {
         ))
     }
 
+    pub fn mkfifo(path: String, mode: u32) -> Self {
+        Self::Mkfifo((
+            b"1".to_vec(),
+            MkfifoRequest {
+                path: path.into_bytes(),
+                mode,
+            },
+        ))
+    }
+
+    pub fn mkfifoat(path: String, mode: u32) -> Self {
+        Self::Mkfifoat((
+            b"1".to_vec(),
+            MkfifoatRequest {
+                path: path.into_bytes(),
+                mode,
+            },
+        ))
+    }
+
     pub fn mkdir(path: String, mode: u32) -> Self {
         Self::Mkdir((
             b"1".to_vec(),
@@ -2428,6 +2474,14 @@ impl Response {
 
     pub fn rmdir() -> Self {
         Self::Rmdir(RmdirResponse {})
+    }
+
+    pub fn mkfifo() -> Self {
+        Self::Mkfifo(MkfifoResponse {})
+    }
+
+    pub fn mkfifoat() -> Self {
+        Self::Mkfifoat(MkfifoatResponse {})
     }
 
     pub fn mkdir() -> Self {

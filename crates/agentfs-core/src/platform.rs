@@ -138,6 +138,14 @@ pub const O_APPEND: u32 = 0o02000; // 1024
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const O_APPEND: u32 = 0o02000; // Default to Linux value
 
+/// Do not follow symbolic links when opening.
+#[cfg(target_os = "macos")]
+pub const O_NOFOLLOW: u32 = 0x0100;
+#[cfg(target_os = "linux")]
+pub const O_NOFOLLOW: u32 = 0o0400000; // 0x20000
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_NOFOLLOW: u32 = 0o0400000; // Default to Linux value
+
 // =============================================================================
 // Directory Descriptor Flags (*at functions)
 // =============================================================================

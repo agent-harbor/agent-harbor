@@ -134,19 +134,32 @@ fn daemon_error_to_errno(error_msg: &str) -> c_int {
     {
         libc::EROFS
     } else if error_msg.contains("access denied")
+        || error_msg.contains("AccessDenied")
         || error_msg.contains("path outside workspace")
+        || error_msg.contains("PathOutsideWorkspace")
         || error_msg.contains("Permission denied")
     {
         libc::EACCES
-    } else if error_msg.contains("operation not permitted") {
+    } else if error_msg.contains("operation not permitted")
+        || error_msg.contains("OperationNotPermitted")
+    {
         libc::EPERM
-    } else if error_msg.contains("already exists") || error_msg.contains("File exists") {
+    } else if error_msg.contains("already exists")
+        || error_msg.contains("AlreadyExists")
+        || error_msg.contains("File exists")
+    {
         libc::EEXIST
-    } else if error_msg.contains("not a directory") || error_msg.contains("Not a directory") {
+    } else if error_msg.contains("not a directory")
+        || error_msg.contains("Not a directory")
+        || error_msg.contains("NotADirectory")
+    {
         libc::ENOTDIR
-    } else if error_msg.contains("is a directory") || error_msg.contains("Is a directory") {
+    } else if error_msg.contains("is a directory")
+        || error_msg.contains("Is a directory")
+        || error_msg.contains("IsADirectory")
+    {
         libc::EISDIR
-    } else if error_msg.contains("directory not empty") {
+    } else if error_msg.contains("directory not empty") || error_msg.contains("NotEmpty") {
         libc::ENOTEMPTY
     } else if error_msg.contains("no space left") || error_msg.contains("File too large") {
         libc::ENOSPC
@@ -163,10 +176,16 @@ fn daemon_error_to_errno(error_msg: &str) -> c_int {
         libc::EMFILE
     } else if error_msg.contains("busy") {
         libc::EBUSY
-    } else if error_msg.contains("File name too long") || error_msg.contains("name too long") {
+    } else if error_msg.contains("File name too long")
+        || error_msg.contains("name too long")
+        || error_msg.contains("NameTooLong")
+    {
         libc::ENAMETOOLONG
+    } else if error_msg.contains("cross-device") || error_msg.contains("CrossDeviceLink") {
+        libc::EXDEV
     } else if error_msg.contains("too many levels of symbolic links")
         || error_msg.contains("Too many levels of symbolic links")
+        || error_msg.contains("TooManySymlinks")
     {
         libc::ELOOP
     } else {
@@ -4426,10 +4445,18 @@ mod interpose {
         })?
     }
 
+    /// Read the current process umask (and restore it immediately).
+    fn get_umask() -> mode_t {
+        let old = unsafe { libc::umask(0) };
+        unsafe { libc::umask(old) };
+        old
+    }
+
     /// Send mkdir request
     fn send_mkdir_request(path: &CStr, mode: mode_t) -> Result<(), String> {
         let path_str = path.to_string_lossy().into_owned();
-        let request = Request::mkdir(path_str, mode as u32);
+        let effective_mode = mode & !get_umask();
+        let request = Request::mkdir(path_str, effective_mode as u32);
 
         send_request(request, |response| match response {
             Response::Mkdir(_) => {
@@ -4449,11 +4476,53 @@ mod interpose {
     fn send_mkdirat_request(dirfd: c_int, path: &CStr, mode: mode_t) -> Result<(), String> {
         let resolved_path = resolve_at_path(dirfd, path);
         let path_str = resolved_path.to_string_lossy().into_owned();
-        let request = Request::mkdirat(path_str, mode as u32);
+        let effective_mode = mode & !get_umask();
+        let request = Request::mkdirat(path_str, effective_mode as u32);
 
         send_request(request, |response| match response {
             Response::Mkdirat(_) => {
                 log_message("received mkdirat response");
+                Some(Ok(()))
+            }
+            Response::Error(err) => {
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
+            }
+            _ => None,
+        })?
+    }
+
+    /// Send mkfifo request
+    fn send_mkfifo_request(path: &CStr, mode: mode_t) -> Result<(), String> {
+        let path_str = path.to_string_lossy().into_owned();
+        let effective_mode = mode & !get_umask();
+        let request = Request::mkfifo(path_str, effective_mode as u32);
+
+        send_request(request, |response| match response {
+            Response::Mkfifo(_) => {
+                log_message("received mkfifo response");
+                Some(Ok(()))
+            }
+            Response::Error(err) => {
+                let error_msg = String::from_utf8_lossy(&err.error).to_string();
+                log_message(&format!("daemon error: {}", error_msg));
+                Some(Err(error_msg))
+            }
+            _ => None,
+        })?
+    }
+
+    /// Send mkfifoat request
+    fn send_mkfifoat_request(dirfd: c_int, path: &CStr, mode: mode_t) -> Result<(), String> {
+        let resolved_path = resolve_at_path(dirfd, path);
+        let path_str = resolved_path.to_string_lossy().into_owned();
+        let effective_mode = mode & !get_umask();
+        let request = Request::mkfifoat(path_str, effective_mode as u32);
+
+        send_request(request, |response| match response {
+            Response::Mkfifoat(_) => {
+                log_message("received mkfifoat response");
                 Some(Ok(()))
             }
             Response::Error(err) => {
@@ -4869,6 +4938,68 @@ mod interpose {
                     } else {
                         // mkdirat is path-based - NEVER fall back to real syscall
                         log_message(&format!("mkdirat failed: {} - propagating error (no fallback)", err));
+                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        -1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Interposed mkfifo function
+    stackable_hooks::hook! {
+        unsafe fn mkfifo(path: *const c_char, mode: mode_t) -> c_int => my_mkfifo {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing mkfifo({}, {:#o})", c_path.to_string_lossy(), mode));
+
+            match send_mkfifo_request(c_path, mode) {
+                Ok(()) => {
+                    log_message("mkfifo succeeded");
+                    0 // Success
+                }
+                Err(err) => {
+                    // Check if we were never connected (graceful degradation)
+                    if !is_socket_configured() {
+                        log_message("mkfifo: socket not configured, falling back to native syscall");
+                        stackable_hooks::call_next!(path, mode)
+                    } else {
+                        // mkfifo is path-based - NEVER fall back to real syscall
+                        log_message(&format!("mkfifo failed: {} - propagating error (no fallback)", err));
+                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        -1
+                    }
+                }
+            }
+        }
+    }
+
+    /// Interposed mkfifoat function
+    stackable_hooks::hook! {
+        unsafe fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int => my_mkfifoat {
+            if path.is_null() {
+                return -1;
+            }
+
+            let c_path = unsafe { CStr::from_ptr(path) };
+            log_message(&format!("interposing mkfifoat({}, {}, {:#o})", dirfd, c_path.to_string_lossy(), mode));
+
+            match send_mkfifoat_request(dirfd, c_path, mode) {
+                Ok(()) => {
+                    log_message("mkfifoat succeeded");
+                    0 // Success
+                }
+                Err(err) => {
+                    // Check if we were never connected (graceful degradation)
+                    if !is_socket_configured() {
+                        log_message("mkfifoat: socket not configured, falling back to native syscall");
+                        stackable_hooks::call_next!(dirfd, path, mode)
+                    } else {
+                        // mkfifoat is path-based - NEVER fall back to real syscall
+                        log_message(&format!("mkfifoat failed: {} - propagating error (no fallback)", err));
                         unsafe { *libc::__error() = daemon_error_to_errno(&err) };
                         -1
                     }

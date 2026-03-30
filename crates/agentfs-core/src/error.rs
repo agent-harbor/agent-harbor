@@ -46,6 +46,10 @@ pub enum FsError {
     ReadOnlyFilesystem,
     #[error("too many levels of symbolic links")]
     TooManySymlinks,
+    #[error("name too long")]
+    NameTooLong,
+    #[error("cross-device link")]
+    CrossDeviceLink,
 }
 
 pub type FsResult<T> = Result<T, FsError>;

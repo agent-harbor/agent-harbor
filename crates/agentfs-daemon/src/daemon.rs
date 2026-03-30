@@ -123,7 +123,7 @@ type ConnectionStream = ();
 // AgentFS core imports
 use agentfs_core::{
     BranchId, FsCore, HandleId, PID, SnapshotId,
-    config::{FsConfig, InterposeConfig},
+    config::{FsConfig, InterposeConfig, SecurityPolicy},
     error::FsResult,
 };
 
@@ -211,6 +211,8 @@ fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
         FsError::PathOutsideWorkspace => libc::EACCES as u32,
         FsError::ReadOnlyFilesystem => libc::EROFS as u32,
         FsError::TooManySymlinks => libc::ELOOP as u32,
+        FsError::NameTooLong => libc::ENAMETOOLONG as u32,
+        FsError::CrossDeviceLink => libc::EXDEV as u32,
         FsError::Io(_) => libc::EIO as u32,
     }
 }
@@ -223,12 +225,43 @@ fn string_error_to_errno(msg: &str) -> u32 {
     } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file")
     {
         libc::ENOENT as u32
-    } else if msg.contains("Permission denied") || msg.contains("Access denied") {
+    } else if msg.contains("Permission denied")
+        || msg.contains("Access denied")
+        || msg.contains("access denied")
+        || msg.contains("AccessDenied")
+        || msg.contains("PathOutsideWorkspace")
+    {
         libc::EACCES as u32
-    } else if msg.contains("Read-only filesystem") {
+    } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
         libc::EROFS as u32
-    } else if msg.contains("not a directory") || msg.contains("Parent is not a directory") {
+    } else if msg.contains("not a directory")
+        || msg.contains("NotADirectory")
+        || msg.contains("Parent is not a directory")
+    {
         libc::ENOTDIR as u32
+    } else if msg.contains("name too long")
+        || msg.contains("File name too long")
+        || msg.contains("NameTooLong")
+    {
+        libc::ENAMETOOLONG as u32
+    } else if msg.contains("cross-device") || msg.contains("CrossDeviceLink") {
+        libc::EXDEV as u32
+    } else if msg.contains("already exists")
+        || msg.contains("AlreadyExists")
+        || msg.contains("File exists")
+    {
+        libc::EEXIST as u32
+    } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
+        libc::EISDIR as u32
+    } else if msg.contains("Not empty")
+        || msg.contains("NotEmpty")
+        || msg.contains("Directory not empty")
+    {
+        libc::ENOTEMPTY as u32
+    } else if msg.contains("TooManySymlinks") || msg.contains("too many levels of symbolic links") {
+        libc::ELOOP as u32
+    } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
+        libc::EINVAL as u32
     } else {
         libc::EIO as u32
     }
@@ -284,6 +317,30 @@ pub struct AgentFsDaemon {
 }
 
 impl AgentFsDaemon {
+    /// Get the effective UID of the current process.
+    fn effective_uid() -> u32 {
+        #[cfg(unix)]
+        {
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    /// Get the effective GID of the current process.
+    fn effective_gid() -> u32 {
+        #[cfg(unix)]
+        {
+            unsafe { libc::getegid() }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
     /// Create a new daemon instance
     pub fn new() -> FsResult<Self> {
         Self::new_with_overlay(None, None, None)
@@ -310,6 +367,12 @@ impl AgentFsDaemon {
                     require_reflink: false,
                     allow_windows_reparse: false,
                 },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: Self::effective_uid(),
+                    default_gid: Self::effective_gid(),
+                    ..Default::default()
+                },
                 overlay: agentfs_core::config::OverlayConfig {
                     enabled: true,
                     lower_root: Some(lower.clone()),
@@ -335,6 +398,12 @@ impl AgentFsDaemon {
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: Self::effective_uid(),
+                    default_gid: Self::effective_gid(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }
@@ -394,6 +463,9 @@ impl AgentFsDaemon {
         backstore_mode: agentfs_core::config::BackstoreMode,
         owner_override: Option<(u32, u32)>,
     ) -> FsResult<Self> {
+        let (owner_uid, owner_gid) =
+            owner_override.unwrap_or_else(|| (Self::effective_uid(), Self::effective_gid()));
+
         // Configure FsCore based on overlay and backstore settings
         let config = if let Some(lower) = lower_dir {
             debug!(
@@ -407,6 +479,12 @@ impl AgentFsDaemon {
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: owner_uid,
+                    default_gid: owner_gid,
+                    ..Default::default()
                 },
                 overlay: agentfs_core::config::OverlayConfig {
                     enabled: true,
@@ -433,6 +511,12 @@ impl AgentFsDaemon {
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: owner_uid,
+                    default_gid: owner_gid,
+                    ..Default::default()
                 },
                 backstore: backstore_mode,
                 ..Default::default()
@@ -1925,6 +2009,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
     // daemon to resolve the path and use path-based VFS operations.
     let mut interpose_handle_counter: u32 = 0;
     let mut interpose_handle_paths: HashMap<u32, String> = HashMap::new();
+    let mut interpose_handle_flags: HashMap<u32, u32> = HashMap::new();
 
     // --- Request dispatch loop ---
     loop {
@@ -2095,12 +2180,14 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                 interpose_handle_counter += 1;
                                 let handle_token = interpose_handle_counter;
                                 interpose_handle_paths.insert(handle_token, path);
+                                interpose_handle_flags.insert(handle_token, fd_open_req.flags);
 
                                 // Send the fd via SCM_RIGHTS, with handle_token in the response
                                 let response = Response::fd_open(handle_token);
                                 if let Err(e) = send_fd_response(&stream, &response, fd) {
                                     tracing::warn!("send_fd_response failed: {}", e);
                                     interpose_handle_paths.remove(&handle_token);
+                                    interpose_handle_flags.remove(&handle_token);
                                     let error_response = Response::error(
                                         format!("fd_open failed to send fd: {}", e),
                                         Some(libc::EIO as u32),
@@ -2810,10 +2897,73 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             }
                         }
                     }
+                    Request::Mkfifo((_version, mkfifo_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkfifo_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkfifo(
+                            &pid,
+                            path.as_ref(),
+                            mkfifo_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkfifo();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response = Response::error(
+                                    format!("mkfifo failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkfifoat((_version, mkfifoat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkfifoat_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkfifo(
+                            &pid,
+                            path.as_ref(),
+                            mkfifoat_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkfifoat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response = Response::error(
+                                    format!("mkfifoat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
                     Request::Rename((_version, rename_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let old_path = String::from_utf8_lossy(&rename_req.old_path).to_string();
                         let new_path = String::from_utf8_lossy(&rename_req.new_path).to_string();
+
+                        // Check raw path strings for "." or ".." final components
+                        // before Path normalization strips them away.
+                        let reject_dot = |p: &str| -> bool {
+                            let trimmed = p.trim_end_matches('/');
+                            if let Some(last_sep) = trimmed.rfind('/') {
+                                let last = &trimmed[last_sep + 1..];
+                                last == "." || last == ".."
+                            } else {
+                                trimmed == "." || trimmed == ".."
+                            }
+                        };
+                        if reject_dot(&old_path) || reject_dot(&new_path) {
+                            let response = Response::error(
+                                "rename failed: Invalid argument".to_string(),
+                                Some(libc::EINVAL as u32),
+                            );
+                            send_response(&mut stream, &response);
+                            continue;
+                        }
+
                         match daemon.lock().unwrap().core.lock().unwrap().rename(
                             &pid,
                             old_path.as_ref(),
@@ -2936,11 +3086,21 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             Ok(()) => {
                                 // Also update VFS metadata so stat() returns correct size
                                 let pid = get_client_pid_helper(&daemon, client_pid);
-                                let _ = daemon.lock().unwrap().core.lock().unwrap().truncate(
-                                    &pid,
-                                    std::path::Path::new(&path),
-                                    truncate_req.length,
-                                );
+                                if let Err(e) =
+                                    daemon.lock().unwrap().core.lock().unwrap().truncate(
+                                        &pid,
+                                        std::path::Path::new(&path),
+                                        truncate_req.length,
+                                    )
+                                {
+                                    warn!(
+                                        component = COMPONENT,
+                                        operation = "truncate",
+                                        path = %path,
+                                        error = %e,
+                                        "VFS metadata update failed for truncate"
+                                    );
+                                }
                                 let response = Response::truncate();
                                 send_response(&mut stream, &response);
                             }
@@ -2956,6 +3116,21 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let interpose_path = interpose_handle_paths.get(&ftruncate_req.fd).cloned();
                         if let Some(ref path) = interpose_path {
+                            // Check the original open mode - ftruncate requires write access
+                            let original_flags =
+                                interpose_handle_flags.get(&ftruncate_req.fd).copied().unwrap_or(0);
+                            let has_write =
+                                (original_flags & agentfs_core::platform::O_WRONLY) != 0;
+                            let has_rdwr = (original_flags & agentfs_core::platform::O_RDWR) != 0;
+                            if !has_write && !has_rdwr {
+                                // Opened read-only: ftruncate should fail with EINVAL
+                                let response = Response::error(
+                                    "ftruncate failed: Bad file descriptor".to_string(),
+                                    Some(libc::EINVAL as u32),
+                                );
+                                send_response(&mut stream, &response);
+                                continue;
+                            }
                             // Interpose mode: open via fd_open to resolve path to
                             // the backstore file, then ftruncate the real fd and close it.
                             let result: Result<(), String> = {
@@ -2987,11 +3162,21 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             match result {
                                 Ok(()) => {
                                     // Also update VFS metadata so fstat() returns correct size
-                                    let _ = daemon.lock().unwrap().core.lock().unwrap().truncate(
-                                        &pid,
-                                        std::path::Path::new(path),
-                                        ftruncate_req.length,
-                                    );
+                                    if let Err(e) =
+                                        daemon.lock().unwrap().core.lock().unwrap().truncate(
+                                            &pid,
+                                            std::path::Path::new(path),
+                                            ftruncate_req.length,
+                                        )
+                                    {
+                                        warn!(
+                                            component = COMPONENT,
+                                            operation = "ftruncate",
+                                            path = %path,
+                                            error = %e,
+                                            "VFS metadata update failed for ftruncate"
+                                        );
+                                    }
                                     let response = Response::ftruncate();
                                     send_response(&mut stream, &response);
                                 }
