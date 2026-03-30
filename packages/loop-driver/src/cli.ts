@@ -51,6 +51,17 @@ program
   )
   .option('--agent <type>', 'Agent type to use', 'opencode')
   .option('--model <model>', 'Model to use', 'opencode/grok-code')
+  .option('--ah-ask-browser-profile <name>', 'Authenticated browser profile for `ah ask`')
+  .option('--ah-ask-service <service>', 'Browser-backed service for `ah ask`', 'chatgpt')
+  .option('--ah-ask-binary <path>', 'Path to the `ah` binary', 'ah')
+  .option(
+    '--ah-ask-chromium-path <path>',
+    'Chromium or Chrome executable exported as AH_CHROMIUM_PATH for headful `ah ask`',
+  )
+  .option('--ah-ask-timeout <seconds>', 'Timeout in seconds for `ah ask`', '120')
+  .option('--disable-ah-ask-research', 'Disable `ah ask` research augmentation')
+  .option('--disable-ah-ask-planning', 'Disable `ah ask` planning augmentation')
+  .option('--disable-ah-ask-review', 'Disable `ah ask` review augmentation')
   .option('--max-iterations <n>', 'Maximum iterations', '10')
   .option('--timeout <ms>', 'Session timeout in milliseconds', '600000')
   .option(
@@ -158,6 +169,14 @@ interface RunOptions {
   strategy?: string;
   agent: string;
   model: string;
+  ahAskBrowserProfile?: string;
+  ahAskService: string;
+  ahAskBinary: string;
+  ahAskChromiumPath?: string;
+  ahAskTimeout: string;
+  disableAhAskResearch?: boolean;
+  disableAhAskPlanning?: boolean;
+  disableAhAskReview?: boolean;
   maxIterations: string;
   timeout: string;
   workingCopyMode: string;
@@ -197,6 +216,23 @@ async function runCommand(options: RunOptions): Promise<void> {
   }
 
   // Build configuration
+  const ahAskBrowserProfile =
+    options.ahAskBrowserProfile ?? process.env['AH_LOOP_DRIVER_AH_ASK_BROWSER_PROFILE'];
+  const ahAskService =
+    options.ahAskService ?? process.env['AH_LOOP_DRIVER_AH_ASK_SERVICE'] ?? 'chatgpt';
+  const ahAskBinary =
+    options.ahAskBinary ?? process.env['AH_LOOP_DRIVER_AH_ASK_BINARY'] ?? 'ah';
+  const ahAskChromiumPath =
+    options.ahAskChromiumPath ??
+    process.env['AH_LOOP_DRIVER_AH_ASK_CHROMIUM_PATH'] ??
+    process.env['AH_CHROMIUM_PATH'];
+  const ahAskTimeout =
+    options.ahAskTimeout ?? process.env['AH_LOOP_DRIVER_AH_ASK_TIMEOUT'] ?? '120';
+  const resolvedAhAskBinary =
+    ahAskBinary.includes(path.sep) || ahAskBinary.startsWith('.')
+      ? path.resolve(ahAskBinary)
+      : ahAskBinary;
+
   const config: LoopConfig = {
     apiBaseUrl: options.apiUrl,
     workspace,
@@ -210,6 +246,18 @@ async function runCommand(options: RunOptions): Promise<void> {
     sessionTimeoutMs: parseInt(options.timeout, 10),
     workingCopyMode: options.workingCopyMode as LoopConfig['workingCopyMode'],
     parallelReviews: options.parallelReviews ?? false,
+    ahAsk: ahAskBrowserProfile
+      ? {
+          ahBinary: resolvedAhAskBinary,
+          browserProfile: ahAskBrowserProfile,
+          service: ahAskService,
+          timeoutSeconds: parseInt(ahAskTimeout, 10),
+          chromiumPath: ahAskChromiumPath,
+          enableResearch: !(options.disableAhAskResearch ?? false),
+          enablePlanning: !(options.disableAhAskPlanning ?? false),
+          enableReview: !(options.disableAhAskReview ?? false),
+        }
+      : undefined,
   };
 
   console.log('Loop Driver Configuration:');
@@ -218,6 +266,14 @@ async function runCommand(options: RunOptions): Promise<void> {
   console.log(`  API URL: ${config.apiBaseUrl}`);
   console.log(`  Agent: ${config.agentType}`);
   console.log(`  Model: ${config.model}`);
+  if (config.ahAsk) {
+    console.log(`  ah ask Service: ${config.ahAsk.service}`);
+    console.log(`  ah ask Browser Profile: ${config.ahAsk.browserProfile}`);
+    console.log(`  ah ask Binary: ${config.ahAsk.ahBinary}`);
+    console.log(`  ah ask Research: ${config.ahAsk.enableResearch ? 'enabled' : 'disabled'}`);
+    console.log(`  ah ask Planning: ${config.ahAsk.enablePlanning ? 'enabled' : 'disabled'}`);
+    console.log(`  ah ask Review: ${config.ahAsk.enableReview ? 'enabled' : 'disabled'}`);
+  }
   if (config.dumpDir) {
     console.log(`  Dump Directory: ${config.dumpDir}`);
   }

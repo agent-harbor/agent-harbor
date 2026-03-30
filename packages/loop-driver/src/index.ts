@@ -46,7 +46,9 @@ export {
 
   // Configuration
   LoopConfigSchema,
+  AhAskConfigSchema,
   type LoopConfig,
+  type AhAskConfig,
 
   // State and result
   type LoopState,

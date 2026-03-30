@@ -27,6 +27,7 @@
  * │   ├── 01-after-impl.org
  * │   └── ...
  * ├── feedback-requests/         # Any feedback requests created
+ * ├── auxiliary/                 # Sidecar browser research/review artifacts
  * └── SUMMARY.md                 # Auto-generated summary for review
  *
  * @see specs/Public/Long-Horizon-Loop-Driver.status.org
@@ -144,6 +145,7 @@ export class DumpRecorder {
       path.join(this.dumpDir, 'sessions'),
       path.join(this.dumpDir, 'status-file-snapshots'),
       path.join(this.dumpDir, 'feedback-requests'),
+      path.join(this.dumpDir, 'auxiliary'),
     ];
 
     for (const dir of dirs) {
@@ -361,6 +363,28 @@ export class DumpRecorder {
     const filePath = path.join(this.dumpDir, 'status-file-snapshots', filename);
     await fs.writeFile(filePath, content, 'utf-8');
     this.snapshotCount++;
+    return filePath;
+  }
+
+  // ===========================================================================
+  // Auxiliary Artifact Recording
+  // ===========================================================================
+
+  /**
+   * Records an auxiliary text artifact under the dump directory.
+   *
+   * Used for browser-backed research, planning, and review briefs that inform
+   * the loop without being part of an agent session transcript.
+   *
+   * @param relativePath - Path relative to the auxiliary directory
+   * @param content - Text content to record
+   * @returns Full artifact path
+   */
+  async recordAuxiliaryArtifact(relativePath: string, content: string): Promise<string> {
+    await this.ensureInitialized();
+    const filePath = path.join(this.dumpDir, 'auxiliary', relativePath);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, content, 'utf-8');
     return filePath;
   }
 

@@ -1,0 +1,5 @@
+# v17 token-extraction-first prompt test
+# Same 3 tasks that failed in v16 due to identifier/path issues
+overfull-hbox
+kv-store-grpc
+install-windows-3.11

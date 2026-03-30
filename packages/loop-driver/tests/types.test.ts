@@ -44,6 +44,16 @@ describe('LoopConfigSchema', () => {
       parallelReviews: true,
       statusFilePath: '/path/to/status.org',
       forceStrategy: 'PLANNING' as const,
+      ahAsk: {
+        ahBinary: '/usr/local/bin/ah',
+        browserProfile: 'chatgpt-pro',
+        service: 'chatgpt',
+        timeoutSeconds: 180,
+        chromiumPath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        enableResearch: true,
+        enablePlanning: false,
+        enableReview: true,
+      },
     };
 
     const result = LoopConfigSchema.parse(config);
@@ -57,6 +67,9 @@ describe('LoopConfigSchema', () => {
     expect(result.parallelReviews).toBe(true);
     expect(result.statusFilePath).toBe('/path/to/status.org');
     expect(result.forceStrategy).toBe('PLANNING');
+    expect(result.ahAsk?.browserProfile).toBe('chatgpt-pro');
+    expect(result.ahAsk?.timeoutSeconds).toBe(180);
+    expect(result.ahAsk?.enablePlanning).toBe(false);
   });
 
   it('rejects invalid API URL', () => {
@@ -95,6 +108,19 @@ describe('LoopConfigSchema', () => {
       workspace: '/path/to/workspace',
       prompt: 'Test prompt',
       maxIterations: -1,
+    };
+
+    expect(() => LoopConfigSchema.parse(config)).toThrow();
+  });
+
+  it('rejects ahAsk config without a browser profile', () => {
+    const config = {
+      apiBaseUrl: 'http://localhost:8080/api/v1',
+      workspace: '/path/to/workspace',
+      prompt: 'Test prompt',
+      ahAsk: {
+        ahBinary: 'ah',
+      },
     };
 
     expect(() => LoopConfigSchema.parse(config)).toThrow();

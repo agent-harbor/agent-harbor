@@ -36,6 +36,14 @@ import {
   type Milestone,
 } from '@agent-harbor/status-file';
 import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
+import {
+  buildPlanningBriefPrompt,
+  buildResearchPrompt,
+  buildReviewPrompt,
+  collectGitReviewContext,
+  runAhAsk,
+  truncateForAgentContext,
+} from '../ah-ask.js';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
@@ -216,10 +224,20 @@ export class PlanningStrategy implements ExecutionStrategy {
   ): Promise<StatusFile | null> {
     const { config, decision, apiClient, recorder, log, emit } = context;
 
+    if (config.ahAsk?.enableResearch && !decision.researchBrief) {
+      decision.researchBrief = await this.gatherExternalResearchBrief(context);
+    }
+
+    const planningBrief = config.ahAsk?.enablePlanning
+      ? await this.gatherExternalPlanningBrief(context, decision.researchBrief)
+      : undefined;
+
     // Build planning prompt
     const prompt = buildPlanningPrompt({
       taskPrompt: config.prompt,
       planningHints: decision.planningHints,
+      researchBrief: decision.researchBrief,
+      planningBrief,
       workspace: config.workspace,
       statusFilePath,
     });
@@ -845,9 +863,15 @@ export class PlanningStrategy implements ExecutionStrategy {
     milestone: Milestone,
   ): Promise<ReviewerOutput[]> {
     const outputs: ReviewerOutput[] = [];
+    const externalReviewBrief = await this.gatherExternalReviewBrief(context, reviewers, milestone);
 
     for (const reviewerType of reviewers) {
-      const result = await this.executeReviewer(context, reviewerType, milestone);
+      const result = await this.executeReviewer(
+        context,
+        reviewerType,
+        milestone,
+        externalReviewBrief,
+      );
       if (result) {
         outputs.push(result);
       }
@@ -863,13 +887,14 @@ export class PlanningStrategy implements ExecutionStrategy {
     context: StrategyExecutionContext,
     reviewerType: string,
     milestone: Milestone,
+    externalReviewBrief?: string,
   ): Promise<ReviewerOutput | null> {
     const { config, apiClient, recorder, emit, log } = context;
 
     log(`Running reviewer: ${reviewerType}`);
 
     // Build reviewer prompt
-    const prompt = this.buildReviewerPrompt(reviewerType, milestone);
+    const prompt = this.buildReviewerPrompt(reviewerType, milestone, externalReviewBrief);
 
     // Create task
     const taskRequest = this.createTaskRequest(context, 'reviewer', prompt, { reviewerType });
@@ -1222,7 +1247,11 @@ Or if abandoning:
   /**
    * Builds a reviewer prompt.
    */
-  private buildReviewerPrompt(reviewerType: string, milestone: Milestone): string {
+  private buildReviewerPrompt(
+    reviewerType: string,
+    milestone: Milestone,
+    externalReviewBrief?: string,
+  ): string {
     const reviewerInstructions: Record<string, string> = {
       'code-quality': 'Review the code for style, patterns, and best practices. Fix any issues.',
       security: 'Review the code for security vulnerabilities. Fix any issues found.',
@@ -1254,6 +1283,7 @@ Write a JSON file to /tmp/reviewer_output.json with this structure:
 - Make fixes directly in the code where possible
 - Document all changes in your output
 - Blocking issues should only be used for critical problems
+${externalReviewBrief ? `\n## External Review Brief\n${externalReviewBrief}\n` : ''}
 `;
   }
 
@@ -1346,6 +1376,173 @@ Write a JSON file to /tmp/supervisor_decision.json with this structure:
         decision: 'CONTINUE_DEVELOPMENT',
         reasoning: 'Default decision due to parse failure',
       };
+    }
+  }
+
+  /**
+   * Gathers a best-effort browser-backed research brief for status-file
+   * planning.
+   */
+  private async gatherExternalResearchBrief(
+    context: StrategyExecutionContext,
+  ): Promise<string | undefined> {
+    const { config, decision, recorder, log } = context;
+    if (!config.ahAsk?.enableResearch) {
+      return undefined;
+    }
+
+    if (!(await context.pauseCheckpoint())) {
+      return undefined;
+    }
+
+    const prompt = buildResearchPrompt({
+      taskPrompt: config.prompt,
+      workspace: config.workspace,
+      planningHints: decision.planningHints,
+      researchQuestions: decision.researchQuestions,
+    });
+
+    try {
+      if (recorder) {
+        await recorder.recordAuxiliaryArtifact('ah-ask/research-prompt.txt', prompt);
+      }
+
+      log(`Running external research brief via ah ask (${config.ahAsk.service})`);
+      const result = await runAhAsk(config.ahAsk, prompt, {
+        cwd: config.workspace,
+      });
+      const normalized = truncateForAgentContext(result.output);
+
+      if (recorder) {
+        await recorder.recordAuxiliaryArtifact('ah-ask/research-output.md', result.output);
+        if (result.stderr) {
+          await recorder.recordAuxiliaryArtifact('ah-ask/research-stderr.txt', result.stderr);
+        }
+      }
+
+      return normalized;
+    } catch (error) {
+      log(
+        `External research brief failed, continuing without it: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Gathers a best-effort browser-backed planning brief before creating the
+   * status file.
+   */
+  private async gatherExternalPlanningBrief(
+    context: StrategyExecutionContext,
+    researchBrief?: string,
+  ): Promise<string | undefined> {
+    const { config, decision, recorder, log } = context;
+    if (!config.ahAsk?.enablePlanning) {
+      return undefined;
+    }
+
+    if (!(await context.pauseCheckpoint())) {
+      return undefined;
+    }
+
+    const prompt = buildPlanningBriefPrompt({
+      taskPrompt: config.prompt,
+      workspace: config.workspace,
+      planningHints: decision.planningHints,
+      researchBrief,
+    });
+
+    try {
+      if (recorder) {
+        await recorder.recordAuxiliaryArtifact('ah-ask/planning-prompt.txt', prompt);
+      }
+
+      log(`Running external planning brief via ah ask (${config.ahAsk.service})`);
+      const result = await runAhAsk(config.ahAsk, prompt, {
+        cwd: config.workspace,
+      });
+      const normalized = truncateForAgentContext(result.output);
+
+      if (recorder) {
+        await recorder.recordAuxiliaryArtifact('ah-ask/planning-output.md', result.output);
+        if (result.stderr) {
+          await recorder.recordAuxiliaryArtifact('ah-ask/planning-stderr.txt', result.stderr);
+        }
+      }
+
+      return normalized;
+    } catch (error) {
+      log(
+        `External planning brief failed, continuing without it: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Gathers a best-effort browser-backed review brief for the current review
+   * round.
+   */
+  private async gatherExternalReviewBrief(
+    context: StrategyExecutionContext,
+    reviewers: string[],
+    milestone: Milestone,
+  ): Promise<string | undefined> {
+    const { config, recorder, log } = context;
+    if (!config.ahAsk?.enableReview || reviewers.length === 0) {
+      return undefined;
+    }
+
+    if (!(await context.pauseCheckpoint())) {
+      return undefined;
+    }
+
+    const reviewContext = await collectGitReviewContext(config.workspace);
+    const prompt = buildReviewPrompt({
+      taskPrompt: config.prompt,
+      milestone,
+      reviewers,
+      reviewContext,
+    });
+
+    try {
+      const iteration = String(context.state.iteration).padStart(2, '0');
+      if (recorder) {
+        await recorder.recordAuxiliaryArtifact(`ah-ask/review-${iteration}-prompt.txt`, prompt);
+      }
+
+      log(`Running external review brief via ah ask (${config.ahAsk.service})`);
+      const result = await runAhAsk(config.ahAsk, prompt, {
+        cwd: config.workspace,
+      });
+      const normalized = truncateForAgentContext(result.output);
+
+      if (recorder) {
+        await recorder.recordAuxiliaryArtifact(
+          `ah-ask/review-${iteration}-output.md`,
+          result.output,
+        );
+        if (result.stderr) {
+          await recorder.recordAuxiliaryArtifact(
+            `ah-ask/review-${iteration}-stderr.txt`,
+            result.stderr,
+          );
+        }
+      }
+
+      return normalized;
+    } catch (error) {
+      log(
+        `External review brief failed, continuing without it: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return undefined;
     }
   }
 }

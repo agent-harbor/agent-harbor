@@ -30,6 +30,12 @@ export interface PlanningPromptOptions {
   /** Planning hints from Start-Up Agent (if available) */
   planningHints?: PlanningHints | undefined;
 
+  /** Optional external research brief gathered before planning */
+  researchBrief?: string | undefined;
+
+  /** Optional external planning brief focused on milestone design */
+  planningBrief?: string | undefined;
+
   /** Workspace path */
   workspace: string;
 
@@ -263,7 +269,8 @@ Here is a complete example of a well-structured status file:
  * @returns Complete prompt string
  */
 export function buildPlanningPrompt(options: PlanningPromptOptions): string {
-  const { taskPrompt, planningHints, workspace, statusFilePath } = options;
+  const { taskPrompt, planningHints, researchBrief, planningBrief, workspace, statusFilePath } =
+    options;
 
   const sections: string[] = [];
 
@@ -281,6 +288,14 @@ into manageable milestones with clear deliverables and verification criteria.
   // Planning hints if available
   if (planningHints) {
     sections.push(buildPlanningHintsSection(planningHints));
+  }
+
+  if (researchBrief) {
+    sections.push(buildExternalBriefSection('External Research Brief', researchBrief));
+  }
+
+  if (planningBrief) {
+    sections.push(buildExternalBriefSection('External Planning Brief', planningBrief));
   }
 
   // Task-specific section
@@ -385,6 +400,28 @@ Create the status file at: ${statusFilePath}
    - [ ] Total scope is reasonable (not too ambitious)
 
 Begin your analysis and create the status file now.
+`;
+}
+
+/**
+ * Builds an external-brief section for the planning prompt.
+ *
+ * This lets the planning agent benefit from browser-backed context without
+ * requiring web access in the planning session itself.
+ *
+ * @param title - Section title
+ * @param content - External brief content
+ * @returns External brief section string
+ */
+function buildExternalBriefSection(title: string, content: string): string {
+  return `# ${title}
+
+Use this as additional context. Verify and refine it while producing the status
+file instead of copying it mechanically.
+
+\`\`\`
+${content}
+\`\`\`
 `;
 }
 

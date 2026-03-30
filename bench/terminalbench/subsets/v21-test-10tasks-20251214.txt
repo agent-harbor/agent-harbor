@@ -1,0 +1,17 @@
+# V21 Test Subset - 10 tasks
+# Proven (2): overfull-hbox, kv-store-grpc
+# Domain/biology (2): dna-assembly, dna-insert
+# Async (1): cancel-async-tasks
+# Security (2): break-filter-js-from-html, filter-js-from-html
+# Math/ML (2): largest-eigenval, model-extraction-relu-logits
+# Crypto (1): feal-differential-cryptanalysis
+overfull-hbox
+kv-store-grpc
+dna-assembly
+dna-insert
+cancel-async-tasks
+break-filter-js-from-html
+filter-js-from-html
+largest-eigenval
+model-extraction-relu-logits
+feal-differential-cryptanalysis

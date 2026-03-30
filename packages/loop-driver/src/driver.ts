@@ -32,6 +32,7 @@ import { generateSummary } from './dump/summary.js';
 import { StartupAgent } from './phases/startup.js';
 import { suggestStrategy } from './prompts/startup-prompt.js';
 import { getStrategy, isStrategyImplemented } from './strategies/index.js';
+import { PlanningStrategy } from './strategies/planning.js';
 import {
   LoopStateMachine,
   createStateMachineForDump,
@@ -684,6 +685,8 @@ export class LoopDriver {
             endSession: (dir, result) => recorder.endSession(dir, result),
             recordStatusFileSnapshot: (content, label) =>
               recorder.recordStatusFileSnapshot(content, label),
+            recordAuxiliaryArtifact: (relativePath, content) =>
+              recorder.recordAuxiliaryArtifact(relativePath, content),
             recordFeedbackRequest: (id, request) => recorder.recordFeedbackRequest(id, request),
             recordFeedbackResponse: (id, response) => recorder.recordFeedbackResponse(id, response),
           }
@@ -923,13 +926,16 @@ export class LoopDriver {
       }
     }
 
-    // TODO (M15-M16): Implement research phase
-    // 1. Launch research agent with web search access
-    // 2. Collect and synthesize research findings
-    // 3. Transition to PLANNING with research context
+    this.log('Delegating RESEARCH strategy to PLANNING with pre-planning research enabled');
 
-    this.log('RESEARCH strategy stub - actual logic comes in M15-M16');
-    await this.transitionTo('completed', 'RESEARCH stub completed');
+    const planningDecision: StartupDecision = {
+      ...decision,
+      strategy: 'PLANNING',
+    };
+
+    const strategy = new PlanningStrategy();
+    const context = this.createStrategyContext(planningDecision);
+    await strategy.execute(context);
   }
 
   /**

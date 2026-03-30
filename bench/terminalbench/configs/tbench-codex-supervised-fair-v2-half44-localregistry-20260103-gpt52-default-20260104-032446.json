@@ -1,0 +1,122 @@
+{
+    "agents": [
+        {
+            "import_path": "supervised_agent:SupervisedCodexAgent",
+            "kwargs": {
+                "attempt_timeout_sec": 900,
+                "black_box_verifier": false,
+                "instruction_preamble": "You are running under a supervisor loop.\n\n- Do NOT create/modify `/tests` (and do not create a `/tests` directory).\n- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.\n- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.\n",
+                "max_revisions": 3,
+                "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2",
+                "reviewer_after_failures": 2,
+                "reviewer_max_calls": 1,
+                "reviewer_model_name": "gpt-5.2",
+                "reviewer_reasoning_effort": null,
+                "stall_timeout_sec": 300,
+                "verify_interval_sec": 120,
+                "verify_timeout_sec": 180
+            },
+            "max_timeout_sec": null,
+            "model_name": "gpt-5.2",
+            "name": "codex",
+            "override_timeout_sec": null
+        }
+    ],
+    "datasets": [
+        {
+            "download_dir": null,
+            "exclude_task_names": null,
+            "name": "terminal-bench",
+            "overwrite": false,
+            "registry": {
+                "name": null,
+                "path": "vendor/evals/harbor/registry.json"
+            },
+            "task_names": [
+                "video-processing",
+                "torch-tensor-parallelism",
+                "log-summary-date-ranges",
+                "circuit-fibsqrt",
+                "mteb-retrieve",
+                "qemu-alpine-ssh",
+                "mcmc-sampling-stan",
+                "raman-fitting",
+                "gcode-to-text",
+                "path-tracing-reverse",
+                "train-fasttext",
+                "mteb-leaderboard",
+                "fix-git",
+                "cobol-modernization",
+                "query-optimize",
+                "reshard-c4-data",
+                "feal-differential-cryptanalysis",
+                "cancel-async-tasks",
+                "bn-fit-modify",
+                "sanitize-git-repo",
+                "large-scale-text-editing",
+                "nginx-request-logging",
+                "extract-moves-from-video",
+                "sqlite-with-gcov",
+                "dna-insert",
+                "adaptive-rejection-sampler",
+                "hf-model-inference",
+                "gpt2-codegolf",
+                "dna-assembly",
+                "code-from-image",
+                "chess-best-move",
+                "merge-diff-arc-agi-task",
+                "model-extraction-relu-logits",
+                "pytorch-model-recovery",
+                "configure-git-webserver",
+                "llm-inference-batching-scheduler",
+                "tune-mjcf",
+                "torch-pipeline-parallelism",
+                "extract-elf",
+                "qemu-startup",
+                "schemelike-metacircular-eval",
+                "make-doom-for-mips",
+                "protein-assembly",
+                "modernize-scientific-stack"
+            ],
+            "version": "2.0"
+        }
+    ],
+    "debug": false,
+    "environment": {
+        "delete": true,
+        "force_build": false,
+        "kwargs": {},
+        "override_cpus": null,
+        "override_memory_mb": null,
+        "override_storage_mb": null,
+        "type": "docker"
+    },
+    "job_name": "tbench-codex-supervised-fair-v2-half44-localregistry-20260103-gpt52-default-20260104-032446",
+    "jobs_dir": "jobs",
+    "metrics": [],
+    "n_attempts": 1,
+    "orchestrator": {
+        "kwargs": {},
+        "n_concurrent_trials": 1,
+        "quiet": false,
+        "retry": {
+            "exclude_exceptions": [
+                "AgentTimeoutError",
+                "VerifierTimeoutError"
+            ],
+            "include_exceptions": null,
+            "max_retries": 0,
+            "max_wait_sec": 60.0,
+            "min_wait_sec": 1.0,
+            "wait_multiplier": 1.0
+        },
+        "type": "local"
+    },
+    "tasks": [],
+    "timeout_multiplier": 1.0,
+    "verifier": {
+        "disable": false,
+        "max_timeout_sec": null,
+        "override_timeout_sec": null
+    }
+}

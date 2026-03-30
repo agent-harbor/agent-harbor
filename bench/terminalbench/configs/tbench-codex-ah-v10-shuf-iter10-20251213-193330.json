@@ -1,0 +1,197 @@
+{
+    "agents": [
+        {
+            "import_path": null,
+            "kwargs": {
+                "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v10-terminalbench-addendum-autorescue-session-retry-verifier-codex-continuity-context-engineering.md.j2"
+            },
+            "max_timeout_sec": null,
+            "model_name": "gpt-5.1-codex",
+            "name": "codex",
+            "override_timeout_sec": null
+        }
+    ],
+    "datasets": [
+        {
+            "download_dir": null,
+            "exclude_task_names": [
+                "*"
+            ],
+            "name": "terminal-bench",
+            "overwrite": false,
+            "registry": {
+                "name": null,
+                "url": "https://raw.githubusercontent.com/laude-institute/harbor/main/registry.json"
+            },
+            "task_names": null,
+            "version": "2.0"
+        }
+    ],
+    "debug": false,
+    "environment": {
+        "delete": true,
+        "force_build": false,
+        "kwargs": {},
+        "override_cpus": null,
+        "override_memory_mb": null,
+        "override_storage_mb": null,
+        "type": "docker"
+    },
+    "job_name": "tbench-codex-ah-v10-shuf-iter10-20251213-193330",
+    "jobs_dir": "jobs",
+    "metrics": [],
+    "n_attempts": 1,
+    "orchestrator": {
+        "kwargs": {},
+        "n_concurrent_trials": 1,
+        "quiet": false,
+        "retry": {
+            "exclude_exceptions": [
+                "AgentTimeoutError",
+                "VerifierTimeoutError"
+            ],
+            "include_exceptions": null,
+            "max_retries": 0,
+            "max_wait_sec": 60.0,
+            "min_wait_sec": 1.0,
+            "wait_multiplier": 1.0
+        },
+        "type": "local"
+    },
+    "tasks": [
+        {
+            "path": "kv-store-grpc",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "gpt2-codegolf",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "largest-eigenval",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "model-extraction-relu-logits",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "feal-differential-cryptanalysis",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "make-mips-interpreter",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "break-filter-js-from-html",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "dna-assembly",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "make-doom-for-mips",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "dna-insert",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "overfull-hbox",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "mteb-retrieve",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "cancel-async-tasks",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "filter-js-from-html",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "extract-moves-from-video",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        {
+            "path": "install-windows-3.11",
+            "git_url": null,
+            "git_commit_id": null,
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        }
+    ],
+    "timeout_multiplier": 1.0,
+    "verifier": {
+        "disable": false,
+        "max_timeout_sec": null,
+        "override_timeout_sec": null
+    }
+}

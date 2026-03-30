@@ -156,6 +156,56 @@ export type SupervisorDecision = z.infer<typeof SupervisorDecision>;
 // =============================================================================
 
 /**
+ * Configuration for optional `ah ask` augmentation.
+ *
+ * When configured, the loop driver can invoke the browser-backed `ah ask`
+ * command to gather external research, planning, and review guidance from a
+ * pre-authenticated browser profile.
+ */
+export interface AhAskConfig {
+  /** Path to the `ah` binary or command name available on PATH */
+  ahBinary: string;
+
+  /** Browser profile name to use for authenticated web access */
+  browserProfile: string;
+
+  /** Browser-backed service to query (for example, `chatgpt`) */
+  service: string;
+
+  /** Timeout in seconds passed through to `ah ask` */
+  timeoutSeconds: number;
+
+  /**
+   * Optional Chromium or Chrome executable path.
+   *
+   * When set, the loop driver exports this as `AH_CHROMIUM_PATH` so `ah ask`
+   * can use the same visible browser flow used during manual QA.
+   */
+  chromiumPath?: string | undefined;
+
+  /** Whether to gather an external research brief before planning */
+  enableResearch: boolean;
+
+  /** Whether to gather an external planning brief before status-file creation */
+  enablePlanning: boolean;
+
+  /** Whether to gather an external review brief before reviewer sessions */
+  enableReview: boolean;
+}
+
+export const AhAskConfigSchema = z.object({
+  ahBinary: z.string().default('ah'),
+  browserProfile: z.string(),
+  service: z.string().default('chatgpt'),
+  timeoutSeconds: z.number().int().positive().default(120),
+  chromiumPath: z.string().optional(),
+  enableResearch: z.boolean().default(true),
+  enablePlanning: z.boolean().default(true),
+  enableReview: z.boolean().default(true),
+});
+export type ParsedAhAskConfig = z.infer<typeof AhAskConfigSchema>;
+
+/**
  * Configuration for the loop driver.
  *
  * Specifies how the loop driver should execute tasks, including
@@ -200,6 +250,9 @@ export const LoopConfigSchema = z.object({
 
   /** Custom loop modifications from Start-Up Agent */
   customLoop: z.record(z.string(), z.unknown()).optional(),
+
+  /** Optional browser-backed `ah ask` augmentation */
+  ahAsk: AhAskConfigSchema.optional(),
 });
 export type LoopConfig = z.infer<typeof LoopConfigSchema>;
 
@@ -441,6 +494,14 @@ export interface StartupDecision {
    * proceeding with implementation planning.
    */
   researchQuestions?: string[] | undefined;
+
+  /**
+   * External research brief gathered before status-file planning.
+   *
+   * This is populated internally by the loop driver when optional `ah ask`
+   * augmentation is enabled.
+   */
+  researchBrief?: string | undefined;
 
   /**
    * Custom loop configuration for CUSTOM strategy.
@@ -787,6 +848,8 @@ export interface StrategyDumpRecorder {
     },
   ): Promise<void>;
   recordStatusFileSnapshot(content: string, label: string): Promise<string>;
+  /** Record a sidecar artifact such as browser-backed research or review output */
+  recordAuxiliaryArtifact(relativePath: string, content: string): Promise<string>;
   /** Record a feedback request to the dump */
   recordFeedbackRequest(feedbackId: string, request: Record<string, unknown>): Promise<void>;
   /** Record a feedback response to the dump */
