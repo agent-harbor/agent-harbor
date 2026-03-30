@@ -11,7 +11,7 @@ use std::io::Write;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{AgentSelectionViewModel, DashboardFocusState, ModalType};
+use ah_tui::view_model::{AgentSelectionViewModel, DashboardFocusState, ModalState, ModalType};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 fn make_choice(software: AgentSoftware, model: &str, display: &str) -> AgentChoice {
@@ -266,6 +266,61 @@ fn arena_opponent_selection_rejects_same_provider_as_primary() {
         vm.draft_cards[0].selected_agents[0].agent.software,
         AgentSoftware::Codex,
         "expected primary agent to remain Codex (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn arena_opponent_selector_only_lists_cross_provider_candidates() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_opponent_selector_only_lists_cross_provider_candidates");
+
+    let mut vm = common::build_view_model();
+
+    let codex_primary = make_choice(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
+    let codex_alt = make_choice(AgentSoftware::Codex, "gpt-5.1-codex", "GPT-5.1 Codex");
+    let claude = make_choice(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
+
+    vm.available_models = vec![codex_primary.clone(), codex_alt, claude.clone()];
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.draft_cards[0].arena_mode_enabled = true;
+    vm.draft_cards[0].selected_agents = vec![codex_primary, claude.clone()];
+    vm.draft_cards[0].focus_element = CardFocusElement::ArenaOpponentModelSelector;
+
+    vm.open_modal(ModalState::ModelSearch);
+
+    let modal = vm
+        .active_modal
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected opponent selector modal to open"));
+    let ModalType::AgentSelection { options, .. } = &modal.modal_type else {
+        panic!("expected agent selection modal");
+    };
+
+    let visible_options = options
+        .iter()
+        .map(|option| format!("{}:{}", option.group_label, option.name))
+        .collect::<Vec<_>>();
+    let _ = writeln!(log, "visible_options={visible_options:?}");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    let primary_group = AgentSoftware::Codex.display_name();
+    let opponent_group = AgentSoftware::Claude.display_name();
+    assert!(
+        options.iter().all(|option| option.group_label != primary_group),
+        "opponent selector should hide same-provider candidates (log: {})",
+        log_hint
+    );
+    assert!(
+        options.iter().any(|option| option.group_label == opponent_group),
+        "opponent selector should still offer cross-provider choices (log: {})",
+        log_hint
+    );
+    assert!(
+        options
+            .iter()
+            .any(|option| option.name == claude.display_name() && option.count > 0),
+        "current cross-provider opponent should stay selected in the filtered picker (log: {})",
         log_hint
     );
 }

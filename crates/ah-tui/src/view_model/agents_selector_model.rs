@@ -2802,15 +2802,26 @@ impl ViewModel {
             .or(Some(self.focus_element));
         let dashboard_mouse_handoff = self.suspend_dashboard_mouse_input_for_tmux_focus();
 
-        // Multi-session tasks (arena, multi-agent counts, etc.) should remain unzoomed so all
-        // relevant panes stay visible when focusing from the dashboard.
-        let expected_session_count = self.task_cards.iter().find_map(|card_arc| {
-            let card = card_arc.lock().ok()?;
-            (card.id == task_id).then(|| card.metadata.models.iter().map(|m| m.count).sum())
-        });
-        let expected_session_count = expected_session_count
+        // Arena tasks must stay unzoomed when opened from the dashboard so both panes remain
+        // visible. Other multi-session tasks follow the same rule.
+        let (is_active_arena_task, task_card_expected_session_count) = self
+            .task_cards
+            .iter()
+            .find_map(|card_arc| {
+                let card = card_arc.lock().ok()?;
+                (card.id == task_id).then(|| {
+                    (
+                        card.arena.is_some(),
+                        card.metadata.models.iter().map(|m| m.count).sum(),
+                    )
+                })
+            })
+            .unwrap_or((false, 0usize));
+        let expected_session_count =
+            task_card_expected_session_count.max(usize::from(is_active_arena_task) * 2);
+        let expected_session_count = Some(expected_session_count)
             .or_else(|| self.task_session_ids.get(task_id).map(|session_ids| session_ids.len()));
-        let should_zoom = expected_session_count.unwrap_or(1) <= 1;
+        let should_zoom = !is_active_arena_task && expected_session_count.unwrap_or(1) <= 1;
 
         let session_ids = self
             .task_session_ids
@@ -2831,6 +2842,7 @@ impl ViewModel {
             task_id = %task_id,
             ?focused_session_id,
             should_zoom = %should_zoom,
+            is_active_arena_task = %is_active_arena_task,
             session_count = session_ids.len(),
             "focus_task_window: resolved focus parameters"
         );
@@ -11346,6 +11358,27 @@ impl ViewModel {
             }
         }
 
+        let modal_available_models = if matches!(modal_state, ModalState::ModelSearch) {
+            self.get_focused_draft_card().and_then(|card| {
+                if card.arena_mode_enabled
+                    && card.focus_element == CardFocusElement::ArenaOpponentModelSelector
+                {
+                    let primary_software = card.selected_agents.first()?.agent.software;
+                    Some(
+                        self.available_models
+                            .iter()
+                            .filter(|model| model.agent.software != primary_software)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
         let current_draft = self.get_focused_draft_card().map(|card| {
             let selected_agents =
                 if matches!(modal_state, ModalState::ModelSearch) && card.arena_mode_enabled {
@@ -11531,7 +11564,7 @@ impl ViewModel {
             modal_state,
             &self.available_repositories,
             &branch_names,
-            &self.available_models,
+            modal_available_models.as_deref().unwrap_or(&self.available_models),
             &self.settings.default_agents,
             &current_draft,
             self.settings.activity_rows(),
