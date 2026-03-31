@@ -2426,3 +2426,37 @@ requires a live dashboard control socket` followed by tmux session loss).
   - managed attached bootstrap
   - empty-agent baseline preservation
   - managed-attached stop/cleanup behavior
+
+### Guided Explorer Findings (`2026-03-31`)
+
+- New `ah tui explore --policy llm-command --llm-command 'codex exec --json -'`
+  live runs on a fresh named dashboard instance now complete cleanly after the
+  explorer-side fixes for Codex JSON event-stream parsing, timed-out policy
+  child cleanup, and focus-sensitive task-action retries.
+  - Clean validation run:
+    `/tmp/ah-tui-explore-20260331-034649-317bb1f3`
+    (`10/10` steps, `0` recorded failures)
+  - Broader guided exploration run:
+    `/tmp/ah-tui-explore-20260331-040000-5519ea5b`
+    (`40/40` steps, `1` recorded failure)
+- Explorer-only finding from the broader run:
+  - step `36` hit a `policy_error` because `codex exec` timed out after `120s`
+    with partial stdout. The run recovered and continued; this is not a
+    dashboard product bug.
+- Likely product bug found during the broader guided run:
+  - Arena opponent selection still exposes a visible candidate that the draft
+    then rejects as same-provider instead of filtering it out before selection.
+  - Evidence sequence:
+    - step `2` opened `ArenaOpponentModelSelector` and the live inspect
+      snapshot showed `GitHub Copilot (GPT-5.1 Codex)` as a visible selectable
+      opponent option:
+      `/tmp/ah-tui-explore-20260331-040000-5519ea5b/snapshots/step-0002-after.inspect.json`
+    - step `3` clicked that visible option:
+      `/tmp/ah-tui-explore-20260331-040000-5519ea5b/actions.jsonl`
+    - after the click, the opponent remained unchanged and the status bar
+      surfaced `Arena opponent must be a different provider`:
+      `/tmp/ah-tui-explore-20260331-040000-5519ea5b/snapshots/step-0003-after.inspect.json`
+  - Current assessment: likely product inconsistency in the arena-opponent
+    picker/filtering path rather than a live-runner artifact, because the
+    invalid candidate was present in the product-owned inspect surface before
+    the click.
