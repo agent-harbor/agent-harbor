@@ -4940,7 +4940,16 @@ impl fuser::Filesystem for AgentFsFuse {
                         Some((a_ts, m_ts)),
                     )
                 } else {
-                    self.core.utimensat(&client_pid, path, Some((a_ts, m_ts)), 0)
+                    // Always use AT_SYMLINK_NOFOLLOW: the FUSE kernel already
+                    // resolved the correct inode (symlink or target) before
+                    // calling setattr, so the path we have points directly at
+                    // the intended node. Re-following would modify the wrong node.
+                    self.core.utimensat(
+                        &client_pid,
+                        path,
+                        Some((a_ts, m_ts)),
+                        agentfs_core::platform::AT_SYMLINK_NOFOLLOW,
+                    )
                 };
                 if let Err(e) = times_result {
                     reply.error(match e {
