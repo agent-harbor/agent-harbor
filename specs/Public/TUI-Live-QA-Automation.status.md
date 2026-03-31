@@ -266,6 +266,13 @@ Build a "Playwright for the TUI" workflow that can:
     instead of every routine navigation step
   - keep visual verification as a later advisory layer after the structured
     explorer fundamentals are stable
+- The first implementation slice of that explorer roadmap is now in the branch:
+  semantic late-bound click resolution, richer state signatures, coverage
+  scoring, spec-backed transition invariants, seeded episode rotation, and a
+  new mixed local/LLM policy all landed in `ah tui explore`.
+- The immediate next explorer step is to run longer seeded/mixed campaigns on
+  fresh dashboards and decide whether a visual advisory layer is worth the
+  extra latency after the structured explorer settles.
 
 ## Key Source Files
 
@@ -2490,3 +2497,15 @@ requires a live dashboard control socket` followed by tmux session loss).
     semantic late-bound actions first, then coverage/novelty, then
     spec-backed transition invariants, then diversified episodes, then mixed
     local/LLM policy.
+- The next explorer implementation slice is now in the branch as well:
+  - semantic click selectors resolve live target ids at dispatch time instead
+    of freezing brittle modal-option ids in the candidate set
+  - state signatures and coverage scoring now feed both summaries and guided
+    prompts so the explorer can bias away from repeated local loops
+  - transition failures now attach active scenario refs for task-card focus,
+    task-info open/close, launch-options accept behavior, selector open
+    behavior, and the repeated arena-opponent rejection path
+  - seeded episodes now rotate focus across draft authoring, launch options,
+    agent/opponent selection, task lifecycle, and task-info flows
+  - `--policy mixed` now keeps routine exploration local and only escalates to
+    the configured LLM for higher-value modal/repeated states

@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::IsTerminal;
 #[cfg(unix)]
@@ -1244,6 +1244,7 @@ impl CaptureArgs {
 #[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ExplorePolicyKind {
     Random,
+    Mixed,
     #[value(name = "llm-command")]
     LlmCommand,
     #[value(name = "llm-openai")]
@@ -1254,9 +1255,45 @@ impl ExplorePolicyKind {
     fn as_str(&self) -> &'static str {
         match self {
             ExplorePolicyKind::Random => "random",
+            ExplorePolicyKind::Mixed => "mixed",
             ExplorePolicyKind::LlmCommand => "llm-command",
             ExplorePolicyKind::LlmOpenai => "llm-openai",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ExploreEpisodeKind {
+    DraftAuthoring,
+    LaunchOptions,
+    AgentSelection,
+    OpponentSelection,
+    TaskLifecycle,
+    TaskInfo,
+}
+
+impl ExploreEpisodeKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ExploreEpisodeKind::DraftAuthoring => "draft_authoring",
+            ExploreEpisodeKind::LaunchOptions => "launch_options",
+            ExploreEpisodeKind::AgentSelection => "agent_selection",
+            ExploreEpisodeKind::OpponentSelection => "opponent_selection",
+            ExploreEpisodeKind::TaskLifecycle => "task_lifecycle",
+            ExploreEpisodeKind::TaskInfo => "task_info",
+        }
+    }
+
+    fn all() -> &'static [ExploreEpisodeKind] {
+        &[
+            ExploreEpisodeKind::DraftAuthoring,
+            ExploreEpisodeKind::LaunchOptions,
+            ExploreEpisodeKind::AgentSelection,
+            ExploreEpisodeKind::OpponentSelection,
+            ExploreEpisodeKind::TaskLifecycle,
+            ExploreEpisodeKind::TaskInfo,
+        ]
     }
 }
 
@@ -1269,6 +1306,13 @@ impl ExplorePolicyKind {
   ah tui --name checkcheck16 explore \
     --policy llm-command \
     --llm-command 'codex exec --json -'
+
+  # Mixed local/LLM exploration that keeps routine navigation local and
+  # escalates to the configured LLM for higher-value modal or repeated states
+  ah tui --name checkcheck16 explore \
+    --policy mixed \
+    --llm-command 'codex exec --json -' \
+    --allow-launches
 
   # LLM-guided exploration using OpenAI Responses API
   OPENAI_API_KEY=... ah tui --name checkcheck16 explore \
@@ -1313,6 +1357,10 @@ pub struct ExploreArgs {
     #[arg(long, default_value_t = 8)]
     pub history_window: usize,
 
+    /// Number of steps per episode before the explorer rotates to a different seeded focus area.
+    #[arg(long, default_value_t = 16)]
+    pub episode_length: usize,
+
     /// Output directory for manifests, action logs, prompts, and captures.
     #[arg(long, value_name = "DIR")]
     pub out_dir: Option<PathBuf>,
@@ -1352,6 +1400,132 @@ struct ExplorePromptTemplate {
     text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+struct ExploreStateSignature {
+    focus_kind: String,
+    focus_element: Option<String>,
+    modal_kind: Option<String>,
+    visible_task_count: usize,
+    task_statuses: Vec<String>,
+    selected_task_actions: Vec<String>,
+    draft_filled: bool,
+    arena_enabled: bool,
+    arena_non_interactive: bool,
+    sandbox_profile: Option<String>,
+    working_copy_mode: Option<String>,
+    fs_snapshots: Option<String>,
+    provider_families: Vec<String>,
+    status_class: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreCoverageStateStat {
+    visits: usize,
+    signature: ExploreStateSignature,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreCoverageSummary {
+    distinct_states: usize,
+    distinct_transitions: usize,
+    most_visited_states: Vec<ExploreCoverageStateStat>,
+}
+
+#[derive(Default)]
+struct ExploreCoverageMap {
+    visit_counts: HashMap<ExploreStateSignature, usize>,
+    transitions: HashMap<(ExploreStateSignature, String), usize>,
+}
+
+impl ExploreCoverageMap {
+    fn record_visit(&mut self, signature: &ExploreStateSignature) {
+        *self.visit_counts.entry(signature.clone()).or_insert(0) += 1;
+    }
+
+    fn record_transition(&mut self, signature: &ExploreStateSignature, action_id: &str) {
+        *self.transitions.entry((signature.clone(), action_id.to_string())).or_insert(0) += 1;
+    }
+
+    fn visit_count(&self, signature: &ExploreStateSignature) -> usize {
+        self.visit_counts.get(signature).copied().unwrap_or_default()
+    }
+
+    fn transition_count(&self, signature: &ExploreStateSignature, action_id: &str) -> usize {
+        self.transitions
+            .get(&(signature.clone(), action_id.to_string()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn novelty_bonus(&self, signature: &ExploreStateSignature, action_id: &str) -> f64 {
+        (1.0 / (1.0 + self.transition_count(signature, action_id) as f64)).max(0.1)
+    }
+
+    fn summary(&self) -> ExploreCoverageSummary {
+        let mut most_visited_states = self
+            .visit_counts
+            .iter()
+            .map(|(signature, visits)| ExploreCoverageStateStat {
+                visits: *visits,
+                signature: signature.clone(),
+            })
+            .collect::<Vec<_>>();
+        most_visited_states.sort_by(|left, right| {
+            right
+                .visits
+                .cmp(&left.visits)
+                .then_with(|| left.signature.focus_kind.cmp(&right.signature.focus_kind))
+        });
+        most_visited_states.truncate(5);
+
+        ExploreCoverageSummary {
+            distinct_states: self.visit_counts.len(),
+            distinct_transitions: self.transitions.len(),
+            most_visited_states,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreActionEvaluation {
+    novelty_bonus: f64,
+    episode_bonus: f64,
+    effective_weight: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ExploreClickSelector {
+    DraftAction {
+        action: String,
+    },
+    TaskCard {
+        task_id: String,
+    },
+    TaskAction {
+        task_id: String,
+        action: String,
+    },
+    ModalButton {
+        modal_kind: String,
+        action: String,
+    },
+    ModalField {
+        modal_kind: String,
+        field_slug: String,
+        occurrence: usize,
+    },
+    ModalEntry {
+        modal_kind: Option<String>,
+        entry_kind: String,
+        text: String,
+        occurrence: usize,
+    },
+    StableTarget {
+        target_id: String,
+    },
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ExploreAction {
@@ -1359,7 +1533,7 @@ enum ExploreAction {
         id: String,
         label: String,
         weight: u32,
-        target_id: String,
+        selector: ExploreClickSelector,
     },
     DashboardKeys {
         id: String,
@@ -1418,11 +1592,12 @@ impl ExploreAction {
         }
     }
 
-    fn summary_value(&self) -> serde_json::Value {
+    fn summary_value(&self, evaluation: Option<&ExploreActionEvaluation>) -> serde_json::Value {
         serde_json::json!({
             "id": self.id(),
             "label": self.label(),
             "weight": self.weight(),
+            "evaluation": evaluation,
             "detail": self,
         })
     }
@@ -1431,6 +1606,7 @@ impl ExploreAction {
 #[derive(Clone, Debug, serde::Serialize)]
 struct ExploreRecentStep {
     step: usize,
+    episode: String,
     action_id: String,
     label: String,
     before_fingerprint: String,
@@ -1444,7 +1620,10 @@ struct ExplorePolicyRequest {
     step: usize,
     seed: u64,
     policy: String,
+    episode: String,
     state: serde_json::Value,
+    state_signature: ExploreStateSignature,
+    coverage: ExploreCoverageSummary,
     recent_steps: Vec<ExploreRecentStep>,
     candidate_actions: Vec<serde_json::Value>,
 }
@@ -1452,6 +1631,7 @@ struct ExplorePolicyRequest {
 #[derive(Clone, Debug)]
 struct ExploreDecision {
     action_id: String,
+    source: String,
     reason: Option<String>,
     prompt_text: Option<String>,
     raw_output: Option<String>,
@@ -1543,9 +1723,13 @@ impl ExploreOracleCatalog {
 struct ExploreStepRecord {
     step: usize,
     policy: String,
+    episode: String,
+    decision_source: Option<String>,
     chosen_action_id: Option<String>,
     chosen_action_label: Option<String>,
     decision_reason: Option<String>,
+    before_state_signature: ExploreStateSignature,
+    after_state_signature: Option<ExploreStateSignature>,
     before_fingerprint: String,
     after_fingerprint: Option<String>,
     before_snapshot_path: String,
@@ -1567,6 +1751,7 @@ struct ExploreManifest {
     allow_launches: bool,
     max_visible_tasks: usize,
     history_window: usize,
+    episode_length: usize,
     stop_on_failure: bool,
     max_failures: usize,
     instance_name: Option<String>,
@@ -1586,6 +1771,8 @@ struct ExploreSummary {
     failure_count: usize,
     stopped_early: bool,
     oracle_active_scenario_count: usize,
+    coverage: ExploreCoverageSummary,
+    episodes_visited: Vec<String>,
     out_dir: String,
     action_log_path: String,
     summary_path: String,
@@ -1598,6 +1785,9 @@ struct ExploreDecisionInputs<'a> {
     snapshot: &'a serde_json::Value,
     recent_steps: &'a VecDeque<ExploreRecentStep>,
     actions: &'a [ExploreAction],
+    state_signature: &'a ExploreStateSignature,
+    coverage: &'a ExploreCoverageMap,
+    episode: ExploreEpisodeKind,
 }
 
 // The explorer loads its active oracle surface from the same spec documents that
@@ -1772,6 +1962,7 @@ impl ExploreArgs {
             allow_launches: self.allow_launches,
             max_visible_tasks: self.max_visible_tasks,
             history_window: self.history_window,
+            episode_length: self.episode_length.max(1),
             stop_on_failure: self.stop_on_failure,
             max_failures: self.max_failures,
             instance_name: name.map(str::to_string),
@@ -1794,10 +1985,16 @@ impl ExploreArgs {
         let mut completed_steps = 0usize;
         let mut failure_count = 0usize;
         let mut stopped_early = false;
+        let mut coverage = ExploreCoverageMap::default();
+        let mut episodes_visited = HashSet::new();
 
         for step in 0..self.steps {
             let before_snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
             let before_fingerprint = snapshot_fingerprint(&before_snapshot);
+            let before_state_signature = compute_state_signature(&before_snapshot);
+            coverage.record_visit(&before_state_signature);
+            let episode = current_episode_kind(seed, step, self.episode_length);
+            episodes_visited.insert(episode.as_str().to_string());
             let before_snapshot_path =
                 snapshots_dir.join(format!("step-{step:04}-before.inspect.json"));
             write_json_file(&before_snapshot_path, &before_snapshot)?;
@@ -1820,9 +2017,11 @@ impl ExploreArgs {
             let mut policy_response_path = None;
             let mut chosen_action: Option<ExploreAction> = None;
             let mut decision_reason = None;
+            let mut decision_source = None;
             let mut notes = extract_interesting_signals(&before_snapshot, None, None);
             let mut after_snapshot_path = None;
             let mut after_fingerprint = None;
+            let mut after_state_signature = None;
 
             if failures.is_empty() {
                 match self
@@ -1834,6 +2033,9 @@ impl ExploreArgs {
                             snapshot: &before_snapshot,
                             recent_steps: &recent_steps,
                             actions: &actions,
+                            state_signature: &before_state_signature,
+                            coverage: &coverage,
+                            episode,
                         },
                         &mut rng,
                     )
@@ -1853,6 +2055,7 @@ impl ExploreArgs {
                             policy_response_path = Some(path);
                         }
                         decision_reason = decision.reason.clone();
+                        decision_source = Some(decision.source.clone());
 
                         if let Some(action) = actions
                             .iter()
@@ -1899,6 +2102,8 @@ impl ExploreArgs {
                         snapshots_dir.join(format!("step-{step:04}-after.inspect.json"));
                     write_json_file(&after_path, &after_snapshot)?;
                     after_fingerprint = Some(snapshot_fingerprint(&after_snapshot));
+                    let after_signature = compute_state_signature(&after_snapshot);
+                    after_state_signature = Some(after_signature.clone());
                     after_snapshot_path = Some(after_path.display().to_string());
                     notes.extend(extract_interesting_signals(
                         &after_snapshot,
@@ -1906,6 +2111,17 @@ impl ExploreArgs {
                         after_fingerprint.as_deref(),
                     ));
                     failures.extend(evaluate_snapshot_oracle(&after_snapshot, &oracle));
+                    if let Some(action) = chosen_action.as_ref() {
+                        coverage.record_transition(&before_state_signature, action.id());
+                        failures.extend(evaluate_transition_invariants(
+                            action,
+                            &before_state_signature,
+                            &after_signature,
+                            &before_snapshot,
+                            &after_snapshot,
+                            &oracle,
+                        ));
+                    }
                 }
                 Err(err) => failures.push(ExploreFailure::new(
                     "inspect_after_action",
@@ -1924,11 +2140,15 @@ impl ExploreArgs {
             let step_record = ExploreStepRecord {
                 step,
                 policy: self.policy.as_str().to_string(),
+                episode: episode.as_str().to_string(),
+                decision_source,
                 chosen_action_id: chosen_action.as_ref().map(|action| action.id().to_string()),
                 chosen_action_label: chosen_action
                     .as_ref()
                     .map(|action| action.label().to_string()),
                 decision_reason,
+                before_state_signature: before_state_signature.clone(),
+                after_state_signature: after_state_signature.clone(),
                 before_fingerprint: before_fingerprint.clone(),
                 after_fingerprint: after_fingerprint.clone(),
                 before_snapshot_path: before_snapshot_path.display().to_string(),
@@ -1945,6 +2165,7 @@ impl ExploreArgs {
             {
                 recent_steps.push_back(ExploreRecentStep {
                     step,
+                    episode: episode.as_str().to_string(),
                     action_id: action.id().to_string(),
                     label: action.label().to_string(),
                     before_fingerprint,
@@ -1973,6 +2194,12 @@ impl ExploreArgs {
             failure_count,
             stopped_early,
             oracle_active_scenario_count: oracle.active_scenarios.len(),
+            coverage: coverage.summary(),
+            episodes_visited: {
+                let mut values = episodes_visited.into_iter().collect::<Vec<_>>();
+                values.sort();
+                values
+            },
             out_dir: out_dir.display().to_string(),
             action_log_path: action_log_path.display().to_string(),
             summary_path: out_dir.join("summary.json").display().to_string(),
@@ -1995,11 +2222,33 @@ impl ExploreArgs {
         if self.steps == 0 {
             anyhow::bail!("--steps must be greater than 0");
         }
+        if self.episode_length == 0 {
+            anyhow::bail!("--episode-length must be greater than 0");
+        }
         if self.max_failures == 0 {
             anyhow::bail!("--max-failures must be greater than 0");
         }
         match self.policy {
             ExplorePolicyKind::Random => {}
+            ExplorePolicyKind::Mixed => {
+                if self
+                    .llm_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                    && self
+                        .openai_api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                {
+                    anyhow::bail!(
+                        "--policy mixed requires either --llm-command or --openai-api-key / OPENAI_API_KEY"
+                    );
+                }
+            }
             ExplorePolicyKind::LlmCommand => {
                 if self
                     .llm_command
@@ -2028,26 +2277,95 @@ impl ExploreArgs {
         Ok(())
     }
 
+    fn mixed_llm_backend(&self) -> anyhow::Result<ExplorePolicyKind> {
+        if self
+            .llm_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some()
+        {
+            return Ok(ExplorePolicyKind::LlmCommand);
+        }
+        if self
+            .openai_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_some()
+        {
+            return Ok(ExplorePolicyKind::LlmOpenai);
+        }
+        anyhow::bail!(
+            "--policy mixed requires either --llm-command or --openai-api-key / OPENAI_API_KEY"
+        )
+    }
+
     async fn choose_action(
         &self,
         inputs: ExploreDecisionInputs<'_>,
         rng: &mut StdRng,
     ) -> anyhow::Result<ExploreDecision> {
+        if inputs.step.is_multiple_of(self.episode_length.max(1)) {
+            if let Some(action) = maybe_choose_episode_setup_action(
+                inputs.actions,
+                inputs.snapshot,
+                inputs.episode,
+                self.allow_launches,
+            ) {
+                return Ok(ExploreDecision {
+                    action_id: action.id().to_string(),
+                    source: "episode-setup".to_string(),
+                    reason: Some(format!(
+                        "seeded episode preamble for {}",
+                        inputs.episode.as_str()
+                    )),
+                    prompt_text: None,
+                    raw_output: None,
+                });
+            }
+        }
+
+        let coverage_summary = inputs.coverage.summary();
         let request = ExplorePolicyRequest {
             run_id: inputs.run_id.to_string(),
             step: inputs.step,
             seed: inputs.seed,
             policy: self.policy.as_str().to_string(),
+            episode: inputs.episode.as_str().to_string(),
             state: summarize_snapshot_for_policy(inputs.snapshot),
+            state_signature: inputs.state_signature.clone(),
+            coverage: coverage_summary,
             recent_steps: inputs.recent_steps.iter().cloned().collect(),
-            candidate_actions: inputs.actions.iter().map(ExploreAction::summary_value).collect(),
+            candidate_actions: inputs
+                .actions
+                .iter()
+                .map(|action| {
+                    let evaluation = evaluate_action(
+                        action,
+                        inputs.coverage,
+                        inputs.state_signature,
+                        inputs.episode,
+                        inputs.snapshot,
+                    );
+                    action.summary_value(Some(&evaluation))
+                })
+                .collect(),
         };
 
         match self.policy {
             ExplorePolicyKind::Random => {
-                let action = choose_weighted_random_action(inputs.actions, rng)?;
+                let action = choose_weighted_random_action(
+                    inputs.actions,
+                    rng,
+                    inputs.coverage,
+                    inputs.state_signature,
+                    inputs.episode,
+                    inputs.snapshot,
+                )?;
                 Ok(ExploreDecision {
                     action_id: action.id().to_string(),
+                    source: "random".to_string(),
                     reason: Some(format!(
                         "selected by seeded weighted random policy (weight={})",
                         action.weight()
@@ -2055,6 +2373,63 @@ impl ExploreArgs {
                     prompt_text: None,
                     raw_output: None,
                 })
+            }
+            ExplorePolicyKind::Mixed => {
+                if should_use_llm_for_step(
+                    inputs.snapshot,
+                    inputs.state_signature,
+                    inputs.coverage,
+                    inputs.episode,
+                    inputs.actions,
+                ) {
+                    let prompt_text = build_llm_policy_prompt(&request)?;
+                    let mut decision = match self.mixed_llm_backend()? {
+                        ExplorePolicyKind::LlmCommand => {
+                            query_llm_command_policy(
+                                self.llm_command.as_deref().expect("validated llm command"),
+                                &prompt_text,
+                                inputs.actions,
+                                self.llm_timeout_secs,
+                            )
+                            .await?
+                        }
+                        ExplorePolicyKind::LlmOpenai => {
+                            query_openai_policy(
+                                self.openai_api_key.as_deref().expect("validated api key"),
+                                &self.openai_base_url,
+                                &self.openai_model,
+                                &prompt_text,
+                                inputs.actions,
+                                self.llm_timeout_secs,
+                            )
+                            .await?
+                        }
+                        ExplorePolicyKind::Random | ExplorePolicyKind::Mixed => {
+                            unreachable!("mixed_llm_backend only returns llm policies")
+                        }
+                    };
+                    decision.source = "mixed-llm".to_string();
+                    Ok(decision)
+                } else {
+                    let action = choose_weighted_random_action(
+                        inputs.actions,
+                        rng,
+                        inputs.coverage,
+                        inputs.state_signature,
+                        inputs.episode,
+                        inputs.snapshot,
+                    )?;
+                    Ok(ExploreDecision {
+                        action_id: action.id().to_string(),
+                        source: "mixed-local".to_string(),
+                        reason: Some(format!(
+                            "mixed policy kept routine navigation local during {}",
+                            inputs.episode.as_str()
+                        )),
+                        prompt_text: None,
+                        raw_output: None,
+                    })
+                }
             }
             ExplorePolicyKind::LlmCommand => {
                 let prompt_text = build_llm_policy_prompt(&request)?;
@@ -2174,6 +2549,258 @@ fn load_explore_prompt_templates(
     ])
 }
 
+fn selected_draft_snapshot(snapshot: &serde_json::Value) -> Option<&serde_json::Value> {
+    snapshot
+        .pointer("/dashboard/drafts/0")
+        .or_else(|| snapshot.pointer("/dashboard/selected_draft_task"))
+}
+
+fn dashboard_status_text(snapshot: &serde_json::Value) -> Option<String> {
+    if let Some(text) = snapshot
+        .pointer("/dashboard/status_bar_text")
+        .and_then(|value| value.as_str())
+        .filter(|text| !text.trim().is_empty())
+    {
+        return Some(text.trim().to_string());
+    }
+
+    snapshot
+        .pointer("/dashboard/status_bar")
+        .and_then(|value| value.as_object())
+        .and_then(|status| {
+            status
+                .get("error_message")
+                .and_then(|value| value.as_str())
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    status
+                        .get("status_message")
+                        .and_then(|value| value.as_str())
+                        .filter(|text| !text.trim().is_empty())
+                })
+        })
+        .map(str::to_string)
+}
+
+fn classify_dashboard_status(snapshot: &serde_json::Value) -> Option<String> {
+    let text = dashboard_status_text(snapshot)?;
+    let lower = text.to_ascii_lowercase();
+    let class = if lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("unknown")
+        || lower.contains("must be")
+    {
+        "error"
+    } else if lower.contains("launch")
+        || lower.contains("running")
+        || lower.contains("loading")
+        || lower.contains("saving")
+    {
+        "busy"
+    } else if lower.contains("ready")
+        || lower.contains("restored")
+        || lower.contains("completed")
+        || lower.contains("ok")
+    {
+        "info"
+    } else {
+        "status"
+    };
+    Some(class.to_string())
+}
+
+fn provider_family_for_label(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("claude") {
+        "anthropic".to_string()
+    } else if lower.contains("gemini") || lower.contains("google") {
+        "google".to_string()
+    } else if lower.contains("copilot") || lower.contains("github") {
+        "github".to_string()
+    } else if lower.contains("gpt") || lower.contains("codex") || lower.contains("openai") {
+        "openai".to_string()
+    } else if lower.contains("qwen") {
+        "qwen".to_string()
+    } else {
+        lower.split_whitespace().next().unwrap_or("unknown").to_string()
+    }
+}
+
+fn selected_task_actions_for_signature(snapshot: &serde_json::Value) -> Vec<String> {
+    let focus_task_id =
+        snapshot.pointer("/dashboard/focus/task_id").and_then(|value| value.as_str());
+
+    let mut actions = snapshot
+        .pointer("/dashboard/selected_task/actions")
+        .and_then(|value| value.as_array())
+        .map(|actions| {
+            actions
+                .iter()
+                .filter_map(|action| action.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !actions.is_empty() {
+        actions.sort();
+        actions.dedup();
+        return actions;
+    }
+
+    if let Some(task_id) = focus_task_id {
+        if let Some(task_actions) = snapshot
+            .pointer("/dashboard/visible_tasks")
+            .and_then(|value| value.as_array())
+            .and_then(|tasks| {
+                tasks.iter().find_map(|task| {
+                    (task.get("task_id").and_then(|value| value.as_str()) == Some(task_id)).then(
+                        || {
+                            task.get("actions").and_then(|value| value.as_array()).map(|actions| {
+                                actions
+                                    .iter()
+                                    .filter_map(|action| action.as_str().map(str::to_string))
+                                    .collect::<Vec<_>>()
+                            })
+                        },
+                    )?
+                })
+            })
+        {
+            actions = task_actions;
+        }
+    }
+
+    actions.sort();
+    actions.dedup();
+    actions
+}
+
+fn compute_state_signature(snapshot: &serde_json::Value) -> ExploreStateSignature {
+    let focus_kind = snapshot
+        .pointer("/dashboard/focus/kind")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let focus_element = snapshot
+        .pointer("/dashboard/focus/element")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            snapshot
+                .pointer("/dashboard/focus/task_id")
+                .and_then(|value| value.as_str())
+                .map(|task_id| format!("task:{task_id}"))
+        });
+    let modal_kind = snapshot
+        .pointer("/dashboard/active_modal/kind")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let visible_task_count = snapshot
+        .pointer("/dashboard/visible_tasks")
+        .and_then(|value| value.as_array())
+        .map(Vec::len)
+        .unwrap_or_default();
+    let mut task_statuses = snapshot
+        .pointer("/dashboard/visible_tasks")
+        .and_then(|value| value.as_array())
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|task| task.get("status").and_then(|value| value.as_str()))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    task_statuses.sort();
+
+    let draft = selected_draft_snapshot(snapshot);
+    let mut provider_families = draft
+        .and_then(|draft| draft.get("selected_agents").and_then(|value| value.as_array()))
+        .map(|agents| {
+            agents
+                .iter()
+                .filter_map(|agent| agent.as_str())
+                .map(provider_family_for_label)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    provider_families.sort();
+    provider_families.dedup();
+
+    ExploreStateSignature {
+        focus_kind,
+        focus_element,
+        modal_kind,
+        visible_task_count,
+        task_statuses,
+        selected_task_actions: selected_task_actions_for_signature(snapshot),
+        draft_filled: draft
+            .and_then(|draft| draft.get("description").and_then(|value| value.as_str()))
+            .is_some_and(|value| !value.trim().is_empty()),
+        arena_enabled: draft
+            .and_then(|draft| draft.get("arena_mode_enabled").and_then(|value| value.as_bool()))
+            .unwrap_or(false),
+        arena_non_interactive: draft
+            .and_then(|draft| draft.get("arena_non_interactive").and_then(|value| value.as_bool()))
+            .unwrap_or(false),
+        sandbox_profile: draft
+            .and_then(|draft| draft.get("sandbox_profile").and_then(|value| value.as_str()))
+            .map(str::to_string),
+        working_copy_mode: draft
+            .and_then(|draft| draft.get("working_copy_mode").and_then(|value| value.as_str()))
+            .map(str::to_string),
+        fs_snapshots: draft
+            .and_then(|draft| draft.get("fs_snapshots").and_then(|value| value.as_str()))
+            .map(str::to_string),
+        provider_families,
+        status_class: classify_dashboard_status(snapshot),
+    }
+}
+
+fn current_episode_kind(seed: u64, step: usize, episode_length: usize) -> ExploreEpisodeKind {
+    let kinds = ExploreEpisodeKind::all();
+    let episode_length = episode_length.max(1);
+    let offset = (seed as usize) % kinds.len();
+    kinds[(offset + (step / episode_length)) % kinds.len()]
+}
+
+fn normalize_explore_text(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn slugify_explore_id_fragment(value: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in value.chars().flat_map(|ch| ch.to_lowercase()) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "item".to_string()
+    } else {
+        slug
+    }
+}
+
+fn dashboard_target_id_set(snapshot: &serde_json::Value) -> HashSet<String> {
+    snapshot
+        .pointer("/dashboard/targets")
+        .and_then(|value| value.as_array())
+        .map(|targets| {
+            targets
+                .iter()
+                .filter_map(|target| target.get("id").and_then(|value| value.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn enumerate_explore_actions(
     snapshot: &serde_json::Value,
     prompts: &[ExplorePromptTemplate],
@@ -2182,16 +2809,7 @@ fn enumerate_explore_actions(
 ) -> Vec<ExploreAction> {
     let mut actions = Vec::new();
     let mut seen = HashSet::new();
-    let target_id_set = snapshot
-        .pointer("/dashboard/targets")
-        .and_then(|value| value.as_array())
-        .map(|targets| {
-            targets
-                .iter()
-                .filter_map(|target| target.get("id").and_then(|value| value.as_str()))
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
+    let target_id_set = dashboard_target_id_set(snapshot);
     let active_modal_kind = snapshot
         .pointer("/dashboard/active_modal/kind")
         .and_then(|value| value.as_str());
@@ -2207,10 +2825,14 @@ fn enumerate_explore_actions(
 
     if let Some(targets) = snapshot.pointer("/dashboard/targets").and_then(|value| value.as_array())
     {
+        let mut modal_field_occurrences = HashMap::new();
         for target in targets {
             let Some(target_id) = target.get("id").and_then(|value| value.as_str()) else {
                 continue;
             };
+            if target_id.starts_with("modal-option:") || target_id.starts_with("modal-group:") {
+                continue;
+            }
             if !is_safe_explore_target(target_id, allow_launches) {
                 continue;
             }
@@ -2222,14 +2844,16 @@ fn enumerate_explore_actions(
                 max_visible_tasks,
                 active_modal_kind,
             );
-            if weight == 0 || !seen.insert(format!("click:{target_id}")) {
+            let selector = click_selector_for_target_id(target_id, &mut modal_field_occurrences);
+            let action_id = click_action_id_for_selector(&selector);
+            if weight == 0 || !seen.insert(action_id.clone()) {
                 continue;
             }
             actions.push(ExploreAction::ClickTarget {
-                id: format!("click:{target_id}"),
-                label: describe_target_id(target_id),
+                id: action_id,
+                label: describe_click_selector(&selector),
                 weight,
-                target_id: target_id.to_string(),
+                selector,
             });
         }
     }
@@ -2238,6 +2862,7 @@ fn enumerate_explore_actions(
         .pointer("/dashboard/active_modal/options")
         .and_then(|value| value.as_array())
     {
+        let mut option_occurrences = HashMap::new();
         for option in options {
             let Some(target_id) = option.get("id").and_then(|value| value.as_str()) else {
                 continue;
@@ -2249,19 +2874,35 @@ fn enumerate_explore_actions(
                 continue;
             }
 
-            let weight = if option.get("kind").and_then(|value| value.as_str()) == Some("option") {
-                8
-            } else {
-                2
+            let option_kind =
+                option.get("kind").and_then(|value| value.as_str()).unwrap_or("option");
+            let option_text =
+                option.get("text").and_then(|value| value.as_str()).unwrap_or(target_id);
+            let occurrence = next_occurrence_index(
+                &mut option_occurrences,
+                &format!(
+                    "{}:{}:{}",
+                    active_modal_kind.unwrap_or("modal"),
+                    option_kind,
+                    normalize_explore_text(option_text)
+                ),
+            );
+            let selector = ExploreClickSelector::ModalEntry {
+                modal_kind: active_modal_kind.map(str::to_string),
+                entry_kind: option_kind.to_string(),
+                text: option_text.to_string(),
+                occurrence,
             };
-            if !seen.insert(format!("click:{target_id}")) {
+            let weight = if option_kind == "option" { 8 } else { 2 };
+            let action_id = click_action_id_for_selector(&selector);
+            if !seen.insert(action_id.clone()) {
                 continue;
             }
             actions.push(ExploreAction::ClickTarget {
-                id: format!("click:{target_id}"),
-                label: describe_target_id(target_id),
+                id: action_id,
+                label: describe_click_selector(&selector),
                 weight,
-                target_id: target_id.to_string(),
+                selector,
             });
         }
     }
@@ -2318,6 +2959,147 @@ fn enumerate_explore_actions(
 
     actions.sort_by(|left, right| left.id().cmp(right.id()));
     actions
+}
+
+fn next_occurrence_index(counts: &mut HashMap<String, usize>, key: &str) -> usize {
+    let value = counts.entry(key.to_string()).or_insert(0);
+    let current = *value;
+    *value += 1;
+    current
+}
+
+fn click_selector_for_target_id(
+    target_id: &str,
+    modal_field_occurrences: &mut HashMap<String, usize>,
+) -> ExploreClickSelector {
+    if let Some(action) = target_id.strip_prefix("draft-action:") {
+        return ExploreClickSelector::DraftAction {
+            action: action.to_string(),
+        };
+    }
+    if let Some(task_id) = target_id.strip_prefix("task-card:") {
+        return ExploreClickSelector::TaskCard {
+            task_id: task_id.to_string(),
+        };
+    }
+    if let Some(rest) = target_id.strip_prefix("task-action:") {
+        let mut parts = rest.split(':');
+        let task_id = parts.next().unwrap_or_default();
+        let action = parts.next().unwrap_or_default();
+        return ExploreClickSelector::TaskAction {
+            task_id: task_id.to_string(),
+            action: action.to_string(),
+        };
+    }
+    if let Some(rest) = target_id.strip_prefix("modal-button:") {
+        let mut parts = rest.split(':');
+        let modal_kind = parts.next().unwrap_or_default();
+        let action = parts.next().unwrap_or_default();
+        return ExploreClickSelector::ModalButton {
+            modal_kind: modal_kind.to_string(),
+            action: action.to_string(),
+        };
+    }
+    if let Some(rest) = target_id.strip_prefix("modal-field:") {
+        let parts = rest.split(':').collect::<Vec<_>>();
+        if parts.len() >= 3 {
+            let modal_kind = parts[0];
+            let field_slug = parts.last().copied().unwrap_or_default();
+            let occurrence = next_occurrence_index(
+                modal_field_occurrences,
+                &format!("{}:{}", modal_kind, field_slug),
+            );
+            return ExploreClickSelector::ModalField {
+                modal_kind: modal_kind.to_string(),
+                field_slug: field_slug.to_string(),
+                occurrence,
+            };
+        }
+    }
+    ExploreClickSelector::StableTarget {
+        target_id: target_id.to_string(),
+    }
+}
+
+fn click_action_id_for_selector(selector: &ExploreClickSelector) -> String {
+    match selector {
+        ExploreClickSelector::DraftAction { action } => format!("click:draft-action:{action}"),
+        ExploreClickSelector::TaskCard { task_id } => format!("click:task-card:{task_id}"),
+        ExploreClickSelector::TaskAction { task_id, action } => {
+            format!("click:task-action:{task_id}:{action}")
+        }
+        ExploreClickSelector::ModalButton { modal_kind, action } => {
+            format!("click:modal-button:{modal_kind}:{action}")
+        }
+        ExploreClickSelector::ModalField {
+            modal_kind,
+            field_slug,
+            occurrence,
+        } => {
+            if *occurrence == 0 {
+                format!("click:modal-field:{modal_kind}:{field_slug}")
+            } else {
+                format!("click:modal-field:{modal_kind}:{field_slug}:{occurrence}")
+            }
+        }
+        ExploreClickSelector::ModalEntry {
+            modal_kind,
+            entry_kind,
+            text,
+            occurrence,
+        } => {
+            let modal_kind = modal_kind.as_deref().unwrap_or("modal");
+            let slug = slugify_explore_id_fragment(text);
+            if *occurrence == 0 {
+                format!("click:modal-{entry_kind}:{modal_kind}:{slug}")
+            } else {
+                format!("click:modal-{entry_kind}:{modal_kind}:{slug}:{occurrence}")
+            }
+        }
+        ExploreClickSelector::StableTarget { target_id } => format!("click:{target_id}"),
+    }
+}
+
+fn describe_click_selector(selector: &ExploreClickSelector) -> String {
+    match selector {
+        ExploreClickSelector::DraftAction { action } => {
+            format!("draft action {}", action.replace('-', " "))
+        }
+        ExploreClickSelector::TaskCard { task_id } => {
+            format!("Select task card {}", short_identifier(task_id))
+        }
+        ExploreClickSelector::TaskAction { task_id, action } => {
+            format!(
+                "{} task {}",
+                action.replace('-', " "),
+                short_identifier(task_id)
+            )
+        }
+        ExploreClickSelector::ModalButton { modal_kind, action } => {
+            format!("{} button in {}", action.replace('-', " "), modal_kind)
+        }
+        ExploreClickSelector::ModalField {
+            modal_kind,
+            field_slug,
+            ..
+        } => format!(
+            "Focus {} field in {}",
+            field_slug.replace('-', " "),
+            modal_kind
+        ),
+        ExploreClickSelector::ModalEntry {
+            modal_kind,
+            entry_kind,
+            text,
+            ..
+        } => format!(
+            "Select {} '{}' in {}",
+            entry_kind,
+            normalize_explore_text(text),
+            modal_kind.as_deref().unwrap_or("modal")
+        ),
+        ExploreClickSelector::StableTarget { target_id } => describe_target_id(target_id),
+    }
 }
 
 fn is_safe_explore_target(target_id: &str, allow_launches: bool) -> bool {
@@ -2488,18 +3270,258 @@ fn dashboard_navigation_actions(
     actions
 }
 
+fn episode_bonus_for_action(
+    episode: ExploreEpisodeKind,
+    action: &ExploreAction,
+    snapshot: &serde_json::Value,
+) -> f64 {
+    let active_modal_kind = snapshot
+        .pointer("/dashboard/active_modal/kind")
+        .and_then(|value| value.as_str());
+    let focus_element =
+        snapshot.pointer("/dashboard/focus/element").and_then(|value| value.as_str());
+    match episode {
+        ExploreEpisodeKind::DraftAuthoring => match action {
+            ExploreAction::ReplaceDraftText { .. } => 3.2,
+            ExploreAction::ClickTarget { selector, .. } => match selector {
+                ExploreClickSelector::DraftAction { action }
+                    if matches!(
+                        action.as_str(),
+                        "new-task" | "arena" | "repository" | "branch"
+                    ) =>
+                {
+                    2.8
+                }
+                _ => 1.0,
+            },
+            _ => 1.0,
+        },
+        ExploreEpisodeKind::LaunchOptions => match action {
+            ExploreAction::ClickTarget { selector, .. } => match selector {
+                ExploreClickSelector::DraftAction { action } if action == "advanced" => 3.5,
+                ExploreClickSelector::ModalButton { modal_kind, .. }
+                | ExploreClickSelector::ModalField { modal_kind, .. }
+                    if modal_kind == "launch_options" =>
+                {
+                    3.0
+                }
+                _ => 1.0,
+            },
+            _ => 1.0,
+        },
+        ExploreEpisodeKind::AgentSelection => match action {
+            ExploreAction::ClickTarget { selector, .. } => match selector {
+                ExploreClickSelector::DraftAction { action } if action == "agent" => 3.5,
+                ExploreClickSelector::ModalEntry { modal_kind, .. }
+                    if modal_kind.as_deref() == Some("agent_selector")
+                        && focus_element != Some("ArenaOpponentModelSelector") =>
+                {
+                    3.0
+                }
+                _ => 1.0,
+            },
+            _ => 1.0,
+        },
+        ExploreEpisodeKind::OpponentSelection => match action {
+            ExploreAction::ClickTarget { selector, .. } => match selector {
+                ExploreClickSelector::DraftAction { action }
+                    if matches!(action.as_str(), "arena" | "opponent-agent") =>
+                {
+                    3.5
+                }
+                ExploreClickSelector::ModalEntry { modal_kind, .. }
+                    if modal_kind.as_deref() == Some("agent_selector")
+                        && focus_element == Some("ArenaOpponentModelSelector") =>
+                {
+                    3.2
+                }
+                _ => 1.0,
+            },
+            _ => 1.0,
+        },
+        ExploreEpisodeKind::TaskLifecycle => match action {
+            ExploreAction::ClickTarget { selector, .. } => match selector {
+                ExploreClickSelector::TaskCard { .. } | ExploreClickSelector::TaskAction { .. } => {
+                    2.8
+                }
+                ExploreClickSelector::DraftAction { action } if action == "go" => 3.0,
+                _ => 1.0,
+            },
+            ExploreAction::ActiveKeys { .. } => 1.8,
+            _ => 1.0,
+        },
+        ExploreEpisodeKind::TaskInfo => match action {
+            ExploreAction::ClickTarget { selector, .. } => match selector {
+                ExploreClickSelector::TaskAction { action, .. } if action == "info" => 3.5,
+                ExploreClickSelector::TaskCard { .. } => 1.6,
+                _ => 1.0,
+            },
+            ExploreAction::DashboardKeys { id, .. }
+                if id == "dashboard:Escape" && active_modal_kind == Some("task_info") =>
+            {
+                3.0
+            }
+            _ => 1.0,
+        },
+    }
+}
+
+fn evaluate_action(
+    action: &ExploreAction,
+    coverage: &ExploreCoverageMap,
+    state_signature: &ExploreStateSignature,
+    episode: ExploreEpisodeKind,
+    snapshot: &serde_json::Value,
+) -> ExploreActionEvaluation {
+    let novelty_bonus = coverage.novelty_bonus(state_signature, action.id());
+    let episode_bonus = episode_bonus_for_action(episode, action, snapshot);
+    ExploreActionEvaluation {
+        novelty_bonus,
+        episode_bonus,
+        effective_weight: f64::from(action.weight().max(1)) * novelty_bonus * episode_bonus,
+    }
+}
+
+fn should_use_llm_for_step(
+    snapshot: &serde_json::Value,
+    state_signature: &ExploreStateSignature,
+    coverage: &ExploreCoverageMap,
+    episode: ExploreEpisodeKind,
+    actions: &[ExploreAction],
+) -> bool {
+    if state_signature.status_class.as_deref() == Some("error") {
+        return true;
+    }
+    if coverage.visit_count(state_signature) >= 3 {
+        return true;
+    }
+    if snapshot.pointer("/dashboard/active_modal/kind").is_some() {
+        return actions.iter().any(|action| {
+            matches!(
+                action,
+                ExploreAction::ClickTarget {
+                    selector: ExploreClickSelector::ModalEntry { .. }
+                        | ExploreClickSelector::ModalButton { .. }
+                        | ExploreClickSelector::ModalField { .. },
+                    ..
+                }
+            )
+        });
+    }
+    matches!(
+        episode,
+        ExploreEpisodeKind::LaunchOptions
+            | ExploreEpisodeKind::AgentSelection
+            | ExploreEpisodeKind::OpponentSelection
+            | ExploreEpisodeKind::TaskInfo
+    )
+}
+
+fn maybe_choose_episode_setup_action<'a>(
+    actions: &'a [ExploreAction],
+    snapshot: &serde_json::Value,
+    episode: ExploreEpisodeKind,
+    allow_launches: bool,
+) -> Option<&'a ExploreAction> {
+    let active_modal_kind = snapshot
+        .pointer("/dashboard/active_modal/kind")
+        .and_then(|value| value.as_str());
+    let focus_element =
+        snapshot.pointer("/dashboard/focus/element").and_then(|value| value.as_str());
+    let visible_task_count = snapshot
+        .pointer("/dashboard/visible_tasks")
+        .and_then(|value| value.as_array())
+        .map(Vec::len)
+        .unwrap_or_default();
+
+    match episode {
+        ExploreEpisodeKind::DraftAuthoring => actions
+            .iter()
+            .find(|action| matches!(action, ExploreAction::ReplaceDraftText { .. })),
+        ExploreEpisodeKind::LaunchOptions if active_modal_kind != Some("launch_options") => {
+            actions.iter().find(|action| action.id() == "click:draft-action:advanced")
+        }
+        ExploreEpisodeKind::AgentSelection
+            if active_modal_kind != Some("agent_selector")
+                || focus_element == Some("TaskDescription") =>
+        {
+            actions.iter().find(|action| action.id() == "click:draft-action:agent")
+        }
+        ExploreEpisodeKind::OpponentSelection if active_modal_kind != Some("agent_selector") => {
+            actions
+                .iter()
+                .find(|action| action.id() == "click:draft-action:opponent-agent")
+                .or_else(|| actions.iter().find(|action| action.id() == "click:draft-action:arena"))
+        }
+        ExploreEpisodeKind::TaskLifecycle if visible_task_count == 0 && allow_launches => actions
+            .iter()
+            .find(|action| action.id() == "click:draft-action:go")
+            .or_else(|| {
+                actions
+                    .iter()
+                    .find(|action| matches!(action, ExploreAction::ReplaceDraftText { .. }))
+            }),
+        ExploreEpisodeKind::TaskLifecycle => actions.iter().find(|action| {
+            matches!(
+                action,
+                ExploreAction::ClickTarget {
+                    selector: ExploreClickSelector::TaskCard { .. }
+                        | ExploreClickSelector::TaskAction { .. },
+                    ..
+                }
+            )
+        }),
+        ExploreEpisodeKind::TaskInfo if active_modal_kind != Some("task_info") => actions
+            .iter()
+            .find(|action| {
+                matches!(
+                    action,
+                    ExploreAction::ClickTarget {
+                        selector: ExploreClickSelector::TaskAction { action, .. },
+                        ..
+                    } if action == "info"
+                )
+            })
+            .or_else(|| {
+                actions.iter().find(|action| {
+                    matches!(
+                        action,
+                        ExploreAction::ClickTarget {
+                            selector: ExploreClickSelector::TaskCard { .. },
+                            ..
+                        }
+                    )
+                })
+            }),
+        _ => None,
+    }
+}
+
 fn choose_weighted_random_action<'a>(
     actions: &'a [ExploreAction],
     rng: &mut StdRng,
+    coverage: &ExploreCoverageMap,
+    state_signature: &ExploreStateSignature,
+    episode: ExploreEpisodeKind,
+    snapshot: &serde_json::Value,
 ) -> anyhow::Result<&'a ExploreAction> {
-    let total_weight = actions.iter().map(|action| u64::from(action.weight().max(1))).sum::<u64>();
+    let total_weight = actions
+        .iter()
+        .map(|action| {
+            let evaluation = evaluate_action(action, coverage, state_signature, episode, snapshot);
+            evaluation.effective_weight.ceil().max(1.0) as u64
+        })
+        .sum::<u64>();
     if total_weight == 0 {
         anyhow::bail!("The candidate action set had zero total weight");
     }
 
     let mut remaining = rng.gen_range(0..total_weight);
     for action in actions {
-        let weight = u64::from(action.weight().max(1));
+        let weight = evaluate_action(action, coverage, state_signature, episode, snapshot)
+            .effective_weight
+            .ceil()
+            .max(1.0) as u64;
         if remaining < weight {
             return Ok(action);
         }
@@ -2511,9 +3533,10 @@ fn choose_weighted_random_action<'a>(
 
 fn summarize_snapshot_for_policy(snapshot: &serde_json::Value) -> serde_json::Value {
     let focus = snapshot.pointer("/dashboard/focus").cloned().unwrap_or_default();
-    let status_bar = snapshot.pointer("/dashboard/status_bar").cloned().unwrap_or_default();
-    let draft = snapshot
-        .pointer("/dashboard/drafts/0")
+    let status_bar = dashboard_status_text(snapshot)
+        .map(serde_json::Value::String)
+        .unwrap_or(serde_json::Value::Null);
+    let draft = selected_draft_snapshot(snapshot)
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     let modal = snapshot
@@ -2567,8 +3590,8 @@ fn build_llm_policy_prompt(request: &ExplorePolicyRequest) -> anyhow::Result<Str
         "You are choosing the next valid action for a live TUI dashboard exploration run.\n\
 Return JSON only with this schema: {{\"action_id\":\"<candidate id>\",\"reason\":\"short reason\"}}.\n\
 Choose exactly one action from the provided candidate list.\n\
-Prefer legal state transitions, novel coverage, and flows that expose dashboard/task/launch behavior.\n\
-Avoid repetitive no-ops.\n\n\
+Prefer legal state transitions, high novelty bonus, the current episode focus, and actions with high effective_weight.\n\
+Avoid repetitive no-ops and low-signal loops.\n\n\
 Exploration state:\n{}\n",
         serde_json::to_string_pretty(request)?
     ))
@@ -2653,6 +3676,7 @@ async fn query_llm_command_policy(
     let reason = parse_policy_reason(&stdout);
     Ok(ExploreDecision {
         action_id,
+        source: "llm-command".to_string(),
         reason,
         prompt_text: Some(prompt_text.to_string()),
         raw_output: Some(stdout),
@@ -2704,6 +3728,7 @@ async fn query_openai_policy(
     let reason = parse_policy_reason(&response_text);
     Ok(ExploreDecision {
         action_id,
+        source: "llm-openai".to_string(),
         reason,
         prompt_text: Some(prompt_text.to_string()),
         raw_output: Some(body),
@@ -2838,29 +3863,44 @@ async fn execute_explore_action(
     snapshot: &serde_json::Value,
 ) -> anyhow::Result<()> {
     match action {
-        ExploreAction::ClickTarget { target_id, .. } => {
-            match dispatch_explore_click(name, dashboard_socket, target_id).await {
+        ExploreAction::ClickTarget { selector, .. } => {
+            match dispatch_explore_click(name, dashboard_socket, selector, snapshot).await {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     let error_message = error.to_string();
-                    if should_retry_task_action_click(target_id, &error_message) {
-                        if let Some(task_card_target) = task_card_target_for_task_action(target_id)
+                    if should_retry_task_action_click(selector, &error_message) {
+                        if let Some(task_card_selector) =
+                            task_card_selector_for_task_action(selector)
                         {
-                            dispatch_explore_click(name, dashboard_socket, &task_card_target)
-                                .await
+                            dispatch_explore_click(
+                                name,
+                                dashboard_socket,
+                                &task_card_selector,
+                                snapshot,
+                            )
+                            .await
                                 .with_context(|| {
                                     format!(
-                                        "Failed to re-focus task card '{task_card_target}' before retrying '{target_id}'"
+                                        "Failed to re-focus task card '{task_card_selector:?}' before retrying '{}'",
+                                        click_action_id_for_selector(selector)
                                     )
                                 })?;
                             sleep(Duration::from_millis(100)).await;
-                            dispatch_explore_click(name, dashboard_socket, target_id)
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to retry focus-sensitive task action '{target_id}'"
-                                    )
-                                })?;
+                            let latest_snapshot =
+                                load_dashboard_snapshot(name, dashboard_socket).await?;
+                            dispatch_explore_click(
+                                name,
+                                dashboard_socket,
+                                selector,
+                                &latest_snapshot,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed to retry focus-sensitive task action '{}'",
+                                    click_action_id_for_selector(selector)
+                                )
+                            })?;
                             return Ok(());
                         }
                     }
@@ -2906,8 +3946,13 @@ async fn execute_explore_action(
 async fn dispatch_explore_click(
     name: Option<&str>,
     dashboard_socket: Option<&Path>,
-    target_id: &str,
+    selector: &ExploreClickSelector,
+    snapshot: &serde_json::Value,
 ) -> anyhow::Result<()> {
+    let current_snapshot = load_dashboard_snapshot(name, dashboard_socket)
+        .await
+        .unwrap_or_else(|_| snapshot.clone());
+    let target_id = resolve_click_target_id(selector, &current_snapshot)?;
     let params = serde_json::json!({
         "target_id": target_id,
         "button": "left",
@@ -2925,19 +3970,120 @@ async fn dispatch_explore_click(
     Ok(())
 }
 
-fn should_retry_task_action_click(target_id: &str, error_message: &str) -> bool {
-    target_id.starts_with("task-action:")
-        && error_message.contains("Unknown dashboard target_id")
-        && task_card_target_for_task_action(target_id).is_some()
+fn resolve_click_target_id(
+    selector: &ExploreClickSelector,
+    snapshot: &serde_json::Value,
+) -> anyhow::Result<String> {
+    let target_ids = dashboard_target_id_set(snapshot);
+
+    let exact_match = |target_id: String| -> anyhow::Result<String> {
+        if target_ids.contains(&target_id) {
+            Ok(target_id)
+        } else {
+            anyhow::bail!("Unknown dashboard target_id '{target_id}'")
+        }
+    };
+
+    match selector {
+        ExploreClickSelector::DraftAction { action } => {
+            exact_match(format!("draft-action:{action}"))
+        }
+        ExploreClickSelector::TaskCard { task_id } => exact_match(format!("task-card:{task_id}")),
+        ExploreClickSelector::TaskAction { task_id, action } => {
+            exact_match(format!("task-action:{task_id}:{action}"))
+        }
+        ExploreClickSelector::ModalButton { modal_kind, action } => {
+            exact_match(format!("modal-button:{modal_kind}:{action}"))
+        }
+        ExploreClickSelector::ModalField {
+            modal_kind,
+            field_slug,
+            occurrence,
+        } => {
+            let mut matches = target_ids
+                .iter()
+                .filter(|target_id| {
+                    target_id.starts_with(&format!("modal-field:{modal_kind}:"))
+                        && target_id.ends_with(&format!(":{field_slug}"))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            matches.sort();
+            matches.get(*occurrence).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown semantic modal field '{}:{}'",
+                    modal_kind,
+                    field_slug
+                )
+            })
+        }
+        ExploreClickSelector::ModalEntry {
+            modal_kind,
+            entry_kind,
+            text,
+            occurrence,
+        } => {
+            let mut matches = snapshot
+                .pointer("/dashboard/active_modal/options")
+                .and_then(|value| value.as_array())
+                .map(|options| {
+                    options
+                        .iter()
+                        .filter_map(|option| {
+                            let target_id = option.get("id").and_then(|value| value.as_str())?;
+                            if !target_ids.contains(target_id) {
+                                return None;
+                            }
+                            let option_kind = option
+                                .get("kind")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or("option");
+                            let option_text = option
+                                .get("text")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or(target_id);
+                            let option_modal_kind = snapshot
+                                .pointer("/dashboard/active_modal/kind")
+                                .and_then(|value| value.as_str());
+                            (option_kind == entry_kind
+                                && modal_kind.as_deref() == option_modal_kind
+                                && normalize_explore_text(option_text)
+                                    == normalize_explore_text(text))
+                            .then(|| target_id.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            matches.sort();
+            matches.get(*occurrence).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown semantic modal entry '{}' in {}",
+                    normalize_explore_text(text),
+                    modal_kind.as_deref().unwrap_or("modal")
+                )
+            })
+        }
+        ExploreClickSelector::StableTarget { target_id } => exact_match(target_id.clone()),
+    }
 }
 
-fn task_card_target_for_task_action(target_id: &str) -> Option<String> {
-    let rest = target_id.strip_prefix("task-action:")?;
-    let task_id = rest.split(':').next()?.trim();
-    if task_id.is_empty() {
-        return None;
+fn should_retry_task_action_click(selector: &ExploreClickSelector, error_message: &str) -> bool {
+    matches!(selector, ExploreClickSelector::TaskAction { .. })
+        && error_message.contains("Unknown dashboard target_id")
+        && task_card_selector_for_task_action(selector).is_some()
+}
+
+fn task_card_selector_for_task_action(
+    selector: &ExploreClickSelector,
+) -> Option<ExploreClickSelector> {
+    match selector {
+        ExploreClickSelector::TaskAction { task_id, .. } if !task_id.trim().is_empty() => {
+            Some(ExploreClickSelector::TaskCard {
+                task_id: task_id.clone(),
+            })
+        }
+        _ => None,
     }
-    Some(format!("task-card:{task_id}"))
 }
 
 async fn send_explore_dashboard_keys(
@@ -3033,6 +4179,144 @@ fn evaluate_snapshot_oracle(
                 ));
             }
         }
+    }
+
+    failures
+}
+
+fn draft_arena_opponent(snapshot: &serde_json::Value) -> Option<String> {
+    selected_draft_snapshot(snapshot)
+        .and_then(|draft| draft.get("arena_opponent").and_then(|value| value.as_str()))
+        .map(str::to_string)
+}
+
+fn evaluate_transition_invariants(
+    action: &ExploreAction,
+    before_signature: &ExploreStateSignature,
+    after_signature: &ExploreStateSignature,
+    before_snapshot: &serde_json::Value,
+    after_snapshot: &serde_json::Value,
+    oracle: &ExploreOracleCatalog,
+) -> Vec<ExploreFailure> {
+    let mut failures = Vec::new();
+
+    match action {
+        ExploreAction::ClickTarget {
+            selector: ExploreClickSelector::TaskCard { task_id },
+            ..
+        } if oracle.has_scenario("DS-105") || oracle.has_scenario("DS-110") => {
+            let focused_task_id = after_snapshot
+                .pointer("/dashboard/focus/task_id")
+                .and_then(|value| value.as_str());
+            if after_signature.focus_kind != "task_card"
+                || focused_task_id != Some(task_id.as_str())
+            {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_task_card_focus_mismatch",
+                    format!(
+                        "Selecting task card {} did not focus that task card in inspect output",
+                        short_identifier(task_id)
+                    ),
+                    oracle.scenario_refs(&["DS-105", "DS-110"]),
+                ));
+            }
+        }
+        ExploreAction::ClickTarget {
+            selector: ExploreClickSelector::TaskAction { action, .. },
+            ..
+        } if action == "info" && oracle.has_scenario("DS-281") => {
+            if after_signature.modal_kind.as_deref() != Some("task_info") {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_task_info_not_opened",
+                    "Task Info action did not open the Task Info modal",
+                    oracle.scenario_refs(&["DS-281"]),
+                ));
+            }
+        }
+        ExploreAction::DashboardKeys { id, .. }
+            if id == "dashboard:Escape"
+                && before_signature.modal_kind.as_deref() == Some("task_info")
+                && oracle.has_scenario("DS-281") =>
+        {
+            if after_signature.modal_kind.is_some() {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_escape_task_info_stuck",
+                    "Escape did not close the Task Info modal",
+                    oracle.scenario_refs(&["DS-281"]),
+                ));
+            }
+        }
+        ExploreAction::ClickTarget {
+            selector: ExploreClickSelector::DraftAction { action },
+            ..
+        } if action == "agent" && oracle.has_scenario("DS-292") => {
+            if after_signature.modal_kind.as_deref() != Some("agent_selector") {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_agent_selector_not_opened",
+                    "Primary agent selection did not open the Agent Selection modal",
+                    oracle.scenario_refs(&["DS-292"]),
+                ));
+            }
+        }
+        ExploreAction::ClickTarget {
+            selector: ExploreClickSelector::DraftAction { action },
+            ..
+        } if action == "opponent-agent" && oracle.has_scenario("DS-286") => {
+            if after_signature.modal_kind.as_deref() != Some("agent_selector") {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_opponent_selector_not_opened",
+                    "Opponent selection did not open the Agent Selection modal",
+                    oracle.scenario_refs(&["DS-286"]),
+                ));
+            }
+        }
+        ExploreAction::ClickTarget {
+            selector: ExploreClickSelector::ModalButton { modal_kind, action },
+            ..
+        } if modal_kind == "launch_options"
+            && action == "accept"
+            && (oracle.has_scenario("DS-260") || oracle.has_scenario("DS-281")) =>
+        {
+            if after_signature.modal_kind.as_deref() == Some("launch_options")
+                && after_signature.status_class.as_deref() != Some("error")
+            {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_launch_options_accept_stuck",
+                    "Accept on Launch Options left the modal open without surfacing a validation error",
+                    oracle.scenario_refs(&["DS-260", "DS-281"]),
+                ));
+            }
+        }
+        ExploreAction::ClickTarget {
+            selector:
+                ExploreClickSelector::ModalEntry {
+                    modal_kind,
+                    entry_kind,
+                    ..
+                },
+            ..
+        } if modal_kind.as_deref() == Some("agent_selector")
+            && entry_kind == "option"
+            && before_snapshot
+                .pointer("/dashboard/focus/element")
+                .and_then(|value| value.as_str())
+                == Some("ArenaOpponentModelSelector")
+            && oracle.has_scenario("DS-286") =>
+        {
+            let before_opponent = draft_arena_opponent(before_snapshot);
+            let after_opponent = draft_arena_opponent(after_snapshot);
+            let status_text = dashboard_status_text(after_snapshot).unwrap_or_default();
+            if before_opponent == after_opponent
+                && status_text.contains("Arena opponent must be a different provider")
+            {
+                failures.push(ExploreFailure::from_scenarios(
+                    "transition_arena_opponent_visible_option_rejected",
+                    "Arena opponent picker exposed an option that the draft then rejected as same-provider",
+                    oracle.scenario_refs(&["DS-286"]),
+                ));
+            }
+        }
+        _ => {}
     }
 
     failures
@@ -6580,6 +7864,34 @@ mod tests {
     }
 
     #[test]
+    fn test_explore_cli_parsing_mixed_policy() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "explore",
+            "--policy",
+            "mixed",
+            "--llm-command",
+            "codex exec --json -",
+            "--episode-length",
+            "12",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::Explore(args)) => {
+                    assert_eq!(args.policy, ExplorePolicyKind::Mixed);
+                    assert_eq!(args.llm_command.as_deref(), Some("codex exec --json -"));
+                    assert_eq!(args.episode_length, 12);
+                }
+                _ => panic!("Expected Explore subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
     fn enumerate_explore_actions_blocks_go_without_allow_launches() {
         let snapshot = sample_explorer_snapshot();
         let prompts = vec![ExplorePromptTemplate {
@@ -6603,6 +7915,41 @@ mod tests {
         assert!(
             allowed.iter().any(|action| action.id() == "click:draft-action:go"),
             "GO should be present when launches are allowed"
+        );
+    }
+
+    #[test]
+    fn compute_state_signature_extracts_fields() {
+        let signature = compute_state_signature(&sample_explorer_snapshot());
+        assert_eq!(signature.focus_kind, "draft_task");
+        assert_eq!(signature.focus_element.as_deref(), Some("TaskDescription"));
+        assert_eq!(signature.modal_kind, None);
+        assert_eq!(signature.visible_task_count, 1);
+        assert_eq!(signature.task_statuses, vec!["running".to_string()]);
+        assert!(
+            signature.selected_task_actions.is_empty(),
+            "draft-focused snapshot should not report selected task actions"
+        );
+        assert!(signature.draft_filled);
+        assert!(!signature.arena_enabled);
+        assert_eq!(signature.sandbox_profile.as_deref(), Some("local"));
+        assert_eq!(signature.working_copy_mode.as_deref(), Some("in-place"));
+        assert_eq!(signature.fs_snapshots.as_deref(), Some("auto"));
+        assert_eq!(signature.provider_families, vec!["openai".to_string()]);
+        assert_eq!(signature.status_class.as_deref(), Some("info"));
+    }
+
+    #[test]
+    fn coverage_map_novelty_decreases_with_visits() {
+        let signature = compute_state_signature(&sample_explorer_snapshot());
+        let mut coverage = ExploreCoverageMap::default();
+        assert_eq!(coverage.novelty_bonus(&signature, "dashboard:Enter"), 1.0);
+        coverage.record_transition(&signature, "dashboard:Enter");
+        assert!(coverage.novelty_bonus(&signature, "dashboard:Enter") < 1.0);
+        coverage.record_transition(&signature, "dashboard:Enter");
+        assert!(
+            coverage.novelty_bonus(&signature, "dashboard:Enter")
+                < coverage.novelty_bonus(&signature, "dashboard:Escape")
         );
     }
 
@@ -6710,6 +8057,39 @@ mod tests {
     }
 
     #[test]
+    fn resolve_click_target_id_uses_live_modal_entry_text() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "targets": [
+                    {"id": "draft-action:opponent-agent"},
+                    {"id": "modal-option:agent_selector:22:google-gemini-gemini-2-5-pro"}
+                ],
+                "active_modal": {
+                    "kind": "agent_selector",
+                    "options": [
+                        {
+                            "id": "modal-option:agent_selector:22:google-gemini-gemini-2-5-pro",
+                            "kind": "option",
+                            "text": "Google Gemini gemini-2.5-pro"
+                        }
+                    ]
+                }
+            }
+        });
+        let selector = ExploreClickSelector::ModalEntry {
+            modal_kind: Some("agent_selector".to_string()),
+            entry_kind: "option".to_string(),
+            text: "Google Gemini gemini-2.5-pro".to_string(),
+            occurrence: 0,
+        };
+
+        assert_eq!(
+            resolve_click_target_id(&selector, &snapshot).expect("selector should resolve"),
+            "modal-option:agent_selector:22:google-gemini-gemini-2-5-pro"
+        );
+    }
+
+    #[test]
     fn parse_embedded_json_object_accepts_markdown_wrapped_json() {
         let body = "```json\n{\"action_id\":\"click:draft-action:advanced\",\"reason\":\"open options\"}\n```";
         let parsed = parse_embedded_json_object(body).expect("policy JSON should parse");
@@ -6777,14 +8157,19 @@ mod tests {
 
     #[test]
     fn task_action_unknown_target_errors_retry_via_parent_task_card() {
-        let target_id = "task-action:fb2e10a0-cfa5-4c22-8c59-66672fc03a94:info";
+        let selector = ExploreClickSelector::TaskAction {
+            task_id: "fb2e10a0-cfa5-4c22-8c59-66672fc03a94".to_string(),
+            action: "info".to_string(),
+        };
         let error_message =
             "Unknown dashboard target_id 'task-action:fb2e10a0-cfa5-4c22-8c59-66672fc03a94:info'";
 
-        assert!(should_retry_task_action_click(target_id, error_message));
+        assert!(should_retry_task_action_click(&selector, error_message));
         assert_eq!(
-            task_card_target_for_task_action(target_id),
-            Some("task-card:fb2e10a0-cfa5-4c22-8c59-66672fc03a94".to_string())
+            task_card_selector_for_task_action(&selector),
+            Some(ExploreClickSelector::TaskCard {
+                task_id: "fb2e10a0-cfa5-4c22-8c59-66672fc03a94".to_string()
+            })
         );
     }
 
@@ -6807,14 +8192,20 @@ mod tests {
 
     #[test]
     fn build_llm_policy_prompt_embeds_state_history_and_candidates() {
+        let state_signature = compute_state_signature(&sample_explorer_snapshot());
+        let coverage = ExploreCoverageMap::default().summary();
         let request = ExplorePolicyRequest {
             run_id: "run-123".to_string(),
             step: 4,
             seed: 42,
             policy: "llm-command".to_string(),
+            episode: ExploreEpisodeKind::LaunchOptions.as_str().to_string(),
             state: summarize_snapshot_for_policy(&sample_explorer_snapshot()),
+            state_signature,
+            coverage,
             recent_steps: vec![ExploreRecentStep {
                 step: 3,
+                episode: ExploreEpisodeKind::DraftAuthoring.as_str().to_string(),
                 action_id: "dashboard:Enter".to_string(),
                 label: "Send Enter to dashboard".to_string(),
                 before_fingerprint: "aaaa".to_string(),
@@ -6829,6 +8220,7 @@ mod tests {
 
         let prompt = build_llm_policy_prompt(&request).expect("prompt should render");
         assert!(prompt.contains("run-123"));
+        assert!(prompt.contains("\"episode\""));
         assert!(prompt.contains("\"recent_steps\""));
         assert!(prompt.contains("\"candidate_actions\""));
         assert!(prompt.contains("click:draft-action:advanced"));
@@ -6847,24 +8239,168 @@ mod tests {
                 id: "click:draft-action:advanced".to_string(),
                 label: "Open options".to_string(),
                 weight: 9,
-                target_id: "draft-action:advanced".to_string(),
+                selector: ExploreClickSelector::DraftAction {
+                    action: "advanced".to_string(),
+                },
             },
         ];
+        let snapshot = sample_explorer_snapshot();
+        let state_signature = compute_state_signature(&snapshot);
+        let coverage = ExploreCoverageMap::default();
         let mut left = StdRng::seed_from_u64(7);
         let mut right = StdRng::seed_from_u64(7);
 
-        let left_choice = choose_weighted_random_action(&actions, &mut left)
-            .expect("left choice")
-            .id()
-            .to_string();
-        let right_choice = choose_weighted_random_action(&actions, &mut right)
-            .expect("right choice")
-            .id()
-            .to_string();
+        let left_choice = choose_weighted_random_action(
+            &actions,
+            &mut left,
+            &coverage,
+            &state_signature,
+            ExploreEpisodeKind::LaunchOptions,
+            &snapshot,
+        )
+        .expect("left choice")
+        .id()
+        .to_string();
+        let right_choice = choose_weighted_random_action(
+            &actions,
+            &mut right,
+            &coverage,
+            &state_signature,
+            ExploreEpisodeKind::LaunchOptions,
+            &snapshot,
+        )
+        .expect("right choice")
+        .id()
+        .to_string();
         assert_eq!(
             left_choice, right_choice,
             "seeded choice must be reproducible"
         );
+    }
+
+    #[test]
+    fn choose_weighted_random_prefers_novel_transitions() {
+        let actions = vec![
+            ExploreAction::DashboardKeys {
+                id: "dashboard:Enter".to_string(),
+                label: "Enter".to_string(),
+                weight: 5,
+                keys: vec!["Enter".to_string()],
+            },
+            ExploreAction::DashboardKeys {
+                id: "dashboard:Escape".to_string(),
+                label: "Escape".to_string(),
+                weight: 5,
+                keys: vec!["Escape".to_string()],
+            },
+        ];
+        let snapshot = sample_explorer_snapshot();
+        let state_signature = compute_state_signature(&snapshot);
+        let mut coverage = ExploreCoverageMap::default();
+        for _ in 0..30 {
+            coverage.record_transition(&state_signature, "dashboard:Enter");
+        }
+        let mut rng = StdRng::seed_from_u64(17);
+        let mut enter = 0usize;
+        let mut escape = 0usize;
+        for _ in 0..200 {
+            let choice = choose_weighted_random_action(
+                &actions,
+                &mut rng,
+                &coverage,
+                &state_signature,
+                ExploreEpisodeKind::DraftAuthoring,
+                &snapshot,
+            )
+            .expect("choice")
+            .id()
+            .to_string();
+            if choice == "dashboard:Enter" {
+                enter += 1;
+            } else {
+                escape += 1;
+            }
+        }
+        assert!(
+            escape > enter,
+            "novel transition should be preferred over heavily repeated transition"
+        );
+    }
+
+    #[test]
+    fn evaluate_transition_invariants_flags_visible_opponent_option_rejected() {
+        let before_snapshot = serde_json::json!({
+            "dashboard": {
+                "focus": {"kind": "draft_task", "draft_index": 0, "element": "ArenaOpponentModelSelector"},
+                "status_bar_text": null,
+                "drafts": [{
+                    "description": "Name one live dashboard flake risk in one sentence.",
+                    "selected_agents": ["GPT-5.2 Codex (high)", "Claude Sonnet 4.5"],
+                    "arena_mode_enabled": true,
+                    "arena_non_interactive": false,
+                    "arena_opponent": "Claude Sonnet 4.5",
+                    "working_copy_mode": "auto",
+                    "fs_snapshots": "auto",
+                    "sandbox_profile": "disabled"
+                }],
+                "active_modal": {
+                    "kind": "agent_selector",
+                    "options": [{
+                        "id": "modal-option:agent_selector:22:google-gemini-gemini-2-5-pro",
+                        "kind": "option",
+                        "text": "Google Gemini gemini-2.5-pro"
+                    }]
+                },
+                "targets": [{"id": "modal-option:agent_selector:22:google-gemini-gemini-2-5-pro"}],
+                "visible_tasks": []
+            }
+        });
+        let after_snapshot = serde_json::json!({
+            "dashboard": {
+                "focus": {"kind": "draft_task", "draft_index": 0, "element": "ArenaOpponentModelSelector"},
+                "status_bar_text": "Arena opponent must be a different provider",
+                "drafts": [{
+                    "description": "Name one live dashboard flake risk in one sentence.",
+                    "selected_agents": ["GPT-5.2 Codex (high)", "Claude Sonnet 4.5"],
+                    "arena_mode_enabled": true,
+                    "arena_non_interactive": false,
+                    "arena_opponent": "Claude Sonnet 4.5",
+                    "working_copy_mode": "auto",
+                    "fs_snapshots": "auto",
+                    "sandbox_profile": "disabled"
+                }],
+                "active_modal": {"kind": "agent_selector", "options": []},
+                "targets": [],
+                "visible_tasks": []
+            }
+        });
+        let action = ExploreAction::ClickTarget {
+            id: "click:modal-option:agent_selector:google-gemini-gemini-2-5-pro".to_string(),
+            label: "Select option".to_string(),
+            weight: 8,
+            selector: ExploreClickSelector::ModalEntry {
+                modal_kind: Some("agent_selector".to_string()),
+                entry_kind: "option".to_string(),
+                text: "Google Gemini gemini-2.5-pro".to_string(),
+                occurrence: 0,
+            },
+        };
+        let oracle = sample_explore_oracle_catalog();
+
+        let failures = evaluate_transition_invariants(
+            &action,
+            &compute_state_signature(&before_snapshot),
+            &compute_state_signature(&after_snapshot),
+            &before_snapshot,
+            &after_snapshot,
+            &oracle,
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].code,
+            "transition_arena_opponent_visible_option_rejected"
+        );
+        assert_eq!(failures[0].scenarios[0].id, "DS-286");
     }
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -6990,6 +8526,15 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             ExploreScenarioReference {
                 id: "DS-110".to_string(),
                 description: "Allowed task-card buttons stay clickable.".to_string(),
+            },
+            ExploreScenarioReference {
+                id: "DS-281".to_string(),
+                description: "Task Info reflects selected launch options.".to_string(),
+            },
+            ExploreScenarioReference {
+                id: "DS-286".to_string(),
+                description: "Arena draft populates two distinct authenticated participants."
+                    .to_string(),
             },
             ExploreScenarioReference {
                 id: "DS-292".to_string(),
