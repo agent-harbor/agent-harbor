@@ -164,7 +164,9 @@ impl TestSetup {
     /// For FUSE and FSKit, prefers the pre-existing mount from `just create-test-filesystems`
     /// (~0ms) over creating a fresh mount (~5-10s per mount).
     async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
-        // Try pre-existing mount for near-instant setup
+        // For FUSE and FSKit, require the pre-existing mount from `just create-test-filesystems`.
+        // Creating fresh mounts per-test is too slow (~5-10s each) and leaks macFUSE devices
+        // on test failure (teardown is skipped on panic), exhausting the 64-slot limit.
         let preexisting_path = match (&transport, &backstore) {
             (Transport::Fuse, BackstoreConfig::InMemory) => Some(PREEXISTING_FUSE_MOUNT),
             (Transport::FSKit, BackstoreConfig::InMemory) => Some(PREEXISTING_FSKIT_MOUNT),
@@ -182,6 +184,11 @@ impl TestSetup {
                     is_subdir: true,
                 });
             }
+            return Err(AgentFsError::CommandFailed(format!(
+                "pre-existing {} mount not found at ~/{mount_path}. \
+                 Run `just create-test-filesystems` to set up test mounts",
+                transport,
+            )));
         }
 
         let mode = create_mode(transport);
