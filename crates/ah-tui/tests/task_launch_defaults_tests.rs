@@ -948,6 +948,125 @@ async fn mouse_launch_surfaces_saved_vm_contract_in_task_info() {
 
 #[tokio::test]
 #[allow(clippy::disallowed_methods)]
+async fn mouse_launch_task_info_prefers_saved_worktree_git_contract_over_stale_defaults() {
+    let (mut log, log_path) = common::create_test_log(
+        "mouse_launch_task_info_prefers_saved_worktree_git_contract_over_stale_defaults",
+    );
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.4".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Codex gpt-5.4".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let mut options =
+        ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+            &vm.settings,
+        );
+    options.sandbox_profile = "local".to_string();
+    options.working_copy_mode = "worktree".to_string();
+    options.fs_snapshots = "git".to_string();
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo.clone();
+    card.branch = "main".to_string();
+    card.selected_agents = vec![agent];
+    card.description
+        .insert_str("Verify saved worktree/git launch contract in Task Info");
+    card.advanced_options = Some(options);
+
+    vm.perform_mouse_action(ah_tui::view_model::MouseAction::LaunchTask);
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed unexpectedly (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "captured working_copy_mode={:?} fs_snapshots={:?}",
+        captured.working_copy_mode(),
+        captured.fs_snapshots()
+    )
+    .expect("write log");
+
+    assert_eq!(
+        *captured.working_copy_mode(),
+        ah_core::WorkingCopyMode::Worktree,
+        "expected launch params to preserve worktree mode (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured.fs_snapshots(),
+        Some("git"),
+        "expected launch params to preserve git snapshots (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let remapped_session_id = "session-worktree-git-live-001".to_string();
+    let original_task_id = vm.task_cards[0].lock().expect("task card lock").id.clone();
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: original_task_id,
+        session_ids: vec![remapped_session_id.clone()],
+    })
+    .expect("task session remap should succeed");
+    if let Ok(mut task_card) = vm.task_cards[0].lock() {
+        task_card.id = remapped_session_id.clone();
+        task_card.task.id = remapped_session_id;
+        task_card.info.working_copy_mode = Some("in-place".to_string());
+        task_card.info.fs_snapshot_mode = Some("disable".to_string());
+        task_card.launch_command = None;
+    }
+
+    assert!(
+        vm.open_task_info_for_index(0),
+        "expected Task Info to open for the launched task card (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let texts = active_modal_option_texts(&vm);
+    writeln!(log, "task info lines: {:?}", texts).expect("write log");
+
+    assert!(
+        texts.iter().any(|line| line.contains("worktree")),
+        "expected Task Info to surface the saved worktree launch mode (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("git")),
+        "expected Task Info to surface the saved git snapshot mode (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert!(
+        !texts.iter().any(|line| line.contains("disable")),
+        "expected stale disable snapshot fallback to be replaced by the saved launch contract (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
 async fn in_place_launch_uses_selected_draft_branch_as_starting_point() {
     let (mut log, log_path) =
         common::create_test_log("in_place_launch_uses_selected_draft_branch_as_starting_point");

@@ -6,7 +6,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { motion } from 'motion/react';
+import { motion } from 'framer-motion';
 import { IconSettings, IconFolder, IconBook, IconCpu, IconCloud } from '../icons/Icon';
 
 interface Task {
@@ -289,13 +289,18 @@ function TaskCard({ task }: { task: Task }) {
           <span className="text-gray-600">•</span>
           <span>{task.timeAgo}</span>
         </div>
-        <motion.button
-          className="bg-red-900/20 text-red-400 px-2 py-0.5 rounded text-[9px] border border-red-900/30 cursor-pointer"
-          whileHover={{ backgroundColor: 'rgba(127, 29, 29, 0.3)' }}
-          transition={{ duration: 0.2 }}
-        >
-          Stop
-        </motion.button>
+        <div className="flex flex-col items-end gap-1">
+          <div className="text-[9px] text-gray-600 border border-gray-800/80 rounded px-1.5 py-0.5 bg-gray-900/40">
+            <span className="text-gray-400 font-bold">I</span> Task info
+          </div>
+          <motion.button
+            className="bg-red-900/20 text-red-400 px-2 py-0.5 rounded text-[9px] border border-red-900/30 cursor-pointer"
+            whileHover={{ backgroundColor: 'rgba(127, 29, 29, 0.3)' }}
+            transition={{ duration: 0.2 }}
+          >
+            Stop
+          </motion.button>
+        </div>
       </div>
       <div className="space-y-1.5 pl-1">
         {task.steps.map((step, index) => (

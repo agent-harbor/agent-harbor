@@ -37,6 +37,7 @@ __metadata:
     "@types/react-dom": "npm:^19"
     eslint: "npm:^9"
     eslint-config-next: "npm:16.0.4"
+    framer-motion: "npm:^12.23.26"
     motion: "npm:^12.23.26"
     next: "npm:16.0.10"
     react: "npm:19.2.0"

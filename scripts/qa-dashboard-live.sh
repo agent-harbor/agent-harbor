@@ -426,6 +426,11 @@ process_matches_start_token() {
   [[ -n "$current_token" && "$current_token" == "$expected_token" ]]
 }
 
+contains_agent_auth_blocker() {
+  grep -qiE \
+    'oauth token has expired|please obtain a new token|authentication required|sign in|log in|login required|authenticate'
+}
+
 scenario_capture_artifacts() {
   local id="$1" status="$2" msg="$3"
   local ts prefix current_window task_window
@@ -9814,7 +9819,7 @@ run_section_al() {
         set_attached_dashboard_agents "$fallback_primary_agent" || true
         wait_for_dashboard_draft_primary_agent 20 || true
       fi
-      inspect_json="$(enable_arena_mode)"
+      inspect_json="$(enable_arena_mode || true)"
       save_trace "DS-285" "arena_default_iter${iter}"
       if echo "$inspect_json" | jq -e '
         (.dashboard.drafts[0].arena_mode_enabled // false) == true
@@ -9966,7 +9971,7 @@ run_section_al() {
         send_keys Enter
         sleep 3
         if wait_for_window_pattern "ah-task" "$AGENT_START_TIMEOUT"; then
-          local arena_window before_capture after_capture before_dashboard after_dashboard progress_wait progress_seen=false
+          local arena_window before_capture after_capture before_dashboard after_dashboard progress_wait progress_seen=false auth_blocked=false final_capture
           arena_window="$(first_task_window_index)"
           before_capture="$(
             {
@@ -9986,6 +9991,10 @@ run_section_al() {
               }
             )"
             after_dashboard="$(capture_pane)"
+            if printf '%s\n%s\n' "$after_capture" "$after_dashboard" | contains_agent_auth_blocker; then
+              auth_blocked=true
+              break
+            fi
             if [[ -n "$after_capture" && "$after_capture" != "$before_capture" ]] ||
               ([[ -n "$after_dashboard" && "$after_dashboard" != "$before_dashboard" ]] &&
                 echo "$after_dashboard" | grep -qiE '↓[[:space:]]*[1-9][0-9]*(\.[0-9]+)?[KMB]?|[1-9][0-9]*(\.[0-9]+)?[KMB]?[[:space:]]+total out'); then
@@ -9993,8 +10002,15 @@ run_section_al() {
               break
             fi
           done
+          final_capture="$(capture_window_pane "$arena_window")"
+          if printf '%s\n%s\n' "$final_capture" "$after_dashboard" | contains_agent_auth_blocker ||
+            printf '%s\n' "$final_capture" | grep -qi 'Pane is dead'; then
+            auth_blocked=true
+          fi
           save_trace "DS-288" "arena_non_interactive_iter${iter}"
-          if [[ "$progress_seen" == "true" ]]; then
+          if [[ "$auth_blocked" == "true" ]]; then
+            record_result "DS-288" "FAIL" "Non-interactive arena verification was blocked by an agent auth prompt or expired token in the task window (iter $iter)"
+          elif [[ "$progress_seen" == "true" ]]; then
             record_result "DS-288" "PASS" "Non-interactive arena pane content advanced promptly instead of staying visually static (iter $iter)"
           else
             record_result "DS-288" "FAIL" "Non-interactive arena looked stalled; pane content stayed static during the first output window (iter $iter)"
@@ -10942,7 +10958,7 @@ run_section_p() {
         continue
       fi
     else
-      inspect_json="$(enable_arena_mode)"
+      inspect_json="$(enable_arena_mode || true)"
     fi
     if [[ "$run_ds210" == "true" ]]; then
       save_trace "DS-210" "arena_enabled_iter${iter}"

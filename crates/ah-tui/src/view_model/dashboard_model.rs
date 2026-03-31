@@ -5562,7 +5562,14 @@ impl ViewModel {
                             card.last_saved_generation = generation;
                             card.save_state = DraftSaveState::Saved;
                             card.auto_save_timer = None;
-                            self.status_bar.error_message = None;
+                            if self
+                                .status_bar
+                                .error_message
+                                .as_deref()
+                                .is_some_and(crate::view_model::is_draft_auto_save_error_message)
+                            {
+                                self.status_bar.error_message = None;
+                            }
                         } else {
                             card.save_state = DraftSaveState::Unsaved;
                             card.auto_save_timer = Some(Instant::now());
@@ -5571,8 +5578,11 @@ impl ViewModel {
                     SaveDraftResult::Failure { error } => {
                         card.save_state = DraftSaveState::Error;
                         card.auto_save_timer = None;
-                        self.status_bar.error_message =
-                            Some(format!("Draft auto-save failed: {}", error));
+                        self.status_bar.error_message = Some(format!(
+                            "{} {}",
+                            crate::view_model::DRAFT_AUTO_SAVE_ERROR_PREFIX,
+                            error
+                        ));
                     }
                 }
 

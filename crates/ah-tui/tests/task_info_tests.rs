@@ -348,6 +348,45 @@ fn task_info_modal_infers_vm_contract_from_launch_command() {
 }
 
 #[test]
+fn task_info_modal_prefers_workspace_contract_from_launch_command() {
+    let (mut _log, _log_path) =
+        create_test_log("task_info_modal_prefers_workspace_contract_from_launch_command");
+    let mut vm = new_view_model();
+
+    let mut card = make_sample_task_card();
+    card.info.working_copy_mode = Some("in-place".to_string());
+    card.info.fs_snapshot_mode = Some("disable".to_string());
+    card.launch_command =
+        Some("ah agent start --working-copy worktree --fs-snapshots git --sandbox".to_string());
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+
+    assert!(vm.open_task_info_for_index(0));
+
+    let modal = vm.active_modal.as_ref().expect("modal should be present");
+    let texts: Vec<String> = modal
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+
+    assert!(
+        texts.iter().any(|line| line.contains("worktree")),
+        "Task Info should prefer the actual launch-command working copy contract"
+    );
+    assert!(
+        texts.iter().any(|line| line.contains("git")),
+        "Task Info should prefer the actual launch-command snapshot contract"
+    );
+    assert!(
+        !texts.iter().any(|line| line.contains("disable")),
+        "Task Info should not keep stale snapshot defaults once launch-command metadata is available"
+    );
+}
+
+#[test]
 fn keyboard_i_opens_task_info_for_focused_task() {
     let (mut _log, _log_path) = create_test_log("keyboard_i_opens_task_info_for_focused_task");
     let mut vm = new_view_model();

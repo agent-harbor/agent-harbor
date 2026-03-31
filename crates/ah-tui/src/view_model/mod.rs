@@ -110,6 +110,12 @@ pub use token_usage::TokenUsageVM;
 // External dependencies
 use ratatui::style::Color;
 
+pub(crate) const DRAFT_AUTO_SAVE_ERROR_PREFIX: &str = "Draft auto-save failed:";
+
+pub(crate) fn is_draft_auto_save_error_message(message: &str) -> bool {
+    message.starts_with(DRAFT_AUTO_SAVE_ERROR_PREFIX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModalState {
     None,

@@ -26,7 +26,9 @@ use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerat
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
-use std::collections::HashSet;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::IsTerminal;
 #[cfg(unix)]
@@ -36,7 +38,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
+use tokio::time::{Duration, sleep};
+use uuid::Uuid;
 
 /// Terminal multiplexer types accepted by the `--multiplexer` CLI flag.
 ///
@@ -351,6 +356,8 @@ pub enum TuiSubcommands {
     Click(ClickArgs),
     /// Capture the dashboard pane, active pane, or a session pane.
     Capture(CaptureArgs),
+    /// Explore the live dashboard through a reproducible action policy.
+    Explore(Box<ExploreArgs>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -1234,6 +1241,1730 @@ impl CaptureArgs {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ExplorePolicyKind {
+    Random,
+    #[value(name = "llm-command")]
+    LlmCommand,
+    #[value(name = "llm-openai")]
+    LlmOpenai,
+}
+
+impl ExplorePolicyKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ExplorePolicyKind::Random => "random",
+            ExplorePolicyKind::LlmCommand => "llm-command",
+            ExplorePolicyKind::LlmOpenai => "llm-openai",
+        }
+    }
+}
+
+#[derive(Args, Clone, Debug)]
+#[command(after_help = r#"EXAMPLES:
+  # Reproducible seeded exploration against a named dashboard instance
+  ah tui --name checkcheck16 explore --seed 42 --steps 80 --allow-launches
+
+  # LLM-guided exploration using an external command that reads the policy prompt on stdin
+  ah tui --name checkcheck16 explore \
+    --policy llm-command \
+    --llm-command 'codex exec --json -'
+
+  # LLM-guided exploration using OpenAI Responses API
+  OPENAI_API_KEY=... ah tui --name checkcheck16 explore \
+    --policy llm-openai \
+    --openai-model gpt-5.4-mini \
+    --allow-launches
+"#)]
+pub struct ExploreArgs {
+    /// Action-selection policy.
+    #[arg(long, value_enum, default_value = "random")]
+    pub policy: ExplorePolicyKind,
+
+    /// Random seed used for candidate sampling and artifact naming.
+    #[arg(long)]
+    pub seed: Option<u64>,
+
+    /// Number of exploration steps to execute.
+    #[arg(long, default_value_t = 64)]
+    pub steps: usize,
+
+    /// Delay after each action before re-inspecting the dashboard.
+    #[arg(long, default_value_t = 350)]
+    pub settle_ms: u64,
+
+    /// Maximum number of visible task cards before launch actions are filtered out.
+    #[arg(long, default_value_t = 4)]
+    pub max_visible_tasks: usize,
+
+    /// Allow the explorer to click the draft GO action and launch real tasks.
+    #[arg(long)]
+    pub allow_launches: bool,
+
+    /// Stop immediately on the first recorded failure instead of collecting more.
+    #[arg(long)]
+    pub stop_on_failure: bool,
+
+    /// Maximum number of recorded failures before the run aborts.
+    #[arg(long, default_value_t = 5)]
+    pub max_failures: usize,
+
+    /// Sliding window of recent steps included in LLM policy prompts.
+    #[arg(long, default_value_t = 8)]
+    pub history_window: usize,
+
+    /// Output directory for manifests, action logs, prompts, and captures.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Optional newline-delimited or JSON-array prompt corpus for draft replacement actions.
+    #[arg(long, value_name = "PATH")]
+    pub prompt_file: Option<PathBuf>,
+
+    /// Command used by `--policy llm-command`; receives the policy prompt on stdin and must emit JSON with `action_id`.
+    #[arg(long, value_name = "CMD")]
+    pub llm_command: Option<String>,
+
+    /// OpenAI API key used by `--policy llm-openai`.
+    #[arg(long, env = "OPENAI_API_KEY")]
+    pub openai_api_key: Option<String>,
+
+    /// OpenAI model used by `--policy llm-openai`.
+    #[arg(long, default_value = "gpt-5.4-mini")]
+    pub openai_model: String,
+
+    /// OpenAI-compatible base URL used by `--policy llm-openai`.
+    #[arg(long, default_value = "https://api.openai.com/v1")]
+    pub openai_base_url: String,
+
+    /// Timeout applied to each LLM policy query.
+    #[arg(long, default_value_t = 45)]
+    pub llm_timeout_secs: u64,
+
+    /// Emit a machine-readable JSON summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ExplorePromptTemplate {
+    id: String,
+    text: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ExploreAction {
+    ClickTarget {
+        id: String,
+        label: String,
+        weight: u32,
+        target_id: String,
+    },
+    DashboardKeys {
+        id: String,
+        label: String,
+        weight: u32,
+        keys: Vec<String>,
+    },
+    ActiveKeys {
+        id: String,
+        label: String,
+        weight: u32,
+        keys: Vec<String>,
+    },
+    ReplaceDraftText {
+        id: String,
+        label: String,
+        weight: u32,
+        text: String,
+    },
+    DashboardLiteral {
+        id: String,
+        label: String,
+        weight: u32,
+        text: String,
+    },
+}
+
+impl ExploreAction {
+    fn id(&self) -> &str {
+        match self {
+            ExploreAction::ClickTarget { id, .. }
+            | ExploreAction::DashboardKeys { id, .. }
+            | ExploreAction::ActiveKeys { id, .. }
+            | ExploreAction::ReplaceDraftText { id, .. }
+            | ExploreAction::DashboardLiteral { id, .. } => id,
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            ExploreAction::ClickTarget { label, .. }
+            | ExploreAction::DashboardKeys { label, .. }
+            | ExploreAction::ActiveKeys { label, .. }
+            | ExploreAction::ReplaceDraftText { label, .. }
+            | ExploreAction::DashboardLiteral { label, .. } => label,
+        }
+    }
+
+    fn weight(&self) -> u32 {
+        match self {
+            ExploreAction::ClickTarget { weight, .. }
+            | ExploreAction::DashboardKeys { weight, .. }
+            | ExploreAction::ActiveKeys { weight, .. }
+            | ExploreAction::ReplaceDraftText { weight, .. }
+            | ExploreAction::DashboardLiteral { weight, .. } => *weight,
+        }
+    }
+
+    fn summary_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id(),
+            "label": self.label(),
+            "weight": self.weight(),
+            "detail": self,
+        })
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreRecentStep {
+    step: usize,
+    action_id: String,
+    label: String,
+    before_fingerprint: String,
+    after_fingerprint: String,
+    notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExplorePolicyRequest {
+    run_id: String,
+    step: usize,
+    seed: u64,
+    policy: String,
+    state: serde_json::Value,
+    recent_steps: Vec<ExploreRecentStep>,
+    candidate_actions: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
+struct ExploreDecision {
+    action_id: String,
+    reason: Option<String>,
+    prompt_text: Option<String>,
+    raw_output: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreFailure {
+    code: String,
+    message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scenarios: Vec<ExploreScenarioReference>,
+}
+
+impl ExploreFailure {
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            scenarios: Vec::new(),
+        }
+    }
+
+    fn from_scenarios(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        scenarios: Vec<ExploreScenarioReference>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            scenarios,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+struct ExploreScenarioReference {
+    id: String,
+    description: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreOracleManifest {
+    status_file: String,
+    master_scenarios_file: String,
+    active_scenarios: Vec<ExploreScenarioReference>,
+    intentionally_skipped_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ExploreOracleCatalog {
+    status_file: PathBuf,
+    master_scenarios_file: PathBuf,
+    active_scenarios: Vec<ExploreScenarioReference>,
+    active_descriptions: BTreeMap<String, String>,
+    intentionally_skipped_ids: Vec<String>,
+}
+
+impl ExploreOracleCatalog {
+    fn manifest(&self) -> ExploreOracleManifest {
+        ExploreOracleManifest {
+            status_file: self.status_file.display().to_string(),
+            master_scenarios_file: self.master_scenarios_file.display().to_string(),
+            active_scenarios: self.active_scenarios.clone(),
+            intentionally_skipped_ids: self.intentionally_skipped_ids.clone(),
+        }
+    }
+
+    fn has_scenario(&self, scenario_id: &str) -> bool {
+        self.active_descriptions.contains_key(scenario_id)
+    }
+
+    fn scenario_refs(&self, scenario_ids: &[&str]) -> Vec<ExploreScenarioReference> {
+        scenario_ids
+            .iter()
+            .filter_map(|scenario_id| {
+                self.active_descriptions.get(*scenario_id).map(|description| {
+                    ExploreScenarioReference {
+                        id: (*scenario_id).to_string(),
+                        description: description.clone(),
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreStepRecord {
+    step: usize,
+    policy: String,
+    chosen_action_id: Option<String>,
+    chosen_action_label: Option<String>,
+    decision_reason: Option<String>,
+    before_fingerprint: String,
+    after_fingerprint: Option<String>,
+    before_snapshot_path: String,
+    after_snapshot_path: Option<String>,
+    policy_request_path: Option<String>,
+    policy_response_path: Option<String>,
+    notes: Vec<String>,
+    failures: Vec<ExploreFailure>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreManifest {
+    run_id: String,
+    started_at_utc: String,
+    policy: String,
+    seed: u64,
+    steps_requested: usize,
+    settle_ms: u64,
+    allow_launches: bool,
+    max_visible_tasks: usize,
+    history_window: usize,
+    stop_on_failure: bool,
+    max_failures: usize,
+    instance_name: Option<String>,
+    dashboard_socket: Option<String>,
+    out_dir: String,
+    prompt_file: Option<String>,
+    oracle: ExploreOracleManifest,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct ExploreSummary {
+    run_id: String,
+    policy: String,
+    seed: u64,
+    steps_requested: usize,
+    steps_completed: usize,
+    failure_count: usize,
+    stopped_early: bool,
+    oracle_active_scenario_count: usize,
+    out_dir: String,
+    action_log_path: String,
+    summary_path: String,
+}
+
+struct ExploreDecisionInputs<'a> {
+    run_id: &'a str,
+    step: usize,
+    seed: u64,
+    snapshot: &'a serde_json::Value,
+    recent_steps: &'a VecDeque<ExploreRecentStep>,
+    actions: &'a [ExploreAction],
+}
+
+// The explorer loads its active oracle surface from the same spec documents that
+// define the frozen live pack and the canonical scenario catalog. That keeps
+// the random walker aligned with the current live QA contract instead of
+// inventing generic invariants that the product never promised.
+fn load_explore_oracle_catalog() -> anyhow::Result<ExploreOracleCatalog> {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .canonicalize()
+        .context("Failed to resolve the repository root for explorer specs")?;
+    let status_file = repo_root.join("specs/Public/TUI-Live-QA-Automation.status.md");
+    let master_scenarios_file = repo_root.join("specs/Public/TUI-Dashboard-Test-Scenarios.md");
+
+    let status_body = std::fs::read_to_string(&status_file)
+        .with_context(|| format!("Failed to read {}", status_file.display()))?;
+    let master_body = std::fs::read_to_string(&master_scenarios_file)
+        .with_context(|| format!("Failed to read {}", master_scenarios_file.display()))?;
+
+    let frozen_live_pack_ids = parse_frozen_live_pack_ids(&status_body)?;
+    let intentionally_skipped_ids = parse_intentionally_skipped_scenario_ids(&status_body)?;
+    let master_descriptions = parse_master_scenario_descriptions(&master_body);
+
+    let active_scenarios = frozen_live_pack_ids
+        .into_iter()
+        .filter(|scenario_id| !intentionally_skipped_ids.contains(scenario_id))
+        .filter_map(|scenario_id| {
+            master_descriptions
+                .get(&scenario_id)
+                .map(|description| ExploreScenarioReference {
+                    id: scenario_id.clone(),
+                    description: description.clone(),
+                })
+        })
+        .collect::<Vec<_>>();
+
+    if active_scenarios.is_empty() {
+        anyhow::bail!(
+            "The explorer oracle resolved zero active scenarios from {} and {}",
+            status_file.display(),
+            master_scenarios_file.display()
+        );
+    }
+
+    let active_descriptions = active_scenarios
+        .iter()
+        .map(|scenario| (scenario.id.clone(), scenario.description.clone()))
+        .collect::<BTreeMap<_, _>>();
+
+    Ok(ExploreOracleCatalog {
+        status_file,
+        master_scenarios_file,
+        active_scenarios,
+        active_descriptions,
+        intentionally_skipped_ids,
+    })
+}
+
+fn parse_frozen_live_pack_ids(status_body: &str) -> anyhow::Result<Vec<String>> {
+    let frozen_section = status_body
+        .split("## Frozen Live Pack Inventory")
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("Frozen live pack section not found in status file"))?;
+    let kept_families = frozen_section
+        .split("- Default-kept live families:")
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("Default-kept live families block not found"))?;
+    let kept_only = kept_families
+        .split("- Demoted from default live execution:")
+        .next()
+        .unwrap_or(kept_families);
+    Ok(extract_scenario_ids(kept_only))
+}
+
+fn parse_intentionally_skipped_scenario_ids(status_body: &str) -> anyhow::Result<Vec<String>> {
+    let skipped_section = status_body
+        .split("### Wired But Intentionally Skipped Or Deferred In The Current Linux Flow")
+        .nth(1)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Intentionally skipped/deferred section not found in live QA status file"
+            )
+        })?;
+    let skipped_only = skipped_section.split("\n### ").next().unwrap_or(skipped_section);
+    Ok(extract_scenario_ids(skipped_only))
+}
+
+fn parse_master_scenario_descriptions(master_body: &str) -> BTreeMap<String, String> {
+    let mut descriptions = BTreeMap::new();
+
+    for line in master_body.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("- `DS-") else {
+            continue;
+        };
+        let Some(id_end) = rest.find('`') else {
+            continue;
+        };
+
+        let scenario_id = format!("DS-{}", &rest[..id_end]);
+        let mut description = rest[id_end + 1..].trim().to_string();
+        for marker in [" `AUTO-PASS`", " `MANUAL-PENDING`", " `GAP`"] {
+            if let Some((prefix, _)) = description.split_once(marker) {
+                description = prefix.trim().to_string();
+                break;
+            }
+        }
+
+        if !description.is_empty() {
+            descriptions.entry(scenario_id).or_insert(description);
+        }
+    }
+
+    descriptions
+}
+
+fn extract_scenario_ids(body: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+
+    for token in body.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-') {
+        if token.len() == 6
+            && token.starts_with("DS-")
+            && token[3..].chars().all(|ch| ch.is_ascii_digit())
+            && seen.insert(token.to_string())
+        {
+            ids.push(token.to_string());
+        }
+    }
+
+    ids
+}
+
+impl ExploreArgs {
+    #[allow(clippy::disallowed_methods)]
+    async fn run(self, name: Option<&str>, dashboard_socket: Option<&Path>) -> anyhow::Result<()> {
+        self.validate()?;
+        let oracle = load_explore_oracle_catalog()?;
+
+        let seed = self.seed.unwrap_or_else(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            now.as_secs() ^ u64::from(now.subsec_nanos())
+        });
+        let run_id = Uuid::new_v4().to_string();
+        let out_dir = self.out_dir.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "ah-tui-explore-{}-{}",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+                &run_id[..8]
+            ))
+        });
+        let snapshots_dir = out_dir.join("snapshots");
+        let policy_dir = out_dir.join("policy");
+        let captures_dir = out_dir.join("captures");
+        std::fs::create_dir_all(&snapshots_dir)
+            .with_context(|| format!("Failed to create {}", snapshots_dir.display()))?;
+        std::fs::create_dir_all(&policy_dir)
+            .with_context(|| format!("Failed to create {}", policy_dir.display()))?;
+        std::fs::create_dir_all(&captures_dir)
+            .with_context(|| format!("Failed to create {}", captures_dir.display()))?;
+
+        let manifest = ExploreManifest {
+            run_id: run_id.clone(),
+            started_at_utc: chrono::Utc::now().to_rfc3339(),
+            policy: self.policy.as_str().to_string(),
+            seed,
+            steps_requested: self.steps,
+            settle_ms: self.settle_ms,
+            allow_launches: self.allow_launches,
+            max_visible_tasks: self.max_visible_tasks,
+            history_window: self.history_window,
+            stop_on_failure: self.stop_on_failure,
+            max_failures: self.max_failures,
+            instance_name: name.map(str::to_string),
+            dashboard_socket: dashboard_socket.map(|path| path.display().to_string()),
+            out_dir: out_dir.display().to_string(),
+            prompt_file: self.prompt_file.as_ref().map(|path| path.display().to_string()),
+            oracle: oracle.manifest(),
+        };
+        write_json_file(&out_dir.join("manifest.json"), &manifest)?;
+
+        let prompts = load_explore_prompt_templates(self.prompt_file.as_deref())?;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut recent_steps: VecDeque<ExploreRecentStep> = VecDeque::new();
+        let action_log_path = out_dir.join("actions.jsonl");
+        let mut action_log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&action_log_path)
+            .with_context(|| format!("Failed to create {}", action_log_path.display()))?;
+        let mut completed_steps = 0usize;
+        let mut failure_count = 0usize;
+        let mut stopped_early = false;
+
+        for step in 0..self.steps {
+            let before_snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
+            let before_fingerprint = snapshot_fingerprint(&before_snapshot);
+            let before_snapshot_path =
+                snapshots_dir.join(format!("step-{step:04}-before.inspect.json"));
+            write_json_file(&before_snapshot_path, &before_snapshot)?;
+
+            let mut failures = evaluate_snapshot_oracle(&before_snapshot, &oracle);
+            let actions = enumerate_explore_actions(
+                &before_snapshot,
+                &prompts,
+                self.allow_launches,
+                self.max_visible_tasks,
+            );
+            if actions.is_empty() {
+                failures.push(ExploreFailure::new(
+                    "no_actions",
+                    "No safe exploration actions were available from the current snapshot",
+                ));
+            }
+
+            let mut policy_request_path = None;
+            let mut policy_response_path = None;
+            let mut chosen_action: Option<ExploreAction> = None;
+            let mut decision_reason = None;
+            let mut notes = extract_interesting_signals(&before_snapshot, None, None);
+            let mut after_snapshot_path = None;
+            let mut after_fingerprint = None;
+
+            if failures.is_empty() {
+                match self
+                    .choose_action(
+                        ExploreDecisionInputs {
+                            run_id: &run_id,
+                            step,
+                            seed,
+                            snapshot: &before_snapshot,
+                            recent_steps: &recent_steps,
+                            actions: &actions,
+                        },
+                        &mut rng,
+                    )
+                    .await
+                {
+                    Ok(decision) => {
+                        if let Some(prompt_text) = decision.prompt_text.as_ref() {
+                            let path = policy_dir.join(format!("step-{step:04}.request.txt"));
+                            std::fs::write(&path, prompt_text)
+                                .with_context(|| format!("Failed to write {}", path.display()))?;
+                            policy_request_path = Some(path);
+                        }
+                        if let Some(raw_output) = decision.raw_output.as_ref() {
+                            let path = policy_dir.join(format!("step-{step:04}.response.txt"));
+                            std::fs::write(&path, raw_output)
+                                .with_context(|| format!("Failed to write {}", path.display()))?;
+                            policy_response_path = Some(path);
+                        }
+                        decision_reason = decision.reason.clone();
+
+                        if let Some(action) = actions
+                            .iter()
+                            .find(|candidate| candidate.id() == decision.action_id.as_str())
+                        {
+                            chosen_action = Some(action.clone());
+                            if let Err(err) = execute_explore_action(
+                                action,
+                                name,
+                                dashboard_socket,
+                                &before_snapshot,
+                            )
+                            .await
+                            {
+                                failures.push(ExploreFailure::new(
+                                    "action_dispatch",
+                                    format!("Failed to execute action '{}': {err:#}", action.id()),
+                                ));
+                            }
+                        } else {
+                            failures.push(ExploreFailure::new(
+                                "policy_invalid_action",
+                                format!(
+                                    "Policy selected '{}' which was not in the candidate set",
+                                    decision.action_id
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) => failures.push(ExploreFailure::new(
+                        "policy_error",
+                        format!("Failed to choose the next action: {err:#}"),
+                    )),
+                }
+            }
+
+            if chosen_action.is_some() {
+                sleep(Duration::from_millis(self.settle_ms)).await;
+            }
+
+            match load_dashboard_snapshot(name, dashboard_socket).await {
+                Ok(after_snapshot) => {
+                    let after_path =
+                        snapshots_dir.join(format!("step-{step:04}-after.inspect.json"));
+                    write_json_file(&after_path, &after_snapshot)?;
+                    after_fingerprint = Some(snapshot_fingerprint(&after_snapshot));
+                    after_snapshot_path = Some(after_path.display().to_string());
+                    notes.extend(extract_interesting_signals(
+                        &after_snapshot,
+                        Some(&before_fingerprint),
+                        after_fingerprint.as_deref(),
+                    ));
+                    failures.extend(evaluate_snapshot_oracle(&after_snapshot, &oracle));
+                }
+                Err(err) => failures.push(ExploreFailure::new(
+                    "inspect_after_action",
+                    format!("Failed to reload the dashboard snapshot: {err:#}"),
+                )),
+            }
+
+            if !failures.is_empty() {
+                failure_count += failures.len();
+                notes.extend(
+                    capture_explore_failure_state(&captures_dir, step, name, dashboard_socket)
+                        .await,
+                );
+            }
+
+            let step_record = ExploreStepRecord {
+                step,
+                policy: self.policy.as_str().to_string(),
+                chosen_action_id: chosen_action.as_ref().map(|action| action.id().to_string()),
+                chosen_action_label: chosen_action
+                    .as_ref()
+                    .map(|action| action.label().to_string()),
+                decision_reason,
+                before_fingerprint: before_fingerprint.clone(),
+                after_fingerprint: after_fingerprint.clone(),
+                before_snapshot_path: before_snapshot_path.display().to_string(),
+                after_snapshot_path,
+                policy_request_path: policy_request_path.map(|path| path.display().to_string()),
+                policy_response_path: policy_response_path.map(|path| path.display().to_string()),
+                notes: notes.clone(),
+                failures: failures.clone(),
+            };
+            append_jsonl_record(&mut action_log, &step_record)?;
+
+            if let (Some(action), Some(after)) =
+                (chosen_action.as_ref(), after_fingerprint.as_ref())
+            {
+                recent_steps.push_back(ExploreRecentStep {
+                    step,
+                    action_id: action.id().to_string(),
+                    label: action.label().to_string(),
+                    before_fingerprint,
+                    after_fingerprint: after.clone(),
+                    notes,
+                });
+                while recent_steps.len() > self.history_window.max(1) {
+                    recent_steps.pop_front();
+                }
+            }
+
+            completed_steps = step + 1;
+            if failure_count >= self.max_failures || (self.stop_on_failure && !failures.is_empty())
+            {
+                stopped_early = true;
+                break;
+            }
+        }
+
+        let summary = ExploreSummary {
+            run_id,
+            policy: self.policy.as_str().to_string(),
+            seed,
+            steps_requested: self.steps,
+            steps_completed: completed_steps,
+            failure_count,
+            stopped_early,
+            oracle_active_scenario_count: oracle.active_scenarios.len(),
+            out_dir: out_dir.display().to_string(),
+            action_log_path: action_log_path.display().to_string(),
+            summary_path: out_dir.join("summary.json").display().to_string(),
+        };
+        write_json_file(&out_dir.join("summary.json"), &summary)?;
+
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else {
+            println!(
+                "Explorer run {} completed: {} steps, {} recorded failures. Artifacts: {}",
+                summary.run_id, summary.steps_completed, summary.failure_count, summary.out_dir
+            );
+        }
+
+        Ok(())
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.steps == 0 {
+            anyhow::bail!("--steps must be greater than 0");
+        }
+        if self.max_failures == 0 {
+            anyhow::bail!("--max-failures must be greater than 0");
+        }
+        match self.policy {
+            ExplorePolicyKind::Random => {}
+            ExplorePolicyKind::LlmCommand => {
+                if self
+                    .llm_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                {
+                    anyhow::bail!("--policy llm-command requires --llm-command");
+                }
+            }
+            ExplorePolicyKind::LlmOpenai => {
+                if self
+                    .openai_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                {
+                    anyhow::bail!(
+                        "--policy llm-openai requires --openai-api-key or OPENAI_API_KEY"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn choose_action(
+        &self,
+        inputs: ExploreDecisionInputs<'_>,
+        rng: &mut StdRng,
+    ) -> anyhow::Result<ExploreDecision> {
+        let request = ExplorePolicyRequest {
+            run_id: inputs.run_id.to_string(),
+            step: inputs.step,
+            seed: inputs.seed,
+            policy: self.policy.as_str().to_string(),
+            state: summarize_snapshot_for_policy(inputs.snapshot),
+            recent_steps: inputs.recent_steps.iter().cloned().collect(),
+            candidate_actions: inputs.actions.iter().map(ExploreAction::summary_value).collect(),
+        };
+
+        match self.policy {
+            ExplorePolicyKind::Random => {
+                let action = choose_weighted_random_action(inputs.actions, rng)?;
+                Ok(ExploreDecision {
+                    action_id: action.id().to_string(),
+                    reason: Some(format!(
+                        "selected by seeded weighted random policy (weight={})",
+                        action.weight()
+                    )),
+                    prompt_text: None,
+                    raw_output: None,
+                })
+            }
+            ExplorePolicyKind::LlmCommand => {
+                let prompt_text = build_llm_policy_prompt(&request)?;
+                query_llm_command_policy(
+                    self.llm_command.as_deref().expect("validated llm command"),
+                    &prompt_text,
+                    inputs.actions,
+                    self.llm_timeout_secs,
+                )
+                .await
+            }
+            ExplorePolicyKind::LlmOpenai => {
+                let prompt_text = build_llm_policy_prompt(&request)?;
+                query_openai_policy(
+                    self.openai_api_key.as_deref().expect("validated api key"),
+                    &self.openai_base_url,
+                    &self.openai_model,
+                    &prompt_text,
+                    inputs.actions,
+                    self.llm_timeout_secs,
+                )
+                .await
+            }
+        }
+    }
+}
+
+fn append_jsonl_record(file: &mut File, value: &impl serde::Serialize) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    serde_json::to_writer(&mut *file, value)?;
+    writeln!(file)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn write_json_file(path: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(value)?;
+    std::fs::write(path, body).with_context(|| format!("Failed to write {}", path.display()))
+}
+
+fn snapshot_fingerprint(snapshot: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(snapshot).unwrap_or_default();
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn load_explore_prompt_templates(
+    path: Option<&Path>,
+) -> anyhow::Result<Vec<ExplorePromptTemplate>> {
+    if let Some(path) = path {
+        let body = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read prompt corpus {}", path.display()))?;
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            let prompts = serde_json::from_str::<Vec<String>>(&body).with_context(|| {
+                format!("Failed to parse JSON prompt corpus {}", path.display())
+            })?;
+            return Ok(prompts
+                .into_iter()
+                .enumerate()
+                .map(|(index, text)| ExplorePromptTemplate {
+                    id: format!("file-{}", index + 1),
+                    text,
+                })
+                .collect());
+        }
+
+        let prompts = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .enumerate()
+            .map(|(index, line)| ExplorePromptTemplate {
+                id: format!("file-{}", index + 1),
+                text: line.to_string(),
+            })
+            .collect::<Vec<_>>();
+        if prompts.is_empty() {
+            anyhow::bail!(
+                "Prompt corpus {} did not contain any usable prompts",
+                path.display()
+            );
+        }
+        return Ok(prompts);
+    }
+
+    Ok(vec![
+        ExplorePromptTemplate {
+            id: "reply-ready".to_string(),
+            text: "Reply ONLY READY.".to_string(),
+        },
+        ExplorePromptTemplate {
+            id: "reply-ok".to_string(),
+            text: "Reply ONLY OK.".to_string(),
+        },
+        ExplorePromptTemplate {
+            id: "repo-risk".to_string(),
+            text: "Name one live dashboard flake risk in one sentence.".to_string(),
+        },
+        ExplorePromptTemplate {
+            id: "workspace-contract".to_string(),
+            text: "Reply with the current working copy mode and snapshot provider in one sentence."
+                .to_string(),
+        },
+        ExplorePromptTemplate {
+            id: "qa-ideas".to_string(),
+            text: "List two short QA ideas for the current repo and stop.".to_string(),
+        },
+    ])
+}
+
+fn enumerate_explore_actions(
+    snapshot: &serde_json::Value,
+    prompts: &[ExplorePromptTemplate],
+    allow_launches: bool,
+    max_visible_tasks: usize,
+) -> Vec<ExploreAction> {
+    let mut actions = Vec::new();
+    let mut seen = HashSet::new();
+    let target_id_set = snapshot
+        .pointer("/dashboard/targets")
+        .and_then(|value| value.as_array())
+        .map(|targets| {
+            targets
+                .iter()
+                .filter_map(|target| target.get("id").and_then(|value| value.as_str()))
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let active_modal_kind = snapshot
+        .pointer("/dashboard/active_modal/kind")
+        .and_then(|value| value.as_str());
+    let description = snapshot
+        .pointer("/dashboard/drafts/0/description")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let visible_task_count = snapshot
+        .pointer("/dashboard/visible_tasks")
+        .and_then(|value| value.as_array())
+        .map(Vec::len)
+        .unwrap_or_default();
+
+    if let Some(targets) = snapshot.pointer("/dashboard/targets").and_then(|value| value.as_array())
+    {
+        for target in targets {
+            let Some(target_id) = target.get("id").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            if !is_safe_explore_target(target_id, allow_launches) {
+                continue;
+            }
+
+            let weight = weight_for_target_id(
+                target_id,
+                description,
+                visible_task_count,
+                max_visible_tasks,
+                active_modal_kind,
+            );
+            if weight == 0 || !seen.insert(format!("click:{target_id}")) {
+                continue;
+            }
+            actions.push(ExploreAction::ClickTarget {
+                id: format!("click:{target_id}"),
+                label: describe_target_id(target_id),
+                weight,
+                target_id: target_id.to_string(),
+            });
+        }
+    }
+
+    if let Some(options) = snapshot
+        .pointer("/dashboard/active_modal/options")
+        .and_then(|value| value.as_array())
+    {
+        for option in options {
+            let Some(target_id) = option.get("id").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            if !target_id_set.contains(target_id) {
+                continue;
+            }
+            if !is_safe_explore_target(target_id, allow_launches) {
+                continue;
+            }
+
+            let weight = if option.get("kind").and_then(|value| value.as_str()) == Some("option") {
+                8
+            } else {
+                2
+            };
+            if !seen.insert(format!("click:{target_id}")) {
+                continue;
+            }
+            actions.push(ExploreAction::ClickTarget {
+                id: format!("click:{target_id}"),
+                label: describe_target_id(target_id),
+                weight,
+                target_id: target_id.to_string(),
+            });
+        }
+    }
+
+    if active_modal_kind.is_none() {
+        for prompt in prompts.iter().take(3) {
+            let action_id = format!("replace-draft:{}", prompt.id);
+            if !seen.insert(action_id.clone()) {
+                continue;
+            }
+            actions.push(ExploreAction::ReplaceDraftText {
+                id: action_id,
+                label: format!("Replace draft text with '{}'", prompt.id),
+                weight: if description.trim().is_empty() { 8 } else { 3 },
+                text: prompt.text.clone(),
+            });
+        }
+    }
+
+    if let Some(modal_kind) = active_modal_kind.filter(|kind| modal_accepts_literal_input(kind)) {
+        for (index, query) in modal_query_candidates(snapshot).into_iter().take(3).enumerate() {
+            let action_id = format!("modal-query:{modal_kind}:{}", index + 1);
+            if !seen.insert(action_id.clone()) {
+                continue;
+            }
+            actions.push(ExploreAction::DashboardLiteral {
+                id: action_id,
+                label: format!("Type '{}' into {}", query, modal_kind),
+                weight: 4,
+                text: query,
+            });
+        }
+    }
+
+    for (id, label, weight, keys) in dashboard_navigation_actions(active_modal_kind) {
+        if seen.insert(id.to_string()) {
+            actions.push(ExploreAction::DashboardKeys {
+                id: id.to_string(),
+                label: label.to_string(),
+                weight,
+                keys: keys.iter().map(|key| (*key).to_string()).collect(),
+            });
+        }
+    }
+
+    if seen.insert("active:F1".to_string()) {
+        actions.push(ExploreAction::ActiveKeys {
+            id: "active:F1".to_string(),
+            label: "Return the active client to the dashboard (F1)".to_string(),
+            weight: if visible_task_count > 0 { 3 } else { 1 },
+            keys: vec!["F1".to_string()],
+        });
+    }
+
+    actions.sort_by(|left, right| left.id().cmp(right.id()));
+    actions
+}
+
+fn is_safe_explore_target(target_id: &str, allow_launches: bool) -> bool {
+    if target_id == "draft-action:go" && !allow_launches {
+        return false;
+    }
+    if target_id == "modal-button:settings:accept"
+        || target_id == "modal-button:branch_selector:create-new"
+    {
+        return false;
+    }
+
+    let lower = target_id.to_ascii_lowercase();
+    if lower.contains("uninstall")
+        || lower.contains("disconnect")
+        || lower.contains("signout")
+        || lower.contains("logout")
+        || lower.contains("remove")
+        || lower.contains("delete")
+    {
+        return target_id.starts_with("task-action:") && target_id.ends_with(":clear");
+    }
+
+    true
+}
+
+fn weight_for_target_id(
+    target_id: &str,
+    description: &str,
+    visible_task_count: usize,
+    max_visible_tasks: usize,
+    active_modal_kind: Option<&str>,
+) -> u32 {
+    match target_id {
+        "draft-action:new-task" => 3,
+        "draft-action:arena" => 4,
+        "draft-action:repository" => 2,
+        "draft-action:branch" => 2,
+        "draft-action:agent" | "draft-action:opponent-agent" => 5,
+        "draft-action:advanced" => 5,
+        "draft-action:go" => {
+            if description.trim().is_empty() || visible_task_count >= max_visible_tasks {
+                0
+            } else {
+                9
+            }
+        }
+        "modal-button:launch_options:accept" => 7,
+        "modal-button:launch_options:cancel" => 3,
+        "modal-button:settings:cancel" => 4,
+        _ if target_id.starts_with("task-card:") => 4,
+        _ if target_id.starts_with("task-action:") && target_id.ends_with(":open") => 4,
+        _ if target_id.starts_with("task-action:") && target_id.ends_with(":info") => 4,
+        _ if target_id.starts_with("task-action:") && target_id.ends_with(":stop") => 2,
+        _ if target_id.starts_with("task-action:") && target_id.ends_with(":clear") => {
+            if visible_task_count > max_visible_tasks {
+                7
+            } else {
+                3
+            }
+        }
+        _ if target_id.starts_with("modal-option:") => 7,
+        _ if target_id.starts_with("modal-group:") => 2,
+        _ if active_modal_kind.is_some() => 2,
+        _ => 1,
+    }
+}
+
+fn describe_target_id(target_id: &str) -> String {
+    if let Some(task_id) = target_id.strip_prefix("task-card:") {
+        return format!("Select task card {}", short_identifier(task_id));
+    }
+    if let Some(rest) = target_id.strip_prefix("task-action:") {
+        let mut parts = rest.split(':');
+        let task_id = parts.next().unwrap_or_default();
+        let action = parts.next().unwrap_or_default();
+        return format!(
+            "{} task {}",
+            action.replace('-', " "),
+            short_identifier(task_id)
+        );
+    }
+    if let Some(rest) = target_id.strip_prefix("modal-option:") {
+        return format!("Select modal option {rest}");
+    }
+    if let Some(rest) = target_id.strip_prefix("modal-group:") {
+        return format!("Toggle modal group {rest}");
+    }
+    target_id.replace(':', " ")
+}
+
+fn short_identifier(value: &str) -> String {
+    value.chars().take(8).collect()
+}
+
+fn modal_accepts_literal_input(kind: &str) -> bool {
+    matches!(
+        kind,
+        "task_search" | "repository_selector" | "branch_selector" | "agent_selector"
+    )
+}
+
+fn modal_query_candidates(snapshot: &serde_json::Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut queries = Vec::new();
+    if let Some(options) = snapshot
+        .pointer("/dashboard/active_modal/options")
+        .and_then(|value| value.as_array())
+    {
+        for option in options {
+            let Some(text) = option.get("text").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let query = text
+                .split(|ch: char| {
+                    !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '.'
+                })
+                .find(|segment| segment.len() >= 3)
+                .unwrap_or_default()
+                .trim();
+            if query.is_empty() {
+                continue;
+            }
+            let query = query.chars().take(24).collect::<String>();
+            if seen.insert(query.clone()) {
+                queries.push(query);
+            }
+        }
+    }
+    queries
+}
+
+fn dashboard_navigation_actions(
+    active_modal_kind: Option<&str>,
+) -> Vec<(&'static str, &'static str, u32, &'static [&'static str])> {
+    let mut actions = vec![
+        ("dashboard:Tab", "Send Tab to dashboard", 2, &["Tab"][..]),
+        (
+            "dashboard:S-Tab",
+            "Send Shift-Tab to dashboard",
+            2,
+            &["S-Tab"][..],
+        ),
+        ("dashboard:Down", "Send Down to dashboard", 2, &["Down"][..]),
+        ("dashboard:Up", "Send Up to dashboard", 2, &["Up"][..]),
+        (
+            "dashboard:Escape",
+            "Send Escape to dashboard",
+            4,
+            &["Escape"][..],
+        ),
+    ];
+
+    if active_modal_kind.is_none()
+        || !matches!(
+            active_modal_kind,
+            Some("settings" | "task_info" | "shortcut_help" | "branch_creation")
+        )
+    {
+        actions.push((
+            "dashboard:Enter",
+            "Send Enter to dashboard",
+            3,
+            &["Enter"][..],
+        ));
+    }
+
+    actions
+}
+
+fn choose_weighted_random_action<'a>(
+    actions: &'a [ExploreAction],
+    rng: &mut StdRng,
+) -> anyhow::Result<&'a ExploreAction> {
+    let total_weight = actions.iter().map(|action| u64::from(action.weight().max(1))).sum::<u64>();
+    if total_weight == 0 {
+        anyhow::bail!("The candidate action set had zero total weight");
+    }
+
+    let mut remaining = rng.gen_range(0..total_weight);
+    for action in actions {
+        let weight = u64::from(action.weight().max(1));
+        if remaining < weight {
+            return Ok(action);
+        }
+        remaining = remaining.saturating_sub(weight);
+    }
+
+    actions.last().ok_or_else(|| anyhow::anyhow!("No actions were available"))
+}
+
+fn summarize_snapshot_for_policy(snapshot: &serde_json::Value) -> serde_json::Value {
+    let focus = snapshot.pointer("/dashboard/focus").cloned().unwrap_or_default();
+    let status_bar = snapshot.pointer("/dashboard/status_bar").cloned().unwrap_or_default();
+    let draft = snapshot
+        .pointer("/dashboard/drafts/0")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let modal = snapshot
+        .pointer("/dashboard/active_modal")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let visible_tasks = snapshot
+        .pointer("/dashboard/visible_tasks")
+        .and_then(|value| value.as_array())
+        .map(|tasks| {
+            tasks
+                .iter()
+                .take(6)
+                .map(|task| {
+                    serde_json::json!({
+                        "task_id": task.get("task_id"),
+                        "title": task.get("title"),
+                        "status": task.get("status"),
+                        "target_id": task.get("target_id"),
+                        "session_count": task.get("session_count"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let target_ids = snapshot
+        .pointer("/dashboard/targets")
+        .and_then(|value| value.as_array())
+        .map(|targets| {
+            targets
+                .iter()
+                .filter_map(|target| target.get("id").and_then(|value| value.as_str()))
+                .take(32)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    serde_json::json!({
+        "instance": snapshot.get("instance"),
+        "focus": focus,
+        "status_bar": status_bar,
+        "draft": draft,
+        "active_modal": modal,
+        "visible_tasks": visible_tasks,
+        "target_ids": target_ids,
+    })
+}
+
+fn build_llm_policy_prompt(request: &ExplorePolicyRequest) -> anyhow::Result<String> {
+    Ok(format!(
+        "You are choosing the next valid action for a live TUI dashboard exploration run.\n\
+Return JSON only with this schema: {{\"action_id\":\"<candidate id>\",\"reason\":\"short reason\"}}.\n\
+Choose exactly one action from the provided candidate list.\n\
+Prefer legal state transitions, novel coverage, and flows that expose dashboard/task/launch behavior.\n\
+Avoid repetitive no-ops.\n\n\
+Exploration state:\n{}\n",
+        serde_json::to_string_pretty(request)?
+    ))
+}
+
+async fn query_llm_command_policy(
+    command: &str,
+    prompt_text: &str,
+    actions: &[ExploreAction],
+    timeout_secs: u64,
+) -> anyhow::Result<ExploreDecision> {
+    let mut child = tokio::process::Command::new("bash")
+        .args(["-lc", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to spawn llm command `{command}`"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Failed to open llm command stdin"))?;
+    stdin.write_all(prompt_text.as_bytes()).await?;
+    drop(stdin);
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .context("Timed out while waiting for the llm command")??;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("llm command failed: {}", stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let action_id = parse_policy_action_id(&stdout, actions)?;
+    let reason = parse_policy_reason(&stdout);
+    Ok(ExploreDecision {
+        action_id,
+        reason,
+        prompt_text: Some(prompt_text.to_string()),
+        raw_output: Some(stdout),
+    })
+}
+
+async fn query_openai_policy(
+    api_key: &str,
+    base_url: &str,
+    model: &str,
+    prompt_text: &str,
+    actions: &[ExploreAction],
+    timeout_secs: u64,
+) -> anyhow::Result<ExploreDecision> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("Failed to build the OpenAI HTTP client")?;
+    let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "model": model,
+        "instructions": "Choose the next dashboard action. Reply with JSON only.",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": prompt_text,
+            }],
+        }],
+        "max_output_tokens": 200,
+        "temperature": 0.2,
+    });
+    let response = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await
+        .context("OpenAI policy request failed")?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!("OpenAI Responses API returned {status}: {body}");
+    }
+
+    let response_text = extract_openai_output_text(&body)?;
+    let action_id = parse_policy_action_id(&response_text, actions)?;
+    let reason = parse_policy_reason(&response_text);
+    Ok(ExploreDecision {
+        action_id,
+        reason,
+        prompt_text: Some(prompt_text.to_string()),
+        raw_output: Some(body),
+    })
+}
+
+fn extract_openai_output_text(body: &str) -> anyhow::Result<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).context("Failed to parse the OpenAI response body")?;
+    let mut parts = Vec::new();
+    if let Some(output_items) = value.get("output").and_then(|value| value.as_array()) {
+        for item in output_items {
+            if let Some(content_items) = item.get("content").and_then(|value| value.as_array()) {
+                for content in content_items {
+                    if content.get("type").and_then(|value| value.as_str()) == Some("output_text") {
+                        if let Some(text) = content.get("text").and_then(|value| value.as_str()) {
+                            parts.push(text.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        anyhow::bail!("OpenAI policy response did not contain any output_text items");
+    }
+    Ok(parts.join("\n"))
+}
+
+fn parse_policy_action_id(body: &str, actions: &[ExploreAction]) -> anyhow::Result<String> {
+    let parsed = parse_embedded_json_object(body).with_context(|| {
+        format!(
+            "Policy output did not contain a JSON object: {}",
+            body.trim()
+        )
+    })?;
+    let action_id = parsed
+        .get("action_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Policy output did not contain a non-empty action_id"))?;
+    if !actions.iter().any(|candidate| candidate.id() == action_id) {
+        anyhow::bail!("Policy chose unknown action_id `{action_id}`");
+    }
+    Ok(action_id.to_string())
+}
+
+fn parse_policy_reason(body: &str) -> Option<String> {
+    parse_embedded_json_object(body)
+        .ok()
+        .and_then(|json| json.get("reason").and_then(|value| value.as_str()).map(str::to_string))
+}
+
+fn parse_embedded_json_object(body: &str) -> anyhow::Result<serde_json::Value> {
+    let trimmed = body.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Ok(value);
+    }
+
+    let Some(start) = trimmed.find('{') else {
+        anyhow::bail!("No JSON object start found");
+    };
+    let Some(end) = trimmed.rfind('}') else {
+        anyhow::bail!("No JSON object end found");
+    };
+    serde_json::from_str(&trimmed[start..=end]).context("Failed to parse embedded JSON object")
+}
+
+async fn execute_explore_action(
+    action: &ExploreAction,
+    name: Option<&str>,
+    dashboard_socket: Option<&Path>,
+    snapshot: &serde_json::Value,
+) -> anyhow::Result<()> {
+    match action {
+        ExploreAction::ClickTarget { target_id, .. } => {
+            let params = serde_json::json!({
+                "target_id": target_id,
+                "button": "left",
+                "count": 1,
+            });
+            let response = if let Some(path) = dashboard_socket {
+                crate::tui_bridge::click_tui_path(path, params).await
+            } else {
+                crate::tui_bridge::click_tui_named(name, params).await
+            }
+            .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
+            if let Some(error) = response.error {
+                anyhow::bail!("{}", error.message);
+            }
+            Ok(())
+        }
+        ExploreAction::DashboardKeys { keys, .. } => {
+            send_explore_dashboard_keys(name, dashboard_socket, keys).await
+        }
+        ExploreAction::ActiveKeys { keys, .. } => send_explore_active_keys(name, snapshot, keys),
+        ExploreAction::ReplaceDraftText { text, .. } => {
+            let response = if let Some(path) = dashboard_socket {
+                crate::tui_bridge::set_tui_draft_text_path(path, 0, text).await
+            } else {
+                crate::tui_bridge::set_tui_draft_text_named(name, 0, text).await
+            }
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Dashboard draft replacement requires a live dashboard control socket"
+                )
+            })?;
+            if let Some(error) = response.error {
+                anyhow::bail!("{}", error.message);
+            }
+            Ok(())
+        }
+        ExploreAction::DashboardLiteral { text, .. } => {
+            let response = if let Some(path) = dashboard_socket {
+                crate::tui_bridge::send_tui_keys_path(path, Some(text.as_str()), &[]).await
+            } else {
+                crate::tui_bridge::send_tui_keys_named(name, Some(text.as_str()), &[]).await
+            }
+            .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
+            if let Some(error) = response.error {
+                anyhow::bail!("{}", error.message);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn send_explore_dashboard_keys(
+    name: Option<&str>,
+    dashboard_socket: Option<&Path>,
+    keys: &[String],
+) -> anyhow::Result<()> {
+    if let Some(response) = if let Some(path) = dashboard_socket {
+        crate::tui_bridge::send_tui_keys_path(path, None, keys).await
+    } else {
+        crate::tui_bridge::send_tui_keys_named(name, None, keys).await
+    } {
+        if let Some(error) = response.error {
+            anyhow::bail!("{}", error.message);
+        }
+        return Ok(());
+    }
+
+    let snapshot = load_dashboard_snapshot(name, dashboard_socket).await?;
+    let socket = tmux_socket_name_for_snapshot(&snapshot, name);
+    let target = resolve_dashboard_pane_target(&snapshot)?;
+    send_tmux_keys(&socket, &target, None, keys)
+}
+
+fn send_explore_active_keys(
+    name: Option<&str>,
+    snapshot: &serde_json::Value,
+    keys: &[String],
+) -> anyhow::Result<()> {
+    if !matches!(keys, [key] if key.eq_ignore_ascii_case("F1")) {
+        anyhow::bail!("The current explorer only supports F1 on the active target");
+    }
+    let socket = tmux_socket_name_for_snapshot(snapshot, name);
+    let session_name = dashboard_session_name(snapshot)?;
+    let dashboard_target = resolve_dashboard_pane_target(snapshot)?;
+    let active_client = resolve_active_client_target(&socket, &session_name)?
+        .ok_or_else(|| anyhow::anyhow!("No active tmux client could be resolved"))?;
+    switch_tmux_client_to_target(&socket, &active_client.client_name, &dashboard_target)
+}
+
+fn evaluate_snapshot_oracle(
+    snapshot: &serde_json::Value,
+    oracle: &ExploreOracleCatalog,
+) -> Vec<ExploreFailure> {
+    let mut failures = Vec::new();
+
+    let target_ids = snapshot
+        .pointer("/dashboard/targets")
+        .and_then(|value| value.as_array())
+        .map(|targets| {
+            targets
+                .iter()
+                .filter_map(|target| target.get("id").and_then(|value| value.as_str()))
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+
+    if oracle.has_scenario("DS-292")
+        && snapshot
+            .pointer("/dashboard/active_modal/kind")
+            .and_then(|value| value.as_str())
+            == Some("agent_selector")
+        && snapshot
+            .pointer("/dashboard/active_modal/options")
+            .and_then(|value| value.as_array())
+            .is_none_or(Vec::is_empty)
+    {
+        failures.push(ExploreFailure::from_scenarios(
+            "agent_selector_missing_options",
+            "Agent Selection modal was open but did not expose any options",
+            oracle.scenario_refs(&["DS-292"]),
+        ));
+    }
+
+    if let Some(tasks) =
+        snapshot.pointer("/dashboard/visible_tasks").and_then(|value| value.as_array())
+    {
+        for task in tasks {
+            let Some(target_id) = task.get("target_id").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            if !target_ids.contains(target_id)
+                && (oracle.has_scenario("DS-105") || oracle.has_scenario("DS-110"))
+            {
+                failures.push(ExploreFailure::from_scenarios(
+                    "missing_task_card_target",
+                    format!(
+                        "Visible task {} referenced missing target_id `{}`",
+                        task.get("task_id").and_then(|value| value.as_str()).unwrap_or("<unknown>"),
+                        target_id
+                    ),
+                    oracle.scenario_refs(&["DS-105", "DS-110"]),
+                ));
+            }
+        }
+    }
+
+    failures
+}
+
+fn extract_interesting_signals(
+    snapshot: &serde_json::Value,
+    before_fingerprint: Option<&str>,
+    after_fingerprint: Option<&str>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let (Some(before), Some(after)) = (before_fingerprint, after_fingerprint) {
+        if before == after {
+            notes.push("state_unchanged".to_string());
+        }
+    }
+
+    if let Some(error_message) = snapshot
+        .pointer("/dashboard/status_bar/error_message")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty())
+    {
+        notes.push(format!("status_error:{error_message}"));
+    }
+    if let Some(status_message) = snapshot
+        .pointer("/dashboard/status_bar/status_message")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty())
+    {
+        let lower = status_message.to_ascii_lowercase();
+        if lower.contains("failed")
+            || lower.contains("restored")
+            || lower.contains("not available")
+            || lower.contains("retry")
+        {
+            notes.push(format!("status_message:{status_message}"));
+        }
+    }
+    notes
+}
+
+async fn capture_explore_failure_state(
+    captures_dir: &Path,
+    step: usize,
+    name: Option<&str>,
+    dashboard_socket: Option<&Path>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let snapshot = match load_dashboard_snapshot(name, dashboard_socket).await {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            notes.push(format!("capture_error:dashboard_snapshot:{err:#}"));
+            return notes;
+        }
+    };
+    let socket = tmux_socket_name_for_snapshot(&snapshot, name);
+
+    match resolve_dashboard_pane_target(&snapshot)
+        .and_then(|target| capture_tmux_pane(&socket, &target, &CaptureFormat::Plain))
+    {
+        Ok(capture) => {
+            let path = captures_dir.join(format!("step-{step:04}-dashboard.txt"));
+            if std::fs::write(&path, capture.body).is_ok() {
+                notes.push(format!("dashboard_capture:{}", path.display()));
+            }
+        }
+        Err(err) => notes.push(format!("capture_error:dashboard:{err:#}")),
+    }
+
+    match dashboard_session_name(&snapshot)
+        .and_then(|session| resolve_active_pane_target(&socket, &session))
+        .and_then(|target| capture_tmux_pane(&socket, &target, &CaptureFormat::Plain))
+    {
+        Ok(capture) => {
+            let path = captures_dir.join(format!("step-{step:04}-active.txt"));
+            if std::fs::write(&path, capture.body).is_ok() {
+                notes.push(format!("active_capture:{}", path.display()));
+            }
+        }
+        Err(err) => notes.push(format!("capture_error:active:{err:#}")),
+    }
+
+    notes
+}
+
 impl SubcommandOverrides for TuiArgs {
     fn config_path(&self) -> &'static str {
         "tui"
@@ -1313,7 +3044,8 @@ impl SubcommandOverrides for TuiArgs {
                 | TuiSubcommands::SetDraftAgents(_)
                 | TuiSubcommands::Inspect(_)
                 | TuiSubcommands::Click(_)
-                | TuiSubcommands::Capture(_) => {
+                | TuiSubcommands::Capture(_)
+                | TuiSubcommands::Explore(_) => {
                     // automation helpers don't override any config
                 }
             }
@@ -1550,6 +3282,9 @@ impl TuiArgs {
                 args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
             }
             Some(TuiSubcommands::Capture(args)) => {
+                args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
+            }
+            Some(TuiSubcommands::Explore(args)) => {
                 args.run(instance_name.as_deref(), self.dashboard_socket.as_deref()).await
             }
             None => {
@@ -4628,6 +6363,288 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_explore_cli_parsing_random_policy() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "--name",
+            "checkcheck16",
+            "explore",
+            "--seed",
+            "42",
+            "--steps",
+            "25",
+            "--allow-launches",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => {
+                assert_eq!(tui_args.name.as_deref(), Some("checkcheck16"));
+                match tui_args.subcommand {
+                    Some(TuiSubcommands::Explore(args)) => {
+                        assert_eq!(args.policy, ExplorePolicyKind::Random);
+                        assert_eq!(args.seed, Some(42));
+                        assert_eq!(args.steps, 25);
+                        assert!(args.allow_launches);
+                        assert!(args.json);
+                    }
+                    _ => panic!("Expected Explore subcommand, got different variant"),
+                }
+            }
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
+    fn test_explore_cli_parsing_llm_command_policy() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "explore",
+            "--policy",
+            "llm-command",
+            "--llm-command",
+            "codex exec --json -",
+            "--history-window",
+            "12",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::Explore(args)) => {
+                    assert_eq!(args.policy, ExplorePolicyKind::LlmCommand);
+                    assert_eq!(args.llm_command.as_deref(), Some("codex exec --json -"));
+                    assert_eq!(args.history_window, 12);
+                }
+                _ => panic!("Expected Explore subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    #[test]
+    fn enumerate_explore_actions_blocks_go_without_allow_launches() {
+        let snapshot = sample_explorer_snapshot();
+        let prompts = vec![ExplorePromptTemplate {
+            id: "quick".to_string(),
+            text: "Reply ONLY READY.".to_string(),
+        }];
+
+        let blocked = enumerate_explore_actions(&snapshot, &prompts, false, 4);
+        assert!(
+            blocked.iter().all(|action| action.id() != "click:draft-action:go"),
+            "GO should be filtered without --allow-launches"
+        );
+        assert!(
+            blocked
+                .iter()
+                .any(|action| matches!(action, ExploreAction::ReplaceDraftText { .. })),
+            "draft replacement should remain available"
+        );
+
+        let allowed = enumerate_explore_actions(&snapshot, &prompts, true, 4);
+        assert!(
+            allowed.iter().any(|action| action.id() == "click:draft-action:go"),
+            "GO should be present when launches are allowed"
+        );
+    }
+
+    #[test]
+    fn load_explore_oracle_catalog_filters_frozen_pack_against_current_skips() {
+        let oracle = load_explore_oracle_catalog().expect("repo specs should load");
+        assert!(oracle.has_scenario("DS-278"));
+        assert!(oracle.has_scenario("DS-281"));
+        assert!(!oracle.has_scenario("DS-109"));
+        assert!(!oracle.has_scenario("DS-304"));
+    }
+
+    #[test]
+    fn evaluate_snapshot_oracle_allows_modal_ids_shared_with_dashboard_targets() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "targets": [
+                    {"id": "draft-action:advanced"},
+                    {"id": "modal-option:agent_selector:0"},
+                    {"id": "modal-group:agent_selector:1"}
+                ],
+                "active_modal": {
+                    "kind": "agent_selector",
+                    "option_count": 2,
+                    "options": [
+                        {"id": "modal-option:agent_selector:0", "kind": "option", "text": "GPT-5.4 Mini"},
+                        {"id": "modal-group:agent_selector:1", "kind": "group", "text": "▾ Codex"}
+                    ]
+                },
+                "visible_tasks": []
+            }
+        });
+        let oracle = sample_explore_oracle_catalog();
+
+        let failures = evaluate_snapshot_oracle(&snapshot, &oracle);
+        assert!(
+            failures.is_empty(),
+            "spec-backed oracle should not treat duplicated inspect surfaces as product failures"
+        );
+    }
+
+    #[test]
+    fn evaluate_snapshot_oracle_flags_missing_task_card_target_with_scenario_refs() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "targets": [
+                    {"id": "draft-action:advanced"}
+                ],
+                "active_modal": null,
+                "visible_tasks": [{
+                    "task_id": "abc12345",
+                    "target_id": "task-card:abc12345"
+                }]
+            }
+        });
+        let oracle = sample_explore_oracle_catalog();
+
+        let failures = evaluate_snapshot_oracle(&snapshot, &oracle);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].code, "missing_task_card_target");
+        assert_eq!(
+            failures[0].scenarios,
+            vec![
+                ExploreScenarioReference {
+                    id: "DS-105".to_string(),
+                    description: "Open task window from dashboard and return with F1.".to_string(),
+                },
+                ExploreScenarioReference {
+                    id: "DS-110".to_string(),
+                    description: "Allowed task-card buttons stay clickable.".to_string(),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn enumerate_explore_actions_skips_modal_options_without_click_targets() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "drafts": [{
+                    "description": "Reply ONLY OK.",
+                }],
+                "targets": [
+                    {"id": "draft-action:repository"}
+                ],
+                "active_modal": {
+                    "kind": "repository_selector",
+                    "option_count": 2,
+                    "options": [
+                        {"id": "modal-option:repository_selector:10:path-a", "kind": "option", "text": "/tmp/path-a"},
+                        {"id": "modal-option:repository_selector:11:path-b", "kind": "option", "text": "/tmp/path-b"}
+                    ]
+                },
+                "visible_tasks": []
+            }
+        });
+
+        let actions = enumerate_explore_actions(&snapshot, &[], true, 4);
+        assert!(
+            actions
+                .iter()
+                .all(|action| !action.id().starts_with("click:modal-option:repository_selector:")),
+            "modal options without corresponding dashboard targets should not become click actions"
+        );
+    }
+
+    #[test]
+    fn parse_embedded_json_object_accepts_markdown_wrapped_json() {
+        let body = "```json\n{\"action_id\":\"click:draft-action:advanced\",\"reason\":\"open options\"}\n```";
+        let parsed = parse_embedded_json_object(body).expect("policy JSON should parse");
+        assert_eq!(
+            parsed.get("action_id").and_then(|value| value.as_str()),
+            Some("click:draft-action:advanced")
+        );
+    }
+
+    #[test]
+    fn extract_openai_output_text_collects_output_text_items() {
+        let body = serde_json::json!({
+            "output": [{
+                "content": [
+                    {"type": "output_text", "text": "{\"action_id\":\"dashboard:Enter\"}"},
+                    {"type": "output_text", "text": "{\"reason\":\"advance focus\"}"}
+                ]
+            }]
+        })
+        .to_string();
+
+        let text = extract_openai_output_text(&body).expect("output_text should extract");
+        assert!(text.contains("\"action_id\":\"dashboard:Enter\""));
+        assert!(text.contains("\"reason\":\"advance focus\""));
+    }
+
+    #[test]
+    fn build_llm_policy_prompt_embeds_state_history_and_candidates() {
+        let request = ExplorePolicyRequest {
+            run_id: "run-123".to_string(),
+            step: 4,
+            seed: 42,
+            policy: "llm-command".to_string(),
+            state: summarize_snapshot_for_policy(&sample_explorer_snapshot()),
+            recent_steps: vec![ExploreRecentStep {
+                step: 3,
+                action_id: "dashboard:Enter".to_string(),
+                label: "Send Enter to dashboard".to_string(),
+                before_fingerprint: "aaaa".to_string(),
+                after_fingerprint: "bbbb".to_string(),
+                notes: vec!["state_unchanged".to_string()],
+            }],
+            candidate_actions: vec![serde_json::json!({
+                "id": "click:draft-action:advanced",
+                "label": "Open options",
+            })],
+        };
+
+        let prompt = build_llm_policy_prompt(&request).expect("prompt should render");
+        assert!(prompt.contains("run-123"));
+        assert!(prompt.contains("\"recent_steps\""));
+        assert!(prompt.contains("\"candidate_actions\""));
+        assert!(prompt.contains("click:draft-action:advanced"));
+    }
+
+    #[test]
+    fn choose_weighted_random_action_is_seeded() {
+        let actions = vec![
+            ExploreAction::DashboardKeys {
+                id: "dashboard:Enter".to_string(),
+                label: "Enter".to_string(),
+                weight: 1,
+                keys: vec!["Enter".to_string()],
+            },
+            ExploreAction::ClickTarget {
+                id: "click:draft-action:advanced".to_string(),
+                label: "Open options".to_string(),
+                weight: 9,
+                target_id: "draft-action:advanced".to_string(),
+            },
+        ];
+        let mut left = StdRng::seed_from_u64(7);
+        let mut right = StdRng::seed_from_u64(7);
+
+        let left_choice = choose_weighted_random_action(&actions, &mut left)
+            .expect("left choice")
+            .id()
+            .to_string();
+        let right_choice = choose_weighted_random_action(&actions, &mut right)
+            .expect("right choice")
+            .id()
+            .to_string();
+        assert_eq!(
+            left_choice, right_choice,
+            "seeded choice must be reproducible"
+        );
+    }
+
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     fn env_lock() -> &'static Mutex<()> {
@@ -4699,6 +6716,75 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         let fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
 
         (fake_tmux_dir, fake_tmux_log, path_guard, fake_log_guard)
+    }
+
+    fn sample_explorer_snapshot() -> serde_json::Value {
+        serde_json::json!({
+            "instance": "qa",
+            "dashboard": {
+                "focus": {"kind": "draft_task", "draft_index": 0, "element": "TaskDescription"},
+                "status_bar": {"error_message": null, "status_message": "Ready"},
+                "drafts": [{
+                    "description": "Investigate one dashboard state transition.",
+                    "repository": "/tmp/repo",
+                    "branch": "main",
+                    "selected_agents": ["GPT-5.4 Mini"],
+                    "working_copy_mode": "in-place",
+                    "fs_snapshots": "auto",
+                    "sandbox_profile": "local",
+                    "arena_mode_enabled": false,
+                    "arena_non_interactive": false,
+                }],
+                "active_modal": null,
+                "targets": [
+                    {"id": "draft-action:new-task"},
+                    {"id": "draft-action:advanced"},
+                    {"id": "draft-action:go"},
+                    {"id": "task-card:abc12345"}
+                ],
+                "visible_tasks": [{
+                    "task_id": "abc12345",
+                    "target_id": "task-card:abc12345",
+                    "title": "Investigate one dashboard state transition.",
+                    "status": "running",
+                    "session_count": 1
+                }]
+            },
+            "tmux": {
+                "session_name": "agent-harbor-qa",
+                "socket_name": "agent-harbor-qa",
+                "window_index": 0,
+                "pane_id": "%0"
+            }
+        })
+    }
+
+    fn sample_explore_oracle_catalog() -> ExploreOracleCatalog {
+        let active_scenarios = vec![
+            ExploreScenarioReference {
+                id: "DS-105".to_string(),
+                description: "Open task window from dashboard and return with F1.".to_string(),
+            },
+            ExploreScenarioReference {
+                id: "DS-110".to_string(),
+                description: "Allowed task-card buttons stay clickable.".to_string(),
+            },
+            ExploreScenarioReference {
+                id: "DS-292".to_string(),
+                description: "Agent picker discovers the authenticated catalog.".to_string(),
+            },
+        ];
+
+        ExploreOracleCatalog {
+            status_file: PathBuf::from("/tmp/status.md"),
+            master_scenarios_file: PathBuf::from("/tmp/master.md"),
+            active_descriptions: active_scenarios
+                .iter()
+                .map(|scenario| (scenario.id.clone(), scenario.description.clone()))
+                .collect(),
+            active_scenarios,
+            intentionally_skipped_ids: vec!["DS-109".to_string()],
+        }
     }
 
     #[cfg(unix)]

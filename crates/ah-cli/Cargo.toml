@@ -78,6 +78,7 @@ dirs = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 futures-util = "0.3"
+rand = "0.8"
 ratatui = "0.29"
 
 # HTTP client

@@ -338,6 +338,44 @@ impl TaskExecutionInfoViewModel {
         }
     }
 
+    /// Overlay any populated fields from another info model.
+    ///
+    /// This is used when we have an authoritative saved launch contract for a
+    /// task and need it to win over optimistic card defaults derived from the
+    /// current UI settings.
+    pub fn overlay_present_fields_from(&mut self, other: &Self) {
+        if let Some(working_dir) = &other.working_dir {
+            self.working_dir = Some(working_dir.clone());
+        }
+        if let Some(project_workspace) = &other.project_workspace {
+            self.project_workspace = Some(project_workspace.clone());
+        }
+        if let Some(target_branch) = &other.target_branch {
+            self.target_branch = Some(target_branch.clone());
+        }
+        if let Some(source_branch) = &other.source_branch {
+            self.source_branch = Some(source_branch.clone());
+        }
+        if let Some(working_copy_mode) = &other.working_copy_mode {
+            self.working_copy_mode = Some(working_copy_mode.clone());
+        }
+        if let Some(fs_snapshot_mode) = &other.fs_snapshot_mode {
+            self.fs_snapshot_mode = Some(fs_snapshot_mode.clone());
+        }
+        if let Some(sandbox_profile) = &other.sandbox_profile {
+            self.sandbox_profile = Some(sandbox_profile.clone());
+        }
+        if let Some(sandbox_detail) = &other.sandbox_detail {
+            self.sandbox_detail = Some(sandbox_detail.clone());
+        }
+        if let Some(agent) = &other.agent {
+            self.agent = Some(agent.clone());
+        }
+        if let Some(model) = &other.model {
+            self.model = Some(model.clone());
+        }
+    }
+
     /// Apply the effective launch contract that created the task card.
     ///
     /// The dashboard currently creates optimistic task cards before the task
@@ -424,12 +462,62 @@ fn infer_sandbox_contract_from_launch_command(
     (None, None)
 }
 
+fn infer_workspace_contract_from_launch_command(
+    launch_command: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(command) = launch_command.map(str::trim).filter(|value| !value.is_empty()) else {
+        return (None, None);
+    };
+
+    let mut working_copy_mode = None;
+    let mut fs_snapshot_mode = None;
+    let mut tokens = command.split_whitespace().peekable();
+
+    while let Some(token) = tokens.next() {
+        if let Some(value) = token.strip_prefix("--working-copy=") {
+            if !value.is_empty() {
+                working_copy_mode = Some(value.to_string());
+            }
+            continue;
+        }
+
+        if token == "--working-copy" {
+            if let Some(value) = tokens.next().filter(|value| !value.is_empty()) {
+                working_copy_mode = Some(value.to_string());
+            }
+            continue;
+        }
+
+        if let Some(value) = token.strip_prefix("--fs-snapshots=") {
+            if !value.is_empty() {
+                fs_snapshot_mode = Some(value.to_string());
+            }
+            continue;
+        }
+
+        if token == "--fs-snapshots" {
+            if let Some(value) = tokens.next().filter(|value| !value.is_empty()) {
+                fs_snapshot_mode = Some(value.to_string());
+            }
+        }
+    }
+
+    (working_copy_mode, fs_snapshot_mode)
+}
+
 /// Build the user-facing Task Info modal lines plus the raw working directory
 /// path used by the copy-to-clipboard action.
 pub fn build_task_info_modal_lines(card: &TaskExecutionViewModel) -> (Vec<String>, String) {
-    let working_copy_mode_value =
-        card.info.working_copy_mode.as_deref().unwrap_or("<not available>");
-    let fs_snapshot_mode_value = card.info.fs_snapshot_mode.as_deref().unwrap_or("<not available>");
+    let (inferred_working_copy_mode, inferred_fs_snapshot_mode) =
+        infer_workspace_contract_from_launch_command(card.launch_command.as_deref());
+    let working_copy_mode_value = inferred_working_copy_mode
+        .as_deref()
+        .or(card.info.working_copy_mode.as_deref())
+        .unwrap_or("<not available>");
+    let fs_snapshot_mode_value = inferred_fs_snapshot_mode
+        .as_deref()
+        .or(card.info.fs_snapshot_mode.as_deref())
+        .unwrap_or("<not available>");
     let (inferred_sandbox_profile, inferred_sandbox_detail) =
         infer_sandbox_contract_from_launch_command(card.launch_command.as_deref());
     let sandbox_profile_value =

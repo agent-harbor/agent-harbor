@@ -2220,7 +2220,7 @@ impl ViewModel {
                 };
             }
 
-            task_card.info.merge_missing_from(&launch_contract);
+            task_card.info.overlay_present_fields_from(&launch_contract);
 
             task_card.launch_command = launch_command_line;
             let task_card_arc = Arc::new(Mutex::new(task_card));
@@ -2402,9 +2402,10 @@ impl ViewModel {
                             let failure_message = explicit_snapshot_provider_for_events
                                 .as_ref()
                                 .filter(|provider| {
-                                    !error
-                                        .to_ascii_lowercase()
-                                        .contains(&provider.to_ascii_lowercase())
+                                    let provider = provider.to_ascii_lowercase();
+                                    let error = error.to_ascii_lowercase();
+                                    !error.starts_with(&provider)
+                                        && !error.starts_with(&format!("{provider}:"))
                                 })
                                 .map(|provider| format!("{provider}: {error}"))
                                 .unwrap_or_else(|| error.clone());
@@ -4103,7 +4104,14 @@ impl ViewModel {
                                 }
                             }
                         } else {
-                            self.status_bar.error_message = None;
+                            if self
+                                .status_bar
+                                .error_message
+                                .as_deref()
+                                .is_some_and(crate::view_model::is_draft_auto_save_error_message)
+                            {
+                                self.status_bar.error_message = None;
+                            }
                             card.selected_agents = selected_agents;
                         }
 
@@ -10296,7 +10304,14 @@ impl ViewModel {
                             card.last_saved_generation = generation;
                             card.save_state = DraftSaveState::Saved;
                             card.auto_save_timer = None;
-                            self.status_bar.error_message = None;
+                            if self
+                                .status_bar
+                                .error_message
+                                .as_deref()
+                                .is_some_and(crate::view_model::is_draft_auto_save_error_message)
+                            {
+                                self.status_bar.error_message = None;
+                            }
                         } else {
                             card.save_state = DraftSaveState::Unsaved;
                             card.auto_save_timer = Some(Instant::now());
@@ -10305,8 +10320,11 @@ impl ViewModel {
                     SaveDraftResult::Failure { error } => {
                         card.save_state = DraftSaveState::Error;
                         card.auto_save_timer = None;
-                        self.status_bar.error_message =
-                            Some(format!("Draft auto-save failed: {}", error));
+                        self.status_bar.error_message = Some(format!(
+                            "{} {}",
+                            crate::view_model::DRAFT_AUTO_SAVE_ERROR_PREFIX,
+                            error
+                        ));
                     }
                 }
 
@@ -11587,7 +11605,7 @@ impl ViewModel {
             Err(_) => return false,
         };
         if let Some(launch_contract) = self.task_launch_contracts.get(&card.id) {
-            card.info.merge_missing_from(launch_contract);
+            card.info.overlay_present_fields_from(launch_contract);
         }
         let (lines, working_dir_raw) = build_task_info_modal_lines(&card);
 
@@ -14997,8 +15015,8 @@ mod tests {
             match msg {
                 Msg::TaskLaunchFailed { error, .. } => {
                     assert!(
-                        error.contains("btrfs"),
-                        "failure message should name the explicit snapshot provider"
+                        error.starts_with("btrfs:"),
+                        "failure message should front-load the explicit snapshot provider"
                     );
                     vm.update(Msg::TaskLaunchFailed {
                         task_id: "ignored".to_string(),
@@ -15014,6 +15032,91 @@ mod tests {
             assert!(
                 vm.status_bar.error_message.as_deref().unwrap_or_default().contains("btrfs"),
                 "status bar should preserve provider-specific launch guidance"
+            );
+        });
+    }
+
+    #[test]
+    fn auto_save_success_does_not_clear_launch_failure_guidance() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
+        runtime.block_on(async {
+            let (mut vm, ui_rx) = make_test_view_model_with_channel();
+            let prompt = "DS-278 restored prompt";
+
+            vm.available_models = vec![AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: ah_domain_types::AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex (medium)".to_string()),
+                acp_stdio_launch_command: None,
+            }];
+            vm.draft_cards[0].repository = ".".to_string();
+            vm.draft_cards[0].branch = "main".to_string();
+            vm.set_draft_text(0, prompt).expect("draft text should update");
+            vm.draft_cards[0].selected_agents = vm.available_models.clone();
+
+            let mut options = AdvancedLaunchOptions::from_settings(&vm.settings);
+            options.sandbox_profile = "local".to_string();
+            options.working_copy_mode = "worktree".to_string();
+            options.fs_snapshots = "btrfs".to_string();
+
+            assert!(
+                vm.launch_task(
+                    0,
+                    ah_core::SplitMode::None,
+                    false,
+                    None,
+                    None,
+                    Some(options)
+                ),
+                "launch should enqueue the failure path"
+            );
+
+            let msg = ui_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("launch failure message should arrive");
+            let error = match msg {
+                Msg::TaskLaunchFailed { error, .. } => error,
+                other => panic!("expected TaskLaunchFailed message, got {other:?}"),
+            };
+            assert!(
+                error.starts_with("btrfs:"),
+                "failure message should front-load the explicit snapshot provider"
+            );
+
+            vm.update(Msg::TaskLaunchFailed {
+                task_id: "ignored".to_string(),
+                error: error.clone(),
+                description: prompt.to_string(),
+            })
+            .expect("view model should handle launch failure");
+
+            let draft_id = vm.draft_cards[0].id.clone();
+            vm.draft_cards[0].dirty_generation = 1;
+            vm.draft_cards[0].last_saved_generation = 0;
+            vm.draft_cards[0].pending_save_request_id = Some(17);
+            vm.draft_cards[0].save_state = DraftSaveState::Saving;
+
+            vm.update(Msg::DraftSaveCompleted {
+                draft_id,
+                request_id: 17,
+                generation: 1,
+                result: SaveDraftResult::Success,
+            })
+            .expect("view model should apply auto-save completion");
+
+            assert_eq!(vm.draft_cards[0].save_state, DraftSaveState::Saved);
+            assert!(
+                vm.status_bar.error_message.as_deref().unwrap_or_default().contains("btrfs"),
+                "auto-save completion must not clear launch failure guidance"
+            );
+            assert_eq!(
+                vm.status_bar.status_message.as_deref(),
+                Some("Launch failed; restored the prompt to Draft 1")
             );
         });
     }
