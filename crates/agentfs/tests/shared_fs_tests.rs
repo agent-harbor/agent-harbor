@@ -99,6 +99,10 @@ macro_rules! require_test_helper {
 /// Counter for generating unique test subdirectory names within a pre-existing mount.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Well-known path for the pre-existing FUSE test filesystem.
+/// Created by `just create-test-filesystems` (persistent agentfs-fuse-host process).
+const PREEXISTING_FUSE_MOUNT: &str = ".cache/agent-harbor/fuse_mount";
+
 /// Well-known path for the pre-existing FSKit InMemory test filesystem.
 /// Created by `just create-test-filesystems` and persisted across test runs.
 const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
@@ -107,11 +111,11 @@ const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
 /// Created by `just create-test-filesystems` with kernel-assisted I/O enabled.
 const PREEXISTING_FSKIT_BUMP_MOUNT: &str = ".cache/agent-harbor/fskit_bump_mount";
 
-/// Check if a pre-existing FSKit mount is available at the given relative path.
+/// Check if a pre-existing mount is available at the given relative path under `$HOME`.
 ///
 /// Returns the mount point path if `~/<relative_path>` exists and is an actual
-/// FSKit mount (verified via the `mount` command output).
-fn try_preexisting_fskit_mount_at(relative_path: &str) -> Option<PathBuf> {
+/// mount (verified via the `mount` command output).
+fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let mount_point = home.join(relative_path);
     if !mount_point.exists() {
@@ -141,14 +145,14 @@ fn create_test_subdir(mount_point: &std::path::Path) -> Result<PathBuf, AgentFsE
     Ok(subdir)
 }
 
-/// Unified test setup that handles all transports, with pre-existing mount optimization for FSKit.
+/// Unified test setup that handles all transports, with pre-existing mount optimization for FUSE and FSKit.
 ///
 /// Encapsulates the working directory and optional mode, providing a uniform interface
 /// for running test commands and tearing down regardless of whether we're using a
 /// fresh mount or a pre-existing one.
 struct TestSetup {
     working_dir: PathBuf,
-    /// None when reusing a pre-existing FSKit mount.
+    /// None when reusing a pre-existing mount (FUSE or FSKit).
     mode: Option<Box<dyn AgentFsMode>>,
     /// True if working_dir is a subdirectory we created inside a pre-existing mount.
     is_subdir: bool,
@@ -157,17 +161,20 @@ struct TestSetup {
 impl TestSetup {
     /// Set up a test environment for the given transport.
     ///
-    /// For FSKit, prefers the pre-existing mount from `just create-test-filesystems`
-    /// (~0ms) over creating a fresh mount (~5-10s). Supports both InMemory and
-    /// BumpAllocator pre-existing mounts.
+    /// For FUSE and FSKit, prefers the pre-existing mount from `just create-test-filesystems`
+    /// (~0ms) over creating a fresh mount (~5-10s per mount).
     async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
-        // FSKit: try pre-existing mount for near-instant setup
-        if matches!(transport, Transport::FSKit) {
-            let mount_path = match backstore {
-                BackstoreConfig::InMemory => PREEXISTING_FSKIT_MOUNT,
-                BackstoreConfig::BumpAllocator => PREEXISTING_FSKIT_BUMP_MOUNT,
-            };
-            if let Some(mount_point) = try_preexisting_fskit_mount_at(mount_path) {
+        // Try pre-existing mount for near-instant setup
+        let preexisting_path = match (&transport, &backstore) {
+            (Transport::Fuse, BackstoreConfig::InMemory) => Some(PREEXISTING_FUSE_MOUNT),
+            (Transport::FSKit, BackstoreConfig::InMemory) => Some(PREEXISTING_FSKIT_MOUNT),
+            (Transport::FSKit, BackstoreConfig::BumpAllocator) => {
+                Some(PREEXISTING_FSKIT_BUMP_MOUNT)
+            }
+            _ => None,
+        };
+        if let Some(mount_path) = preexisting_path {
+            if let Some(mount_point) = try_preexisting_mount_at(mount_path) {
                 let subdir = create_test_subdir(&mount_point)?;
                 return Ok(Self {
                     working_dir: subdir,

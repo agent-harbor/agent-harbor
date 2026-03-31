@@ -24,6 +24,32 @@ if [ -b "$BTRFS_LOOP" ]; then
   sudo losetup -d "$BTRFS_LOOP" 2>/dev/null || true
 fi
 
+# Clean up FUSE/AgentFS
+echo "Cleaning up FUSE/AgentFS test filesystem..."
+if [ -f "$FUSE_PID_FILE" ]; then
+  FUSE_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
+  if [ -n "$FUSE_PID" ] && kill -0 "$FUSE_PID" 2>/dev/null; then
+    echo "Stopping FUSE host (PID $FUSE_PID)..."
+    kill "$FUSE_PID" 2>/dev/null || true
+    sleep 1
+    # Force kill if still running
+    if kill -0 "$FUSE_PID" 2>/dev/null; then
+      kill -9 "$FUSE_PID" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$FUSE_PID_FILE"
+fi
+
+if mount | grep -q "$FUSE_MOUNT_POINT"; then
+  echo "Unmounting FUSE filesystem..."
+  umount "$FUSE_MOUNT_POINT" 2>/dev/null || umount -f "$FUSE_MOUNT_POINT" 2>/dev/null || true
+fi
+
+if [ -d "$FUSE_MOUNT_POINT" ]; then
+  rmdir "$FUSE_MOUNT_POINT" 2>/dev/null || true
+fi
+rm -f "$FUSE_CONFIG_FILE"
+
 # Clean up APFS (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "Cleaning up APFS test filesystem..."

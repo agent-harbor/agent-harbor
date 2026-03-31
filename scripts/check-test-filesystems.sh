@@ -143,6 +143,37 @@ fi
 
 echo ""
 
+# Check FUSE/AgentFS status
+echo "FUSE/AgentFS Status:"
+if [ -f "$FUSE_PID_FILE" ]; then
+  FUSE_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
+  if [ -n "$FUSE_PID" ] && kill -0 "$FUSE_PID" 2>/dev/null; then
+    echo "  ✅ FUSE host process running (PID $FUSE_PID)"
+  else
+    echo "  ❌ FUSE host process not running (stale PID file)"
+  fi
+else
+  echo "  ❌ FUSE host PID file missing"
+fi
+
+if mount | grep -q "$FUSE_MOUNT_POINT"; then
+  echo "  ✅ FUSE filesystem mounted at $FUSE_MOUNT_POINT"
+  if [ -w "$FUSE_MOUNT_POINT" ]; then
+    echo "  ✅ Mount point is writable"
+  else
+    echo "  ❌ Mount point is not writable"
+  fi
+  if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+    echo "  ✅ Control file accessible"
+  else
+    echo "  ❌ Control file not accessible"
+  fi
+else
+  echo "  ❌ FUSE filesystem not mounted"
+fi
+
+echo ""
+
 # Check FSKit/AgentFS status (macOS only)
 echo "FSKit/AgentFS InMemory Status:"
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -240,6 +271,7 @@ echo ""
 # Summary
 ZFS_READY=false
 BTRFS_READY=false
+FUSE_READY=false
 APFS_READY=false
 FSKIT_READY=false
 FSKIT_BUMP_READY=false
@@ -250,6 +282,10 @@ fi
 
 if command -v mkfs.btrfs >/dev/null 2>&1 && [ -b "$BTRFS_LOOP" ] && mountpoint -q "$CACHE_DIR/btrfs_mount"; then
   BTRFS_READY=true
+fi
+
+if [ -f "$FUSE_PID_FILE" ] && mount | grep -q "$FUSE_MOUNT_POINT" && [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+  FUSE_READY=true
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]] && [ -f "$APFS_FILE" ] && hdiutil info | grep -q "$APFS_VOLNAME" && [ -d "/Volumes/$APFS_VOLNAME" ] && [ -w "/Volumes/$APFS_VOLNAME" ]; then
@@ -277,6 +313,12 @@ else
   echo "  ❌ Btrfs test filesystem not ready"
 fi
 
+if $FUSE_READY; then
+  echo "  ✅ FUSE/AgentFS test filesystem ready"
+else
+  echo "  ❌ FUSE/AgentFS test filesystem not ready"
+fi
+
 if [[ "$(uname -s)" == "Darwin" ]]; then
   if $APFS_READY; then
     echo "  ✅ APFS test filesystem ready"
@@ -297,7 +339,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   fi
 fi
 
-if $ZFS_READY || $BTRFS_READY || $APFS_READY || $FSKIT_READY || $FSKIT_BUMP_READY; then
+if $ZFS_READY || $BTRFS_READY || $FUSE_READY || $APFS_READY || $FSKIT_READY || $FSKIT_BUMP_READY; then
   echo ""
   echo "Test filesystems are ready! You can run ZFS/Btrfs/APFS/FSKit provider tests."
   exit 0

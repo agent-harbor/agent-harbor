@@ -27,6 +27,11 @@ FSKIT_DEVICE_FILE="$CACHE_DIR/fskit_device.txt" # Stores the disk device path
 FSKIT_MOUNT_POINT="$CACHE_DIR/fskit_mount"
 FSKIT_FS_TYPE="AgentHarborFS" # Must match FSShortName in Info.plist
 
+# FUSE/AgentFS mount (persistent agentfs-fuse-host process)
+FUSE_MOUNT_POINT="$CACHE_DIR/fuse_mount"
+FUSE_PID_FILE="$CACHE_DIR/fuse_host.pid"
+FUSE_CONFIG_FILE="$CACHE_DIR/fuse_config.json"
+
 # FSKit/AgentFS BumpAllocator mount (kernel-assisted I/O)
 # Larger backing image since BumpAllocator stores file content on the device.
 FSKIT_BUMP_FILE="$CACHE_DIR/fskit_bump_backing.dmg"

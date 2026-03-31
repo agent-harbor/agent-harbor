@@ -73,6 +73,7 @@ impl Default for CachePolicy {
 
 /// Main filesystem configuration
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FsConfig {
     pub case_sensitivity: CaseSensitivity,
     pub memory: MemoryPolicy,
@@ -107,6 +108,7 @@ impl Default for FsConfig {
 
 /// Security/permissions/ownership policy
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SecurityPolicy {
     /// If true, enforce POSIX permission checks (future)
     pub enforce_posix_permissions: bool,

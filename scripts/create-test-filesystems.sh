@@ -164,6 +164,86 @@ else
   echo "Btrfs not available, skipping Btrfs setup."
 fi
 
+# Set up persistent FUSE/AgentFS mount
+echo "Setting up FUSE/AgentFS test filesystem..."
+
+# Find agentfs-fuse-host binary
+WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+FUSE_HOST=""
+for profile in debug release; do
+  candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
+  if [ -x "$candidate" ]; then
+    FUSE_HOST="$candidate"
+    break
+  fi
+done
+
+if [ -z "$FUSE_HOST" ]; then
+  echo "⚠️  agentfs-fuse-host not found. Build with: cargo build -p agentfs-fuse-host --features fuse"
+  echo "   Skipping FUSE setup."
+else
+  echo "Found agentfs-fuse-host: $FUSE_HOST"
+
+  # Kill any stale fuse host on this mount point
+  if [ -f "$FUSE_PID_FILE" ]; then
+    OLD_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      echo "Stopping existing FUSE host (PID $OLD_PID)..."
+      kill "$OLD_PID" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "$FUSE_PID_FILE"
+  fi
+
+  # Unmount if already mounted
+  if mount | grep -q "$FUSE_MOUNT_POINT"; then
+    echo "Unmounting existing FUSE mount..."
+    umount "$FUSE_MOUNT_POINT" 2>/dev/null || umount -f "$FUSE_MOUNT_POINT" 2>/dev/null || true
+    sleep 1
+  fi
+
+  # Create mount point
+  mkdir -p "$FUSE_MOUNT_POINT"
+
+  # Write config file
+  UID_NUM=$(id -u)
+  GID_NUM=$(id -g)
+  cat >"$FUSE_CONFIG_FILE" <<FUSE_EOF
+{
+  "backstore": "InMemory",
+  "security": {
+    "default_uid": $UID_NUM,
+    "default_gid": $GID_NUM
+  }
+}
+FUSE_EOF
+
+  # Start agentfs-fuse-host as a background process
+  echo "Starting agentfs-fuse-host..."
+  "$FUSE_HOST" "$FUSE_MOUNT_POINT" --auto-unmount --config "$FUSE_CONFIG_FILE" &
+  FUSE_PID=$!
+  echo "$FUSE_PID" >"$FUSE_PID_FILE"
+  echo "FUSE host started (PID $FUSE_PID)"
+
+  # Wait for the mount to become ready (control file appears)
+  FUSE_READY=false
+  for i in $(seq 1 30); do
+    if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+      FUSE_READY=true
+      break
+    fi
+    sleep 0.5
+  done
+
+  if $FUSE_READY; then
+    echo "✅ FUSE/AgentFS test filesystem mounted at $FUSE_MOUNT_POINT (PID $FUSE_PID)"
+  else
+    echo "❌ Error: FUSE mount did not become ready within 15 seconds"
+    kill "$FUSE_PID" 2>/dev/null || true
+    rm -f "$FUSE_PID_FILE"
+  fi
+fi
+
 # Set up APFS test filesystem (macOS only)
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "Setting up APFS test filesystem..."
@@ -366,7 +446,7 @@ fi
 
 echo ""
 echo "Test filesystems setup complete!"
-echo "You can now run tests that use ZFS, Btrfs, APFS, and FSKit/AgentFS providers."
+echo "You can now run tests that use ZFS, Btrfs, FUSE, APFS, and FSKit/AgentFS providers."
 echo ""
 echo "To clean up later, run:"
 echo "  just cleanup-test-filesystems"
