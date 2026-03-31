@@ -2544,3 +2544,42 @@ requires a live dashboard control socket` followed by tmux session loss).
   - focused explorer regressions for transition accounting, self-loop
     penalization, bounded cache reuse, and mixed-policy timeout fallback pass
     under `just test-rust-single`, and `just lint-rust` is green
+- First post-loop-fix rerun on a fresh named dashboard exposed a separate
+  inspect-surface inconsistency:
+  `/tmp/ah-tui-explore-20260331-164607-explore1000e`
+  - stopped early at `310/1000` steps in about `1m 56s`
+  - coverage summary: `27` distinct semantic states, `47` distinct semantic
+    transitions
+  - recorded `501` failures, all `missing_task_card_target`
+  - first failure appeared at step `59`; after that the run looped in the same
+    busy dashboard state until the `max_failures` cutoff
+  - root cause: the automation inspect payload exposed `visible_tasks` from the
+    full filtered task list, while `dashboard.targets` only exposed the task
+    cards actually rendered in the current viewport; that let off-screen tasks
+    appear actionable even though no `task-card:*` target existed for them
+  - fix now in branch: automation inspect filters `visible_tasks` down to task
+    cards with live `task-card:*` targets, with regression
+    `dashboard_loop::tests::automation_visible_task_card_ids_ignore_offscreen_task_actions`
+  - this is assessed as a dashboard automation/inspect bug, not a new arena or
+    task-lifecycle product regression
+- Fresh rerun after the inspect-surface fix:
+  `/tmp/ah-tui-explore-20260331-170942-explore1000f`
+  - completed `1000/1000` steps in about `32m 06s`
+  - coverage summary: `340` distinct semantic states, `755` distinct semantic
+    transitions
+  - recorded `23` failures total:
+    - `10` `transition_opponent_selector_not_opened`
+    - `9` `transition_agent_selector_not_opened`
+    - `3` `transition_arena_opponent_visible_option_rejected`
+    - `1` `transition_task_card_focus_mismatch`
+  - no `missing_task_card_target` failures recurred in the fixed rerun, which
+    strongly suggests the inspect/target inconsistency is resolved
+  - current assessment of the remaining `23` failures:
+    - the `19` selector-open failures still look like explorer-side false
+      positives, because the attempted selector clicks happened while inspect
+      focus remained on an existing task card instead of a draft-ready state
+    - the `3` repeated
+      `transition_arena_opponent_visible_option_rejected` failures strengthen
+      the standing likely product bug in `DS-286`
+    - the single `transition_task_card_focus_mismatch` failure looks like a
+      one-off live click/focus miss rather than a confirmed product regression

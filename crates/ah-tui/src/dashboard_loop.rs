@@ -1339,6 +1339,7 @@ fn build_automation_inspect_payload(
     let instance = std::env::var("AH_INSTANCE_NAME").unwrap_or_else(|_| "default".to_string());
     let tmux = current_tmux_metadata();
     let automation_targets = build_automation_targets(view_model, hit_registry);
+    let visible_task_card_ids = automation_visible_task_card_ids(&automation_targets);
     let task_actions = automation_task_actions_by_id(&automation_targets);
 
     let visible_tasks = view_model
@@ -1346,6 +1347,9 @@ fn build_automation_inspect_payload(
         .iter()
         .filter_map(|task_index| {
             let card = view_model.task_cards.get(*task_index)?.lock().ok()?;
+            if !visible_task_card_ids.contains(&card.id) {
+                return None;
+            }
             let session_ids =
                 view_model.task_session_ids.get(&card.id).cloned().unwrap_or_default();
             let launch_contract = view_model.task_launch_contracts.get(&card.id);
@@ -1450,6 +1454,19 @@ fn automation_task_actions_by_id(
     }
 
     grouped
+}
+
+fn automation_visible_task_card_ids(targets: &[AutomationTarget]) -> HashSet<String> {
+    targets
+        .iter()
+        .filter_map(|target| {
+            target
+                .id
+                .strip_prefix("task-card:")
+                .filter(|task_id| !task_id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 fn build_automation_targets(
@@ -1952,5 +1969,31 @@ mod tests {
             grouped.get("task-b").map(|actions| actions.iter().cloned().collect::<Vec<_>>()),
             Some(vec!["clear".to_string()])
         );
+    }
+
+    #[test]
+    fn automation_visible_task_card_ids_ignore_offscreen_task_actions() {
+        let rect = ratatui::layout::Rect::new(0, 0, 1, 1);
+        let targets = vec![
+            AutomationTarget {
+                id: "task-card:task-a".to_string(),
+                rect,
+                action: MouseAction::SelectCard(1),
+            },
+            AutomationTarget {
+                id: "task-action:task-a:open".to_string(),
+                rect,
+                action: MouseAction::OpenTaskWindow(0),
+            },
+            AutomationTarget {
+                id: "task-action:task-b:open".to_string(),
+                rect,
+                action: MouseAction::OpenTaskWindow(1),
+            },
+        ];
+
+        let visible = automation_visible_task_card_ids(&targets);
+        assert!(visible.contains("task-a"));
+        assert!(!visible.contains("task-b"));
     }
 }
