@@ -323,8 +323,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
           # Configure BumpAllocator backstore via xattr.
           # Uses "capacity" mode: Rust creates a temp-file-backed bump allocator
           # internally (sandbox-safe — the extension can't open raw devices by path).
-          # 200MB = 209715200 bytes
-          BUMP_CAPACITY=209715200
+          # 2GB = 2147483648 bytes (sparse file, actual disk usage is much less)
+          BUMP_CAPACITY=2147483648
 
           # Wait a moment for the filesystem to be fully ready
           echo "Waiting for filesystem to stabilize before configuring backstore..."

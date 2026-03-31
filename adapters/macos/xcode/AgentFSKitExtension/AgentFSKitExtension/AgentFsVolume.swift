@@ -1989,7 +1989,7 @@ extension AgentFsVolume: FSVolume.XattrOperations {
         //
         // Two modes:
         //   {"device_path":"...", "block_size":4096}  — open existing device/file
-        //   {"capacity":209715200, "block_size":4096}  — create temp file (sandbox-safe)
+        //   {"capacity":2147483648, "block_size":4096}  — create temp file (sandbox-safe)
         if nameStr == AgentFsVolume.backstoreXattr {
             guard let data = value else {
                 AgentFsVolume.debugLog("setXattr backstore: EINVAL (no data)")
