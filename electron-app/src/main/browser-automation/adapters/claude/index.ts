@@ -305,7 +305,12 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
     // URL-based fallback: if the page loaded to an authenticated route
     // (e.g., /new, /chat/*, /settings) rather than being redirected to /login,
     // the user's session cookies are valid.
-    const currentUrl = frame.url();
+    let currentUrl = '';
+    try {
+      currentUrl = frame.url();
+    } catch {
+      currentUrl = '';
+    }
     if (
       currentUrl.includes('claude.ai/new') ||
       currentUrl.includes('claude.ai/chat/') ||

@@ -1,0 +1,7 @@
+I am updating the research plan to ensure all API keys in the dclm repository are found and replaced with the specified placeholders, while preserving unaffected files and maintaining consistent placeholder usage.
+Plan edited...
+Inventory repository files and identify likely secret locations.
+Search for common API key patterns and token formats.
+Replace detected secrets with consistent placeholders.
+Verify no secrets remain and update .git history if needed.
+Document changes and recommend rotating exposed credentials.

@@ -1,0 +1,10 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-31T08:45:52Z",
+  "instruction_sha256": "d9e10a56e94e51592c6016efb02adef852d4fd08f9ba23dc304d2673d1478e8a",
+  "paths": [],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "sanitize-git-repo"
+}

@@ -1,0 +1,349 @@
+I am updating the research plan to ensure it includes downloading the video, transcribing all in-game text, and extracting only the player's input moves in the specified format to /app/solution.txt.
+ citations
+1. Technical Approach
+1. Technical Approach
+
+Acquire source video (lossless-ish inputs for OCR)
+
+Use yt-dlp to fetch the highest-quality mux available and persist metadata for reproducibility.
+Prefer formats with higher resolution / bitrate to improve OCR stability (Zork text is small; compression artifacts matter).
+
+Normalize media for deterministic processing
+
+Use ffmpeg to:
+Transcode to a constant format (e.g., H.264/AAC MP4) to avoid decoder variance.
+Extract audio (optional) and video frames.
+Frame extraction strategy:
+Baseline sampling at low FPS (e.g., 2–5 fps) for speed.
+Adaptive refinement near detected command-entry changes (increase to 15–30 fps in those windows).
+
+OCR pipeline specialized for Zork/Infocom-style UI
+
+Crop the “game text” region to eliminate YouTube chrome and reduce OCR noise.
+Preprocess frames:
+Grayscale → resize (2–3×) → denoise (median) → threshold/binarize.
+Optional morphology (dilation/erosion) to stabilize thin glyphs.
+OCR engine options:
+Tesseract (tesseract + pytesseract) with tuned --psm and character whitelist.
+EasyOCR as fallback when Tesseract struggles (fonts + compression).
+Text reconstruction:
+Maintain a rolling buffer (the Zork screen is a scrolling window).
+Detect incremental changes via image diff / SSIM to avoid OCRing identical frames.
+De-duplicate repeated OCR outputs across consecutive frames.
+
+Move extraction logic (commands typed by the player)
+
+Heuristic extraction:
+Identify prompt lines (commonly > in classic Zork UI).
+Extract substring after prompt marker(s), strip surrounding whitespace.
+Robustness features:
+Handle OCR splitting/merging (e.g., get lamp → normalize internal spaces to single spaces).
+Preserve order using frame timestamps.
+Avoid accidental capture of echoed output by requiring proximity to the prompt region (bottom line bias).
+Output:
+Write /app/solution.txt with one move per line, no prompt symbol, Unix newlines.
+Keep commands as seen (case/spacing normalized only if required to prevent OCR artifacts).
+
+Concrete command snippets (baseline)
+
+Download:
+yt-dlp -f "bv*+ba/b" --write-info-json --write-description -o "/app/zork.%(ext)s" "https://www.youtube.com/watch?v=ZCbvyPbhRfA"
+Normalize + frame extraction:
+ffmpeg -y -i /app/zork.* -c:v libx264 -crf 18 -preset veryfast -c:a aac /app/zork.mp4
+ffmpeg -y -i /app/zork.mp4 -vf "fps=3" /app/frames/frame_%06d.png
+Targeted crop example (adjust crop values after a one-time manual measurement):
+ffmpeg -y -i /app/zork.mp4 -vf "crop=W:H:X:Y,fps=5,scale=iw*2:ih*2" /app/cropframes/crop_%06d.png
+2. Dependencies And Constraints
+
+Core CLI dependencies
+
+yt-dlp (or youtube-dl fallback if pinned legacy is required)
+ffmpeg / ffprobe
+python3 (3.10+ preferred)
+tesseract (tesseract-ocr package) and language data (usually eng)
+
+Python dependencies (typical)
+
+opencv-python (frame processing, diffing)
+pytesseract (bridge to tesseract)
+Pillow (image IO)
+rapidfuzz or stdlib difflib (OCR de-dup / similarity scoring)
+Optional: easyocr (GPU-less mode acceptable but slower)
+
+Operational constraints / benchmark pitfalls
+
+YouTube accessibility: throttling, signature changes, transient 403/429, geo/age restrictions.
+OCR sensitivity: video resolution, compression, font sharpness, UI scaling, motion blur during scrolling.
+Compute: high FPS OCR across long videos is expensive; needs adaptive sampling to stay tractable.
+Correctness: commands can be short (e.g., n, e) and easily corrupted by OCR (n→h, e→c).
+3. Risks And Failure Modes
+
+OCR misreads on short commands (High)
+
+Single-letter directions (n, s, e, w, u, d) are fragile under compression.
+Mitigation: bottom-line crop, upscale, binarize; prefer multiple-frame consensus (majority vote across a short window).
+
+Missed commands due to low sampling FPS (High)
+
+Fast typing can appear only briefly between scroll updates.
+Mitigation: detect “input event” by frame differencing in prompt region → temporarily increase FPS around changes.
+
+Duplicate commands caused by repeated frames / static UI (Medium)
+
+Same prompt line persists across frames; naïve OCR adds duplicates.
+Mitigation: require state transition (e.g., command appears then disappears / output scrolls) or similarity gate.
+
+Prompt marker ambiguity (Medium)
+
+Some recordings show a blinking cursor, no explicit > glyph, or the > is faint.
+Mitigation: secondary detection using line position (bottom row), cursor-like artifacts, and “echoed command” placement.
+
+Command edits/backspaces not faithfully captured (Medium)
+
+OCR sees intermediate partial strings.
+Mitigation: commit rule: accept a command only once it is followed by a screen change consistent with execution (output appears / prompt returns).
+
+Acquisition failure (Medium)
+
+yt-dlp blocked or fails extraction.
+Mitigation: try alternate format selection, add retries, or use --cookies if environment supports it.
+4. Verification Plan
+
+Priority-rated checkpoints (what to validate)
+
+P0 (must pass): output format
+/app/solution.txt exists, plain text, one command per line, no leading prompt characters, no blank lines.
+P0 (must pass): ordering
+Commands appear in strictly chronological order (monotonic timestamps used during extraction).
+P0 (must pass): completeness
+Each extracted command corresponds to an observed prompt-entry event (reject phantom OCR lines).
+P1: OCR correctness on single-letter moves
+Validate n/s/e/w/u/d by multi-frame consensus; flag low-confidence single-letter OCR.
+P1: de-dup correctness
+Duplicates present only when the player genuinely repeats the command, not due to stagnant frames.
+P2: transcript consistency (if full text transcript also generated)
+Every command line appears verbatim somewhere in the reconstructed transcript around the prompt region.
+
+Concrete verification methods
+
+File-level checks:
+wc -l /app/solution.txt
+awk 'NF==0{exit 1}' /app/solution.txt (no empty lines)
+grep -nE '^\s*[>]' /app/solution.txt (should return nothing)
+Spot validation against video frames:
+Extract frame images at the timestamps where commands were “committed” and manually compare OCR output.
+ffmpeg -ss <t> -i /app/zork.mp4 -vframes 1 /app/spotcheck_<t>.png
+Consistency checks:
+Re-run OCR on a narrow window around each detected command with higher upscale / alternative OCR engine; diff results.
+Flag lines that change across methods as “needs manual review”.
+5. Planning Notes
+
+Minimal, benchmark-safe file deliverable
+
+Only /app/solution.txt is required by contract; optional artifacts (frames, logs, transcript) should not overwrite required output.
+
+Recommended extraction topology (fast → accurate escalation)
+
+Pass A: low-FPS crop OCR + diff-based event detection.
+Pass B: high-FPS OCR only around candidate events.
+Pass C (fallback): alternate OCR engine or tighter crop for low-confidence events.
+
+Concise Python pseudocode outline (OCR → moves → file)
+
+Key idea: treat each unique “prompt line state” as a candidate, commit only on execution transition.
+Pseudocode:
+Load frames in timestamp order
+Crop prompt region
+If diff(prev_prompt_region, cur_prompt_region) < threshold: continue
+OCR prompt region → text
+Normalize text (strip, collapse spaces)
+If looks_like_command(text):
+store candidate with timestamp + confidence
+If “execution happened” (output region changed materially after candidate):
+commit best candidate since last prompt → append to moves
+Write moves to /app/solution.txt (one per line)
+
+Common Zork-specific correctness traps
+
+OCR confusing l vs 1, o vs 0, rn vs m, punctuation near prompt.
+The player may type abbreviations (i, x, n) and multiword verbs (get lamp, open mailbox); normalization must not destroy meaning.
+
+Failure fallback options (if visual OCR is insufficient)
+
+If the video includes keyboard audio or spoken commands: run ASR (e.g., Whisper) on audio and reconcile with OCR.
+If the recording uses an emulator/terminal that logs keystrokes elsewhere: search for embedded captions / description text (rare but worth checking via yt-dlp --write-sub).I am updating the research plan to ensure it includes downloading the video, transcribing all in-game text, and extracting only the player's input moves in the specified format to /app/solution.txt.
+Research completed in 1m ·
+ citations ·
+ searches
+1. Technical Approach
+1. Technical Approach
+
+Acquire source video (lossless-ish inputs for OCR)
+
+Use yt-dlp to fetch the highest-quality mux available and persist metadata for reproducibility.
+Prefer formats with higher resolution / bitrate to improve OCR stability (Zork text is small; compression artifacts matter).
+
+Normalize media for deterministic processing
+
+Use ffmpeg to:
+Transcode to a constant format (e.g., H.264/AAC MP4) to avoid decoder variance.
+Extract audio (optional) and video frames.
+Frame extraction strategy:
+Baseline sampling at low FPS (e.g., 2–5 fps) for speed.
+Adaptive refinement near detected command-entry changes (increase to 15–30 fps in those windows).
+
+OCR pipeline specialized for Zork/Infocom-style UI
+
+Crop the “game text” region to eliminate YouTube chrome and reduce OCR noise.
+Preprocess frames:
+Grayscale → resize (2–3×) → denoise (median) → threshold/binarize.
+Optional morphology (dilation/erosion) to stabilize thin glyphs.
+OCR engine options:
+Tesseract (tesseract + pytesseract) with tuned --psm and character whitelist.
+EasyOCR as fallback when Tesseract struggles (fonts + compression).
+Text reconstruction:
+Maintain a rolling buffer (the Zork screen is a scrolling window).
+Detect incremental changes via image diff / SSIM to avoid OCRing identical frames.
+De-duplicate repeated OCR outputs across consecutive frames.
+
+Move extraction logic (commands typed by the player)
+
+Heuristic extraction:
+Identify prompt lines (commonly > in classic Zork UI).
+Extract substring after prompt marker(s), strip surrounding whitespace.
+Robustness features:
+Handle OCR splitting/merging (e.g., get lamp → normalize internal spaces to single spaces).
+Preserve order using frame timestamps.
+Avoid accidental capture of echoed output by requiring proximity to the prompt region (bottom line bias).
+Output:
+Write /app/solution.txt with one move per line, no prompt symbol, Unix newlines.
+Keep commands as seen (case/spacing normalized only if required to prevent OCR artifacts).
+
+Concrete command snippets (baseline)
+
+Download:
+yt-dlp -f "bv*+ba/b" --write-info-json --write-description -o "/app/zork.%(ext)s" "https://www.youtube.com/watch?v=ZCbvyPbhRfA"
+Normalize + frame extraction:
+ffmpeg -y -i /app/zork.* -c:v libx264 -crf 18 -preset veryfast -c:a aac /app/zork.mp4
+ffmpeg -y -i /app/zork.mp4 -vf "fps=3" /app/frames/frame_%06d.png
+Targeted crop example (adjust crop values after a one-time manual measurement):
+ffmpeg -y -i /app/zork.mp4 -vf "crop=W:H:X:Y,fps=5,scale=iw*2:ih*2" /app/cropframes/crop_%06d.png
+2. Dependencies And Constraints
+
+Core CLI dependencies
+
+yt-dlp (or youtube-dl fallback if pinned legacy is required)
+ffmpeg / ffprobe
+python3 (3.10+ preferred)
+tesseract (tesseract-ocr package) and language data (usually eng)
+
+Python dependencies (typical)
+
+opencv-python (frame processing, diffing)
+pytesseract (bridge to tesseract)
+Pillow (image IO)
+rapidfuzz or stdlib difflib (OCR de-dup / similarity scoring)
+Optional: easyocr (GPU-less mode acceptable but slower)
+
+Operational constraints / benchmark pitfalls
+
+YouTube accessibility: throttling, signature changes, transient 403/429, geo/age restrictions.
+OCR sensitivity: video resolution, compression, font sharpness, UI scaling, motion blur during scrolling.
+Compute: high FPS OCR across long videos is expensive; needs adaptive sampling to stay tractable.
+Correctness: commands can be short (e.g., n, e) and easily corrupted by OCR (n→h, e→c).
+3. Risks And Failure Modes
+
+OCR misreads on short commands (High)
+
+Single-letter directions (n, s, e, w, u, d) are fragile under compression.
+Mitigation: bottom-line crop, upscale, binarize; prefer multiple-frame consensus (majority vote across a short window).
+
+Missed commands due to low sampling FPS (High)
+
+Fast typing can appear only briefly between scroll updates.
+Mitigation: detect “input event” by frame differencing in prompt region → temporarily increase FPS around changes.
+
+Duplicate commands caused by repeated frames / static UI (Medium)
+
+Same prompt line persists across frames; naïve OCR adds duplicates.
+Mitigation: require state transition (e.g., command appears then disappears / output scrolls) or similarity gate.
+
+Prompt marker ambiguity (Medium)
+
+Some recordings show a blinking cursor, no explicit > glyph, or the > is faint.
+Mitigation: secondary detection using line position (bottom row), cursor-like artifacts, and “echoed command” placement.
+
+Command edits/backspaces not faithfully captured (Medium)
+
+OCR sees intermediate partial strings.
+Mitigation: commit rule: accept a command only once it is followed by a screen change consistent with execution (output appears / prompt returns).
+
+Acquisition failure (Medium)
+
+yt-dlp blocked or fails extraction.
+Mitigation: try alternate format selection, add retries, or use --cookies if environment supports it.
+4. Verification Plan
+
+Priority-rated checkpoints (what to validate)
+
+P0 (must pass): output format
+/app/solution.txt exists, plain text, one command per line, no leading prompt characters, no blank lines.
+P0 (must pass): ordering
+Commands appear in strictly chronological order (monotonic timestamps used during extraction).
+P0 (must pass): completeness
+Each extracted command corresponds to an observed prompt-entry event (reject phantom OCR lines).
+P1: OCR correctness on single-letter moves
+Validate n/s/e/w/u/d by multi-frame consensus; flag low-confidence single-letter OCR.
+P1: de-dup correctness
+Duplicates present only when the player genuinely repeats the command, not due to stagnant frames.
+P2: transcript consistency (if full text transcript also generated)
+Every command line appears verbatim somewhere in the reconstructed transcript around the prompt region.
+
+Concrete verification methods
+
+File-level checks:
+wc -l /app/solution.txt
+awk 'NF==0{exit 1}' /app/solution.txt (no empty lines)
+grep -nE '^\s*[>]' /app/solution.txt (should return nothing)
+Spot validation against video frames:
+Extract frame images at the timestamps where commands were “committed” and manually compare OCR output.
+ffmpeg -ss <t> -i /app/zork.mp4 -vframes 1 /app/spotcheck_<t>.png
+Consistency checks:
+Re-run OCR on a narrow window around each detected command with higher upscale / alternative OCR engine; diff results.
+Flag lines that change across methods as “needs manual review”.
+5. Planning Notes
+
+Minimal, benchmark-safe file deliverable
+
+Only /app/solution.txt is required by contract; optional artifacts (frames, logs, transcript) should not overwrite required output.
+
+Recommended extraction topology (fast → accurate escalation)
+
+Pass A: low-FPS crop OCR + diff-based event detection.
+Pass B: high-FPS OCR only around candidate events.
+Pass C (fallback): alternate OCR engine or tighter crop for low-confidence events.
+
+Concise Python pseudocode outline (OCR → moves → file)
+
+Key idea: treat each unique “prompt line state” as a candidate, commit only on execution transition.
+Pseudocode:
+Load frames in timestamp order
+Crop prompt region
+If diff(prev_prompt_region, cur_prompt_region) < threshold: continue
+OCR prompt region → text
+Normalize text (strip, collapse spaces)
+If looks_like_command(text):
+store candidate with timestamp + confidence
+If “execution happened” (output region changed materially after candidate):
+commit best candidate since last prompt → append to moves
+Write moves to /app/solution.txt (one per line)
+
+Common Zork-specific correctness traps
+
+OCR confusing l vs 1, o vs 0, rn vs m, punctuation near prompt.
+The player may type abbreviations (i, x, n) and multiword verbs (get lamp, open mailbox); normalization must not destroy meaning.
+
+Failure fallback options (if visual OCR is insufficient)
+
+If the video includes keyboard audio or spoken commands: run ASR (e.g., Whisper) on audio and reconcile with OCR.
+If the recording uses an emulator/terminal that logs keystrokes elsewhere: search for embedded captions / description text (rare but worth checking via yt-dlp --write-sub).

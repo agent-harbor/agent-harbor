@@ -1,0 +1,7 @@
+I am updating the research plan to address the PATH-related warning, ensure the agent builds and installs POV-Ray 2.2 to /usr/local/bin/povray using the correct source directory, and clarify that /app/deps/illum1.pov must not be modified, all while respecting the constraint that no commands are run or files inspected directly.
+Plan edited...
+Locate official POV-Ray 2.2 source archives and verify checksums.
+Download and extract archives into /app/povray-2.2.
+Identify build dependencies and prepare build environment.
+Configure, compile, and install POV-Ray to /usr/local/bin/povray.
+Run the provided sanity render command and document results.

@@ -1,0 +1,141 @@
+I am updating the research plan to focus on synonym replacements in input.tex as the only allowed edits to resolve overfull hbox warnings, without modifying main.tex or synonyms.txt.
+ citations
+1. Technical Approach
+1. Technical Approach
+Compile with log output that includes file/line info, then target only the exact overfull locations:
+pdflatex -interaction=nonstopmode -halt-on-error -file-line-error main.tex
+Extract all overfull diagnostics from the log: grep -n "Overfull \\\\hbox" main.log
+For each Overfull \hbox (...pt too wide) occurrence:
+Use the log context to identify the source file and line (with -file-line-error, TeX typically reports a nearby l.<n> and/or the included file name around the warning).
+Open only the corresponding region in input.tex and locate the specific paragraph/line that produced the overfull box.
+Fix strategy consistent with the “synonym-only” constraint:
+Parse synonyms.txt as families of allowed substitutions (a word/phrase can be replaced only by another member of its family).
+In the offending input.tex span, identify candidate tokens that:
+appear verbatim in a synonyms family, and
+have at least one shorter or more breakable synonym (e.g., adding hyphenation points via natural word structure, or reducing character count).
+Replace minimally:
+Prefer the shortest synonym first to reduce layout pressure quickly.
+Replace one token at a time, then recompile to confirm the warning is gone and that no new overfull boxes appear elsewhere.
+Practical heuristics that work well under synonym-only edits:
+Prefer synonyms with fewer characters and fewer uppercase runs (uppercase can reduce hyphenation in some fonts).
+Prefer synonyms that introduce natural hyphenation opportunities (e.g., “automated” → “automatic” might change hyphenation patterns depending on language settings).
+Avoid replacing inside LaTeX commands or arguments unless the family explicitly matches the exact token (e.g., don’t touch \command{Word} unless Word is explicitly a replaceable token and the replacement preserves braces and escaping).
+2. Dependencies And Constraints
+Hard constraints:
+Only edits allowed: replace words in input.tex using only synonyms from synonyms.txt (each line = allowed family).
+Do not edit main.tex or synonyms.txt.
+Success condition: pdflatex builds cleanly with no Overfull \hbox warnings.
+Build/runtime expectations:
+Use the installed TeX distribution and pdflatex; assume common TeX Live layout and that main.tex includes input.tex.
+Ensure the build is run in a clean-enough state to avoid stale aux interactions:
+At minimum, remove typical intermediates between attempts if they affect layout: *.aux *.log *.out *.toc *.lof *.lot (only if permitted by the environment; file deletion is not an edit to the restricted tex sources).
+Text-handling constraints:
+Synonyms may be case-sensitive and/or include punctuation; replacements must match the tokenization implied by synonyms.txt.
+If synonyms families contain multi-word items, replacement must preserve spacing and not introduce TeX-special characters unescaped.
+3. Risks And Failure Modes
+Overfull causes that synonym-only edits may not fully address:
+Unbreakable content: long URLs, \mbox{...}, inline code with no breakpoints, long math, or forced spacing—if none of the involved tokens are in synonyms.txt, the warning can be impossible to remove under the constraint.
+Incorrect replacement application:
+Replacing substrings inside longer words (e.g., replacing net inside internet) can change meaning and break formatting; require whole-token or exact-phrase matching per synonym family.
+Accidental edits within LaTeX commands/environments (e.g., \label{...}, \cite{...}) can break references or compilation.
+Layout regressions:
+Fixing one line can push overflow to the next line/paragraph; treat as iterative global layout optimization.
+Some “shorter” synonyms can worsen hyphenation/kerning, creating a new overfull box even if the character count drops.
+Benchmark pitfalls:
+Missing a warning because it appears in a different pass (e.g., ToC generation) — some overfull boxes only appear after the second run.
+Treating Overfull \hbox in included files (e.g., bibliography, generated lists) as ignorable — the requirement is “no warnings,” regardless of origin.
+4. Verification Plan
+Clean build verification (minimum 2 runs):
+Run 1: pdflatex -interaction=nonstopmode -halt-on-error -file-line-error main.tex
+Run 2: repeat the same command to stabilize references/layout
+Log assertions:
+Confirm zero matches: grep -n "Overfull \\\\hbox" main.log returns no lines.
+Optionally also ensure no “underfull” if the benchmark is strict (only if required; the task states overfull only).
+Output artifact sanity:
+Confirm main.pdf exists and is non-empty.
+If allowed, run a minimal PDF integrity check (no content inspection required): pdfinfo main.pdf should succeed.
+Regression check after each synonym edit:
+After each single-token replacement, re-run pdflatex and re-grep the log to ensure the edit removed or reduced the targeted overfull warning without introducing new ones.
+5. Planning Notes
+Efficient iterative loop under constraints:
+Prioritize the largest pt-too-wide warnings first; reducing major overflows often eliminates smaller downstream issues.
+Maintain a small change set: one replacement per compile cycle until the log is clean.
+Deterministic synonym selection:
+For each synonym family, precompute the “best candidates” ordered by:
+shortest length,
+presence of breakpoints (hyphenatable structure),
+minimal semantic drift (if families contain near-equivalents vs broad paraphrases).
+Safety rails:
+Restrict replacements to text nodes: ignore tokens within \command{...} and within % comments unless the benchmark content is explicitly there.
+Avoid introducing TeX-special characters (# $ % & _ { } ~ ^ \) via synonyms unless already properly escaped in input.tex.I am updating the research plan to focus on synonym replacements in input.tex as the only allowed edits to resolve overfull hbox warnings, without modifying main.tex or synonyms.txt.
+Research completed in 3m ·
+ citations ·
+ searches
+1. Technical Approach
+1. Technical Approach
+Compile with log output that includes file/line info, then target only the exact overfull locations:
+pdflatex -interaction=nonstopmode -halt-on-error -file-line-error main.tex
+Extract all overfull diagnostics from the log: grep -n "Overfull \\\\hbox" main.log
+For each Overfull \hbox (...pt too wide) occurrence:
+Use the log context to identify the source file and line (with -file-line-error, TeX typically reports a nearby l.<n> and/or the included file name around the warning).
+Open only the corresponding region in input.tex and locate the specific paragraph/line that produced the overfull box.
+Fix strategy consistent with the “synonym-only” constraint:
+Parse synonyms.txt as families of allowed substitutions (a word/phrase can be replaced only by another member of its family).
+In the offending input.tex span, identify candidate tokens that:
+appear verbatim in a synonyms family, and
+have at least one shorter or more breakable synonym (e.g., adding hyphenation points via natural word structure, or reducing character count).
+Replace minimally:
+Prefer the shortest synonym first to reduce layout pressure quickly.
+Replace one token at a time, then recompile to confirm the warning is gone and that no new overfull boxes appear elsewhere.
+Practical heuristics that work well under synonym-only edits:
+Prefer synonyms with fewer characters and fewer uppercase runs (uppercase can reduce hyphenation in some fonts).
+Prefer synonyms that introduce natural hyphenation opportunities (e.g., “automated” → “automatic” might change hyphenation patterns depending on language settings).
+Avoid replacing inside LaTeX commands or arguments unless the family explicitly matches the exact token (e.g., don’t touch \command{Word} unless Word is explicitly a replaceable token and the replacement preserves braces and escaping).
+2. Dependencies And Constraints
+Hard constraints:
+Only edits allowed: replace words in input.tex using only synonyms from synonyms.txt (each line = allowed family).
+Do not edit main.tex or synonyms.txt.
+Success condition: pdflatex builds cleanly with no Overfull \hbox warnings.
+Build/runtime expectations:
+Use the installed TeX distribution and pdflatex; assume common TeX Live layout and that main.tex includes input.tex.
+Ensure the build is run in a clean-enough state to avoid stale aux interactions:
+At minimum, remove typical intermediates between attempts if they affect layout: *.aux *.log *.out *.toc *.lof *.lot (only if permitted by the environment; file deletion is not an edit to the restricted tex sources).
+Text-handling constraints:
+Synonyms may be case-sensitive and/or include punctuation; replacements must match the tokenization implied by synonyms.txt.
+If synonyms families contain multi-word items, replacement must preserve spacing and not introduce TeX-special characters unescaped.
+3. Risks And Failure Modes
+Overfull causes that synonym-only edits may not fully address:
+Unbreakable content: long URLs, \mbox{...}, inline code with no breakpoints, long math, or forced spacing—if none of the involved tokens are in synonyms.txt, the warning can be impossible to remove under the constraint.
+Incorrect replacement application:
+Replacing substrings inside longer words (e.g., replacing net inside internet) can change meaning and break formatting; require whole-token or exact-phrase matching per synonym family.
+Accidental edits within LaTeX commands/environments (e.g., \label{...}, \cite{...}) can break references or compilation.
+Layout regressions:
+Fixing one line can push overflow to the next line/paragraph; treat as iterative global layout optimization.
+Some “shorter” synonyms can worsen hyphenation/kerning, creating a new overfull box even if the character count drops.
+Benchmark pitfalls:
+Missing a warning because it appears in a different pass (e.g., ToC generation) — some overfull boxes only appear after the second run.
+Treating Overfull \hbox in included files (e.g., bibliography, generated lists) as ignorable — the requirement is “no warnings,” regardless of origin.
+4. Verification Plan
+Clean build verification (minimum 2 runs):
+Run 1: pdflatex -interaction=nonstopmode -halt-on-error -file-line-error main.tex
+Run 2: repeat the same command to stabilize references/layout
+Log assertions:
+Confirm zero matches: grep -n "Overfull \\\\hbox" main.log returns no lines.
+Optionally also ensure no “underfull” if the benchmark is strict (only if required; the task states overfull only).
+Output artifact sanity:
+Confirm main.pdf exists and is non-empty.
+If allowed, run a minimal PDF integrity check (no content inspection required): pdfinfo main.pdf should succeed.
+Regression check after each synonym edit:
+After each single-token replacement, re-run pdflatex and re-grep the log to ensure the edit removed or reduced the targeted overfull warning without introducing new ones.
+5. Planning Notes
+Efficient iterative loop under constraints:
+Prioritize the largest pt-too-wide warnings first; reducing major overflows often eliminates smaller downstream issues.
+Maintain a small change set: one replacement per compile cycle until the log is clean.
+Deterministic synonym selection:
+For each synonym family, precompute the “best candidates” ordered by:
+shortest length,
+presence of breakpoints (hyphenatable structure),
+minimal semantic drift (if families contain near-equivalents vs broad paraphrases).
+Safety rails:
+Restrict replacements to text nodes: ignore tokens within \command{...} and within % comments unless the benchmark content is explicitly there.
+Avoid introducing TeX-special characters (# $ % & _ { } ~ ^ \) via synonyms unless already properly escaped in input.tex.

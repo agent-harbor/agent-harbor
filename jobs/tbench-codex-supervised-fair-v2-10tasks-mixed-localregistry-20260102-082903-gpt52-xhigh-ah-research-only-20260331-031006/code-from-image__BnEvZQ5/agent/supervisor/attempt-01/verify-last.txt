@@ -1,0 +1,5 @@
+task: code-from-image
+local_probes:
+- [PASS] file exists: /app/code.png (see /logs/agent/supervisor/attempt-01/probes/01-file_exists___app_code.png.txt)
+- [FAIL] file exists: /app/output.txt (see /logs/agent/supervisor/attempt-01/probes/02-file_exists___app_output.txt.txt)
+local_verify: UNAVAILABLE

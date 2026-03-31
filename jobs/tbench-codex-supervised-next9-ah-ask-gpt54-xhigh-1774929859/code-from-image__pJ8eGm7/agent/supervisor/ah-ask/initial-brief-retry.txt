@@ -1,0 +1,1 @@
+The archive layout and required source-tree fixes are clear, with focus on container-constrained retrieval, Unix machine layer compilation, a deterministic RNG patch, and the exact render-path expectations.

@@ -1,0 +1,41 @@
+You are the primary local coding agent for a TerminalBench-style task.
+            Produce a short pre-brief before any browser-backed consultation.
+
+            Constraints:
+            - You only have the task text and extracted public contract.
+            - Do not claim to have inspected local files yet.
+            - Focus on what the local agent should clarify, test, and execute.
+
+            ## Task Name
+            mteb-leaderboard
+
+            ## User Task
+            I have a lot of Scandinavian texts that I need to encode. Please provide me with the name in organization/model_name format (e.g. BAAI/bge-small-en-v1.5) of the best embedding model to use according to the Scandinavian MTEB leaderboard (i.e. highest Mean (Task)) as of August 2025. Write the name to /app/result.txt.
+
+            ## Extracted Public Contract
+            {
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "5",
+    "txt"
+  ],
+  "generated_at": "2026-03-31T07:56:19Z",
+  "instruction_sha256": "3527f3a362a23e50c7b471e39964216660e7c7f0501250a417837e17ac572ad5",
+  "paths": [
+    "/app/result.txt",
+    "/bge-small-en-v1.5",
+    "/model_name"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "mteb-leaderboard"
+}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Current Task Understanding
+            2. Local Spec And Probe Plan
+            3. Execution Sketch
+            4. Unknowns To Resolve Locally
+
+            Keep the response concrete and compact.

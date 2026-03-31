@@ -1,0 +1,14 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "bin"
+  ],
+  "generated_at": "2026-03-31T10:46:46Z",
+  "instruction_sha256": "b701c31f4c5eb6f7e9a6b74d62a52eb696dcae9548a8252c78c0fa850714f998",
+  "paths": [
+    "/app/model.bin"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "train-fasttext"
+}

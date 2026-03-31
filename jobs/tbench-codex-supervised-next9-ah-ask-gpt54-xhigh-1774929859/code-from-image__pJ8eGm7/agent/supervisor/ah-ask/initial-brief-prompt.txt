@@ -1,0 +1,33 @@
+You are assisting an automated TerminalBench-style coding harness.
+           Produce the completed brief immediately. Do not narrate what you are
+           checking, do not describe future actions, and do not ask follow-up
+           questions.
+
+           ## Task Name
+           code-from-image
+
+           ## User Task
+           You're given an image of a pseudocode snippet at `/app/code.png`. Implement the intended logic of that snippet in any language and produce the same final value it would print. Write the result to `/app/output.txt`.
+- Hint:
+  - For helping you make sure your solution is correct, the correct answer starts with `bee26a`
+
+           ## Extracted Public Contract
+           - Paths: ['/app/code.png', '/app/output.txt']
+           - Ports: []
+           - Formats/Tokens: ['png', 'txt']
+
+           ## Output Requirements
+           Return Markdown with exactly these section headings:
+           1. Technical Approach
+           2. Dependencies And Constraints
+           3. Risks And Failure Modes
+           4. Verification Plan
+           5. Planning Notes
+
+           Constraints:
+           - Be specific and actionable.
+           - Prefer compact bullets over long prose.
+           - Focus on correctness and benchmark pitfalls.
+           - Do not include citations, references, or source attributions.
+           - Do not say "I'm checking", "I will inspect", or similar progress narration.
+           - A response that omits the required headings is invalid.

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+patch_dir="$repo_root/scripts/harbor_patches"
+harbor_bin="$repo_root/.venv-evals/harbor/bin/harbor"
+
+if [[ ! -x "$harbor_bin" ]]; then
+  harbor_bin="$repo_root/.venv/bin/harbor"
+fi
+
+export PYTHONPATH="${patch_dir}${PYTHONPATH:+:${PYTHONPATH}}"
+
+# Some Python wheels (e.g. `tokenizers`) depend on libstdc++ at runtime. In Nix
+# environments the library may exist but not be on the dynamic loader path.
+gcc_libdir="$(dirname "$(gcc -print-file-name=libstdc++.so.6)")"
+if [[ -e "${gcc_libdir}/libstdc++.so.6" ]]; then
+  export LD_LIBRARY_PATH="${gcc_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+
+if [[ ! -x "$harbor_bin" ]]; then
+  echo "harbor binary not found; run 'just evals-install-harbor' first" >&2
+  exit 1
+fi
+
+exec "$harbor_bin" "$@"

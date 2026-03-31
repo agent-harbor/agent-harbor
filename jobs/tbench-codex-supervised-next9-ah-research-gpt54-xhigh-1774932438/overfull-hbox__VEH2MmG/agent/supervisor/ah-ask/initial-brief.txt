@@ -1,0 +1,7 @@
+I am updating the research plan to focus on editing only input.tex by replacing words with their allowed synonyms from synonyms.txt, ensuring main.tex compiles with pdflatex without overfull hbox warnings, and not modifying main.tex or synonyms.txt.
+Plan edited...
+Inspect synonyms.txt to map allowed synonym families.
+Parse input.tex to locate words eligible for replacement.
+Generate candidate input.tex variants using allowed synonyms.
+Iteratively test variants by compiling main.tex and checking warnings.
+Select minimal replacement set that eliminates overfull hbox warnings.

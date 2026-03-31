@@ -1,0 +1,29 @@
+{
+    "id": "9186c809-03cd-4e29-805a-e418985502dd",
+    "started_at": "2026-03-31T02:44:53.798953",
+    "finished_at": "2026-03-31T02:48:43.131632",
+    "n_total_trials": 1,
+    "stats": {
+        "n_trials": 1,
+        "n_errors": 0,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 1,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "db-wal-recovery__GCYDqgo"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        }
+    }
+}

@@ -566,6 +566,36 @@ function chatGptPageHtml(config: ChatGptConfig): string {
           assistantMsg.setAttribute('data-message-author-role', 'assistant');
           assistantMsg.setAttribute('data-message-id', assistantMsgId);
 
+          if (prompt.toLowerCase().includes('status placeholder test')) {
+            assistantMsg.innerHTML =
+              '<div role="status">Producing the brief in the required format, grounded in /app.</div>' +
+              '<button type="button">Stop research</button>';
+            messagesContainer.appendChild(assistantMsg);
+
+            setTimeout(function() {
+              stopBtn.style.display = 'none';
+            }, 150);
+
+            setTimeout(function() {
+              assistantMsg.innerHTML =
+                '<div class="markdown">Technical Approach\\n- Inspect /app/main.db and /app/main.db-wal.\\n\\nVerification Plan\\n- Confirm recovered.json has 11 sorted rows.</div>' +
+                '<button aria-hidden="true" type="button">Copy</button>';
+            }, 2600);
+            return;
+          }
+
+          if (prompt.toLowerCase().includes('status only timeout test')) {
+            assistantMsg.innerHTML =
+              '<div role="status">Producing the brief in the required format, grounded in /app.</div>' +
+              '<button type="button">Stop research</button>';
+            messagesContainer.appendChild(assistantMsg);
+
+            setTimeout(function() {
+              stopBtn.style.display = 'none';
+            }, 150);
+            return;
+          }
+
           if (STREAM_WORDS) {
             // Stream word-by-word for testing MutationObserver
             // Create a text node that we'll update incrementally
@@ -785,6 +815,36 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
           assistantMsg.className = 'message';
           assistantMsg.setAttribute('data-message-author-role', 'assistant');
           assistantMsg.setAttribute('data-message-id', assistantMsgId);
+
+          if (prompt.toLowerCase().includes('status placeholder test')) {
+            assistantMsg.innerHTML =
+              '<div role="status">Producing the brief in the required format, grounded in /app.</div>' +
+              '<button type="button">Stop research</button>';
+            messagesContainer.appendChild(assistantMsg);
+
+            setTimeout(function() {
+              stopBtn.style.display = 'none';
+            }, 150);
+
+            setTimeout(function() {
+              assistantMsg.innerHTML =
+                '<div class="markdown">Technical Approach\\n- Inspect /app/main.db and /app/main.db-wal.\\n\\nVerification Plan\\n- Confirm recovered.json has 11 sorted rows.</div>' +
+                '<button aria-hidden="true" type="button">Copy</button>';
+            }, 2600);
+            return;
+          }
+
+          if (prompt.toLowerCase().includes('status only timeout test')) {
+            assistantMsg.innerHTML =
+              '<div role="status">Producing the brief in the required format, grounded in /app.</div>' +
+              '<button type="button">Stop research</button>';
+            messagesContainer.appendChild(assistantMsg);
+
+            setTimeout(function() {
+              stopBtn.style.display = 'none';
+            }, 150);
+            return;
+          }
 
           if (STREAM_WORDS) {
             // Stream word-by-word for testing MutationObserver
@@ -1900,6 +1960,25 @@ test.describe('ChatGptAdapter - newChat', () => {
   });
 });
 
+test.describe('ChatGptAdapter - submit wait thresholds', () => {
+  test('regular submitPrompt wait thresholds use the full configured timeout', () => {
+    const thresholds = (ChatGptAdapter as typeof ChatGptAdapter & {
+      responseWaitThresholds: (
+        timeoutMs: number,
+        deepResearch?: boolean,
+      ) => {
+        stabilityThresholdMs: number;
+        statusStabilityThresholdMs: number;
+        maxWaitForResponseMs: number;
+      };
+    }).responseWaitThresholds(120000, false);
+
+    expect(thresholds.stabilityThresholdMs).toBe(2000);
+    expect(thresholds.statusStabilityThresholdMs).toBe(120000);
+    expect(thresholds.maxWaitForResponseMs).toBe(120000);
+  });
+});
+
 test.describe('ChatGptAdapter - submitPrompt', () => {
   let mockServer: MockServer;
   let browser: Browser;
@@ -1965,6 +2044,55 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
       expect(textDeltaEvents[0].content).toBeTruthy();
       expect(textDeltaEvents[0].content.length).toBeGreaterThan(0);
     }
+  });
+
+  test('submitPrompt ignores transient status chrome and waits for final content', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter();
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'status placeholder test', {
+      timeout: 8000,
+    })) {
+      events.push(event);
+    }
+
+    const content = events
+      .filter((event): event is import('../types.js').TextDeltaEvent => event.event === 'text_delta')
+      .map(event => event.content)
+      .join('');
+
+    expect(content).toContain('Technical Approach');
+    expect(content).toContain('Verification Plan');
+    expect(content).not.toContain('Producing the brief');
+    expect(content).not.toContain('Stop research');
+  });
+
+  test('submitPrompt yields failed when only transient status appears before timeout', async () => {
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
+    await page.waitForLoadState('domcontentloaded');
+
+    const adapter = new ChatGptAdapter();
+    await adapter.newChat(page.mainFrame());
+
+    const events: import('../types.js').ChatStreamEvent[] = [];
+    for await (const event of adapter.submitPrompt(page.mainFrame(), 'status only timeout test', {
+      timeout: 800,
+    })) {
+      events.push(event);
+    }
+
+    const failedEvents = events.filter(
+      (event): event is import('../types.js').StreamFailedEvent => event.event === 'failed',
+    );
+    expect(failedEvents).toHaveLength(1);
+    expect(failedEvents[0].recoverable).toBe(true);
+    expect(failedEvents[0].errorCode).toBe('EmptyResponse');
+    expect(failedEvents[0].error).toContain('No meaningful response captured before timeout');
+    expect(events.some(event => event.event === 'completed')).toBe(false);
   });
 
   test('submitPrompt yields completed event', async () => {

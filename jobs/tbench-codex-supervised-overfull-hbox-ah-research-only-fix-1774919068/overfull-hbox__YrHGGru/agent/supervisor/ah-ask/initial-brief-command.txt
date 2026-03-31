@@ -1,0 +1,1 @@
+/Users/georgizlatarev/agent-harbor/target/debug/ah research --no-stream --service chatgpt --browser-profile chatgpt-pro --timeout 1200 --prompt-file jobs/tbench-codex-supervised-overfull-hbox-ah-research-only-fix-1774919068/overfull-hbox__YrHGGru/agent/supervisor/ah-ask/initial-brief-prompt.txt

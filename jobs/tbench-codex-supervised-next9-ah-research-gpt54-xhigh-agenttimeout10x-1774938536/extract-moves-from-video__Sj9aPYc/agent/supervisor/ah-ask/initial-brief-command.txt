@@ -1,0 +1,1 @@
+target/debug/ah research --no-stream --service chatgpt --browser-profile chatgpt-pro --timeout 1200 --prompt-file jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-agenttimeout10x-1774938536/extract-moves-from-video__Sj9aPYc/agent/supervisor/ah-ask/initial-brief-prompt.txt

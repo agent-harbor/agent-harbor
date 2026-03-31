@@ -1,0 +1,4 @@
+task: torch-tensor-parallelism
+local_probes:
+- [PASS] file exists: /app/parallel_linear.py (see /logs/agent/supervisor/attempt-01/probes/01-file_exists___app_parallel_linear.py.txt)
+local_verify: UNAVAILABLE

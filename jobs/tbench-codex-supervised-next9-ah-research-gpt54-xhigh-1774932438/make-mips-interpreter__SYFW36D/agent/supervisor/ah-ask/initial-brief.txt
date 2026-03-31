@@ -1,0 +1,7 @@
+I am updating the research plan to include detailed guidance for reviewing the agent's approach to implementing vm.js as a MIPS interpreter for the specified task, ensuring reviewers focus on evaluative and corrective feedback without accessing local files, executing commands, or solving the task themselves.
+Plan edited...
+Inspect ELF file metadata and determine MIPS ABI and endianness.
+Enumerate required syscalls and runtime behaviors used by Doom binary.
+Design memory, loader, and initial stack layout for the VM.
+Specify CPU instruction subset and delay-slot semantics to implement.
+Plan framebuffer detection and file-output conventions for saved frames.

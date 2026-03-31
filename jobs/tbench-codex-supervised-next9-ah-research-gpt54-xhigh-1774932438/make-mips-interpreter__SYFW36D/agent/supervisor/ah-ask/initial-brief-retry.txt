@@ -1,0 +1,7 @@
+I am updating the research plan to include comprehensive reviewer guidance for evaluating an agent's vm.js-based MIPS interpreter implementation, emphasizing evaluative and corrective feedback on ELF inspection, MIPS ABI and endianness, syscall handling, memory and loader design, stack setup, CPU instruction and delay slot support, framebuffer management, and frame output validation, while instructing reviewers not to access local files, execute commands, or solve the task themselves.
+Plan edited...
+Inspect ELF metadata to determine MIPS ABI and endianness.
+Enumerate required syscalls and runtime behaviors used by the Doom binary.
+Design VM memory layout, loader behavior, and initial stack setup.
+Specify CPU instruction subset, delay-slot semantics, and exceptions.
+Define framebuffer detection and file-output conventions for frames.

@@ -1,0 +1,821 @@
+I am updating the research plan to ensure main.tex compiles without overfull hbox warnings, only by replacing words in input.tex with synonyms from synonyms.txt, and will return the results in the required structured Markdown format.
+ citations
+1. Technical Approach
+1. Technical Approach
+
+Goal definition
+
+A build is “successful” iff:
+pdflatex exits with code 0 (no fatal errors), and
+the .log contains zero matches of Overfull \hbox.
+1
+Overfull \hbox warnings indicate a line (or box) exceeded its allowed width; the warning reports the overflow amount (in points) and a source line span.
+2
+
+Environment detection (for reproducibility / debugging)
+
+Record TeX engine/distribution identity:
+pdflatex -version (captures pdfTeX + distribution banner).
+3
+Optional: latex --help (confirms supported options on the runner).
+3
+Record compilation flags actually used (see below) because option availability differs across distributions (notably -file-line-error).
+3
+
+Robust, repeatable compilation commands (pdflatex-only)
+
+Use flags that improve CI-style determinism and log parsability:
+-interaction=nonstopmode (no interactive prompts; still emits diagnostics).
+3
+-halt-on-error (stop early on errors to avoid misleading downstream logs).
+3
+-output-directory=build (keeps artifacts isolated; directory must pre-exist).
+3
+-file-line-error when available (error messages include file:line; not guaranteed on all distros).
+3
+Recommended baseline command (single run):
+pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build -file-line-error main.tex
+3
+Repeat runs rule (cross-refs, TOC, etc.): run pdflatex up to N times (commonly 2–3) or until the log no longer requests reruns; success requires “no overfull” on the final stabilized run (also ensure exit code 0 each run).
+
+Parsing & interpreting overfull warnings with file/line context
+
+Overfull warning canonical pattern (examples in many guides and logs):
+Overfull \hbox (<amount>pt too wide) in paragraph at lines <start>--<end>
+2
+Primary extraction regex (case-sensitive; robust to decimals):
+r"Overfull \\hbox \\((?P<qty>[-0-9.]+)pt too wide\\) in paragraph at lines (?P<l1>\\d+)--(?P<l2>\\d+)"
+Mapping warning → file path
+TeX logs typically delimit file entry/exit using parentheses; associate each warning with the current top-of-stack file when the warning appears.
+Minimal stack parser heuristic:
+Push on tokens resembling (<path>.tex and pop on ) (careful: parentheses also appear in non-file messages).
+Resolve ./input.tex relative to project root; normalize paths.
+Minimum-required behavior for this task
+Only overfull warnings that map to input.tex are actionable (edits elsewhere are forbidden).
+Fail the task if any overfull warnings remain anywhere, including non-input.tex files (constraint-driven).
+
+Fix strategy under the synonyms-only edit constraint
+
+Only allowable modification: replace words in input.tex with synonyms listed in synonyms.txt (each line defines an equivalence family).
+Overfull \hbox often occurs when TeX cannot find a legal break (no hyphenation point / unbreakable token) and a line protrudes beyond the margin.
+4
+Given the constraint, fixes are limited to reflow via wording changes:
+Prefer shorter synonyms to reduce line length pressure.
+Prefer more hyphenatable synonyms (common words with known hyphenation patterns) over obscure/compound/technical terms.
+4
+If synonym families include hyphenated variants (e.g., nonlinear/non-linear), choose the variant that introduces valid breakpoints.
+Targeting rule (minimally invasive)
+For each warning in input.tex:
+Extract affected line span (l1..l2) from the warning.
+Limit candidate replacements to words occurring in those lines and belonging to any synonym family.
+Apply the smallest number of substitutions that eliminates the warning, prioritizing single-word edits before multi-word edits.
+
+Search algorithm to find synonym substitutions that remove warnings
+
+Objective function (from logs): lexicographically minimize:
+number of remaining Overfull \hbox warnings, then
+maximum overflow amount in pt, then
+number of word replacements.
+Deterministic greedy + bounded fallback:
+Step A: For the worst warning (largest pt) in input.tex, try all single-word synonym substitutions within its l1..l2 span; keep the best improvement (as measured by the objective).
+Step B: If no single substitution improves, try bounded 2-edit combinations within the span.
+Step C: Iterate until zero warnings or no progress after a budgeted number of compile trials.
+
+Prioritized fix options (within constraints)
+
+Priority	Allowed action type (synonyms-only)	When it works best	Trade-offs / pitfalls
+1	Replace a long word with a shorter synonym	Small overfulls (≈1–5pt), prose paragraphs	Meaning nuance; tone changes
+2	Replace a compound/technical term with a more common synonym	Hyphenation failures; jargon-heavy text	Terminology precision loss
+3	Choose a synonym variant that adds hyphen/break opportunity (only if present in synonyms family)	Overfull caused by single unbreakable word	Hyphenated spelling may be stylistically inconsistent
+4	Multiple coordinated word shortens within the same paragraph span	Larger overfulls or tight measures	Higher semantic drift risk
+5	Global “shorten style” across repeated phrases (still synonyms-only)	Many repeated warnings from recurring phrase	Can unintentionally change meaning; must remain within family lists
+Out-of-scope but commonly effective (not permitted here): microtype, \emergencystretch, \sloppy, \allowbreak, \linebreak, margin/geometry changes.
+5
+
+Sample minimal patch example (illustrative)
+
+If synonyms.txt contains a family like: utilization use employment
+and an overfull line in input.tex contains utilization, then a legal minimal patch is:
+utilization → use
+This is representative of the primary “shorten word” tactic (exact words must exist in synonyms.txt).
+
+Automation artifacts (example command + scripts)
+
+See scripts and regex examples in Sections 4–5 (kept there to avoid duplicating operational details).
+2. Dependencies And Constraints
+
+Hard constraints (must not be violated)
+
+Only allowable edits: word-for-word replacements in input.tex where replacement is in the same synonym family line in synonyms.txt.
+Do not edit main.tex.
+Do not edit synonyms.txt.
+Do not insert TeX commands (\-, \allowbreak, etc.) or delete/add text; only substitutions.
+
+Build toolchain constraints
+
+Compilation must use pdflatex (pdfTeX LaTeX format).
+6
+Option availability differences:
+-interaction, -halt-on-error, -output-directory, -version are standard in common implementations.
+3
+-file-line-error is documented as TeX Live/MacTeX–specific in the referenced manual page; scripts must tolerate absence.
+3
+
+Runtime dependencies (assumed available in CI-like harnesses)
+
+pdflatex
+POSIX shell utilities: mkdir, grep, sed (or equivalent)
+python3 (for synonym application + log parsing); if not available, fallback can be pure-shell but is significantly less robust.
+
+Unknowns that must be treated as unspecified
+
+Document class/layout, language/hyphenation settings, fonts, column widths, presence of tables/figures, and whether input.tex is the only editable content source.
+Exact tokenization rules for synonyms.txt (assumed one family per line; separator may be whitespace or commas).
+3. Risks And Failure Modes
+
+Unfixable overfull locations under constraints
+
+Any Overfull \hbox originating outside input.tex (e.g., captions in other files, bibliography output, class/style files, generated lists) cannot be corrected, causing unavoidable failure.
+
+Unbreakable material
+
+Overfull lines caused by content that cannot line-break via wording alone:
+long URLs, inline code, file paths, long numbers/IDs, math/alignment boxes, explicit \hbox{...}, \mbox{...}, \texttt{...} sequences.
+Synonym replacement in surrounding prose may not affect the unbreakable token’s placement.
+
+Semantic/grammatical regressions
+
+Shortening words can distort meaning, register, or grammatical agreement.
+Risk increases with multi-edit fixes.
+
+Accidental replacement inside TeX control contexts
+
+Replacing tokens inside:
+command names (\command),
+labels/refs (\label{...} / \ref{...}),
+file names (\input{...}),
+bibliography keys, can break compilation.
+Mitigation required in the replacement script: restrict replacements to plain-text tokens not preceded by \ and avoid common command-argument contexts.
+
+Log parsing mis-association
+
+File stack heuristics can be confused by parentheses in non-file messages, leading to wrong file attribution.
+Mitigation: accept only stack pushes that look like (<something>.tex and track balanced parentheses conservatively; treat unknown as “unattributed” and fail safe.
+
+Non-determinism across engines/distributions
+
+Line breaking can change slightly with font availability or micro-typographic defaults; a synonym fix that resolves overfulls on one runner could regress on another. (This is why environment detection and pinning logs is important.)
+5
+4. Verification Plan
+
+Build correctness checks
+
+Create build dir: mkdir -p build
+Run pdflatex with robust flags (twice or until stable):
+pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build -file-line-error main.tex
+3
+
+(If -file-line-error unsupported, rerun without it.)
+Fail immediately if:
+exit code ≠ 0, or
+log contains ! LaTeX Error: / Emergency stop / Fatal error patterns.
+
+Overfull detection criteria
+
+Required: grep -n "Overfull \\\\hbox" build/main.log returns no matches.
+1
+Optional (stronger): extract overflow amounts and assert max = none.
+
+Regression validation (after synonym edits)
+
+Re-run the same compilation sequence from a clean build/ directory.
+Compare warning summary before vs after:
+count_overfull_before → count_overfull_after = 0
+max_pt_before → max_pt_after = n/a (no matches)
+Log diffing (stable signal extraction):
+Store a normalized “warnings-only” file:
+grep -E "Overfull \\\\hbox|Underfull \\\\hbox|LaTeX Warning|! LaTeX Error" build/main.log > build/warnings.txt
+Diff warnings.txt between runs; success requires no overfull lines.
+
+Suggested metrics to verify success
+
+overfull_count: number of Overfull \hbox lines in final log.
+overfull_max_pt: maximum overflow pt parsed from warnings (undefined if none).
+edit_count: number of word substitutions applied in input.tex.
+compile_runs: number of pdflatex runs needed to stabilize.
+unattributed_overfulls: warnings that could not be mapped to a file context (should be 0; otherwise treat as failure).
+
+Example log parsing regexes (Python)
+
+Overfull extraction:
+Overfull \\hbox \\(([-0-9.]+)pt too wide\\) in paragraph at lines (\\d+)--(\\d+)
+“Rerun needed” signal examples:
+r"Rerun to get cross-references right" (common LaTeX warning form)
+
+Example mapping output format (for harness reporting)
+
+input.tex:123-125 (2.31pt too wide)
+otherfile.tex:77-77 (0.80pt too wide) [UNFIXABLE under constraints]
+5. Planning Notes
+
+Concise harness checklist (automatable)
+
+ Capture engine identity: pdflatex -version → build/tex-version.txt.
+3
+ Clean build dir: rm -rf build && mkdir -p build
+ Baseline compile (2–3 passes): pdflatex ... main.tex (same flags each pass).
+3
+ Parse build/main.log → list of overfull warnings with (file, l1, l2, pt)
+ If any overfull in non-input.tex: hard-fail (unfixable).
+ If overfull in input.tex: run synonym-fix loop:
+apply minimal substitutions (bounded search),
+recompile,
+repeat until Overfull \hbox count = 0 or search budget exhausted.
+ Final verification compile from clean build/ and assert zero Overfull \hbox.
+1
+
+Mermaid flowchart (automated pipeline)
+
+none
+
+some
+
+warning in non-input.tex
+
+warnings only in input.tex
+
+improves
+
+no improvement within budget
+
+Run pdflatex baseline
+
+Parse build/main.log for Overfull \hbox
+
+PASS: exit 0 and no Overfull \hbox
+
+Map each warning to file + line span
+
+FAIL: unfixable under constraints
+
+Generate candidate synonym substitutions in affected spans
+
+Compile candidate -> score by remaining overfull + max pt + edit count
+
+Example scripts
+sh
+Copy
+#!/usr/bin/env sh
+# build.sh — deterministic-ish pdflatex build with log capture
+set -eu
+
+mkdir -p build
+
+# Record environment (best-effort)
+pdflatex -version > build/tex-version.txt 2>&1 || true
+
+# Try with -file-line-error; if unsupported, retry without it.
+run_pdflatex() {
+ pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build -file-line-error main.tex
+}
+
+if ! run_pdflatex > build/pdflatex-pass1.out 2>&1; then
+ pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build main.tex > build/pdflatex-pass1.out 2>&1
+fi
+
+# Second pass for crossrefs (common need)
+if ! run_pdflatex > build/pdflatex-pass2.out 2>&1; then
+ pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build main.tex > build/pdflatex-pass2.out 2>&1
+fi
+
+# Hard requirement: no Overfull \hbox warnings
+if grep -n "Overfull \\\\hbox" build/main.log >/dev/null 2>&1; then
+ echo "FAIL: Overfull \\hbox warnings found in build/main.log" >&2
+ grep -n "Overfull \\\\hbox" build/main.log >&2 || true
+ exit 2
+fi
+
+echo "PASS"
+
+Notes:
+-interaction, -halt-on-error, -output-directory, and -file-line-error are documented command-line options in the referenced manual page.
+3
+python
+Copy
+#!/usr/bin/env python3
+"""
+fix_overfull_by_synonyms.py
+
+Core loop skeleton:
+- parse synonyms.txt (one family per line)
+- parse build/main.log for Overfull \\hbox warnings
+- attribute warnings to files by stack heuristic
+- if warnings only in input.tex: search synonym substitutions in affected spans
+"""
+from __future__ import annotations
+import re, subprocess, hashlib, itertools
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Tuple, Optional
+
+OVERFULL_RE = re.compile(
+ r"Overfull \\hbox \\((?P<pt>[-0-9.]+)pt too wide\\) in paragraph at lines (?P<l1>\\d+)--(?P<l2>\\d+)"
+)
+
+TEX_FILE_PUSH_RE = re.compile(r"\((?P<path>\./|/)?[^\s()]+\.tex\b")
+
+@dataclass(frozen=True)
+class Overfull:
+ file: Optional[str]
+ l1: int
+ l2: int
+ pt: float
+ raw: str
+
+def parse_synonyms(path: Path) -> Dict[str, List[str]]:
+ """
+ Returns mapping token -> family list.
+ Heuristic: split by whitespace; also strip commas.
+ """
+ m: Dict[str, List[str]] = {}
+ for line in path.read_text(encoding="utf-8").splitlines():
+ line = line.strip()
+ if not line:
+ continue
+ toks = [t.strip().strip(",") for t in line.split() if t.strip().strip(",")]
+ if len(toks) < 2:
+ continue
+ for t in toks:
+ m[t] = toks
+ return m
+
+def attribute_overfulls(log_text: str) -> List[Overfull]:
+ """
+ Attribute each overfull warning to the current .tex file, tracked via a conservative stack.
+ """
+ stack: List[str] = []
+ out: List[Overfull] = []
+ for line in log_text.splitlines():
+ # Push files like "(./input.tex"
+ m = TEX_FILE_PUSH_RE.search(line)
+ if m:
+ stack.append(m.group(0)[1:]) # drop leading '('
+ # Pop on ')' tokens (conservative count)
+ if ")" in line and stack:
+ pops = line.count(")")
+ for _ in range(min(pops, len(stack))):
+ stack.pop()
+
+ w = OVERFULL_RE.search(line)
+ if w:
+ out.append(Overfull(
+ file=stack[-1] if stack else None,
+ l1=int(w.group("l1")),
+ l2=int(w.group("l2")),
+ pt=float(w.group("pt")),
+ raw=line,
+ ))
+ return out
+
+def run_pdflatex() -> int:
+ cmd = ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "-output-directory=build", "main.tex"]
+ return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def main() -> None:
+ syn = parse_synonyms(Path("synonyms.txt"))
+ # Baseline compile
+ Path("build").mkdir(exist_ok=True)
+ rc = run_pdflatex()
+ if rc != 0:
+ raise SystemExit("pdflatex failed (rc != 0)")
+ log = Path("build/main.log").read_text(encoding="utf-8", errors="replace")
+
+ warns = attribute_overfulls(log)
+ if any(w.file and Path(w.file).name != "input.tex" for w in warns):
+ raise SystemExit("Unfixable: overfull warnings outside input.tex")
+
+ # Search/patch loop intentionally omitted here; implement:
+ # - for each warning span in input.tex, enumerate candidate word substitutions using syn families
+ # - compile each candidate; keep best improvement (warn count, max pt, edit count)
+ # - write back best input.tex; repeat until no warns or budget exhausted
+ print(f"Overfull warnings: {len(warns)}")
+
+if __name__ == "__main__":
+ main()
+
+Source-aware example: “typical” overfull fix levers (context only)
+Overfulls typically arise when TeX can’t find a legal break (often due to hyphenation limitations), leaving a line protruding.
+4
+microtype can reduce overfulls via protrusion/expansion, but it requires preamble changes and is therefore forbidden in this task.
+5I am updating the research plan to ensure main.tex compiles without overfull hbox warnings, only by replacing words in input.tex with synonyms from synonyms.txt, and will return the results in the required structured Markdown format.
+Research completed in 5m ·
+ citations ·
+ searches
+1. Technical Approach
+1. Technical Approach
+
+Goal definition
+
+A build is “successful” iff:
+pdflatex exits with code 0 (no fatal errors), and
+the .log contains zero matches of Overfull \hbox.
+1
+Overfull \hbox warnings indicate a line (or box) exceeded its allowed width; the warning reports the overflow amount (in points) and a source line span.
+2
+
+Environment detection (for reproducibility / debugging)
+
+Record TeX engine/distribution identity:
+pdflatex -version (captures pdfTeX + distribution banner).
+3
+Optional: latex --help (confirms supported options on the runner).
+3
+Record compilation flags actually used (see below) because option availability differs across distributions (notably -file-line-error).
+3
+
+Robust, repeatable compilation commands (pdflatex-only)
+
+Use flags that improve CI-style determinism and log parsability:
+-interaction=nonstopmode (no interactive prompts; still emits diagnostics).
+3
+-halt-on-error (stop early on errors to avoid misleading downstream logs).
+3
+-output-directory=build (keeps artifacts isolated; directory must pre-exist).
+3
+-file-line-error when available (error messages include file:line; not guaranteed on all distros).
+3
+Recommended baseline command (single run):
+pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build -file-line-error main.tex
+3
+Repeat runs rule (cross-refs, TOC, etc.): run pdflatex up to N times (commonly 2–3) or until the log no longer requests reruns; success requires “no overfull” on the final stabilized run (also ensure exit code 0 each run).
+
+Parsing & interpreting overfull warnings with file/line context
+
+Overfull warning canonical pattern (examples in many guides and logs):
+Overfull \hbox (<amount>pt too wide) in paragraph at lines <start>--<end>
+2
+Primary extraction regex (case-sensitive; robust to decimals):
+r"Overfull \\hbox \\((?P<qty>[-0-9.]+)pt too wide\\) in paragraph at lines (?P<l1>\\d+)--(?P<l2>\\d+)"
+Mapping warning → file path
+TeX logs typically delimit file entry/exit using parentheses; associate each warning with the current top-of-stack file when the warning appears.
+Minimal stack parser heuristic:
+Push on tokens resembling (<path>.tex and pop on ) (careful: parentheses also appear in non-file messages).
+Resolve ./input.tex relative to project root; normalize paths.
+Minimum-required behavior for this task
+Only overfull warnings that map to input.tex are actionable (edits elsewhere are forbidden).
+Fail the task if any overfull warnings remain anywhere, including non-input.tex files (constraint-driven).
+
+Fix strategy under the synonyms-only edit constraint
+
+Only allowable modification: replace words in input.tex with synonyms listed in synonyms.txt (each line defines an equivalence family).
+Overfull \hbox often occurs when TeX cannot find a legal break (no hyphenation point / unbreakable token) and a line protrudes beyond the margin.
+4
+Given the constraint, fixes are limited to reflow via wording changes:
+Prefer shorter synonyms to reduce line length pressure.
+Prefer more hyphenatable synonyms (common words with known hyphenation patterns) over obscure/compound/technical terms.
+4
+If synonym families include hyphenated variants (e.g., nonlinear/non-linear), choose the variant that introduces valid breakpoints.
+Targeting rule (minimally invasive)
+For each warning in input.tex:
+Extract affected line span (l1..l2) from the warning.
+Limit candidate replacements to words occurring in those lines and belonging to any synonym family.
+Apply the smallest number of substitutions that eliminates the warning, prioritizing single-word edits before multi-word edits.
+
+Search algorithm to find synonym substitutions that remove warnings
+
+Objective function (from logs): lexicographically minimize:
+number of remaining Overfull \hbox warnings, then
+maximum overflow amount in pt, then
+number of word replacements.
+Deterministic greedy + bounded fallback:
+Step A: For the worst warning (largest pt) in input.tex, try all single-word synonym substitutions within its l1..l2 span; keep the best improvement (as measured by the objective).
+Step B: If no single substitution improves, try bounded 2-edit combinations within the span.
+Step C: Iterate until zero warnings or no progress after a budgeted number of compile trials.
+
+Prioritized fix options (within constraints)
+
+Priority	Allowed action type (synonyms-only)	When it works best	Trade-offs / pitfalls
+1	Replace a long word with a shorter synonym	Small overfulls (≈1–5pt), prose paragraphs	Meaning nuance; tone changes
+2	Replace a compound/technical term with a more common synonym	Hyphenation failures; jargon-heavy text	Terminology precision loss
+3	Choose a synonym variant that adds hyphen/break opportunity (only if present in synonyms family)	Overfull caused by single unbreakable word	Hyphenated spelling may be stylistically inconsistent
+4	Multiple coordinated word shortens within the same paragraph span	Larger overfulls or tight measures	Higher semantic drift risk
+5	Global “shorten style” across repeated phrases (still synonyms-only)	Many repeated warnings from recurring phrase	Can unintentionally change meaning; must remain within family lists
+Out-of-scope but commonly effective (not permitted here): microtype, \emergencystretch, \sloppy, \allowbreak, \linebreak, margin/geometry changes.
+5
+
+Sample minimal patch example (illustrative)
+
+If synonyms.txt contains a family like: utilization use employment
+and an overfull line in input.tex contains utilization, then a legal minimal patch is:
+utilization → use
+This is representative of the primary “shorten word” tactic (exact words must exist in synonyms.txt).
+
+Automation artifacts (example command + scripts)
+
+See scripts and regex examples in Sections 4–5 (kept there to avoid duplicating operational details).
+2. Dependencies And Constraints
+
+Hard constraints (must not be violated)
+
+Only allowable edits: word-for-word replacements in input.tex where replacement is in the same synonym family line in synonyms.txt.
+Do not edit main.tex.
+Do not edit synonyms.txt.
+Do not insert TeX commands (\-, \allowbreak, etc.) or delete/add text; only substitutions.
+
+Build toolchain constraints
+
+Compilation must use pdflatex (pdfTeX LaTeX format).
+6
+Option availability differences:
+-interaction, -halt-on-error, -output-directory, -version are standard in common implementations.
+3
+-file-line-error is documented as TeX Live/MacTeX–specific in the referenced manual page; scripts must tolerate absence.
+3
+
+Runtime dependencies (assumed available in CI-like harnesses)
+
+pdflatex
+POSIX shell utilities: mkdir, grep, sed (or equivalent)
+python3 (for synonym application + log parsing); if not available, fallback can be pure-shell but is significantly less robust.
+
+Unknowns that must be treated as unspecified
+
+Document class/layout, language/hyphenation settings, fonts, column widths, presence of tables/figures, and whether input.tex is the only editable content source.
+Exact tokenization rules for synonyms.txt (assumed one family per line; separator may be whitespace or commas).
+3. Risks And Failure Modes
+
+Unfixable overfull locations under constraints
+
+Any Overfull \hbox originating outside input.tex (e.g., captions in other files, bibliography output, class/style files, generated lists) cannot be corrected, causing unavoidable failure.
+
+Unbreakable material
+
+Overfull lines caused by content that cannot line-break via wording alone:
+long URLs, inline code, file paths, long numbers/IDs, math/alignment boxes, explicit \hbox{...}, \mbox{...}, \texttt{...} sequences.
+Synonym replacement in surrounding prose may not affect the unbreakable token’s placement.
+
+Semantic/grammatical regressions
+
+Shortening words can distort meaning, register, or grammatical agreement.
+Risk increases with multi-edit fixes.
+
+Accidental replacement inside TeX control contexts
+
+Replacing tokens inside:
+command names (\command),
+labels/refs (\label{...} / \ref{...}),
+file names (\input{...}),
+bibliography keys, can break compilation.
+Mitigation required in the replacement script: restrict replacements to plain-text tokens not preceded by \ and avoid common command-argument contexts.
+
+Log parsing mis-association
+
+File stack heuristics can be confused by parentheses in non-file messages, leading to wrong file attribution.
+Mitigation: accept only stack pushes that look like (<something>.tex and track balanced parentheses conservatively; treat unknown as “unattributed” and fail safe.
+
+Non-determinism across engines/distributions
+
+Line breaking can change slightly with font availability or micro-typographic defaults; a synonym fix that resolves overfulls on one runner could regress on another. (This is why environment detection and pinning logs is important.)
+5
+4. Verification Plan
+
+Build correctness checks
+
+Create build dir: mkdir -p build
+Run pdflatex with robust flags (twice or until stable):
+pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build -file-line-error main.tex
+3
+
+(If -file-line-error unsupported, rerun without it.)
+Fail immediately if:
+exit code ≠ 0, or
+log contains ! LaTeX Error: / Emergency stop / Fatal error patterns.
+
+Overfull detection criteria
+
+Required: grep -n "Overfull \\\\hbox" build/main.log returns no matches.
+1
+Optional (stronger): extract overflow amounts and assert max = none.
+
+Regression validation (after synonym edits)
+
+Re-run the same compilation sequence from a clean build/ directory.
+Compare warning summary before vs after:
+count_overfull_before → count_overfull_after = 0
+max_pt_before → max_pt_after = n/a (no matches)
+Log diffing (stable signal extraction):
+Store a normalized “warnings-only” file:
+grep -E "Overfull \\\\hbox|Underfull \\\\hbox|LaTeX Warning|! LaTeX Error" build/main.log > build/warnings.txt
+Diff warnings.txt between runs; success requires no overfull lines.
+
+Suggested metrics to verify success
+
+overfull_count: number of Overfull \hbox lines in final log.
+overfull_max_pt: maximum overflow pt parsed from warnings (undefined if none).
+edit_count: number of word substitutions applied in input.tex.
+compile_runs: number of pdflatex runs needed to stabilize.
+unattributed_overfulls: warnings that could not be mapped to a file context (should be 0; otherwise treat as failure).
+
+Example log parsing regexes (Python)
+
+Overfull extraction:
+Overfull \\hbox \\(([-0-9.]+)pt too wide\\) in paragraph at lines (\\d+)--(\\d+)
+“Rerun needed” signal examples:
+r"Rerun to get cross-references right" (common LaTeX warning form)
+
+Example mapping output format (for harness reporting)
+
+input.tex:123-125 (2.31pt too wide)
+otherfile.tex:77-77 (0.80pt too wide) [UNFIXABLE under constraints]
+5. Planning Notes
+
+Concise harness checklist (automatable)
+
+ Capture engine identity: pdflatex -version → build/tex-version.txt.
+3
+ Clean build dir: rm -rf build && mkdir -p build
+ Baseline compile (2–3 passes): pdflatex ... main.tex (same flags each pass).
+3
+ Parse build/main.log → list of overfull warnings with (file, l1, l2, pt)
+ If any overfull in non-input.tex: hard-fail (unfixable).
+ If overfull in input.tex: run synonym-fix loop:
+apply minimal substitutions (bounded search),
+recompile,
+repeat until Overfull \hbox count = 0 or search budget exhausted.
+ Final verification compile from clean build/ and assert zero Overfull \hbox.
+1
+
+Mermaid flowchart (automated pipeline)
+
+none
+
+some
+
+warning in non-input.tex
+
+warnings only in input.tex
+
+improves
+
+no improvement within budget
+
+Run pdflatex baseline
+
+Parse build/main.log for Overfull \hbox
+
+PASS: exit 0 and no Overfull \hbox
+
+Map each warning to file + line span
+
+FAIL: unfixable under constraints
+
+Generate candidate synonym substitutions in affected spans
+
+Compile candidate -> score by remaining overfull + max pt + edit count
+
+Example scripts
+sh
+Copy
+#!/usr/bin/env sh
+# build.sh — deterministic-ish pdflatex build with log capture
+set -eu
+
+mkdir -p build
+
+# Record environment (best-effort)
+pdflatex -version > build/tex-version.txt 2>&1 || true
+
+# Try with -file-line-error; if unsupported, retry without it.
+run_pdflatex() {
+ pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build -file-line-error main.tex
+}
+
+if ! run_pdflatex > build/pdflatex-pass1.out 2>&1; then
+ pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build main.tex > build/pdflatex-pass1.out 2>&1
+fi
+
+# Second pass for crossrefs (common need)
+if ! run_pdflatex > build/pdflatex-pass2.out 2>&1; then
+ pdflatex -interaction=nonstopmode -halt-on-error -output-directory=build main.tex > build/pdflatex-pass2.out 2>&1
+fi
+
+# Hard requirement: no Overfull \hbox warnings
+if grep -n "Overfull \\\\hbox" build/main.log >/dev/null 2>&1; then
+ echo "FAIL: Overfull \\hbox warnings found in build/main.log" >&2
+ grep -n "Overfull \\\\hbox" build/main.log >&2 || true
+ exit 2
+fi
+
+echo "PASS"
+
+Notes:
+-interaction, -halt-on-error, -output-directory, and -file-line-error are documented command-line options in the referenced manual page.
+3
+python
+Copy
+#!/usr/bin/env python3
+"""
+fix_overfull_by_synonyms.py
+
+Core loop skeleton:
+- parse synonyms.txt (one family per line)
+- parse build/main.log for Overfull \\hbox warnings
+- attribute warnings to files by stack heuristic
+- if warnings only in input.tex: search synonym substitutions in affected spans
+"""
+from __future__ import annotations
+import re, subprocess, hashlib, itertools
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Tuple, Optional
+
+OVERFULL_RE = re.compile(
+ r"Overfull \\hbox \\((?P<pt>[-0-9.]+)pt too wide\\) in paragraph at lines (?P<l1>\\d+)--(?P<l2>\\d+)"
+)
+
+TEX_FILE_PUSH_RE = re.compile(r"\((?P<path>\./|/)?[^\s()]+\.tex\b")
+
+@dataclass(frozen=True)
+class Overfull:
+ file: Optional[str]
+ l1: int
+ l2: int
+ pt: float
+ raw: str
+
+def parse_synonyms(path: Path) -> Dict[str, List[str]]:
+ """
+ Returns mapping token -> family list.
+ Heuristic: split by whitespace; also strip commas.
+ """
+ m: Dict[str, List[str]] = {}
+ for line in path.read_text(encoding="utf-8").splitlines():
+ line = line.strip()
+ if not line:
+ continue
+ toks = [t.strip().strip(",") for t in line.split() if t.strip().strip(",")]
+ if len(toks) < 2:
+ continue
+ for t in toks:
+ m[t] = toks
+ return m
+
+def attribute_overfulls(log_text: str) -> List[Overfull]:
+ """
+ Attribute each overfull warning to the current .tex file, tracked via a conservative stack.
+ """
+ stack: List[str] = []
+ out: List[Overfull] = []
+ for line in log_text.splitlines():
+ # Push files like "(./input.tex"
+ m = TEX_FILE_PUSH_RE.search(line)
+ if m:
+ stack.append(m.group(0)[1:]) # drop leading '('
+ # Pop on ')' tokens (conservative count)
+ if ")" in line and stack:
+ pops = line.count(")")
+ for _ in range(min(pops, len(stack))):
+ stack.pop()
+
+ w = OVERFULL_RE.search(line)
+ if w:
+ out.append(Overfull(
+ file=stack[-1] if stack else None,
+ l1=int(w.group("l1")),
+ l2=int(w.group("l2")),
+ pt=float(w.group("pt")),
+ raw=line,
+ ))
+ return out
+
+def run_pdflatex() -> int:
+ cmd = ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "-output-directory=build", "main.tex"]
+ return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def main() -> None:
+ syn = parse_synonyms(Path("synonyms.txt"))
+ # Baseline compile
+ Path("build").mkdir(exist_ok=True)
+ rc = run_pdflatex()
+ if rc != 0:
+ raise SystemExit("pdflatex failed (rc != 0)")
+ log = Path("build/main.log").read_text(encoding="utf-8", errors="replace")
+
+ warns = attribute_overfulls(log)
+ if any(w.file and Path(w.file).name != "input.tex" for w in warns):
+ raise SystemExit("Unfixable: overfull warnings outside input.tex")
+
+ # Search/patch loop intentionally omitted here; implement:
+ # - for each warning span in input.tex, enumerate candidate word substitutions using syn families
+ # - compile each candidate; keep best improvement (warn count, max pt, edit count)
+ # - write back best input.tex; repeat until no warns or budget exhausted
+ print(f"Overfull warnings: {len(warns)}")
+
+if __name__ == "__main__":
+ main()
+
+Source-aware example: “typical” overfull fix levers (context only)
+Overfulls typically arise when TeX can’t find a legal break (often due to hyphenation limitations), leaving a line protruding.
+4
+microtype can reduce overfulls via protrusion/expansion, but it requires preamble changes and is therefore forbidden in this task.
+5

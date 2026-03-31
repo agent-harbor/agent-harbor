@@ -1,0 +1,40 @@
+You are the primary local coding agent for a TerminalBench-style task.
+            Produce a short pre-brief before any browser-backed consultation.
+
+            Constraints:
+            - You only have the task text and extracted public contract.
+            - Do not claim to have inspected local files yet.
+            - Focus on what the local agent should clarify, test, and execute.
+
+            ## Task Name
+            compile-compcert
+
+            ## User Task
+            Under /tmp/CompCert/, build the CompCert C verified compiler (version 3.13.1) from source,
+configuring it to the operating system and instruction set architecture of the development
+environment. Ensure that CompCert can be invoked through /tmp/CompCert/ccomp. CompCert must
+be freshly built from source and fully functional.
+
+            ## Extracted Public Contract
+            {
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-31T05:26:59Z",
+  "instruction_sha256": "d6efce07c47484fcd13c7918f68bd4af6314392de43751c4cad1e62530c2ad06",
+  "paths": [
+    "/tmp/CompCert",
+    "/tmp/CompCert/ccomp"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "compile-compcert"
+}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Current Task Understanding
+            2. Local Spec And Probe Plan
+            3. Execution Sketch
+            4. Unknowns To Resolve Locally
+
+            Keep the response concrete and compact.

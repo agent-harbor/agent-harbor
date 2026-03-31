@@ -1,0 +1,4 @@
+task: sqlite-with-gcov
+local_probes:
+- [PASS] file exists: /app/vendor/sqlite-fossil-release.tar.gz (see /logs/agent/supervisor/attempt-01/probes/01-file_exists___app_vendor_sqlite-fossil-release.tar.gz.txt)
+local_verify: UNAVAILABLE

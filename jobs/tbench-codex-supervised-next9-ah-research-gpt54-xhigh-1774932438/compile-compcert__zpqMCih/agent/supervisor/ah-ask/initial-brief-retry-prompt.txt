@@ -1,0 +1,211 @@
+Your previous response was incomplete or too meta.
+            Return the finished brief now, with no preamble and no process narration.
+
+            Previous response:
+            ---
+            I am updating the research plan to address your requirements for reviewing and improving the local agent's spec, tests, and implementation plan for building CompCert 3.13.1.
+Research completed in 3m ·
+ citations ·
+ searches
+1. Specialized Domain Knowledge
+1. Specialized Domain Knowledge
+
+CompCert build “shape” (what matters for completion odds)
+
+CompCert’s compiler executable is typically named ccomp; building it is primarily an OCaml toolchain exercise plus a system assembler/linker exercise (for end-to-end “compile a program” validation).
+A “fully functional” ccomp is not just “binary exists”: it must be able to preprocess, compile, and usually assemble/link via host tools (often invoking as, ld, and/or gcc/cc underneath). Plan tests accordingly.
+
+Configuration is target-selection, not just cosmetic
+
+CompCert commonly requires a configure step that selects a backend target matching the host (e.g., x86-64 vs AArch64). Selecting the wrong target can yield a compiler that builds but fails later (bad codegen, unsupported assembler syntax, or link-time surprises).
+
+Coq may be optional depending on the source bundle
+
+Some CompCert source distributions include already-extracted/generated OCaml sources; others expect extraction/regeneration (which pulls in Coq tooling). The plan should explicitly branch: “build without Coq” vs “build requiring Coq”, based on what the tree expects.
+
+OCaml version/tooling mismatches are the most common hard blocker
+
+CompCert releases typically support a range of OCaml versions, but real environments often fail due to missing ocamlfind, missing parser generator tooling (commonly menhir), or incompatible OCaml compiler version. Detect these early and record them.
+
+“Fresh build” is operationally about provenance
+
+To demonstrate “freshly built from source,” you want a process that:
+removes prior artifacts,
+rebuilds deterministically enough,
+and verifies that /tmp/CompCert/ccomp is the one produced by this build (not a preexisting binary elsewhere).
+2. Spec And Test Improvements
+
+Tighten the acceptance criteria (make the verifier’s job easy)
+
+Explicitly require all of the below to pass:
+/tmp/CompCert contains CompCert version 3.13.1 sources (validated via a version file, tag, or ccomp’s self-reported version after build).
+A clean rebuild was performed (document the clean step and rebuild step).
+/tmp/CompCert/ccomp exists, is executable, and is the built artifact (document how it was produced: installed binary vs symlink vs wrapper script).
+Smoke tests prove “functional,” at minimum:
+ccomp reports version information consistent with 3.13.1.
+ccomp can compile a trivial C program to an executable (or at least to .s/.o if full linking isn’t supported in the environment).
+The resulting executable (if produced) runs and returns expected output/exit code.
+
+Add probes that directly reduce branching ambiguity
+
+Require capturing the output of these probes into a build log (so failures are diagnosable):
+Host identity: uname -s, uname -m, and preferably cc -dumpmachine (or equivalent) to infer the canonical target tuple.
+Toolchain presence/versions: make --version, cc --version, as --version, ld --version.
+OCaml toolchain: ocamlc -version, ocamlopt -version, ocamlfind availability, and parser generator availability (menhir or whatever the tree expects).
+Coq presence: coqc --version only if the build tries to regenerate/extract sources.
+
+Strengthen “fresh build” proof
+
+Add a minimal provenance checklist:
+Remove/clean artifacts (make clean / make distclean / deleting build output dirs as appropriate).
+Verify no preexisting /tmp/CompCert/ccomp remains before build (move aside or delete).
+After build, record stat /tmp/CompCert/ccomp and file /tmp/CompCert/ccomp output (timestamp + architecture match).
+Ensure no accidental system CompCert is being invoked by always using the absolute path /tmp/CompCert/ccomp.
+
+Test matrix should include both “works” and “fails correctly”
+
+Add at least one negative test: compile code with a known error and confirm ccomp exits non-zero and emits an error message (this catches wrapper-script issues that swallow exit codes).
+
+Concrete test cases to include (small, representative, high-signal)
+
+Minimal “Hello/exit code” test (no libc required if you only compile to .s/.o).
+A test that exercises:
+integer arithmetic + loop,
+function calls,
+structs/arrays,
+and at least one #include to validate preprocessing integration.
+Optional but valuable (if environment permits): floating point and volatile (often exposes backend/toolchain mismatches).
+
+Add an explicit “linking not available” fallback
+
+Some sandboxes don’t allow full linking or lack libc dev packages. Your spec should allow:
+“compile to assembly/object succeeds” as a partial pass only if you can justify that linking is blocked by environment constraints, and you still prove ccomp itself is functional up to that phase.
+3. Implementation Guidance
+
+Structure the local agent plan as a gated pipeline
+
+Gate 0: Tree validation
+Confirm /tmp/CompCert is the intended source tree and not an empty/partial directory.
+Confirm version 3.13.1 via a canonical version indicator in-tree (file, changelog header, tag metadata if it’s a VCS checkout).
+Gate 1: Host/target determination
+Use uname -s + uname -m (and ideally compiler tuple) to decide the CompCert configure target.
+Do not guess: prefer checking CompCert’s own configure help/README for the exact target naming it expects.
+Gate 2: Dependency readiness
+Ensure OCaml compiler toolchain is present and consistent (bytecode/native as required).
+Ensure parser generator tooling is installed if the build invokes it (commonly menhir); otherwise the build will fail mid-way.
+If the build tries to regenerate extracted sources: ensure Coq tooling is present; otherwise avoid regeneration targets and build using shipped generated sources (if available).
+Gate 3: Clean build
+Perform the project-recommended clean step first (avoid relying on ad-hoc deletion unless necessary).
+Build with a reproducible command line; if parallel builds cause intermittent failures, rerun single-threaded.
+Gate 4: Make /tmp/CompCert/ccomp invocable
+Prefer install-to-prefix if the build system supports it cleanly (common patterns: make install with a prefix variable).
+Otherwise, create a symlink from the produced ccomp to /tmp/CompCert/ccomp.
+If symlinks are disallowed, use a minimal wrapper script that execs the real binary and preserves exit code and arguments.
+Given the earlier warning about PATH updates: assume absolute-path invocation is required; do not rely on PATH being modifiable.
+Gate 5: Functional validation
+Run "/tmp/CompCert/ccomp" <version flag> and capture output.
+Compile and (if feasible) run representative C tests.
+
+Command hygiene recommendations (to improve reproducibility and debuggability)
+
+Keep a single transcript log file in /tmp/CompCert/ (or nearby) that includes:
+host probes,
+configure invocation,
+full build output,
+test commands + outputs.
+Always invoke the compiler using /tmp/CompCert/ccomp in tests to avoid accidentally calling a system-installed compiler.
+
+Wrapper/symlink guidance (minimize fragility)
+
+Best: symlink /tmp/CompCert/ccomp -> <actual-built-path>/ccomp.
+If a wrapper is needed, ensure it:
+uses #!/bin/sh,
+uses exec "<real_ccomp_path>" "$@",
+does not swallow stderr/stdout,
+preserves the exit code automatically via exec.
+
+Testing guidance (keep it minimal but conclusive)
+
+Use a tiny test program for each phase:
+Preprocess check: a file with #include <...> or a local header.
+Compile-only check: produce .s (-S) and inspect that output file exists and is non-empty.
+Assemble/link check: produce an executable if toolchain permits; otherwise stop at .o and record why linking is blocked.
+
+Document the “why” behind configuration choices
+
+Record:
+detected OS/ISA,
+selected CompCert target name,
+and the reasoning (mapping step).
+This prevents silent misconfiguration and helps a reviewer quickly validate correctness.
+4. Failure Patterns And Blind Spots
+
+Wrong target/backend selection
+
+Symptom: build succeeds, but compilation fails later (assembler errors, illegal instruction patterns, or runtime crash of produced binaries).
+Mitigation: derive target from host probes + CompCert’s configure help; validate file /tmp/CompCert/ccomp matches host arch; add a runtime test of produced executable if possible.
+
+OCaml toolchain not “complete enough”
+
+Symptom: errors about missing ocamlfind, missing native compiler, missing libraries, or parser generator failures mid-build.
+Mitigation: probe all required OCaml tools up front; prefer installing via the platform’s standard package manager/opam as appropriate, but keep the build log explicit about versions.
+
+Coq-triggered build steps unexpectedly required
+
+Symptom: build tries to run extraction or proof-related targets and fails on missing coqc or Coq libraries.
+Mitigation: explicitly detect whether the tree requires regeneration; avoid those targets if not needed; if needed, ensure Coq is installed and compatible.
+
+Assembler/linker integration issues
+
+Symptom: ccomp compiles to .s but fails assembling/linking due to missing as, missing ld, missing libc headers/libs, or incompatible flags.
+Mitigation: separate tests by phase (-S, -c, link); record exactly which phase fails and why; allow a documented fallback if the environment blocks linking.
+
+Stale artifacts masquerading as “fresh build”
+
+Symptom: /tmp/CompCert/ccomp exists but is older or not produced by the current build.
+Mitigation: remove/move aside before build; record timestamps/hashes after build; ensure the build process is clean and logged.
+
+Parallel build races / nondeterministic failures
+
+Symptom: sporadic failures under make -j.
+Mitigation: if observed, rerun with -j1 and record that the project’s build dependencies are not fully parallel-safe in this environment.
+
+PATH and helper binary restrictions (already hinted by the context warning)
+
+Symptom: inability to install helper binaries or update PATH within /tmp.
+Mitigation: use absolute paths for all invocations; avoid reliance on PATH; prefer symlink or wrapper at the mandated location.
+5. What Not To Assume
+Do not assume /tmp/CompCert already contains the correct CompCert 3.13.1 source tree.
+Do not assume the build system is ./configure && make without checking the in-tree build instructions (README/INSTALL/Makefile targets).
+Do not assume Coq is required (or not required); determine which build targets are invoked and whether generated sources are already present.
+Do not assume the host is x86-64 Linux; always detect OS/ISA and map to the correct CompCert target naming.
+Do not assume PATH can be modified or that invoking ccomp by name will hit the right binary; always use /tmp/CompCert/ccomp.
+Do not assume the build output path for ccomp; it may be produced in-tree, in a build directory, or via make install—your plan must cover all three.
+Do not assume linking will succeed in a minimal sandbox; design tests that validate compilation phases independently and document constraints if linking is blocked.
+Do not assume success equals “functional”: require at least one compile action (and ideally run the resulting executable) to prove end-to-end usability.
+Do not assume hidden verifier outputs or any external state; rely on explicit logs and deterministic checks you produce during the run.
+            ---
+
+            Original task:
+            ---
+            Under /tmp/CompCert/, build the CompCert C verified compiler (version 3.13.1) from source,
+configuring it to the operating system and instruction set architecture of the development
+environment. Ensure that CompCert can be invoked through /tmp/CompCert/ccomp. CompCert must
+be freshly built from source and fully functional.
+            ---
+
+            Required section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Use Markdown headings.
+            - Review the local agent context and draft plan instead of solving the task directly.
+            - Assume no local file access beyond the task text, public contract, and local-agent notes.
+            - Focus on better local spec/tests/probes, implementation guidance, and specialized domain knowledge.
+            - Prefer compact bullets.
+            - Do not include citations or references.
+            - Do not narrate what you are doing.

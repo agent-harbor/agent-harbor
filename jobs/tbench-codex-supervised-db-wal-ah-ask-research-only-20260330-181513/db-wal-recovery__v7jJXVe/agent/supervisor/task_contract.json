@@ -1,0 +1,16 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "json",
+    "sqlite"
+  ],
+  "generated_at": "2026-03-30T18:16:42Z",
+  "instruction_sha256": "5a20375162921b8911c67035d1905df7fd335d1bed03044271e608b2c3c93b26",
+  "paths": [
+    "/app",
+    "/app/recovered.json"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "db-wal-recovery"
+}

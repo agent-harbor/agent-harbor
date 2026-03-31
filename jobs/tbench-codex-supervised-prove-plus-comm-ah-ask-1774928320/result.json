@@ -1,0 +1,29 @@
+{
+    "id": "276dfdca-1389-4fce-9b72-626c9917ae85",
+    "started_at": "2026-03-31T11:39:24.311941",
+    "finished_at": "2026-03-31T11:44:48.352272",
+    "n_total_trials": 1,
+    "stats": {
+        "n_trials": 1,
+        "n_errors": 0,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 1,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 1.0
+                    }
+                ],
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "prove-plus-comm__qqSZzXe"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        }
+    }
+}

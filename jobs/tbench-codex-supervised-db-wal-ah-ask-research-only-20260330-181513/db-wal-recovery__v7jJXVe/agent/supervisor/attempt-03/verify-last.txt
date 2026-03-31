@@ -1,0 +1,12 @@
+task: db-wal-recovery
+local_probes:
+- [PASS] main.db unchanged (do not rewrite base DB) (see /logs/agent/supervisor/attempt-03/probes/01-main.db_unchanged__do_not_rewrite_base_DB_.txt)
+- [FAIL] recovered.json exists and has 11 sorted records: Traceback (most recent call last):
+  File "<stdin>", line 3, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/app/recovered.json' (see /logs/agent/supervisor/attempt-03/probes/02-recovered.json_exists_and_has_11_sorted_records.txt)
+- [FAIL] main.db-wal looks like a SQLite WAL file: WAL file header is not a valid SQLite WAL header; file may still be encrypted/corrupted (expected leading bytes: 57 41 4C 00 / 'WAL\0') (see /logs/agent/supervisor/attempt-03/probes/03-main.db-wal_looks_like_a_SQLite_WAL_file.txt)
+- [FAIL] sqlite reads 11 records from main.db (WAL applied): sqlite sees 5 records (expected 11); WAL may not be repaired/decrypted (see /logs/agent/supervisor/attempt-03/probes/04-sqlite_reads_11_records_from_main.db__WAL_applied_.txt)
+- [FAIL] recovered.json matches sqlite query output: missing /app/recovered.json
+failed to read recovered.json: [Errno 2] No such file or directory: '/app/recovered.json' (see /logs/agent/supervisor/attempt-03/probes/05-recovered.json_matches_sqlite_query_output.txt)
+- [FAIL] file exists: /app/recovered.json (see /logs/agent/supervisor/attempt-03/probes/06-file_exists___app_recovered.json.txt)
+local_verify: FAIL

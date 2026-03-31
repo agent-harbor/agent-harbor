@@ -1,0 +1,7 @@
+I am updating the research plan to deliver a concise brief with the specified section headings, focusing on implementing a MIPS interpreter for TerminalBench-style evaluation as requested.
+Plan edited...
+Analyze provided ELF and source to extract MIPS ABI and syscall usage
+Design Node.js ELF loader and memory model mapping MIPS segments
+Implement MIPS instruction decoder, CPU state, and execution loop
+Map and implement required syscalls to Node APIs and filesystem stubs
+Capture framebuffer output and save rendered frames for validation

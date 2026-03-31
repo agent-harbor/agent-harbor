@@ -1,0 +1,26 @@
+Traceback (most recent call last):
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 1483, in _start_codex_background
+    --json \
+        ^^^^
+ValueError: invalid literal for int() with base 10: 'service "main" is not running'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 521, in run
+    await self._execute_agent()
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 268, in _execute_agent
+    await asyncio.wait_for(
+    ...<6 lines>...
+    )
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 507, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 618, in run
+        initial_local_verify=initial_local_verify,
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<5 lines>...
+    (attempt_dir_host / "instruction.txt").write_text(rendered_attempt_prompt)
+    ^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 1486, in _start_codex_background
+RuntimeError: Failed to start Codex background process: service "main" is not running

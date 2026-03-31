@@ -1,0 +1,17 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "5",
+    "txt"
+  ],
+  "generated_at": "2026-03-31T07:56:19Z",
+  "instruction_sha256": "3527f3a362a23e50c7b471e39964216660e7c7f0501250a417837e17ac572ad5",
+  "paths": [
+    "/app/result.txt",
+    "/bge-small-en-v1.5",
+    "/model_name"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "mteb-leaderboard"
+}

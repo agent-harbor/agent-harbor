@@ -1,0 +1,81 @@
+{
+  "attempt": 1,
+  "black_box_verifier": {
+    "enabled": false,
+    "passed": null,
+    "reward": null
+  },
+  "codex_pid": 1351,
+  "contract_paths": {
+    "checked_limit": 2,
+    "missing": [
+      "/app/recovered.json"
+    ],
+    "present": [
+      "/app"
+    ]
+  },
+  "failing_required_probes": [
+    "recovered.json exists and has 11 sorted records",
+    "main.db-wal looks like a SQLite WAL file",
+    "sqlite reads 11 records from main.db (WAL applied)",
+    "recovered.json matches sqlite query output"
+  ],
+  "files": {
+    "attempt_summary": "/logs/agent/supervisor/attempt-01/attempt_summary.json",
+    "codex_log": "/logs/agent/supervisor/attempt-01/codex.txt",
+    "instruction": "/logs/agent/supervisor/attempt-01/instruction.txt",
+    "task_contract": "/logs/agent/supervisor/task_contract.json",
+    "verify_last": "/logs/agent/supervisor/attempt-01/verify-last.txt"
+  },
+  "finished_at": "2026-03-30T18:18:24Z",
+  "monitor": {
+    "local_verify": "fail",
+    "passed": false,
+    "termination_reason": "",
+    "verify_available": true
+  },
+  "next_step": "Fix failing required probes: recovered.json exists and has 11 sorted records, main.db-wal looks like a SQLite WAL file, sqlite reads 11 records from main.db (WAL applied), recovered.json matches sqlite query output. Re-run local verification.",
+  "outcome": "failed",
+  "probes": [
+    {
+      "name": "main.db unchanged (do not rewrite base DB)",
+      "output_path": "/logs/agent/supervisor/attempt-01/probes/01-main.db_unchanged__do_not_rewrite_base_DB_.txt",
+      "required": true,
+      "status": "PASS"
+    },
+    {
+      "name": "recovered.json exists and has 11 sorted records",
+      "output_path": "",
+      "required": true,
+      "status": "FAIL"
+    },
+    {
+      "name": "main.db-wal looks like a SQLite WAL file",
+      "output_path": "/logs/agent/supervisor/attempt-01/probes/03-main.db-wal_looks_like_a_SQLite_WAL_file.txt",
+      "required": true,
+      "status": "FAIL"
+    },
+    {
+      "name": "sqlite reads 11 records from main.db (WAL applied)",
+      "output_path": "/logs/agent/supervisor/attempt-01/probes/04-sqlite_reads_11_records_from_main.db__WAL_applied_.txt",
+      "required": true,
+      "status": "FAIL"
+    },
+    {
+      "name": "recovered.json matches sqlite query output",
+      "output_path": "",
+      "required": true,
+      "status": "FAIL"
+    },
+    {
+      "name": "file exists",
+      "output_path": "/logs/agent/supervisor/attempt-01/probes/06-file_exists___app_recovered.json.txt",
+      "required": false,
+      "status": "FAIL"
+    }
+  ],
+  "schema_version": 1,
+  "started_at": "2026-03-30T18:18:19Z",
+  "task_name": "db-wal-recovery"
+}

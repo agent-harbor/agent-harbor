@@ -1,0 +1,44 @@
+You are reviewing the local agent's context and draft plan for a TerminalBench-style task.
+            The local agent has repository/container access. You do not.
+            Do not claim to inspect local files, run commands, or know hidden verifier output.
+            Do not try to solve the task yourself, do not draft final artifacts, and do not pretend you can execute commands.
+            Produce the completed guidance immediately with no preamble and no follow-up questions.
+
+            ## Task Name
+            compile-compcert
+
+            ## User Task
+            Under /tmp/CompCert/, build the CompCert C verified compiler (version 3.13.1) from source,
+configuring it to the operating system and instruction set architecture of the development
+environment. Ensure that CompCert can be invoked through /tmp/CompCert/ccomp. CompCert must
+be freshly built from source and fully functional.
+
+            ## Extracted Public Contract
+            - Paths: ['/tmp/CompCert', '/tmp/CompCert/ccomp']
+            - Ports: []
+            - Formats/Tokens: []
+
+            ## Local Agent Context And Draft Plan
+            WARNING: proceeding, even though we could not update PATH: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: "/tmp/ah-supervised-codex-self-research")
+{"type":"thread.started","thread_id":"019d425c-0efb-72c3-9d06-79c3273f2d87"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"## Current Task Understanding\nBuild CompCert 3.13.1 from source inside `/tmp/CompCert`, configure it for the host OS and CPU architecture, and leave a working compiler entrypoint at `/tmp/CompCert/ccomp`. “Fully functional” implies more than a successful build: the resulting binary should run, report its version/target, and compile at least a small C program on this machine.\n\n## Local Spec And Probe Plan\nFirst clarify the local state of `/tmp/CompCert` without assuming anything: confirm whether it already contains CompCert 3.13.1 source, a partial build, or unrelated artifacts. Then probe the host build context that CompCert configuration depends on: OS, kernel/userspace type, CPU ISA, available C toolchain, OCaml, Coq, Menhir, `make`, and any packaged prerequisites expected by CompCert 3.13.1. After that, inspect CompCert’s own build/config entrypoints (`README`, `configure`, `Makefile`, version files) to determine the exact host tuple and supported backend for this environment.\n\n## Execution Sketch\nUse the source tree under `/tmp/CompCert`, clean any stale build outputs if needed, run CompCert’s configure step for the detected OS/ISA, then perform a fresh build with the project’s supported build command. After build completion, verify that `/tmp/CompCert/ccomp` exists and is the newly built executable, then run smoke checks: `ccomp -v` or equivalent, compile a trivial C file, and confirm the expected output artifact is produced for the local target.\n\n## Unknowns To Resolve Locally\nWhether `/tmp/CompCert` already contains the correct 3.13.1 source tree.\nWhether required build dependencies are installed and at compatible versions.\nWhich CompCert backend/target name matches this machine’s ISA.\nWhether `ccomp` is produced directly by the build or needs a symlink/wrapper at `/tmp/CompCert/ccomp`.\nWhether any existing files in `/tmp/CompCert` indicate a stale or partial prior build that must be cleaned before rebuilding."}}
+{"type":"turn.completed","usage":{"input_tokens":12146,"cached_input_tokens":3456,"output_tokens":683}}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Review the local agent context and draft plan above.
+            - Give guidance to improve the local agent's spec/tests/probes and implementation plan.
+            - Include specialized domain knowledge only when it materially improves completion odds.
+            - Assume no local file access beyond the visible task text and public contract above.
+            - Prefer compact bullets over long prose.
+            - Do not include citations, references, or source attributions.
+            - Do not narrate what you are doing.
+            - A response that omits the required headings is invalid.

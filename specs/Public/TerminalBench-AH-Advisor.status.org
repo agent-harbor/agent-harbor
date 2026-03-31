@@ -1,0 +1,258 @@
+#+TITLE: TerminalBench AH Advisor Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Launch the prepared untouched-10 batch with the updated advisor prompt; investigate compile-compcert and torch-pipeline-parallelism timeout paths; review older coding-benchmarks-rebased GPT-5.4 xhigh full-sweep per-task failures for comparison.
+  :last_updated: 2026-03-31
+  :current_milestone: M3
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Integrate a browser-backed ChatGPT Pro advisor into the supervised TerminalBench harness, keep final artifact production local to Codex, and record exact benchmark outcomes across fair-v2 subsets.
+  :related_specs: [[file:Status-Files.md][Status-Files.md]], [[file:Long-Horizon-Loop-Driver.status.org][Long-Horizon-Loop-Driver.status.org]], [[file:../../notes/termbench-89-ah-ask-handoff.md][termbench-89-ah-ask-handoff.md]]
+  :END:
+
+  The March 31, 2026 work moved the effective TerminalBench integration point away from
+  the TypeScript loop-driver and into the Harbor supervised runtime patch under
+  ~scripts/harbor_patches/supervised_agent.py~. The active flow is now:
+
+  1. Local read-only self-research with ~gpt-5.4~ at ~xhigh~
+  2. Browser-backed ~ah research~ against the authenticated ~chatgpt-pro~ profile
+  3. Advisor-only guidance back into the local supervised Codex attempt
+
+  The browser-backed advisor is intentionally constrained to review the local agent's
+  context and draft plan, provide specialized domain guidance, suggest stronger spec and
+  test angles, and rank the most likely solution paths. It does not draft the final task
+  artifacts.
+
+* Milestones
+
+** M0: Restore and Harden the Supervised TerminalBench Runtime
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Restore the real TerminalBench hot path in ~scripts/harbor_patches/supervised_agent.py~
+    - [X] Source NVM before launching Codex so container-side ~codex~ resolution matches stock Harbor behavior
+    - [X] Add local self-research followed by external advisor-only ~ah research~
+    - [X] Reject empty or meta-only ChatGPT responses instead of treating them as successful guidance
+    - [X] Add single-editable-file stall detection and stronger retry directives
+    - [X] Add prompt structure for ~Most Likely Solution Paths~
+
+*** Verification
+    - test_name: test_run_self_research_brief_sources_nvm_before_invoking_codex
+      file: scripts/test_harbor_patches.py
+      description: Verifies the self-research Codex invocation sources NVM before executing Codex in the eval environment.
+      status: passing
+
+    - test_name: test_run_ah_ask_prompt_accepts_research_subcommand
+      file: scripts/test_harbor_patches.py
+      description: Verifies the supervised runtime accepts the ~research~ subcommand for the external advisor phase.
+      status: passing
+
+    - test_name: test_initial_brief_prompt_includes_self_research_and_uses_research
+      file: scripts/test_harbor_patches.py
+      description: Verifies the external advisor prompt includes the local draft plan and requests ranked likely solution paths.
+      status: passing
+
+    - test_name: startDeepResearch yields research_plan_created event
+      file: electron-app/src/main/browser-automation/adapters/__tests__/chatgpt-adapter.test.ts
+      description: Verifies the ChatGPT adapter emits deep-research planning events instead of silently returning empty output.
+      status: passing
+
+    - test_name: startDeepResearch enables research mode
+      file: electron-app/src/main/browser-automation/adapters/__tests__/chatgpt-adapter.test.ts
+      description: Verifies the browser adapter actually toggles Deep Research before running the advisor query.
+      status: passing
+
+*** Implementation Details
+    The main runtime fixes landed in:
+    - ~scripts/harbor_patches/supervised_agent.py~
+    - ~scripts/harbor_patches/sitecustomize.py~
+    - ~bin/harbor-patched~
+    - ~electron-app/src/main/browser-automation/adapters/chatgpt/index.ts~
+
+    The key behavioral changes are:
+    - container-side Codex and reviewer launches now source ~~/.nvm/nvm.sh~~ before invoking ~codex~
+    - the external phase is advisor-only and uses ~ah research~, not task execution by ChatGPT Pro
+    - meta/noisy/empty advisor output is rejected and recorded, instead of being injected into the task prompt
+    - retry prompts now surface concrete stuck-file failures such as ~single-editable-file-no-edit:/app/input.tex~
+
+    Targeted validation run for this milestone:
+    - ~python3 -m py_compile scripts/harbor_patches/supervised_agent.py scripts/harbor_patches/sitecustomize.py scripts/test_harbor_patches.py~
+    - ~python3 -m unittest scripts/test_harbor_patches.py~
+    - targeted ChatGPT adapter Playwright tests
+    - ~corepack yarn --cwd electron-app build:dev~
+
+*** Key Source Files
+    - scripts/harbor_patches/supervised_agent.py - Harbor supervised runtime patch and TerminalBench advisor orchestration
+    - scripts/harbor_patches/sitecustomize.py - Harbor patch injection entrypoint
+    - scripts/test_harbor_patches.py - Python regression coverage for the supervised runtime changes
+    - electron-app/src/main/browser-automation/adapters/chatgpt/index.ts - Browser-backed ChatGPT adapter behavior
+    - electron-app/src/main/browser-automation/adapters/__tests__/chatgpt-adapter.test.ts - Adapter regression coverage for deep research behavior
+
+*** Outstanding Tasks
+    - [ ] Compare this patched runtime against the older ~coding-benchmarks-rebased~ branch's per-task full-sweep failures
+
+** M1: March 31 Front-9 Fair-v2 Validation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Restore a passing first-task smoke via ~prove-plus-comm~
+    - [X] Run the front 9 fair-v2 tasks on ~gpt-5.4~ at ~xhigh~
+    - [X] Rerun unresolved front-9 tasks with ~agent_timeout_multiplier=10.0~
+    - [X] Record combined task-level outcomes after reruns
+
+*** Verification
+    - test_name: test_prove_plus_comm_probe_runs_coqc
+      file: scripts/test_harbor_patches.py
+      description: Verifies the local probe for ~prove-plus-comm~ uses ~coqc~ so the first Coq task surfaces the verifier-equivalent failure immediately.
+      status: passing
+
+    - test_name: test_local_verify_wraps_python3_probes_with_python_fallback
+      file: scripts/test_harbor_patches.py
+      description: Verifies local probes still run on slim images that provide ~python~ but not ~python3~.
+      status: passing
+
+    - test_name: test_prepare_single_editable_guard_uses_protected_probe_state
+      file: scripts/test_harbor_patches.py
+      description: Verifies the single-editable-file guard infers the protected-file contract from the previous local probe state.
+      status: passing
+
+*** Implementation Details
+    Smoke pass:
+    - [[file:../../jobs/tbench-codex-supervised-prove-plus-comm-ah-ask-1774928320/result.json][jobs/tbench-codex-supervised-prove-plus-comm-ah-ask-1774928320/result.json]] recorded ~1/1~, mean ~1.0~ for ~prove-plus-comm~.
+
+    Initial front-9 run:
+    - [[file:../../jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-1774932438/result.json][jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-1774932438/result.json]] recorded ~4/9~, mean ~0.4444444444444444~.
+    - Rewarded passes: ~build-pov-ray~, ~code-from-image~, ~db-wal-recovery~, ~mteb-leaderboard~
+    - Rewarded failures: ~compile-compcert~, ~extract-moves-from-video~, ~kv-store-grpc~, ~make-mips-interpreter~, ~overfull-hbox~
+    - Exception-bearing trials in that run included ~AgentTimeoutError~ on ~compile-compcert~, ~db-wal-recovery~, ~extract-moves-from-video~, and ~overfull-hbox~
+    - ~db-wal-recovery~ was a notable mixed outcome: verifier reward ~1.0~, then ~AgentTimeoutError~ later in the reviewer path.
+
+    Timeout-bumped rerun of remaining front-9 failures:
+    - [[file:../../jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-agenttimeout10x-1774938536/result.json][jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-agenttimeout10x-1774938536/result.json]] recorded ~3/5~, mean ~0.6~.
+    - Rerun passes: ~extract-moves-from-video~, ~kv-store-grpc~, ~mteb-leaderboard~
+    - Rerun failures: ~make-mips-interpreter~, ~overfull-hbox~
+
+    Combined front-9 task-level result after reruns:
+    - pass: ~build-pov-ray~, ~code-from-image~, ~db-wal-recovery~, ~extract-moves-from-video~, ~kv-store-grpc~, ~mteb-leaderboard~
+    - fail: ~compile-compcert~, ~make-mips-interpreter~, ~overfull-hbox~
+
+*** Key Source Files
+    - scripts/harbor_patches/supervised_agent.py - Front-9 runtime behavior and retry directives
+    - scripts/test_harbor_patches.py - Regression coverage for Coq probes, local verification, and advisor prompting
+    - jobs/tbench-codex-supervised-prove-plus-comm-ah-ask-1774928320/result.json - First passing smoke proof
+    - jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-1774932438/result.json - Initial front-9 run result
+    - jobs/tbench-codex-supervised-next9-ah-research-gpt54-xhigh-agenttimeout10x-1774938536/result.json - Timeout-bumped rerun result
+
+*** Outstanding Tasks
+    - [ ] Add a better local probe and/or environment bootstrap hint for ~compile-compcert~
+    - [ ] Diagnose the ~node /app/vm.js~ verifier failure path in ~make-mips-interpreter~
+    - [ ] Push ~overfull-hbox~ attempts to edit ~input.tex~ before spending time on repeated read-only inspection
+
+** M2: Tail-10 Back Fair-v2 Batch
+   :PROPERTIES:
+   :status: partially_completed
+   :END:
+
+*** Deliverables
+    - [X] Launch the last 10 tasks from the fair-v2 89-task ordering on ~gpt-5.4~ at ~xhigh~
+    - [X] Run with the external advisor restricted to the research/spec-improvement phase only
+    - [X] Stop the live run and let Harbor finalize the in-flight task as cancelled
+    - [ ] Complete the three tasks that were not started before the stop
+
+*** Verification
+    - test_name: test_run_ah_ask_prompt_uses_prompt_file_and_records_failure_metadata
+      file: scripts/test_harbor_patches.py
+      description: Verifies advisor prompts are persisted alongside failure metadata for post-run analysis.
+      status: passing
+
+    - test_name: test_start_codex_background_sources_nvm_before_invoking_codex
+      file: scripts/test_harbor_patches.py
+      description: Verifies the supervised background Codex process uses the same NVM bootstrap path as the self-research flow.
+      status: passing
+
+*** Implementation Details
+    Tail-10 batch result at stop:
+    - [[file:../../jobs/tbench-codex-supervised-tail10-back-ah-research-gpt54-xhigh-agenttimeout10x-1774946624/result.json][jobs/tbench-codex-supervised-tail10-back-ah-research-gpt54-xhigh-agenttimeout10x-1774946624/result.json]] recorded ~7~ started trials out of ~10~ scheduled.
+    - The Harbor result file currently reports ~n_trials=5~, mean ~0.42857142857142855~, plus two exception rows.
+
+    Recorded outcomes before stop:
+    - pass: ~sanitize-git-repo~, ~schemelike-metacircular-eval~, ~sparql-university~
+    - verifier fail: ~sqlite-with-gcov~, ~torch-tensor-parallelism~
+    - setup-timeout: ~torch-pipeline-parallelism~ (~AgentSetupTimeoutError~)
+    - cancelled on manual stop: ~train-fasttext~
+    - not started: ~tune-mjcf~, ~video-processing~, ~winning-avg-corewars~
+
+    The live run was stopped on branch ~termbench-ah-results-20260331~ and the resulting
+    cancelled trial was allowed to write its final ~CancelledError~ record before the
+    branch was prepared for commit.
+
+*** Key Source Files
+    - jobs/tbench-codex-supervised-tail10-back-ah-research-gpt54-xhigh-agenttimeout10x-1774946624/result.json - Tail-10 stopped-run summary
+    - jobs/tbench-codex-supervised-tail10-back-ah-research-gpt54-xhigh-agenttimeout10x-1774946624/train-fasttext__kazjmvY/result.json - Final cancelled in-flight task record
+    - scripts/harbor_patches/supervised_agent.py - Advisor-only external phase used by the batch
+
+*** Outstanding Tasks
+    - [ ] Investigate the setup-timeout root cause for ~torch-pipeline-parallelism~
+    - [ ] Decide whether to restart ~train-fasttext~ from scratch or treat the cancelled attempt as disposable
+    - [ ] Run ~tune-mjcf~, ~video-processing~, and ~winning-avg-corewars~ on a fresh job
+
+** M3: Prepared Next Untouched 10-Task Batch
+   :PROPERTIES:
+   :status: partially_completed
+   :END:
+
+*** Deliverables
+    - [X] Select the next 10 fair-v2 tasks that were not run on March 31, 2026
+    - [X] Generate a fresh config for those untouched tasks
+    - [X] Record March 31 task-level totals before launching another batch
+    - [ ] Launch the untouched batch with the newer advisor prompt wording
+
+*** Verification
+    - test_name: test_supervised_agent_patch_compiles
+      file: scripts/test_harbor_patches.py
+      description: Verifies the patched supervised runtime and sitecustomize entrypoint still compile after the March 31 changes.
+      status: passing
+
+    - test_name: test_harbor_wrapper_prefers_evals_venv
+      file: scripts/test_harbor_patches.py
+      description: Verifies the wrapper resolves Harbor from the eval virtualenv used by the benchmark harness.
+      status: passing
+
+*** Implementation Details
+    Prepared but not yet launched:
+    - local config path: /tmp/termbench-new10-not-run-today-1774951600/tbench-codex-supervised-new10-not-run-today-ah-research-gpt54-xhigh-agenttimeout10x-1774951600.json
+    - task list:
+      - ~adaptive-rejection-sampler~
+      - ~break-filter-js-from-html~
+      - ~build-cython-ext~
+      - ~cancel-async-tasks~
+      - ~chess-best-move~
+      - ~cobol-modernization~
+      - ~crack-7z-hash~
+      - ~fix-code-vulnerability~
+      - ~git-leak-recovery~
+      - ~large-scale-text-editing~
+
+    March 31, 2026 scheduled-task summary before launching the next batch:
+    - rewarded pass: ~prove-plus-comm~, ~build-pov-ray~, ~code-from-image~, ~db-wal-recovery~ (with later ~AgentTimeoutError~ in reviewer), ~extract-moves-from-video~, ~kv-store-grpc~, ~mteb-leaderboard~, ~sanitize-git-repo~, ~schemelike-metacircular-eval~, ~sparql-university~
+    - verifier fail: ~make-mips-interpreter~, ~overfull-hbox~, ~sqlite-with-gcov~, ~torch-tensor-parallelism~
+    - exception failure: ~compile-compcert~ (~AgentTimeoutError~), ~torch-pipeline-parallelism~ (~AgentSetupTimeoutError~)
+    - cancelled: ~train-fasttext~
+    - not started when the tail batch was stopped: ~tune-mjcf~, ~video-processing~, ~winning-avg-corewars~
+
+*** Key Source Files
+    - notes/termbench-89-ah-ask-handoff.md - Baseline handoff note used to restart the work
+    - bench/terminalbench/configs/tbench-codex-supervised-fair-v2-10tasks-mixed-localregistry-20260102-082903-gpt52-xhigh.json - Baseline fair-v2 split reference
+    - scripts/termbench.py - TerminalBench helper used for config/list/compare workflows
+    - specs/Public/TerminalBench-AH-Advisor.status.org - March 31 execution record
+
+*** Outstanding Tasks
+    - [ ] Launch the untouched 10-task batch after confirming the new prompt wording is active
+    - [ ] Recover older per-task failure traces from ~coding-benchmarks-rebased~, especially the older ~gpt-5.4 xhigh~ full sweep

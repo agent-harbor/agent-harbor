@@ -1,0 +1,16 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "sparql",
+    "ttl"
+  ],
+  "generated_at": "2026-03-31T09:21:47Z",
+  "instruction_sha256": "22eeab47d3b27b06df2627b3c21cfbd579ed7dcc85ebcb7c4b3a241c3c35f449",
+  "paths": [
+    "/app/solution.sparql",
+    "/app/university_graph.ttl"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "sparql-university"
+}

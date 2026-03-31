@@ -1,0 +1,19 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "2",
+    "pov"
+  ],
+  "generated_at": "2026-03-31T04:07:07Z",
+  "instruction_sha256": "56c8ecdd0084a07f8c97986c43af5c37ed03dd5aa994da6735cf59806162d1b2",
+  "paths": [
+    "/app/deps/illum1.pov",
+    "/app/povray-2.2",
+    "/app/povray-2.2/povdoc/include",
+    "/dev/null",
+    "/usr/local/bin/povray"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "build-pov-ray"
+}

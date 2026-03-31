@@ -1,0 +1,19 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "proto",
+    "py"
+  ],
+  "generated_at": "2026-03-30T20:32:13Z",
+  "instruction_sha256": "f4b3facc199d5b1c78db6e603ffa29ec1b93a77ff7d291e1a92b42e6bf582bed",
+  "paths": [
+    "/app",
+    "/app/kv-store.proto",
+    "/app/server.py"
+  ],
+  "ports": [
+    5328
+  ],
+  "schema_version": 1,
+  "task_name": "kv-store-grpc"
+}

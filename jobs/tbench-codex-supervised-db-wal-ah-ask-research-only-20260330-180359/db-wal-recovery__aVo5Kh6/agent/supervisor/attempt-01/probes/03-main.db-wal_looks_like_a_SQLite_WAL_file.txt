@@ -1,0 +1,1 @@
+WAL file header is not a valid SQLite WAL header; file may still be encrypted/corrupted (expected leading bytes: 57 41 4C 00 / 'WAL\0')

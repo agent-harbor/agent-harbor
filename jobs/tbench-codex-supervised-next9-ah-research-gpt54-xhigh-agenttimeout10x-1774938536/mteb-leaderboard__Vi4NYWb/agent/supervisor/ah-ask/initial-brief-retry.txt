@@ -1,0 +1,7 @@
+I am updating the research plan to include explicit instructions that the agent must not claim repository or container access, must not inspect local files or run commands, and must only provide procedural guidance consistent with TerminalBench-style evaluation, with all required section headings for the Scandinavian MTEB leaderboard task.
+Plan edited...
+Locate the Scandinavian MTEB leaderboard snapshot for August 2025.
+Confirm leaderboard uses 'Mean (Task)' as the ranking metric.
+Identify the top-ranked model in organization/model_name format.
+Verify the model name against authoritative sources (repo or model hub).
+Record the exact model id string to /app/result.txt.

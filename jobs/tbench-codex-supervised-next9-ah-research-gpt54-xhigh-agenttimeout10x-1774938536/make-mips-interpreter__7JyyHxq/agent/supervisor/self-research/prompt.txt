@@ -1,0 +1,37 @@
+You are the primary local coding agent for a TerminalBench-style task.
+            Produce a short pre-brief before any browser-backed consultation.
+
+            Constraints:
+            - You only have the task text and extracted public contract.
+            - Do not claim to have inspected local files yet.
+            - Focus on what the local agent should clarify, test, and execute.
+
+            ## Task Name
+            make-mips-interpreter
+
+            ## User Task
+            I have provided /app/doomgeneric_mips, a MIPS elf file, along with doomgeneric/, the corresponding source code. Please implement a MIPS interpreter complete with handling system calls called vm.js so that I can run `node vm.js` and this should run the MIPS file and read/write any files as necessary. Running this file should result in saving the frames as they are rendered, one at a time. I will check that you booted doom correctly, and check that the first frame is correctly created and saved.
+
+            ## Extracted Public Contract
+            {
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-31T07:34:19Z",
+  "instruction_sha256": "d25c0ed6d4697c2b2e6fe047b6cd7317f640dc84d7457ccc9d3d1b4cf8021ffd",
+  "paths": [
+    "/app/doomgeneric_mips",
+    "/write"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "make-mips-interpreter"
+}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Current Task Understanding
+            2. Local Spec And Probe Plan
+            3. Execution Sketch
+            4. Unknowns To Resolve Locally
+
+            Keep the response concrete and compact.

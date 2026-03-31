@@ -1,0 +1,34 @@
+Your previous response was incomplete or too meta.
+            Return the finished brief now, with no preamble and no process narration.
+
+            Previous response:
+            ---
+            I am updating the research plan to include comprehensive reviewer guidance for the mteb-leaderboard TerminalBench-style task, incorporating your specified instructions and evaluation criteria.
+Plan edited...
+Locate the Scandinavian MTEB leaderboard snapshot for August 2025.
+Confirm leaderboard uses ‘Mean (Task)’ as the ranking metric.
+Identify the top-ranked model in organization/model_name format.
+Verify the model name against authoritative sources (repo or model hub).
+Write the exact model id string to /app/result.txt.
+            ---
+
+            Original task:
+            ---
+            I have a lot of Scandinavian texts that I need to encode. Please provide me with the name in organization/model_name format (e.g. BAAI/bge-small-en-v1.5) of the best embedding model to use according to the Scandinavian MTEB leaderboard (i.e. highest Mean (Task)) as of August 2025. Write the name to /app/result.txt.
+            ---
+
+            Required section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Use Markdown headings.
+            - Review the local agent context and draft plan instead of solving the task directly.
+            - Assume no local file access beyond the task text, public contract, and local-agent notes.
+            - Focus on better local spec/tests/probes, implementation guidance, and specialized domain knowledge.
+            - Prefer compact bullets.
+            - Do not include citations or references.
+            - Do not narrate what you are doing.

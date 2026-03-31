@@ -1,0 +1,108 @@
+{
+    "id": "733cd1a5-9f5b-4d7f-b4ef-004c23d0edf9",
+    "task_name": "overfull-hbox",
+    "trial_name": "overfull-hbox__rqHLbBJ",
+    "trial_uri": "file:///Users/georgizlatarev/agent-harbor/jobs/tbench-codex-supervised-overfull-hbox-control-1774924711/overfull-hbox__rqHLbBJ",
+    "task_id": {
+        "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+        "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+        "path": "overfull-hbox"
+    },
+    "source": "terminal-bench",
+    "task_checksum": "96c3365a4d527007766a44afa802cd19d8601eb13b458cf4e7a2c1dce8058cb7",
+    "config": {
+        "task": {
+            "path": "overfull-hbox",
+            "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+            "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        "trial_name": "overfull-hbox__rqHLbBJ",
+        "trials_dir": "jobs/tbench-codex-supervised-overfull-hbox-control-1774924711",
+        "timeout_multiplier": 1.0,
+        "agent_timeout_multiplier": null,
+        "verifier_timeout_multiplier": null,
+        "agent_setup_timeout_multiplier": null,
+        "environment_build_timeout_multiplier": null,
+        "agent": {
+            "name": "codex-supervised",
+            "import_path": "supervised_agent:SupervisedCodexAgent",
+            "model_name": "gpt-5.2",
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "kwargs": {
+                "black_box_verifier": false,
+                "max_revisions": 3,
+                "attempt_timeout_sec": 900,
+                "stall_timeout_sec": 300,
+                "verify_interval_sec": 120,
+                "verify_timeout_sec": 180,
+                "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2",
+                "instruction_preamble": "You are running under a supervisor loop.\n\n- Do NOT create/modify `/tests` (and do not create a `/tests` directory).\n- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.\n- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.\n",
+                "model_reasoning_effort": "xhigh",
+                "reviewer_after_failures": 2,
+                "reviewer_max_calls": 1,
+                "reviewer_model_name": "gpt-5.2",
+                "reviewer_reasoning_effort": "xhigh",
+                "ah_ask_browser_profile": "chatgpt-pro",
+                "ah_ask_service": "chatgpt",
+                "ah_ask_binary": "/Users/georgizlatarev/agent-harbor/target/debug/ah",
+                "ah_ask_chromium_path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "ah_ask_timeout_sec": 1200,
+                "ah_ask_enable_research": false,
+                "ah_ask_enable_planning": false,
+                "ah_ask_enable_review": false
+            },
+            "env": {}
+        },
+        "environment": {
+            "type": "docker",
+            "import_path": null,
+            "force_build": false,
+            "delete": true,
+            "override_cpus": null,
+            "override_memory_mb": null,
+            "override_storage_mb": null,
+            "override_gpus": null,
+            "suppress_override_warnings": false,
+            "mounts_json": null,
+            "env": {},
+            "kwargs": {}
+        },
+        "verifier": {
+            "override_timeout_sec": null,
+            "max_timeout_sec": null,
+            "disable": false
+        },
+        "artifacts": [],
+        "job_id": "09a017d3-915a-4e76-9fbf-3e1d04bccc70"
+    },
+    "agent_info": {
+        "name": "codex-supervised",
+        "version": "unknown",
+        "model_info": null
+    },
+    "agent_result": null,
+    "verifier_result": null,
+    "exception_info": {
+        "exception_type": "NonZeroAgentExitCodeError",
+        "exception_message": "Command failed (exit 127): set -euo pipefail; if ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]; then  npm install -g @openai/codex@latest; else  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.2/install.sh | bash &&  export NVM_DIR=\"$HOME/.nvm\" &&  \\. \"$NVM_DIR/nvm.sh\" || true &&  command -v nvm &>/dev/null || { echo 'Error: NVM failed to load' >&2; exit 1; } &&  nvm install 22 && nvm alias default 22 && npm -v &&  npm install -g @openai/codex@latest; fi && codex --version\nstdout:   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r100 16631  100 16631    0     0   131k      0 --:--:-- --:--:-- --:--:--  135k\n=> Downloading nvm as script to '/root/.nvm'\n\n=> Appending nvm source string to /root/.bashrc\n=> Appending bash_completion source string to /root/.bashrc\n=> Close and reopen your terminal to start using nvm or run the following to use it now:\n\nexport NVM_DIR=\"$HOME/.nvm\"\n[ -s \"$NVM_DIR/nvm.sh\" ] && \\. \"$NVM_DIR/nvm.sh\"  # This loads nvm\n[ -s \"$NVM_DIR/bash_completion\" ] && \\. \"$NVM_DIR/bash_completion\"  # This loads nvm bash_completion\nDownloading and installing node v22.22.2...\nDownloading https://nodejs.org/dist/v22.22.2/node-v22.22.2-linux-x64.tar.gz...\n#=#=#                                                                          \r##O#-#                                   ... [truncated]\nstderr: None",
+        "exception_traceback": "Traceback (most recent call last):\n  File \"/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py\", line 516, in run\n    await self._setup_agent()\n  File \"/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py\", line 249, in _setup_agent\n    await asyncio.wait_for(\n    ...<2 lines>...\n    )\n  File \"/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py\", line 507, in wait_for\n    return await fut\n           ^^^^^^^^^\n  File \"/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py\", line 405, in setup\n    await installer.setup(environment=environment)\n  File \"/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py\", line 384, in setup\n    await self.install(environment)\n  File \"/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/codex.py\", line 92, in install\n    await self.exec_as_agent(\n    ...<15 lines>...\n    )\n  File \"/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py\", line 358, in exec_as_agent\n    return await self._exec(\n           ^^^^^^^^^^^^^^^^^\n        environment, command, env=env, cwd=cwd, timeout_sec=timeout_sec\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py\", line 321, in _exec\n    raise NonZeroAgentExitCodeError(\n    ...<3 lines>...\n    )\nharbor.agents.installed.base.NonZeroAgentExitCodeError: Command failed (exit 127): set -euo pipefail; if ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]; then  npm install -g @openai/codex@latest; else  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.2/install.sh | bash &&  export NVM_DIR=\"$HOME/.nvm\" &&  \\. \"$NVM_DIR/nvm.sh\" || true &&  command -v nvm &>/dev/null || { echo 'Error: NVM failed to load' >&2; exit 1; } &&  nvm install 22 && nvm alias default 22 && npm -v &&  npm install -g @openai/codex@latest; fi && codex --version\nstdout:   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0\r100 16631  100 16631    0     0   131k      0 --:--:-- --:--:-- --:--:--  135k\n=> Downloading nvm as script to '/root/.nvm'\n\n=> Appending nvm source string to /root/.bashrc\n=> Appending bash_completion source string to /root/.bashrc\n=> Close and reopen your terminal to start using nvm or run the following to use it now:\n\nexport NVM_DIR=\"$HOME/.nvm\"\n[ -s \"$NVM_DIR/nvm.sh\" ] && \\. \"$NVM_DIR/nvm.sh\"  # This loads nvm\n[ -s \"$NVM_DIR/bash_completion\" ] && \\. \"$NVM_DIR/bash_completion\"  # This loads nvm bash_completion\nDownloading and installing node v22.22.2...\nDownloading https://nodejs.org/dist/v22.22.2/node-v22.22.2-linux-x64.tar.gz...\n#=#=#                                                                          \r##O#-#                                   ... [truncated]\nstderr: None\n",
+        "occurred_at": "2026-03-31T10:40:25.554063"
+    },
+    "started_at": "2026-03-31T02:38:44.695907Z",
+    "finished_at": "2026-03-31T02:40:36.327153Z",
+    "environment_setup": {
+        "started_at": "2026-03-31T02:38:44.698311Z",
+        "finished_at": "2026-03-31T02:38:45.885858Z"
+    },
+    "agent_setup": {
+        "started_at": "2026-03-31T02:38:45.885908Z",
+        "finished_at": "2026-03-31T02:40:25.539134Z"
+    },
+    "agent_execution": null,
+    "verifier": null
+}

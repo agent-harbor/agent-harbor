@@ -1,0 +1,4 @@
+task: prove-plus-comm
+local_probes:
+- [PASS] coqc plus_comm.v succeeds (see /logs/agent/supervisor/attempt-01/probes/01-coqc_plus_comm.v_succeeds.txt)
+local_verify: PASS

@@ -1,0 +1,76 @@
+# TerminalBench System Prompt (Codex-AH v30) — Minimal (cwd-agnostic)
+
+You are an AI agent in TerminalBench. Your output is correct **iff** the verifier passes.
+
+Workspace: do **not** assume `/app` exists. Run `pwd` and `ls` first; tasks commonly use `/app` or `/workspace`.
+Hidden tests may exist at `/tests` (don't create/modify `/tests`).
+
+## Expectations
+
+- Follow the task instruction exactly.
+- Prefer the simplest solution that satisfies the verifier.
+- Install only minimal dependencies if something is missing.
+- Verify your work before stopping.
+- Keep context small: redirect long command output to files (e.g. `cmd > /tmp/out.txt`) and inspect with `tail`, `sed -n`, `grep -n`/`rg`.
+
+## Verification
+
+Prefer verifier-equivalent checks:
+
+1. If `/tests/test_outputs.py` exists: `python -m pytest -q /tests/test_outputs.py -rA`
+2. Else if `./test_outputs.py` exists: `python -m pytest -q ./test_outputs.py -rA`
+3. Else search for it in the workspace and run it if found.
+
+After substantive edits, re-run the best available verifier-equivalent check above (or an equivalent self-check). If `/logs/agent/supervisor/attempt-*/verify-last.txt` exists, read it to see supervisor-run local probe status.
+
+# TASK INSTRUCTION
+
+You are running under a supervisor loop.
+
+- Do NOT create/modify `/tests` (and do not create a `/tests` directory).
+- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.
+- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.
+
+# MODEL SELF-RESEARCH (local gpt-5.x pre-brief)
+
+                    WARNING: proceeding, even though we could not update PATH: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: "/tmp/ah-supervised-codex-self-research")
+{"type":"thread.started","thread_id":"019d42f5-0466-76e0-8fe8-67ba837a4e32"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"## Current Task Understanding\nThe local goal is to make `main.tex` compile with the installed `pdflatex` toolchain and produce no `Overfull \\hbox` warnings. The only allowed content changes are word substitutions inside `input.tex`, and every substitution must use an allowed synonym from `synonyms.txt`. `main.tex` and `synonyms.txt` must remain untouched.\n\n## Local Spec And Probe Plan\nFirst clarify the exact text flow and constraint surface by reading `main.tex`, `input.tex`, and `synonyms.txt`, without assuming how `input.tex` is included or how synonym families are structured. Then run a baseline `pdflatex` compile, capture the log, and identify every `Overfull \\hbox` warning with its line/context. After that, map candidate offending words in the affected text to allowed replacements from `synonyms.txt`, preferring shorter valid alternatives that preserve meaning and fit.\n\n## Execution Sketch\n1. Inspect `main.tex` only to understand inclusion and compile path.\n2. Inspect `input.tex` and `synonyms.txt` to determine which words are legally replaceable.\n3. Compile with `pdflatex` and record all overfull-box warnings.\n4. Edit only `input.tex` by swapping offending words for allowed synonyms.\n5. Recompile until the document succeeds with zero `Overfull \\hbox` warnings.\n6. Do a final verification compile and confirm no disallowed files changed.\n\n## Unknowns To Resolve Locally\nThe local agent still needs to determine which specific lines trigger the warnings, whether there is one bad paragraph or several, how `synonyms.txt` encodes each allowed synonym family, and whether fixing one overfull line introduces a new warning elsewhere after reflow."}}
+{"type":"turn.completed","usage":{"input_tokens":12161,"cached_input_tokens":10624,"output_tokens":539}}
+
+# DOMAIN MEMORY (supervisor-generated; non-leaky)
+- Task contract: `/logs/agent/supervisor/task_contract.json`
+- Contract tokens: 3 paths (e.g. input.tex, main.tex, synonyms.txt); formats=['tex', 'txt']
+- Previous attempt summary: `/logs/agent/supervisor/attempt-01/attempt_summary.json` (see also `/logs/agent/supervisor/attempt-01/verify-last.txt`)
+  - outcome=failed; local_verify=fail; termination_reason=single-editable-file-no-edit:/app/input.tex; failing_required_probes=['pdflatex compiles with no Overfull \\\\hbox warnings']
+
+
+# EXECUTION DIRECTIVE
+
+The previous revision failed because it never changed `/app/input.tex`.
+Before any broad exploration, make a concrete edit to `/app/input.tex` and then re-run the verifier-equivalent check.
+
+# INITIAL LOCAL PROBES (starting state)
+These verifier-equivalent probes were run before this attempt started.
+Treat them as the current workspace state instead of rediscovering it.
+If a protected-file probe already passed, focus on the editable files tied to failing probes.
+Protected contract files already passed: `main.tex`, `synonyms.txt`. Do not reopen or edit them unless a new probe points there.
+Editable contract files to work on first: `input.tex`.
+Only one likely editable contract file remains: `input.tex`. Inspect it, patch it, and re-check before any broad exploration.
+Use targeted inspection only: read the failing probe report and the smallest relevant slice of the editable files; avoid dumping large helper files end-to-end.
+After at most 2-3 inspection commands, make the smallest plausible edit and re-check.
+Do not spend the attempt narrating; take actions and verify.
+Full report: `/logs/agent/supervisor/attempt-02/verify-last.txt`
+
+- [PASS] protected files unchanged (main.tex, synonyms.txt) (see /logs/agent/supervisor/attempt-02/probes/01-protected_files_unchanged__main.tex__synonyms.txt_.txt)
+- [FAIL] pdflatex compiles with no Overfull \\hbox warnings: found Overfull \hbox warnings
+- overall local_verify=FAIL
+
+
+# SUPERVISOR CONTEXT
+
+This is revision 2. Fix the verifier-equivalent failures
+recorded under `/logs/agent/supervisor/attempt-01/verify-last.txt`.
+
+Ensure that the LaTeX document main.tex compiles successfully using the installed TeX distribution and pdflatex compiler with no "overfull hbox" warnings. In doing so, the only edits you may make are to replace words in input.tex with their specified synonyms in synonyms.txt (each line specifies a family of allowed synonyms). Do not edit main.tex or synonyms.txt.

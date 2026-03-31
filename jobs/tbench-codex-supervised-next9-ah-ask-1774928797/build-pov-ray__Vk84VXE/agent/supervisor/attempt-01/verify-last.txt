@@ -1,0 +1,5 @@
+task: build-pov-ray
+local_probes:
+- [PASS] file exists: /app/deps/illum1.pov (see /logs/agent/supervisor/attempt-01/probes/01-file_exists___app_deps_illum1.pov.txt)
+- [FAIL] file exists: /app/povray-2.2 (see /logs/agent/supervisor/attempt-01/probes/02-file_exists___app_povray-2.2.txt)
+local_verify: UNAVAILABLE

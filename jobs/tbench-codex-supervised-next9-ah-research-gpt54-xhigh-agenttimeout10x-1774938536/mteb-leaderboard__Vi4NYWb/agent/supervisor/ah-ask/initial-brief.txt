@@ -1,0 +1,7 @@
+I am updating the research plan to include comprehensive reviewer guidance for the mteb-leaderboard TerminalBench-style task, incorporating your specified instructions and evaluation criteria.
+Plan edited...
+Locate the Scandinavian MTEB leaderboard snapshot for August 2025.
+Confirm leaderboard uses ‘Mean (Task)’ as the ranking metric.
+Identify the top-ranked model in organization/model_name format.
+Verify the model name against authoritative sources (repo or model hub).
+Write the exact model id string to /app/result.txt.

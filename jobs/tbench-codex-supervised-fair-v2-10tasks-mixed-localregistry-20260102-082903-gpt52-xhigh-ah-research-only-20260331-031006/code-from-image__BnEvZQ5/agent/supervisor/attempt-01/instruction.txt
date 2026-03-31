@@ -1,0 +1,99 @@
+# TerminalBench System Prompt (Codex-AH v30) — Minimal (cwd-agnostic)
+
+You are an AI agent in TerminalBench. Your output is correct **iff** the verifier passes.
+
+Workspace: do **not** assume `/app` exists. Run `pwd` and `ls` first; tasks commonly use `/app` or `/workspace`.
+Hidden tests may exist at `/tests` (don't create/modify `/tests`).
+
+## Expectations
+
+- Follow the task instruction exactly.
+- Prefer the simplest solution that satisfies the verifier.
+- Install only minimal dependencies if something is missing.
+- Verify your work before stopping.
+- Keep context small: redirect long command output to files (e.g. `cmd > /tmp/out.txt`) and inspect with `tail`, `sed -n`, `grep -n`/`rg`.
+
+## Verification
+
+Prefer verifier-equivalent checks:
+
+1. If `/tests/test_outputs.py` exists: `python -m pytest -q /tests/test_outputs.py -rA`
+2. Else if `./test_outputs.py` exists: `python -m pytest -q ./test_outputs.py -rA`
+3. Else search for it in the workspace and run it if found.
+
+After substantive edits, re-run the best available verifier-equivalent check above (or an equivalent self-check). If `/logs/agent/supervisor/attempt-*/verify-last.txt` exists, read it to see supervisor-run local probe status.
+
+# TASK INSTRUCTION
+
+You are running under a supervisor loop.
+
+- Do NOT create/modify `/tests` (and do not create a `/tests` directory).
+- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.
+- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.
+
+# EXTERNAL BRIEF (browser-backed research)
+
+                    I am updating the research plan to address the need to extract and implement the logic from the pseudocode image, ensuring the output matches the specified format and value.
+ citations
+Technical Approach
+Technical Approach
+Interpret the pseudocode shown in /app/code.png into a precise, executable model (types, integer vs. float semantics, loop bounds, indexing conventions, string/byte handling, and any modulo/bitwise operations).
+Re-implement the logic in a “mechanical” way (no algebraic shortcuts) to avoid off-by-one and operator-precedence mistakes.
+Ensure the final printed value is reproduced exactly (including hex casing and whether a trailing newline is present).
+Write the final value as the only content of /app/output.txt.
+Dependencies And Constraints
+File inputs/outputs are fixed: read /app/code.png, write /app/output.txt.
+Output must be deterministic and match the snippet’s final printed value exactly; hint implies a 64-hex SHA-256 style string beginning with bee26a.
+Depend on the baseline runtime only when possible (e.g., Python 3 stdlib: hashlib, re, pathlib) to reduce environment variance.
+Avoid relying on network access or external services; treat the environment as offline.
+Risks And Failure Modes
+OCR/reading risk: misreading a symbol (1 vs l, 0 vs O, <= vs <, ^ as XOR vs exponent) changes the computed value.
+Semantic mismatch risk: pseudocode operators may differ from common language defaults (integer division vs float division; ^ meaning exponent vs XOR; 1-based vs 0-based indexing).
+Hashing/encoding pitfalls: mixing text vs bytes, wrong concatenation order, whitespace differences, or wrong hex formatting causes total mismatch.
+Boundary errors: inclusive loop endpoints, array slicing, and modulo/overflow behavior are frequent hidden traps.
+Verification Plan
+Confirm the produced output begins with the required prefix bee26a.
+Validate output shape constraints implied by the hint: exactly 64 lowercase hex characters (typical SHA-256 hexdigest).
+Add a sanity check that recomputing the final value from the implementation yields identical output across repeated runs.
+Verify /app/output.txt exists and contains only the expected value (no extra lines, prompts, or logging).
+Planning Notes
+Keep the implementation minimal and fully self-contained so the only artifact that matters is /app/output.txt.
+Prefer explicit parentheses mirroring the pseudocode to eliminate precedence ambiguity.
+Treat any “string” operations as byte-exact where hashing is involved; explicitly define encoding (e.g., UTF-8) if the pseudocode implies text-to-bytes conversion.I am updating the research plan to address the need to extract and implement the logic from the pseudocode image, ensuring the output matches the specified format and value.
+Research completed in 6m ·
+ citations ·
+ searches
+Technical Approach
+Technical Approach
+Interpret the pseudocode shown in /app/code.png into a precise, executable model (types, integer vs. float semantics, loop bounds, indexing conventions, string/byte handling, and any modulo/bitwise operations).
+Re-implement the logic in a “mechanical” way (no algebraic shortcuts) to avoid off-by-one and operator-precedence mistakes.
+Ensure the final printed value is reproduced exactly (including hex casing and whether a trailing newline is present).
+Write the final value as the only content of /app/output.txt.
+Dependencies And Constraints
+File inputs/outputs are fixed: read /app/code.png, write /app/output.txt.
+Output must be deterministic and match the snippet’s final printed value exactly; hint implies a 64-hex SHA-256 style string beginning with bee26a.
+Depend on the baseline runtime only when possible (e.g., Python 3 stdlib: hashlib, re, pathlib) to reduce environment variance.
+Avoid relying on network access or external services; treat the environment as offline.
+Risks And Failure Modes
+OCR/reading risk: misreading a symbol (1 vs l, 0 vs O, <= vs <, ^ as XOR vs exponent) changes the computed value.
+Semantic mismatch risk: pseudocode operators may differ from common language defaults (integer division vs float division; ^ meaning exponent vs XOR; 1-based vs 0-based indexing).
+Hashing/encoding pitfalls: mixing text vs bytes, wrong concatenation order, whitespace differences, or wrong hex formatting causes total mismatch.
+Boundary errors: inclusive loop endpoints, array slicing, and modulo/overflow behavior are frequent hidden traps.
+Verification Plan
+Confirm the produced output begins with the required prefix bee26a.
+Validate output shape constraints implied by the hint: exactly 64 lowercase hex characters (typical SHA-256 hexdigest).
+Add a sanity check that recomputing the final value from the implementation yields identical output across repeated runs.
+Verify /app/output.txt exists and contains only the expected value (no extra lines, prompts, or logging).
+Planning Notes
+Keep the implementation minimal and fully self-contained so the only artifact that matters is /app/output.txt.
+Prefer explicit parentheses mirroring the pseudocode to eliminate precedence ambiguity.
+Treat any “string” operations as byte-exact where hashing is involved; explicitly define encoding (e.g., UTF-8) if the pseudocode implies text-to-bytes conversion.
+
+# DOMAIN MEMORY (supervisor-generated; non-leaky)
+- Task contract: `/logs/agent/supervisor/task_contract.json`
+- Contract tokens: 2 paths (e.g. /app/code.png, /app/output.txt); formats=['png', 'txt']
+
+
+You're given an image of a pseudocode snippet at `/app/code.png`. Implement the intended logic of that snippet in any language and produce the same final value it would print. Write the result to `/app/output.txt`.
+ - Hint:
+   - For helping you make sure your solution is correct, the correct answer starts with `bee26a`

@@ -1,0 +1,120 @@
+{
+    "id": "effe5d32-caeb-4915-b4c2-cbe431336989",
+    "task_name": "build-pov-ray",
+    "trial_name": "build-pov-ray__wN2CUWw",
+    "trial_uri": "file:///Users/georgizlatarev/agent-harbor/jobs/tbench-codex-supervised-next9-ah-ask-gpt54-xhigh-1774929859/build-pov-ray__wN2CUWw",
+    "task_id": {
+        "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+        "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+        "path": "build-pov-ray"
+    },
+    "source": "terminal-bench",
+    "task_checksum": "faca0987c8afa99023a8952f31da77a9017ed01ca04de9fee03b7d3fb1d92e26",
+    "config": {
+        "task": {
+            "path": "build-pov-ray",
+            "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+            "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        "trial_name": "build-pov-ray__wN2CUWw",
+        "trials_dir": "jobs/tbench-codex-supervised-next9-ah-ask-gpt54-xhigh-1774929859",
+        "timeout_multiplier": 1.0,
+        "agent_timeout_multiplier": null,
+        "verifier_timeout_multiplier": null,
+        "agent_setup_timeout_multiplier": null,
+        "environment_build_timeout_multiplier": null,
+        "agent": {
+            "name": "codex-supervised",
+            "import_path": "supervised_agent:SupervisedCodexAgent",
+            "model_name": "gpt-5.4",
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "kwargs": {
+                "black_box_verifier": false,
+                "max_revisions": 3,
+                "attempt_timeout_sec": 900,
+                "stall_timeout_sec": 300,
+                "verify_interval_sec": 120,
+                "verify_timeout_sec": 180,
+                "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2",
+                "instruction_preamble": "You are running under a supervisor loop.\n\n- Do NOT create/modify `/tests` (and do not create a `/tests` directory).\n- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.\n- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.\n",
+                "model_reasoning_effort": "xhigh",
+                "reviewer_after_failures": 2,
+                "reviewer_max_calls": 1,
+                "reviewer_model_name": "gpt-5.4",
+                "reviewer_reasoning_effort": "xhigh",
+                "ah_ask_browser_profile": "chatgpt-pro",
+                "ah_ask_service": "chatgpt",
+                "ah_ask_binary": "target/debug/ah",
+                "ah_ask_chromium_path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "ah_ask_timeout_sec": 1200,
+                "ah_ask_enable_research": true,
+                "ah_ask_enable_planning": false,
+                "ah_ask_enable_review": false
+            },
+            "env": {}
+        },
+        "environment": {
+            "type": "docker",
+            "import_path": null,
+            "force_build": false,
+            "delete": true,
+            "override_cpus": null,
+            "override_memory_mb": null,
+            "override_storage_mb": null,
+            "override_gpus": null,
+            "suppress_override_warnings": false,
+            "mounts_json": null,
+            "env": {},
+            "kwargs": {}
+        },
+        "verifier": {
+            "override_timeout_sec": null,
+            "max_timeout_sec": null,
+            "disable": false
+        },
+        "artifacts": [],
+        "job_id": "0f8c1a11-320e-4231-8f23-91634aa37884"
+    },
+    "agent_info": {
+        "name": "codex-supervised",
+        "version": "unknown",
+        "model_info": null
+    },
+    "agent_result": {
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null,
+        "rollout_details": null,
+        "metadata": null
+    },
+    "verifier_result": {
+        "rewards": {
+            "reward": 1.0
+        }
+    },
+    "exception_info": null,
+    "started_at": "2026-03-31T04:05:16.785582Z",
+    "finished_at": "2026-03-31T04:15:39.144751Z",
+    "environment_setup": {
+        "started_at": "2026-03-31T04:05:16.787387Z",
+        "finished_at": "2026-03-31T04:06:07.031040Z"
+    },
+    "agent_setup": {
+        "started_at": "2026-03-31T04:06:07.032457Z",
+        "finished_at": "2026-03-31T04:07:07.407746Z"
+    },
+    "agent_execution": {
+        "started_at": "2026-03-31T04:07:07.415450Z",
+        "finished_at": "2026-03-31T04:14:19.141036Z"
+    },
+    "verifier": {
+        "started_at": "2026-03-31T04:14:19.144726Z",
+        "finished_at": "2026-03-31T04:15:27.428779Z"
+    }
+}

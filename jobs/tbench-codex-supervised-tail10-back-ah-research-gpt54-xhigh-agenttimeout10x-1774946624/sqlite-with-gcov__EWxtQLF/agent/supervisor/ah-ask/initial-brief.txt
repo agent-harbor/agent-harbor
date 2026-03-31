@@ -1,0 +1,7 @@
+I am updating the research plan to provide high-level corrective guidance for the TerminalBench 'sqlite-with-gcov' task, ensuring it reviews the local agent's context and draft plan, and corrects any steps that claim to inspect files, execute commands, solve the task directly, or draft final artifacts.
+Plan edited...
+Inspect the vendored tarball layout and extract to /app/sqlite
+Determine build system and required toolchain availability
+Configure and compile SQLite with gcov coverage flags
+Install or symlink the sqlite3 binary into a writable PATH directory
+Validate sqlite3 execution and confirm gcov coverage artifacts

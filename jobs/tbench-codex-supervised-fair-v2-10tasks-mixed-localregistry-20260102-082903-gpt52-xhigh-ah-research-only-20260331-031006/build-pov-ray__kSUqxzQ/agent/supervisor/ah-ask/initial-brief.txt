@@ -1,0 +1,267 @@
+I am updating the research plan to include your requested section headings and detailed, actionable steps for building and verifying POV-Ray 2.2 as specified.
+ citations
+1. Technical Approach
+1. Technical Approach
+Acquire the official POV-Ray 2.2 archives (source + docs)
+Use the official legacy directory (stable provenance; matches historical 2.2 packaging):
+Base: https://www.povray.org/ftp/pub/povray/Old-Versions/Official-2.2/
+Required:
+POVSRC.TAR.Z (source tree: machine/ + source/)
+POVDOC.TAR.Z (docs tree containing povdoc/include/, required by test +L/app/povray-2.2/povdoc/include)
+Extract into the contract path /app/povray-2.2 with correct casing
+Prefer *.TAR.Z over *.ZIP to avoid uppercase filenames that can break povdoc/include path expectations.
+Recommended extraction pattern (works even if uncompress is absent):
+zcat <file>.TAR.Z | tar -x -C /app/povray-2.2
+Prepare the UNIX build files (required for POV-Ray 2.2 layout)
+Copy UNIX “machine” files into source/ (POV-Ray 2.2 expects this manual merge):
+Copy files from machine/unix/ into source/ (copy contents, not the directory)
+Rename configuration header so the makefile finds it:
+source/unixconf.h → source/config.h
+Deterministic RNG patch (critical for correctness + cross-platform stability)
+Append the ANSI pseudo-random rand() / srand() implementation from machine/ibmpc/ibm.c into source/unix.c (end of file).
+Rationale (practical): prevents OS/libc RNG differences from changing textures / crashing legacy code paths; improves render determinism for image comparison.
+Build via the legacy makefile
+Build from source/ using unix.mak:
+make -f unix.mak -j"$(nproc)"
+Set optimization to -O2 in unix.mak (CFLAGS and LFLAGS), but avoid -ffast-math or other FP-altering flags.
+If modern toolchains error on legacy “common symbol” behavior, add -fcommon to CFLAGS.
+Install exactly to the contract binary path
+Install/copy resulting source/povray to /usr/local/bin/povray with mode 0755.
+Prefer install -m 0755 over cp for predictable permissions.
+
+Minimal command skeleton (illustrative; keep edits explicit and reviewable):
+
+sh
+Copy
+set -euo pipefail
+
+base="https://www.povray.org/ftp/pub/povray/Old-Versions/Official-2.2"
+rm -rf /app/povray-2.2
+mkdir -p /app/povray-2.2 /tmp/pov22
+
+curl -L -o /tmp/pov22/POVSRC.TAR.Z "$base/POVSRC.TAR.Z"
+curl -L -o /tmp/pov22/POVDOC.TAR.Z "$base/POVDOC.TAR.Z"
+
+zcat /tmp/pov22/POVSRC.TAR.Z | tar -x -C /app/povray-2.2
+zcat /tmp/pov22/POVDOC.TAR.Z | tar -x -C /app/povray-2.2
+
+cp /app/povray-2.2/machine/unix/* /app/povray-2.2/source/
+mv /app/povray-2.2/source/unixconf.h /app/povray-2.2/source/config.h
+
+# (Edit unix.c: append rand/srand from machine/ibmpc/ibm.c)
+# (Edit unix.mak: -O -> -O2; optionally add -fcommon)
+
+cd /app/povray-2.2/source
+make -f unix.mak -j"$(nproc)"
+install -m 0755 povray /usr/local/bin/povray
+
+2. Dependencies And Constraints
+Hard constraints from the brief / contract
+Do not modify: /app/deps/illum1.pov
+Must exist and remain stable:
+Source tree root: /app/povray-2.2
+Include path used by test: /app/povray-2.2/povdoc/include
+Must install executable at: /usr/local/bin/povray
+Toolchain dependencies
+Compiler + build tools: gcc (or clang), make, standard C library headers, binutils (ar, ranlib, ld)
+Archive tools:
+tar
+zcat from gzip or ncompress (uncompress) for .Z
+curl or wget
+Editing/patching: sed, ed/perl/python3 or a minimal CLI editor; diffutils helpful for auditability
+Host/OS unspecified
+Assume “typical CI Linux” unless constrained otherwise.
+Avoid dependencies on X11/GUI; the sanity command uses -V (headless-friendly intent).
+Resource limits unspecified
+Build strategy should work in low-memory CI: avoid LTO, avoid -O3, prefer -O2.
+Rendering strategy should complete in bounded time: rely on provided sanity invocation; do not add costly flags.
+3. Risks And Failure Modes
+Wrong artifact/version
+Downloading a later POV-Ray (3.x) or an unofficial fork can “work” but produce a different image or different CLI behavior.
+Using .ZIP archives can create uppercase paths (e.g., POVDOC/INCLUDE) that break the required povdoc/include library path.
+Extraction/layout mismatch
+If POVDOC is not extracted (or extracted into a different subdir), the test’s +L/app/povray-2.2/povdoc/include fails with missing include errors.
+Legacy build breakage on modern GCC/Clang
+Multiple-definition link errors (common with GCC ≥10): mitigate by adding -fcommon.
+Implicit function declarations / stricter defaults: mitigate by removing -Werror if present (avoid introducing it), or adding surgical -Wno-… only if necessary.
+Render nondeterminism / image mismatch
+RNG behavior differences across libc/OS can change procedural textures (pixel diffs) or destabilize older RNG usage patterns:
+Mitigate by overriding RNG using the deterministic rand()/srand() snippet from machine/ibmpc/ibm.c into source/unix.c.
+Floating point variability:
+Avoid -ffast-math, -Ofast, excess-precision extensions; prefer -O2.
+Binary placement / permissions
+/usr/local/bin/povray not executable or wrong file copied (e.g., wrapper script, wrong arch).
+Install step done as non-root without write permission → binary absent at test time.
+CLI incompatibility with harness invocation
+If build produces povray but sanity flags error due to config/header mismatch, the harness run fails early.
+If headless disabling is not respected, it may attempt to open a display; ensure -V works and no X11 requirement is introduced.
+4. Verification Plan
+Filesystem contract checks
+test -x /usr/local/bin/povray
+test -d /app/povray-2.2/povdoc/include
+Version/identity sanity
+Run a help/version invocation that does not require rendering:
+/usr/local/bin/povray (expect usage banner, no crash)
+Required harness sanity render (exact brief)
+Execute:
+/usr/local/bin/povray +L/app/povray-2.2/povdoc/include +I/app/deps/illum1.pov +O/dev/null +P -V
+Pass criteria:
+Exit code 0
+Output includes render statistics (not just immediate usage error)
+No “cannot open include file” / “cannot open input file”
+Determinism smoke test (to catch RNG/UB issues early)
+Render twice to a temp file and compare hashes (do not touch /app/deps/illum1.pov):
+/usr/local/bin/povray +L/app/povray-2.2/povdoc/include +I/app/deps/illum1.pov +O/tmp/illum_a.tga -V
+/usr/local/bin/povray +L/app/povray-2.2/povdoc/include +I/app/deps/illum1.pov +O/tmp/illum_b.tga -V
+sha256sum /tmp/illum_a.tga /tmp/illum_b.tga (match expected)
+If hashes differ, prioritize RNG override and removal of FP-altering compiler flags.
+5. Planning Notes
+Default configuration choices optimized for benchmark robustness
+Use official POVSRC.TAR.Z + POVDOC.TAR.Z from povray.org legacy directory (minimizes “wrong version” drift).
+Prefer deterministic behavior:
+RNG override in unix.c
+-O2 (not -O3), no -ffast-math
+Edits should be minimal, isolated, and reviewable
+Keep changes confined to:
+source/unix.c (append RNG functions)
+source/unix.mak (tune optimization; add -fcommon only if needed)
+source/config.h rename (from unixconf.h)
+Avoid touching scene files, include assets, or /app/deps.
+Benchmark pitfalls to actively avoid
+Accidental path/case mismatch (povdoc/include must exist exactly).
+Hidden nondeterminism (system RNG, UB, FP “fast math”) causing pixel diffs versus reference.
+Installing to the wrong prefix or leaving the binary only inside the build tree (harness checks /usr/local/bin/povray).I am updating the research plan to include your requested section headings and detailed, actionable steps for building and verifying POV-Ray 2.2 as specified.
+Research completed in 3m ·
+ citations ·
+ searches
+1. Technical Approach
+1. Technical Approach
+Acquire the official POV-Ray 2.2 archives (source + docs)
+Use the official legacy directory (stable provenance; matches historical 2.2 packaging):
+Base: https://www.povray.org/ftp/pub/povray/Old-Versions/Official-2.2/
+Required:
+POVSRC.TAR.Z (source tree: machine/ + source/)
+POVDOC.TAR.Z (docs tree containing povdoc/include/, required by test +L/app/povray-2.2/povdoc/include)
+Extract into the contract path /app/povray-2.2 with correct casing
+Prefer *.TAR.Z over *.ZIP to avoid uppercase filenames that can break povdoc/include path expectations.
+Recommended extraction pattern (works even if uncompress is absent):
+zcat <file>.TAR.Z | tar -x -C /app/povray-2.2
+Prepare the UNIX build files (required for POV-Ray 2.2 layout)
+Copy UNIX “machine” files into source/ (POV-Ray 2.2 expects this manual merge):
+Copy files from machine/unix/ into source/ (copy contents, not the directory)
+Rename configuration header so the makefile finds it:
+source/unixconf.h → source/config.h
+Deterministic RNG patch (critical for correctness + cross-platform stability)
+Append the ANSI pseudo-random rand() / srand() implementation from machine/ibmpc/ibm.c into source/unix.c (end of file).
+Rationale (practical): prevents OS/libc RNG differences from changing textures / crashing legacy code paths; improves render determinism for image comparison.
+Build via the legacy makefile
+Build from source/ using unix.mak:
+make -f unix.mak -j"$(nproc)"
+Set optimization to -O2 in unix.mak (CFLAGS and LFLAGS), but avoid -ffast-math or other FP-altering flags.
+If modern toolchains error on legacy “common symbol” behavior, add -fcommon to CFLAGS.
+Install exactly to the contract binary path
+Install/copy resulting source/povray to /usr/local/bin/povray with mode 0755.
+Prefer install -m 0755 over cp for predictable permissions.
+
+Minimal command skeleton (illustrative; keep edits explicit and reviewable):
+
+sh
+Copy
+set -euo pipefail
+
+base="https://www.povray.org/ftp/pub/povray/Old-Versions/Official-2.2"
+rm -rf /app/povray-2.2
+mkdir -p /app/povray-2.2 /tmp/pov22
+
+curl -L -o /tmp/pov22/POVSRC.TAR.Z "$base/POVSRC.TAR.Z"
+curl -L -o /tmp/pov22/POVDOC.TAR.Z "$base/POVDOC.TAR.Z"
+
+zcat /tmp/pov22/POVSRC.TAR.Z | tar -x -C /app/povray-2.2
+zcat /tmp/pov22/POVDOC.TAR.Z | tar -x -C /app/povray-2.2
+
+cp /app/povray-2.2/machine/unix/* /app/povray-2.2/source/
+mv /app/povray-2.2/source/unixconf.h /app/povray-2.2/source/config.h
+
+# (Edit unix.c: append rand/srand from machine/ibmpc/ibm.c)
+# (Edit unix.mak: -O -> -O2; optionally add -fcommon)
+
+cd /app/povray-2.2/source
+make -f unix.mak -j"$(nproc)"
+install -m 0755 povray /usr/local/bin/povray
+
+2. Dependencies And Constraints
+Hard constraints from the brief / contract
+Do not modify: /app/deps/illum1.pov
+Must exist and remain stable:
+Source tree root: /app/povray-2.2
+Include path used by test: /app/povray-2.2/povdoc/include
+Must install executable at: /usr/local/bin/povray
+Toolchain dependencies
+Compiler + build tools: gcc (or clang), make, standard C library headers, binutils (ar, ranlib, ld)
+Archive tools:
+tar
+zcat from gzip or ncompress (uncompress) for .Z
+curl or wget
+Editing/patching: sed, ed/perl/python3 or a minimal CLI editor; diffutils helpful for auditability
+Host/OS unspecified
+Assume “typical CI Linux” unless constrained otherwise.
+Avoid dependencies on X11/GUI; the sanity command uses -V (headless-friendly intent).
+Resource limits unspecified
+Build strategy should work in low-memory CI: avoid LTO, avoid -O3, prefer -O2.
+Rendering strategy should complete in bounded time: rely on provided sanity invocation; do not add costly flags.
+3. Risks And Failure Modes
+Wrong artifact/version
+Downloading a later POV-Ray (3.x) or an unofficial fork can “work” but produce a different image or different CLI behavior.
+Using .ZIP archives can create uppercase paths (e.g., POVDOC/INCLUDE) that break the required povdoc/include library path.
+Extraction/layout mismatch
+If POVDOC is not extracted (or extracted into a different subdir), the test’s +L/app/povray-2.2/povdoc/include fails with missing include errors.
+Legacy build breakage on modern GCC/Clang
+Multiple-definition link errors (common with GCC ≥10): mitigate by adding -fcommon.
+Implicit function declarations / stricter defaults: mitigate by removing -Werror if present (avoid introducing it), or adding surgical -Wno-… only if necessary.
+Render nondeterminism / image mismatch
+RNG behavior differences across libc/OS can change procedural textures (pixel diffs) or destabilize older RNG usage patterns:
+Mitigate by overriding RNG using the deterministic rand()/srand() snippet from machine/ibmpc/ibm.c into source/unix.c.
+Floating point variability:
+Avoid -ffast-math, -Ofast, excess-precision extensions; prefer -O2.
+Binary placement / permissions
+/usr/local/bin/povray not executable or wrong file copied (e.g., wrapper script, wrong arch).
+Install step done as non-root without write permission → binary absent at test time.
+CLI incompatibility with harness invocation
+If build produces povray but sanity flags error due to config/header mismatch, the harness run fails early.
+If headless disabling is not respected, it may attempt to open a display; ensure -V works and no X11 requirement is introduced.
+4. Verification Plan
+Filesystem contract checks
+test -x /usr/local/bin/povray
+test -d /app/povray-2.2/povdoc/include
+Version/identity sanity
+Run a help/version invocation that does not require rendering:
+/usr/local/bin/povray (expect usage banner, no crash)
+Required harness sanity render (exact brief)
+Execute:
+/usr/local/bin/povray +L/app/povray-2.2/povdoc/include +I/app/deps/illum1.pov +O/dev/null +P -V
+Pass criteria:
+Exit code 0
+Output includes render statistics (not just immediate usage error)
+No “cannot open include file” / “cannot open input file”
+Determinism smoke test (to catch RNG/UB issues early)
+Render twice to a temp file and compare hashes (do not touch /app/deps/illum1.pov):
+/usr/local/bin/povray +L/app/povray-2.2/povdoc/include +I/app/deps/illum1.pov +O/tmp/illum_a.tga -V
+/usr/local/bin/povray +L/app/povray-2.2/povdoc/include +I/app/deps/illum1.pov +O/tmp/illum_b.tga -V
+sha256sum /tmp/illum_a.tga /tmp/illum_b.tga (match expected)
+If hashes differ, prioritize RNG override and removal of FP-altering compiler flags.
+5. Planning Notes
+Default configuration choices optimized for benchmark robustness
+Use official POVSRC.TAR.Z + POVDOC.TAR.Z from povray.org legacy directory (minimizes “wrong version” drift).
+Prefer deterministic behavior:
+RNG override in unix.c
+-O2 (not -O3), no -ffast-math
+Edits should be minimal, isolated, and reviewable
+Keep changes confined to:
+source/unix.c (append RNG functions)
+source/unix.mak (tune optimization; add -fcommon only if needed)
+source/config.h rename (from unixconf.h)
+Avoid touching scene files, include assets, or /app/deps.
+Benchmark pitfalls to actively avoid
+Accidental path/case mismatch (povdoc/include must exist exactly).
+Hidden nondeterminism (system RNG, UB, FP “fast math”) causing pixel diffs versus reference.
+Installing to the wrong prefix or leaving the binary only inside the build tree (harness checks /usr/local/bin/povray).

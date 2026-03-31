@@ -1,0 +1,43 @@
+{
+    "id": "cfc05c20-5bad-4ac3-99cf-77ff78e79a09",
+    "started_at": "2026-03-31T16:44:29.556727",
+    "finished_at": null,
+    "n_total_trials": 10,
+    "stats": {
+        "n_trials": 7,
+        "n_errors": 2,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 5,
+                "n_errors": 2,
+                "metrics": [
+                    {
+                        "mean": 0.42857142857142855
+                    }
+                ],
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "sanitize-git-repo__USXSLoc",
+                            "schemelike-metacircular-eval__6f4XQr3",
+                            "sparql-university__pys2Ag2"
+                        ],
+                        "0.0": [
+                            "sqlite-with-gcov__EWxtQLF",
+                            "torch-tensor-parallelism__TojVupv"
+                        ]
+                    }
+                },
+                "exception_stats": {
+                    "AgentSetupTimeoutError": [
+                        "torch-pipeline-parallelism__VUMRaAj"
+                    ],
+                    "CancelledError": [
+                        "train-fasttext__kazjmvY"
+                    ]
+                }
+            }
+        }
+    },
+    "trial_results": []
+}

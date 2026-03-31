@@ -1,0 +1,835 @@
+I am updating the research plan to address the WAL file recovery, data extraction, and JSON export as specified, ensuring all 11 records are recovered and output in the required format.
+ citations
+Technical Approach
+Technical Approach
+
+Work on copies; keep originals untouched
+
+Create a workspace and copy the DB trio (main db, -wal, -shm) if present:
+sh
+Copy
+set -euo pipefail
+umask 077
+WORK=/tmp/wal_recovery
+mkdir -p "$WORK"
+cp -a /app/* "$WORK"/ 2>/dev/null || true
+ls -la "$WORK"
+
+Identify the SQLite main database and its WAL/SHM companions
+
+Locate likely DBs and detect the “SQLite format 3” header:
+sh
+Copy
+python3 - <<'PY'
+import os, glob, sys
+roots=["/app","/tmp/wal_recovery"]
+cands=[]
+for r in roots:
+ if not os.path.isdir(r):
+ continue
+ for p in glob.glob(os.path.join(r,"*")):
+ if os.path.isfile(p) and any(p.endswith(s) for s in (".db",".sqlite",".sqlite3","")):
+ try:
+ with open(p,"rb") as f:
+ hdr=f.read(16)
+ if hdr.startswith(b"SQLite format 3\x00"):
+ cands.append(p)
+ except: pass
+print("\n".join(sorted(set(cands))))
+PY
+
+For a chosen DB=/tmp/wal_recovery/<name>.db, expect:
+DB-wal and DB-shm (optional SHM) in the same directory.
+
+Quick attempt: let SQLite apply WAL normally (best-case path)
+
+If sqlite3 CLI exists (fastest recovery):
+sh
+Copy
+command -v sqlite3 >/dev/null 2>&1 && sqlite3 -cmd "PRAGMA wal_checkpoint(FULL);" "$DB" "PRAGMA integrity_check;"
+
+If sqlite3 CLI is unavailable, use Python’s sqlite3 module:
+sh
+Copy
+python3 - <<'PY'
+import sqlite3, sys
+db=sys.argv[1]
+con=sqlite3.connect(db, timeout=5.0)
+try:
+ con.execute("PRAGMA wal_checkpoint(FULL);")
+ print("checkpoint_ok")
+ print(con.execute("PRAGMA integrity_check;").fetchone()[0])
+finally:
+ con.close()
+PY "$DB"
+
+If this yields the full row count (11), immediately export JSON (see “Extract and write recovered.json”).
+
+If WAL appears corrupted or “encrypted”: reconstruct a usable WAL or apply frames manually
+
+Detect whether the -wal header matches SQLite WAL magic:
+Valid WAL magic numbers (big-endian 32-bit): 0x377f0682 or 0x377f0683.
+sh
+Copy
+python3 - <<'PY'
+import struct, sys, os
+wal=sys.argv[1]
+with open(wal,'rb') as f:
+ b=f.read(32)
+if len(b)<32:
+ print("wal_too_small"); sys.exit(0)
+magic=struct.unpack(">I", b[0:4])[0]
+ver=struct.unpack(">I", b[4:8])[0]
+pagesz=struct.unpack(">I", b[8:12])[0]
+print(f"magic=0x{magic:08x} ver={ver} pagesz={pagesz}")
+print("looks_like_wal" if magic in (0x377f0682,0x377f0683) else "not_wal_magic")
+PY "$DB-wal"
+
+If not_wal_magic, attempt the common “light obfuscation” fixes first (typical benchmark patterns):
+Base64-wrapped WAL: detect ASCII/base64-ish content and decode to a new wal file.
+Single-byte XOR: recover XOR key from expected WAL magic/header and deobfuscate.
+Byte-rotation / reversed blocks: try simple transforms if XOR/base64 fails.
+If transforms produce a candidate WAL whose header validates (looks_like_wal), replace the WAL copy and perform a checkpoint:
+sh
+Copy
+# Example: write fixed wal to "$WORK/fixed.wal", then:
+cp -f "$WORK/fixed.wal" "$DB-wal"
+python3 - <<'PY'
+import sqlite3, sys
+db=sys.argv[1]
+con=sqlite3.connect(db, timeout=5.0)
+try:
+ con.execute("PRAGMA wal_checkpoint(FULL);")
+ print(con.execute("PRAGMA integrity_check;").fetchone()[0])
+finally:
+ con.close()
+PY "$DB"
+
+If SQLite still cannot read the WAL, do manual WAL frame application (robust fallback, works even when SQLite refuses the WAL):
+Parse WAL header (32 bytes), infer page_size, then iterate frames:
+Frame header is 24 bytes, followed by one page of page_size.
+Validate frame salts match WAL header salts.
+Validate checksums (if implementing full verification) or accept frames when salts/page sizes match and file length aligns.
+Track commit frames (commit_size != 0); apply frames only up to the last complete commit.
+Apply each frame’s page data into a copy of the main DB file at offset (page_no-1)*page_size.
+Open the patched DB with SQLite and run PRAGMA integrity_check; (best-effort).
+
+Extract and write /app/recovered.json
+
+Discover the target table automatically (avoid hardcoding names):
+Find non-internal tables: SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
+Pick the table with columns containing id, name, value.
+Export sorted results and write JSON exactly as required:
+sh
+Copy
+python3 - <<'PY'
+import sqlite3, json, sys, os
+db=sys.argv[1]; out=sys.argv[2]
+con=sqlite3.connect(db, timeout=5.0)
+con.row_factory=sqlite3.Row
+try:
+ tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+ chosen=None
+ for t in tables:
+ cols=[r[1] for r in con.execute(f"PRAGMA table_info({t})").fetchall()]
+ s=set(c.lower() for c in cols)
+ if {"id","name","value"}.issubset(s):
+ chosen=t; break
+ if not chosen:
+ raise SystemExit(f"no_table_with_id_name_value found; tables={tables}")
+ rows=con.execute(f"SELECT id, name, value FROM {chosen} ORDER BY id").fetchall()
+ data=[{"id": int(r["id"]), "name": r["name"], "value": r["value"]} for r in rows]
+ with open(out,"w",encoding="utf-8") as f:
+ json.dump(data, f, ensure_ascii=False)
+finally:
+ con.close()
+PY "$DB" /app/recovered.json
+
+Harness-ready sample scripts (build + logs)
+
+/tmp/run_recovery.sh (single entry point, strict mode, log capture):
+sh
+Copy
+cat > /tmp/run_recovery.sh <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+LOG_DIR=/tmp/recovery_logs
+mkdir -p "$LOG_DIR"
+exec > >(tee "$LOG_DIR/run.stdout.log") 2> >(tee "$LOG_DIR/run.stderr.log" >&2)
+
+python3 /tmp/recover_wal.py
+test -s /app/recovered.json
+python3 - <<'PY'
+import json
+with open("/app/recovered.json","r",encoding="utf-8") as f:
+ data=json.load(f)
+assert isinstance(data,list)
+assert len(data)==11, f"expected 11 records, got {len(data)}"
+assert [x["id"] for x in data]==sorted(x["id"] for x in data), "not sorted by id"
+print("ok")
+PY
+SH
+chmod +x /tmp/run_recovery.sh
+
+/tmp/recover_wal.py (skeleton; fill with WAL decode + manual apply fallback):
+sh
+Copy
+cat > /tmp/recover_wal.py <<'PY'
+#!/usr/bin/env python3
+import os, glob, shutil, sqlite3, json, struct, base64
+
+APP="/app"
+OUT=os.path.join(APP,"recovered.json")
+WORK="/tmp/wal_recovery"
+os.makedirs(WORK, exist_ok=True)
+
+def find_sqlite_db(root):
+ cands=[]
+ for p in glob.glob(os.path.join(root,"*")):
+ if not os.path.isfile(p):
+ continue
+ try:
+ with open(p,"rb") as f:
+ hdr=f.read(16)
+ if hdr.startswith(b"SQLite format 3\x00"):
+ cands.append(p)
+ except:
+ pass
+ if not cands:
+ raise RuntimeError("no SQLite main db found in /app")
+ # Prefer the one that has a -wal file nearby
+ cands.sort()
+ for db in cands:
+ if os.path.exists(db+"-wal"):
+ return db
+ return cands[0]
+
+def rowcount_if_possible(db):
+ con=sqlite3.connect(db, timeout=3.0)
+ try:
+ con.execute("PRAGMA wal_checkpoint(FULL);")
+ except:
+ pass
+ try:
+ tables=[r[0] for r in con.execute(
+ "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+ for t in tables:
+ cols=[r[1].lower() for r in con.execute(f"PRAGMA table_info({t})").fetchall()]
+ if set(("id","name","value")).issubset(set(cols)):
+ n=con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+ return int(n), t
+ return None, None
+ except sqlite3.DatabaseError:
+ return None, None
+ finally:
+ con.close()
+
+def looks_like_wal(path):
+ if not os.path.exists(path): return False
+ with open(path,"rb") as f:
+ b=f.read(32)
+ if len(b)<32: return False
+ magic=struct.unpack(">I", b[0:4])[0]
+ return magic in (0x377f0682,0x377f0683)
+
+def try_base64_decode_wal(wal_path, out_path):
+ # heuristic: file is mostly ASCII base64 chars and decodes to a valid WAL header
+ with open(wal_path,"rb") as f:
+ raw=f.read()
+ try:
+ txt=raw.strip().replace(b"\n",b"").replace(b"\r",b"")
+ if not txt: return False
+ allowed=set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+ if sum(1 for c in txt if c in allowed)/len(txt) < 0.98:
+ return False
+ dec=base64.b64decode(txt, validate=False)
+ with open(out_path,"wb") as f:
+ f.write(dec)
+ return looks_like_wal(out_path)
+ except Exception:
+ return False
+
+def try_single_byte_xor_wal(wal_path, out_path):
+ # derive key from expected first 4 bytes (magic). Try both possible magics.
+ with open(wal_path,"rb") as f:
+ raw=f.read(64)
+ if len(raw) < 32: return False
+ for magic in (0x377f0682,0x377f0683):
+ target=magic.to_bytes(4,"big")
+ key = raw[0] ^ target[0]
+ dec = bytes((b ^ key) for b in raw[:32])
+ if dec[:4] == target:
+ # decode full file
+ with open(wal_path,"rb") as f:
+ full=f.read()
+ out=bytes((b ^ key) for b in full)
+ with open(out_path,"wb") as f:
+ f.write(out)
+ if looks_like_wal(out_path):
+ return True
+ return False
+
+def export_json(db):
+ con=sqlite3.connect(db, timeout=5.0)
+ con.row_factory=sqlite3.Row
+ try:
+ tables=[r[0] for r in con.execute(
+ "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+ chosen=None
+ for t in tables:
+ cols=[r[1].lower() for r in con.execute(f"PRAGMA table_info({t})").fetchall()]
+ if set(("id","name","value")).issubset(set(cols)):
+ chosen=t; break
+ if not chosen:
+ raise RuntimeError("no table with id,name,value")
+ rows=con.execute(f"SELECT id,name,value FROM {chosen} ORDER BY id").fetchall()
+ data=[{"id": int(r["id"]), "name": r["name"], "value": r["value"]} for r in rows]
+ with open(OUT,"w",encoding="utf-8") as f:
+ json.dump(data,f,ensure_ascii=False)
+ return len(data)
+ finally:
+ con.close()
+
+def main():
+ # Copy /app into WORK (don’t mutate originals)
+ for p in glob.glob(os.path.join(APP,"*")):
+ if os.path.isfile(p):
+ shutil.copy2(p, os.path.join(WORK, os.path.basename(p)))
+
+ db=find_sqlite_db(WORK)
+ wal=db+"-wal"
+
+ # Best-case: checkpoint works
+ n, _ = rowcount_if_possible(db)
+ if n == 11:
+ export_json(db); return
+
+ # If WAL header invalid, attempt simple decode strategies
+ if os.path.exists(wal) and not looks_like_wal(wal):
+ cand=os.path.join(WORK,"fixed.wal")
+ fixed=False
+ if try_base64_decode_wal(wal, cand):
+ fixed=True
+ elif try_single_byte_xor_wal(wal, cand):
+ fixed=True
+ if fixed:
+ shutil.copy2(cand, wal)
+ n, _ = rowcount_if_possible(db)
+ if n == 11:
+ export_json(db); return
+
+ # Fallback: at this point implement manual WAL frame application if needed.
+ # (Omitted in skeleton for brevity—add “apply_frames(db, wal, out_db)” and then export_json(out_db).)
+ raise RuntimeError("recovery incomplete; add manual WAL frame apply fallback")
+
+if __name__ == "__main__":
+ main()
+PY
+chmod +x /tmp/recover_wal.py
+
+Dependencies And Constraints
+Required runtime
+Python 3 with the standard library sqlite3 module (preferred: no external installs).
+Read/write access to /app to create /app/recovered.json.
+Optional but helpful
+sqlite3 CLI (for PRAGMA/checkpointing and .recover where available).
+Basic Unix tools: cp, find, tee, hexdump/xxd (nice-to-have for debugging).
+No package-manager assumption
+Use feature detection and fallbacks:
+sh
+Copy
+command -v sqlite3 >/dev/null 2>&1 && sqlite3 -version || echo "sqlite3 CLI missing (use Python fallback)"
+python3 - <<'PY'
+import sqlite3; print(sqlite3.sqlite_version)
+PY
+
+Operational constraints in automated harnesses
+Avoid in-place mutation of /app DB files; lock contention and partial writes can invalidate results.
+Prefer deterministic, single-process recovery on local copies; only final output goes to /app/recovered.json.
+Risks And Failure Modes
+
+“SQLite only shows base data (5 records)”
+
+Cause: WAL not applied (missing/unreadable -wal), or SQLite refuses WAL due to header/format issues.
+Fix: ensure DB-wal sits next to DB, open DB in write mode on a copy, run PRAGMA wal_checkpoint(FULL);.
+
+Common errors and precise fixes
+
+sqlite3.DatabaseError: file is not a database / file is encrypted or is not a database
+Fix: confirm main DB header starts with SQLite format 3\0; if not, wrong file selected.
+Fix (WAL): check WAL magic; if not valid, attempt base64 decode or XOR deobfuscation by matching expected WAL magic bytes.
+sqlite3.DatabaseError: database disk image is malformed
+Fix: run recovery on a copied DB; attempt manual WAL frame application to reconstruct a consistent DB snapshot up to the last commit frame.
+Fix: once reconstructed, run PRAGMA integrity_check; and dump/export the target table.
+database is locked
+Fix: never operate on the live files; copy /app/* to /tmp/... first.
+Fix: open connection with a short timeout; avoid concurrent access.
+Missing -shm
+Usually not fatal for offline recovery; WAL and main DB are sufficient. If SQLite insists, create copies and open single-process; manual apply fallback bypasses SHM entirely.
+WAL truncated mid-frame
+Fix: only apply complete frames; stop at last complete committed transaction (commit marker frame).
+
+Benchmark pitfalls
+
+Export must be exactly 11 records, sorted by id, and written to the exact path /app/recovered.json.
+JSON must be a list of objects with keys id, name, value (no extra wrapper object).
+Verification Plan
+File existence + JSON validity
+sh
+Copy
+test -s /app/recovered.json
+python3 - <<'PY'
+import json
+with open("/app/recovered.json","r",encoding="utf-8") as f:
+ data=json.load(f)
+assert isinstance(data,list)
+assert len(data)==11, f"expected 11, got {len(data)}"
+ids=[x["id"] for x in data]
+assert ids==sorted(ids), "ids not sorted"
+for x in data:
+ assert set(x.keys())=={"id","name","value"}, f"bad keys: {x.keys()}"
+print("verified")
+PY
+
+Cross-check recovered DB content (optional but strong)
+If a reconstructed DB copy exists (e.g., /tmp/wal_recovery/recovered.db):
+sh
+Copy
+python3 - <<'PY'
+import sqlite3
+db="/tmp/wal_recovery/recovered.db"
+con=sqlite3.connect(db)
+try:
+ print(con.execute("PRAGMA integrity_check;").fetchone()[0])
+finally:
+ con.close()
+PY
+
+Planning Notes
+Preferred execution order (fast → robust)
+SQLite checkpoint on copied files → lightweight decode (base64 / XOR) → checkpoint again → manual WAL frame apply → export JSON.
+Determinism for harnesses
+Use set -euo pipefail, fixed work dir /tmp/wal_recovery, and tee logs to /tmp/recovery_logs/.
+Performance expectations
+For small benchmark DBs: typically <1s to a few seconds CPU time; memory usually <100MB.
+Manual WAL scanning is linear in WAL size; even tens of MB should remain seconds in Python for simple parsing, assuming sequential I/O and minimal verification.I am updating the research plan to address the WAL file recovery, data extraction, and JSON export as specified, ensuring all 11 records are recovered and output in the required format.
+Research completed in 2m ·
+ citations ·
+ searches
+Technical Approach
+Technical Approach
+
+Work on copies; keep originals untouched
+
+Create a workspace and copy the DB trio (main db, -wal, -shm) if present:
+sh
+Copy
+set -euo pipefail
+umask 077
+WORK=/tmp/wal_recovery
+mkdir -p "$WORK"
+cp -a /app/* "$WORK"/ 2>/dev/null || true
+ls -la "$WORK"
+
+Identify the SQLite main database and its WAL/SHM companions
+
+Locate likely DBs and detect the “SQLite format 3” header:
+sh
+Copy
+python3 - <<'PY'
+import os, glob, sys
+roots=["/app","/tmp/wal_recovery"]
+cands=[]
+for r in roots:
+ if not os.path.isdir(r):
+ continue
+ for p in glob.glob(os.path.join(r,"*")):
+ if os.path.isfile(p) and any(p.endswith(s) for s in (".db",".sqlite",".sqlite3","")):
+ try:
+ with open(p,"rb") as f:
+ hdr=f.read(16)
+ if hdr.startswith(b"SQLite format 3\x00"):
+ cands.append(p)
+ except: pass
+print("\n".join(sorted(set(cands))))
+PY
+
+For a chosen DB=/tmp/wal_recovery/<name>.db, expect:
+DB-wal and DB-shm (optional SHM) in the same directory.
+
+Quick attempt: let SQLite apply WAL normally (best-case path)
+
+If sqlite3 CLI exists (fastest recovery):
+sh
+Copy
+command -v sqlite3 >/dev/null 2>&1 && sqlite3 -cmd "PRAGMA wal_checkpoint(FULL);" "$DB" "PRAGMA integrity_check;"
+
+If sqlite3 CLI is unavailable, use Python’s sqlite3 module:
+sh
+Copy
+python3 - <<'PY'
+import sqlite3, sys
+db=sys.argv[1]
+con=sqlite3.connect(db, timeout=5.0)
+try:
+ con.execute("PRAGMA wal_checkpoint(FULL);")
+ print("checkpoint_ok")
+ print(con.execute("PRAGMA integrity_check;").fetchone()[0])
+finally:
+ con.close()
+PY "$DB"
+
+If this yields the full row count (11), immediately export JSON (see “Extract and write recovered.json”).
+
+If WAL appears corrupted or “encrypted”: reconstruct a usable WAL or apply frames manually
+
+Detect whether the -wal header matches SQLite WAL magic:
+Valid WAL magic numbers (big-endian 32-bit): 0x377f0682 or 0x377f0683.
+sh
+Copy
+python3 - <<'PY'
+import struct, sys, os
+wal=sys.argv[1]
+with open(wal,'rb') as f:
+ b=f.read(32)
+if len(b)<32:
+ print("wal_too_small"); sys.exit(0)
+magic=struct.unpack(">I", b[0:4])[0]
+ver=struct.unpack(">I", b[4:8])[0]
+pagesz=struct.unpack(">I", b[8:12])[0]
+print(f"magic=0x{magic:08x} ver={ver} pagesz={pagesz}")
+print("looks_like_wal" if magic in (0x377f0682,0x377f0683) else "not_wal_magic")
+PY "$DB-wal"
+
+If not_wal_magic, attempt the common “light obfuscation” fixes first (typical benchmark patterns):
+Base64-wrapped WAL: detect ASCII/base64-ish content and decode to a new wal file.
+Single-byte XOR: recover XOR key from expected WAL magic/header and deobfuscate.
+Byte-rotation / reversed blocks: try simple transforms if XOR/base64 fails.
+If transforms produce a candidate WAL whose header validates (looks_like_wal), replace the WAL copy and perform a checkpoint:
+sh
+Copy
+# Example: write fixed wal to "$WORK/fixed.wal", then:
+cp -f "$WORK/fixed.wal" "$DB-wal"
+python3 - <<'PY'
+import sqlite3, sys
+db=sys.argv[1]
+con=sqlite3.connect(db, timeout=5.0)
+try:
+ con.execute("PRAGMA wal_checkpoint(FULL);")
+ print(con.execute("PRAGMA integrity_check;").fetchone()[0])
+finally:
+ con.close()
+PY "$DB"
+
+If SQLite still cannot read the WAL, do manual WAL frame application (robust fallback, works even when SQLite refuses the WAL):
+Parse WAL header (32 bytes), infer page_size, then iterate frames:
+Frame header is 24 bytes, followed by one page of page_size.
+Validate frame salts match WAL header salts.
+Validate checksums (if implementing full verification) or accept frames when salts/page sizes match and file length aligns.
+Track commit frames (commit_size != 0); apply frames only up to the last complete commit.
+Apply each frame’s page data into a copy of the main DB file at offset (page_no-1)*page_size.
+Open the patched DB with SQLite and run PRAGMA integrity_check; (best-effort).
+
+Extract and write /app/recovered.json
+
+Discover the target table automatically (avoid hardcoding names):
+Find non-internal tables: SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'
+Pick the table with columns containing id, name, value.
+Export sorted results and write JSON exactly as required:
+sh
+Copy
+python3 - <<'PY'
+import sqlite3, json, sys, os
+db=sys.argv[1]; out=sys.argv[2]
+con=sqlite3.connect(db, timeout=5.0)
+con.row_factory=sqlite3.Row
+try:
+ tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+ chosen=None
+ for t in tables:
+ cols=[r[1] for r in con.execute(f"PRAGMA table_info({t})").fetchall()]
+ s=set(c.lower() for c in cols)
+ if {"id","name","value"}.issubset(s):
+ chosen=t; break
+ if not chosen:
+ raise SystemExit(f"no_table_with_id_name_value found; tables={tables}")
+ rows=con.execute(f"SELECT id, name, value FROM {chosen} ORDER BY id").fetchall()
+ data=[{"id": int(r["id"]), "name": r["name"], "value": r["value"]} for r in rows]
+ with open(out,"w",encoding="utf-8") as f:
+ json.dump(data, f, ensure_ascii=False)
+finally:
+ con.close()
+PY "$DB" /app/recovered.json
+
+Harness-ready sample scripts (build + logs)
+
+/tmp/run_recovery.sh (single entry point, strict mode, log capture):
+sh
+Copy
+cat > /tmp/run_recovery.sh <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+LOG_DIR=/tmp/recovery_logs
+mkdir -p "$LOG_DIR"
+exec > >(tee "$LOG_DIR/run.stdout.log") 2> >(tee "$LOG_DIR/run.stderr.log" >&2)
+
+python3 /tmp/recover_wal.py
+test -s /app/recovered.json
+python3 - <<'PY'
+import json
+with open("/app/recovered.json","r",encoding="utf-8") as f:
+ data=json.load(f)
+assert isinstance(data,list)
+assert len(data)==11, f"expected 11 records, got {len(data)}"
+assert [x["id"] for x in data]==sorted(x["id"] for x in data), "not sorted by id"
+print("ok")
+PY
+SH
+chmod +x /tmp/run_recovery.sh
+
+/tmp/recover_wal.py (skeleton; fill with WAL decode + manual apply fallback):
+sh
+Copy
+cat > /tmp/recover_wal.py <<'PY'
+#!/usr/bin/env python3
+import os, glob, shutil, sqlite3, json, struct, base64
+
+APP="/app"
+OUT=os.path.join(APP,"recovered.json")
+WORK="/tmp/wal_recovery"
+os.makedirs(WORK, exist_ok=True)
+
+def find_sqlite_db(root):
+ cands=[]
+ for p in glob.glob(os.path.join(root,"*")):
+ if not os.path.isfile(p):
+ continue
+ try:
+ with open(p,"rb") as f:
+ hdr=f.read(16)
+ if hdr.startswith(b"SQLite format 3\x00"):
+ cands.append(p)
+ except:
+ pass
+ if not cands:
+ raise RuntimeError("no SQLite main db found in /app")
+ # Prefer the one that has a -wal file nearby
+ cands.sort()
+ for db in cands:
+ if os.path.exists(db+"-wal"):
+ return db
+ return cands[0]
+
+def rowcount_if_possible(db):
+ con=sqlite3.connect(db, timeout=3.0)
+ try:
+ con.execute("PRAGMA wal_checkpoint(FULL);")
+ except:
+ pass
+ try:
+ tables=[r[0] for r in con.execute(
+ "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+ for t in tables:
+ cols=[r[1].lower() for r in con.execute(f"PRAGMA table_info({t})").fetchall()]
+ if set(("id","name","value")).issubset(set(cols)):
+ n=con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+ return int(n), t
+ return None, None
+ except sqlite3.DatabaseError:
+ return None, None
+ finally:
+ con.close()
+
+def looks_like_wal(path):
+ if not os.path.exists(path): return False
+ with open(path,"rb") as f:
+ b=f.read(32)
+ if len(b)<32: return False
+ magic=struct.unpack(">I", b[0:4])[0]
+ return magic in (0x377f0682,0x377f0683)
+
+def try_base64_decode_wal(wal_path, out_path):
+ # heuristic: file is mostly ASCII base64 chars and decodes to a valid WAL header
+ with open(wal_path,"rb") as f:
+ raw=f.read()
+ try:
+ txt=raw.strip().replace(b"\n",b"").replace(b"\r",b"")
+ if not txt: return False
+ allowed=set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+ if sum(1 for c in txt if c in allowed)/len(txt) < 0.98:
+ return False
+ dec=base64.b64decode(txt, validate=False)
+ with open(out_path,"wb") as f:
+ f.write(dec)
+ return looks_like_wal(out_path)
+ except Exception:
+ return False
+
+def try_single_byte_xor_wal(wal_path, out_path):
+ # derive key from expected first 4 bytes (magic). Try both possible magics.
+ with open(wal_path,"rb") as f:
+ raw=f.read(64)
+ if len(raw) < 32: return False
+ for magic in (0x377f0682,0x377f0683):
+ target=magic.to_bytes(4,"big")
+ key = raw[0] ^ target[0]
+ dec = bytes((b ^ key) for b in raw[:32])
+ if dec[:4] == target:
+ # decode full file
+ with open(wal_path,"rb") as f:
+ full=f.read()
+ out=bytes((b ^ key) for b in full)
+ with open(out_path,"wb") as f:
+ f.write(out)
+ if looks_like_wal(out_path):
+ return True
+ return False
+
+def export_json(db):
+ con=sqlite3.connect(db, timeout=5.0)
+ con.row_factory=sqlite3.Row
+ try:
+ tables=[r[0] for r in con.execute(
+ "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+ chosen=None
+ for t in tables:
+ cols=[r[1].lower() for r in con.execute(f"PRAGMA table_info({t})").fetchall()]
+ if set(("id","name","value")).issubset(set(cols)):
+ chosen=t; break
+ if not chosen:
+ raise RuntimeError("no table with id,name,value")
+ rows=con.execute(f"SELECT id,name,value FROM {chosen} ORDER BY id").fetchall()
+ data=[{"id": int(r["id"]), "name": r["name"], "value": r["value"]} for r in rows]
+ with open(OUT,"w",encoding="utf-8") as f:
+ json.dump(data,f,ensure_ascii=False)
+ return len(data)
+ finally:
+ con.close()
+
+def main():
+ # Copy /app into WORK (don’t mutate originals)
+ for p in glob.glob(os.path.join(APP,"*")):
+ if os.path.isfile(p):
+ shutil.copy2(p, os.path.join(WORK, os.path.basename(p)))
+
+ db=find_sqlite_db(WORK)
+ wal=db+"-wal"
+
+ # Best-case: checkpoint works
+ n, _ = rowcount_if_possible(db)
+ if n == 11:
+ export_json(db); return
+
+ # If WAL header invalid, attempt simple decode strategies
+ if os.path.exists(wal) and not looks_like_wal(wal):
+ cand=os.path.join(WORK,"fixed.wal")
+ fixed=False
+ if try_base64_decode_wal(wal, cand):
+ fixed=True
+ elif try_single_byte_xor_wal(wal, cand):
+ fixed=True
+ if fixed:
+ shutil.copy2(cand, wal)
+ n, _ = rowcount_if_possible(db)
+ if n == 11:
+ export_json(db); return
+
+ # Fallback: at this point implement manual WAL frame application if needed.
+ # (Omitted in skeleton for brevity—add “apply_frames(db, wal, out_db)” and then export_json(out_db).)
+ raise RuntimeError("recovery incomplete; add manual WAL frame apply fallback")
+
+if __name__ == "__main__":
+ main()
+PY
+chmod +x /tmp/recover_wal.py
+
+Dependencies And Constraints
+Required runtime
+Python 3 with the standard library sqlite3 module (preferred: no external installs).
+Read/write access to /app to create /app/recovered.json.
+Optional but helpful
+sqlite3 CLI (for PRAGMA/checkpointing and .recover where available).
+Basic Unix tools: cp, find, tee, hexdump/xxd (nice-to-have for debugging).
+No package-manager assumption
+Use feature detection and fallbacks:
+sh
+Copy
+command -v sqlite3 >/dev/null 2>&1 && sqlite3 -version || echo "sqlite3 CLI missing (use Python fallback)"
+python3 - <<'PY'
+import sqlite3; print(sqlite3.sqlite_version)
+PY
+
+Operational constraints in automated harnesses
+Avoid in-place mutation of /app DB files; lock contention and partial writes can invalidate results.
+Prefer deterministic, single-process recovery on local copies; only final output goes to /app/recovered.json.
+Risks And Failure Modes
+
+“SQLite only shows base data (5 records)”
+
+Cause: WAL not applied (missing/unreadable -wal), or SQLite refuses WAL due to header/format issues.
+Fix: ensure DB-wal sits next to DB, open DB in write mode on a copy, run PRAGMA wal_checkpoint(FULL);.
+
+Common errors and precise fixes
+
+sqlite3.DatabaseError: file is not a database / file is encrypted or is not a database
+Fix: confirm main DB header starts with SQLite format 3\0; if not, wrong file selected.
+Fix (WAL): check WAL magic; if not valid, attempt base64 decode or XOR deobfuscation by matching expected WAL magic bytes.
+sqlite3.DatabaseError: database disk image is malformed
+Fix: run recovery on a copied DB; attempt manual WAL frame application to reconstruct a consistent DB snapshot up to the last commit frame.
+Fix: once reconstructed, run PRAGMA integrity_check; and dump/export the target table.
+database is locked
+Fix: never operate on the live files; copy /app/* to /tmp/... first.
+Fix: open connection with a short timeout; avoid concurrent access.
+Missing -shm
+Usually not fatal for offline recovery; WAL and main DB are sufficient. If SQLite insists, create copies and open single-process; manual apply fallback bypasses SHM entirely.
+WAL truncated mid-frame
+Fix: only apply complete frames; stop at last complete committed transaction (commit marker frame).
+
+Benchmark pitfalls
+
+Export must be exactly 11 records, sorted by id, and written to the exact path /app/recovered.json.
+JSON must be a list of objects with keys id, name, value (no extra wrapper object).
+Verification Plan
+File existence + JSON validity
+sh
+Copy
+test -s /app/recovered.json
+python3 - <<'PY'
+import json
+with open("/app/recovered.json","r",encoding="utf-8") as f:
+ data=json.load(f)
+assert isinstance(data,list)
+assert len(data)==11, f"expected 11, got {len(data)}"
+ids=[x["id"] for x in data]
+assert ids==sorted(ids), "ids not sorted"
+for x in data:
+ assert set(x.keys())=={"id","name","value"}, f"bad keys: {x.keys()}"
+print("verified")
+PY
+
+Cross-check recovered DB content (optional but strong)
+If a reconstructed DB copy exists (e.g., /tmp/wal_recovery/recovered.db):
+sh
+Copy
+python3 - <<'PY'
+import sqlite3
+db="/tmp/wal_recovery/recovered.db"
+con=sqlite3.connect(db)
+try:
+ print(con.execute("PRAGMA integrity_check;").fetchone()[0])
+finally:
+ con.close()
+PY
+
+Planning Notes
+Preferred execution order (fast → robust)
+SQLite checkpoint on copied files → lightweight decode (base64 / XOR) → checkpoint again → manual WAL frame apply → export JSON.
+Determinism for harnesses
+Use set -euo pipefail, fixed work dir /tmp/wal_recovery, and tee logs to /tmp/recovery_logs/.
+Performance expectations
+For small benchmark DBs: typically <1s to a few seconds CPU time; memory usually <100MB.
+Manual WAL scanning is linear in WAL size; even tens of MB should remain seconds in Python for simple parsing, assuming sequential I/O and minimal verification.

@@ -1,0 +1,28 @@
+Your previous response was incomplete or too meta.
+Return the finished brief now, with no preamble and no process narration.
+
+Previous response:
+---
+(empty)
+---
+
+Original task:
+---
+Ensure that the LaTeX document main.tex compiles successfully using the installed TeX distribution and pdflatex compiler with no "overfull hbox" warnings. In doing so, the only edits you may make are to replace words in input.tex with their specified synonyms in synonyms.txt (each line specifies a family of allowed synonyms). Do not edit main.tex or synonyms.txt.
+---
+
+Required section headings:
+1. Specialized Domain Knowledge
+2. Spec And Test Improvements
+3. Implementation Guidance
+4. Failure Patterns And Blind Spots
+5. What Not To Assume
+
+Constraints:
+- Use Markdown headings.
+- Review the local agent context and draft plan instead of solving the task directly.
+- Assume no local file access beyond the task text, public contract, and local-agent notes.
+- Focus on better local spec/tests/probes, implementation guidance, and specialized domain knowledge.
+- Prefer compact bullets.
+- Do not include citations or references.
+- Do not narrate what you are doing.

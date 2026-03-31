@@ -1,0 +1,7 @@
+I am updating the research plan to focus on evaluating the agent's approach for extracting player moves from the video, ensuring all contract requirements are met, identifying potential risks like OCR errors or misidentification of commands, and suggesting improvements such as robust input detection and clear normalization steps.
+Plan edited...
+Download the YouTube video and any available transcript files.
+Inspect transcript and captions for player command lines.
+If needed, extract video frames and run OCR on terminal text.
+Parse and normalize detected commands into one-per-line format.
+Write the final list to /app/solution.txt and verify order.

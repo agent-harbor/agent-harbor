@@ -1,0 +1,22 @@
+Traceback (most recent call last):
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 521, in run
+    await self._execute_agent()
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 268, in _execute_agent
+    await asyncio.wait_for(
+    ...<6 lines>...
+    )
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 507, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 584, in run
+    monitor = await self._monitor_until_done_or_pass(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+    )
+    ^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 1455, in _monitor_until_done_or_pass
+    await asyncio.sleep(5)
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError

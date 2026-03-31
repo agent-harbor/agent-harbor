@@ -1,0 +1,35 @@
+Your previous response was incomplete or too meta.
+            Return the finished brief now, with no preamble and no process narration.
+
+            Previous response:
+            ---
+            I am updating the research plan to provide high-level corrective guidance for the TerminalBench 'sqlite-with-gcov' task, ensuring it reviews the local agent's context and draft plan, and corrects any steps that claim to inspect files, execute commands, solve the task directly, or draft final artifacts.
+Plan edited...
+Inspect the vendored tarball layout and extract to /app/sqlite
+Determine build system and required toolchain availability
+Configure and compile SQLite with gcov coverage flags
+Install or symlink the sqlite3 binary into a writable PATH directory
+Validate sqlite3 execution and confirm gcov coverage artifacts
+            ---
+
+            Original task:
+            ---
+            Compile SQLite in /app/sqlite with gcov instrumentation and make it available in the PATH.
+The SQLite source snapshot is pre-vendored at /app/vendor/sqlite-fossil-release.tar.gz; use it instead of fetching sources over the network.
+            ---
+
+            Required section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Use Markdown headings.
+            - Review the local agent context and draft plan instead of solving the task directly.
+            - Assume no local file access beyond the task text, public contract, and local-agent notes.
+            - Focus on better local spec/tests/probes, implementation guidance, and specialized domain knowledge.
+            - Prefer compact bullets.
+            - Do not include citations or references.
+            - Do not narrate what you are doing.

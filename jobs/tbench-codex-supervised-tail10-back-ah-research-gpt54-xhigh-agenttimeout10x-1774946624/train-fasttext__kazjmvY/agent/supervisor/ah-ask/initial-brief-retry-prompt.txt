@@ -1,0 +1,32 @@
+Your previous response was incomplete or too meta.
+            Return the finished brief now, with no preamble and no process narration.
+
+            Previous response:
+            ---
+            (empty)
+            ---
+
+            Original task:
+            ---
+            Please train a fasttext model on the yelp data in the data/ folder.
+
+The final model size needs to be less than 150MB but get at least 0.62 accuracy on a private test set that comes from the same yelp review distribution.
+
+The model should be saved as /app/model.bin
+            ---
+
+            Required section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Use Markdown headings.
+            - Review the local agent context and draft plan instead of solving the task directly.
+            - Assume no local file access beyond the task text, public contract, and local-agent notes.
+            - Focus on better local spec/tests/probes, implementation guidance, and specialized domain knowledge.
+            - Prefer compact bullets.
+            - Do not include citations or references.
+            - Do not narrate what you are doing.

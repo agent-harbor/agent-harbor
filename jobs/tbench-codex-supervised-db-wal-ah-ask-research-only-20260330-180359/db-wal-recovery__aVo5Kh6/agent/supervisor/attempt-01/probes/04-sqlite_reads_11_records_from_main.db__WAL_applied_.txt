@@ -1,0 +1,1 @@
+sqlite sees 5 records (expected 11); WAL may not be repaired/decrypted

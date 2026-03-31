@@ -1,0 +1,7 @@
+I am updating the research plan to include the development of a metacircular evaluator in eval.scm that reads a file path from STDIN, interprets the specified Scheme file, redirects input and output appropriately, and matches the behavior of interp.py, including handling all test programs and self-interpretation.
+Plan edited...
+Examine interp.py and all test/*.scm to understand language semantics.
+Design eval.scm to read one-line filepath and redirect remaining stdin.
+Implement metacircular evaluator supporting test language features.
+Verify eval.scm by running all test programs and self-interpretation.
+Iterate on failures and ensure I/O and environment behavior match interp.py.

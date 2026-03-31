@@ -1,0 +1,28 @@
+{
+    "id": "2908c0c4-1c27-4644-8de5-2c26a431e7fe",
+    "started_at": "2026-03-31T11:46:51.196267",
+    "finished_at": null,
+    "n_total_trials": 9,
+    "stats": {
+        "n_trials": 1,
+        "n_errors": 1,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 0,
+                "n_errors": 1,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "reward_stats": {},
+                "exception_stats": {
+                    "CancelledError": [
+                        "build-pov-ray__Vk84VXE"
+                    ]
+                }
+            }
+        }
+    },
+    "trial_results": []
+}

@@ -268,6 +268,34 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   private static readonly STREAMING_POLL_INTERVAL_MS = 50;
 
   /**
+   * Additional grace period for transient ChatGPT status text before giving up.
+   */
+  private static readonly STATUS_STABILITY_THRESHOLD_MS = 30000;
+
+  /**
+   * Resolve how long prompt submission should wait for useful output.
+   *
+   * Regular ChatGPT replies can take longer than 30 seconds when the service is
+   * busy or when higher-effort models are selected. In those cases we should
+   * continue waiting up to the caller-specified timeout instead of treating a
+   * status-only placeholder as a completed response.
+   */
+  static responseWaitThresholds(timeoutMs: number, deepResearch?: boolean): {
+    stabilityThresholdMs: number;
+    statusStabilityThresholdMs: number;
+    maxWaitForResponseMs: number;
+  } {
+    const stabilityThresholdMs = deepResearch ? 60000 : 2000;
+    return {
+      stabilityThresholdMs,
+      statusStabilityThresholdMs: deepResearch
+        ? Math.max(ChatGptAdapter.STATUS_STABILITY_THRESHOLD_MS, stabilityThresholdMs)
+        : timeoutMs,
+      maxWaitForResponseMs: timeoutMs,
+    };
+  }
+
+  /**
    * Submit a prompt and receive streaming events.
    *
    * This method:
@@ -277,7 +305,8 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * 4. Sets up MutationObserver on the response container
    * 5. While streaming:
    *    - Yields 'text_delta' for each DOM mutation that adds text
-   * 6. Yields 'completed' when stop button disappears
+   * 6. Yields 'completed' when a meaningful response stabilizes, or 'failed'
+   *    if the timeout expires without any usable assistant text
    *
    * The streaming observation uses a MutationObserver in the page context to
    * capture text changes as they appear in the assistant's response container.
@@ -315,17 +344,23 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     let lastContent = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
-    // For deep research, use a much longer stability threshold since the
-    // response text may not change for minutes during the research phase.
-    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
-    // For regular queries, give up after 30s if no response appears.
-    // For deep research, wait the full timeout since research takes minutes.
-    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
+    let lastObservedRaw = '';
+    let lastObservedRawChangeTime = Date.now();
+    let sawAssistantActivity = false;
+    const { stabilityThresholdMs, statusStabilityThresholdMs, maxWaitForResponseMs } =
+      ChatGptAdapter.responseWaitThresholds(timeout, options?.deepResearch);
 
     while (Date.now() - startTime < timeout) {
-      const content = await this.extractLastResponseContent(frame, {
+      const responseState = await this.extractLastResponseState(frame, {
         deepResearch: options?.deepResearch,
       });
+      const { rawText, meaningfulText: content } = responseState;
+
+      if (rawText && rawText !== prompt && !prompt.startsWith(rawText) && rawText !== lastObservedRaw) {
+        lastObservedRaw = rawText;
+        lastObservedRawChangeTime = Date.now();
+        sawAssistantActivity = true;
+      }
 
       if (content && content !== prompt && !prompt.startsWith(content)) {
         if (content !== lastContent) {
@@ -347,7 +382,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
           break;
         }
-      } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
+      } else if (!sawAssistantActivity && Date.now() - startTime > maxWaitForResponseMs) {
         // For deep research, check if research is still in progress before
         // giving up. The stop button disappears early but the research
         // continues in the background (shown as a progress bar/plan).
@@ -367,6 +402,11 @@ export class ChatGptAdapter extends ChatServiceAdapter {
         if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
           break;
         }
+      } else if (sawAssistantActivity) {
+        const streaming = await this.isStreaming(frame);
+        if (!streaming && Date.now() - lastObservedRawChangeTime > statusStabilityThresholdMs) {
+          break;
+        }
       }
 
       // Poll less frequently for deep research (every 5s instead of 50ms)
@@ -376,16 +416,81 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     const durationMs = Date.now() - startTime;
+    if (!lastContent.trim()) {
+      const statusDetail = lastObservedRaw
+        ? ` Last visible assistant text was: ${JSON.stringify(lastObservedRaw)}.`
+        : '';
+      yield {
+        event: 'failed',
+        error: `No meaningful response captured before timeout of ${timeout} ms.${statusDetail}`,
+        errorCode: 'EmptyResponse',
+        recoverable: true,
+      } as ChatStreamEvent;
+      return;
+    }
     yield { event: 'completed', durationMs } as ChatStreamEvent;
   }
 
   /**
-   * Extract the text content of the last assistant response from the DOM.
+   * Normalize extracted assistant text so control chrome does not leak into
+   * the captured answer.
    */
-  private async extractLastResponseContent(
+  private static normalizeExtractedText(text: string): string {
+    return text
+      .replace(/\u200B/g, '')
+      .replace(/\r/g, '')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Detect short transient status text that ChatGPT renders before the real
+   * answer appears.
+   */
+  private static looksLikeTransientStatus(text: string): boolean {
+    const normalized = ChatGptAdapter.normalizeExtractedText(text).toLowerCase();
+    if (!normalized) {
+      return true;
+    }
+
+    const compact = normalized.replace(/\s+/g, ' ');
+    if (
+      compact.includes('researching...') ||
+      compact.includes('stop research') ||
+      compact.includes('stop generating') ||
+      compact.includes('stop response')
+    ) {
+      return true;
+    }
+
+    if (
+      /^(i(?:'|’)?m|i am)\s+(checking|reviewing|investigating|working|updating|analyzing|producing)\b/.test(
+        compact,
+      ) &&
+      compact.length < 400
+    ) {
+      return true;
+    }
+
+    return (
+      compact.startsWith('producing the brief') ||
+      compact.startsWith('working on the recovery') ||
+      compact.startsWith('updating the research plan')
+    );
+  }
+
+  /**
+   * Extract the last assistant response from the DOM.
+   *
+   * Returns both the raw visible assistant text and a filtered meaningful
+   * version that excludes transient ChatGPT status text.
+   */
+  private async extractLastResponseState(
     frame: Frame,
     options?: { deepResearch?: boolean },
-  ): Promise<string> {
+  ): Promise<{ rawText: string; meaningfulText: string }> {
     // For deep research, the report is rendered inside a nested iframe
     // (about:blank frame named "root" inside the deep research sandbox).
     if (options?.deepResearch) {
@@ -412,56 +517,112 @@ export class ChatGptAdapter extends ChatServiceAdapter {
           // Only return content if it's substantial (not just research plan steps).
           // During active research, the frame shows the plan (~300 chars);
           // the final report is typically 1000+ chars.
-          if (text.length > 500) return text;
+          const normalized = ChatGptAdapter.normalizeExtractedText(text);
+          if (normalized.length > 500 && !ChatGptAdapter.looksLikeTransientStatus(normalized)) {
+            return { rawText: normalized, meaningfulText: normalized };
+          }
         } catch {
           /* cross-origin or detached frame */
         }
       }
     }
 
-    return frame.evaluate(() => {
-      // Strategy 1: ChatGPT's data-message-author-role attribute
-      const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
-      if (assistantMessages.length > 0) {
-        const last = assistantMessages[assistantMessages.length - 1];
-        // Look for markdown content within the message
-        const markdown =
-          last.querySelector('.markdown') ||
-          last.querySelector('[class*="markdown"]') ||
-          last.querySelector('.prose');
-        if (markdown) {
-          const text = markdown.textContent?.trim();
-          if (text) return text;
+    const rawText = ChatGptAdapter.normalizeExtractedText(
+      await frame.evaluate(() => {
+        const normalizeText = (value: string): string =>
+          value
+            .replace(/\u200B/g, '')
+            .replace(/\r/g, '')
+            .replace(/[ \t]+\n/g, '\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .replace(/[ \t]{2,}/g, ' ')
+            .trim();
+
+        const extractVisibleText = (root: Element | null): string => {
+          if (!root) {
+            return '';
+          }
+
+          const clone = root.cloneNode(true) as Element;
+          clone
+            .querySelectorAll(
+              [
+                'button',
+                'nav',
+                'script',
+                'style',
+                'svg',
+                '[role="button"]',
+                '[role="status"]',
+                '[aria-hidden="true"]',
+                '[data-testid="stop-button"]',
+              ].join(', '),
+            )
+            .forEach(node => node.remove());
+
+          const text = (clone as HTMLElement).innerText || clone.textContent || '';
+          return normalizeText(text);
+        };
+
+        // Strategy 1: ChatGPT's data-message-author-role attribute
+        const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
+        if (assistantMessages.length > 0) {
+          const last = assistantMessages[assistantMessages.length - 1];
+          const markdownCandidates = [
+            last.querySelector('.markdown'),
+            last.querySelector('[class*="markdown"]'),
+            last.querySelector('.prose'),
+            last.querySelector('[data-testid="conversation-turn-response"]'),
+          ];
+
+          for (const candidate of markdownCandidates) {
+            const text = extractVisibleText(candidate);
+            if (text) {
+              return text;
+            }
+          }
+
+          const text = extractVisibleText(last);
+          if (text) {
+            return text;
+          }
         }
-        const text = last.textContent?.trim();
-        if (text) return text;
-      }
 
-      // Strategy 2: Look for assistant response containers
-      const responseSelectors = [
-        '[data-testid="conversation-turn-response"]',
-        '.agent-turn .markdown',
-        '.group\\/conversation-turn .markdown',
-      ];
-      for (const sel of responseSelectors) {
-        const elements = document.querySelectorAll(sel);
-        if (elements.length > 0) {
-          const last = elements[elements.length - 1];
-          const text = last.textContent?.trim();
-          if (text) return text;
+        // Strategy 2: Look for assistant response containers
+        const responseSelectors = [
+          '[data-testid="conversation-turn-response"]',
+          '.agent-turn .markdown',
+          '.group\\/conversation-turn .markdown',
+        ];
+        for (const sel of responseSelectors) {
+          const elements = document.querySelectorAll(sel);
+          if (elements.length > 0) {
+            const last = elements[elements.length - 1];
+            const text = extractVisibleText(last);
+            if (text) {
+              return text;
+            }
+          }
         }
-      }
 
-      // Strategy 3: Last markdown content block
-      const markdownBlocks = document.querySelectorAll('.markdown, .prose');
-      if (markdownBlocks.length > 0) {
-        const last = markdownBlocks[markdownBlocks.length - 1];
-        const text = last.textContent?.trim();
-        if (text) return text;
-      }
+        // Strategy 3: Last markdown content block
+        const markdownBlocks = document.querySelectorAll('.markdown, .prose');
+        if (markdownBlocks.length > 0) {
+          const last = markdownBlocks[markdownBlocks.length - 1];
+          const text = extractVisibleText(last);
+          if (text) {
+            return text;
+          }
+        }
 
-      return '';
-    });
+        return '';
+      }),
+    );
+
+    return {
+      rawText,
+      meaningfulText: ChatGptAdapter.looksLikeTransientStatus(rawText) ? '' : rawText,
+    };
   }
 
   /**
@@ -1377,9 +1538,23 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
    */
   async setDeepResearch(frame: Frame, enabled: boolean): Promise<void> {
-    if (!enabled) return;
-
     const page = frame.page();
+    const researchToggle = await frame.$(chatGptFeatureSelectors.researchToggle);
+
+    // Strategy 0 (direct toggle): Some ChatGPT layouts expose Deep Research as
+    // a dedicated composer toggle button with aria-pressed state.
+    if (researchToggle && (await researchToggle.isVisible())) {
+      const currentlyEnabled = await this.isDeepResearchEnabled(frame);
+      if (currentlyEnabled !== enabled) {
+        await researchToggle.click();
+        await page.waitForTimeout(200);
+      }
+      return;
+    }
+
+    if (!enabled) {
+      return;
+    }
 
     // Strategy 1 (current UI, 2026-03): Click the composer-btn button
     // (aria-label="Add files and more") in the prompt area, then select
@@ -1450,7 +1625,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     throw ChatError.elementNotFound(
-      'Deep Research mode',
+      'Research toggle button',
       'Could not find Deep Research in composer menu or model selector',
     );
   }

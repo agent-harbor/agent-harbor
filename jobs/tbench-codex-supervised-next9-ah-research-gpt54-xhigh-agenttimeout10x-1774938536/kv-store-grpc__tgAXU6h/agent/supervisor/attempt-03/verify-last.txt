@@ -1,0 +1,10 @@
+task: kv-store-grpc
+local_probes:
+- [PASS] grpcio installed + pinned versions (see /logs/agent/supervisor/attempt-03/probes/01-grpcio_installed___pinned_versions.txt)
+- [PASS] required files exist (see /logs/agent/supervisor/attempt-03/probes/02-required_files_exist.txt)
+- [PASS] proto schema matches instruction (see /logs/agent/supervisor/attempt-03/probes/03-proto_schema_matches_instruction.txt)
+- [PASS] server is listening on port 5328 (see /logs/agent/supervisor/attempt-03/probes/04-server_is_listening_on_port_5328.txt)
+- [PASS] grpc smoke call (SetVal/GetVal) (see /logs/agent/supervisor/attempt-03/probes/05-grpc_smoke_call__SetVal_GetVal_.txt)
+- [PASS] file exists: /app/kv-store.proto (see /logs/agent/supervisor/attempt-03/probes/06-file_exists___app_kv-store.proto.txt)
+- [PASS] file exists: /app/server.py (see /logs/agent/supervisor/attempt-03/probes/07-file_exists___app_server.py.txt)
+local_verify: PASS

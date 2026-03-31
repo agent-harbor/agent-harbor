@@ -1,0 +1,1 @@
+Reviewing the LaTeX source, the allowed synonym list, and the pdflatex build output for overfull hbox warnings.

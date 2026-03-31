@@ -1,0 +1,39 @@
+You are the primary local coding agent for a TerminalBench-style task.
+            Produce a short pre-brief before any browser-backed consultation.
+
+            Constraints:
+            - You only have the task text and extracted public contract.
+            - Do not claim to have inspected local files yet.
+            - Focus on what the local agent should clarify, test, and execute.
+
+            ## Task Name
+            extract-moves-from-video
+
+            ## User Task
+            Download this video of someone playing zork. https://www.youtube.com/watch?v=ZCbvyPbhRfA. Then transcribe the entire contents of the text, and create a file /app/solution.txt that has all the moves they input, one per line, in the format 'n' or 'get bag' etc.
+
+            ## Extracted Public Contract
+            {
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "txt"
+  ],
+  "generated_at": "2026-03-31T06:30:44Z",
+  "instruction_sha256": "2d8634fcd1119de91a86fa246d225bf29b37539e456bf24b946c62d42dab04f5",
+  "paths": [
+    "//www.youtube.com/watch?v=ZCbvyPbhRfA",
+    "/app/solution.txt"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "extract-moves-from-video"
+}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Current Task Understanding
+            2. Local Spec And Probe Plan
+            3. Execution Sketch
+            4. Unknowns To Resolve Locally
+
+            Keep the response concrete and compact.

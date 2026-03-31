@@ -1,0 +1,42 @@
+You are reviewing the local agent's context and draft plan for a TerminalBench-style task.
+            The local agent has repository/container access. You do not.
+            Do not claim to inspect local files, run commands, or know hidden verifier output.
+            Do not try to solve the task yourself, do not draft final artifacts, and do not pretend you can execute commands.
+            Produce the completed guidance immediately with no preamble and no follow-up questions.
+
+            ## Task Name
+            sqlite-with-gcov
+
+            ## User Task
+            Compile SQLite in /app/sqlite with gcov instrumentation and make it available in the PATH.
+The SQLite source snapshot is pre-vendored at /app/vendor/sqlite-fossil-release.tar.gz; use it instead of fetching sources over the network.
+
+            ## Extracted Public Contract
+            - Paths: ['/app/sqlite', '/app/vendor/sqlite-fossil-release.tar.gz']
+            - Ports: []
+            - Formats/Tokens: ['gz', 'sqlite']
+
+            ## Local Agent Context And Draft Plan
+            WARNING: proceeding, even though we could not update PATH: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: "/tmp/ah-supervised-codex-self-research")
+{"type":"thread.started","thread_id":"019d4348-ed1e-7792-8463-cd7b1f3aa5d3"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"## Current Task Understanding\n\nBuild an instrumented `sqlite3` from the vendored source archive at `/app/vendor/sqlite-fossil-release.tar.gz`, place the source/build tree at `/app/sqlite`, and ensure the resulting `sqlite3` command is reachable through `PATH`. No network fetch should be needed.\n\n## Local Spec And Probe Plan\n\n- Confirm whether `/app/sqlite` already exists, is empty, or contains a prior extraction/build.\n- Inspect the tarball layout to see the top-level directory name and whether it includes a `configure` script, `Makefile`, or alternative build entrypoint.\n- Check which install locations are writable and already on `PATH` (`/usr/local/bin`, `/usr/bin`, or a task-specific bin dir).\n- Verify toolchain availability: `cc`/`gcc`, `make`, and `gcov`.\n- Determine the right coverage flags for this build, likely `-O0 --coverage` or `-fprofile-arcs -ftest-coverage`.\n\n## Execution Sketch\n\n1. Extract `/app/vendor/sqlite-fossil-release.tar.gz` into `/app/sqlite` without fetching anything.\n2. Configure/build SQLite with gcov instrumentation in `CFLAGS`/`LDFLAGS`.\n3. Build the CLI shell binary `sqlite3`.\n4. Make it available in `PATH`, preferably by installing or symlinking into an existing PATH directory.\n5. Validate with:\n   - `sqlite3 --version`\n   - a trivial SQL command\n   - confirmation that coverage artifacts are produced (`.gcno` after build, `.gcda` after execution).\n\n## Unknowns To Resolve Locally\n\n- Whether `/app/sqlite` should be created fresh or updated in place.\n- Whether the vendored snapshot is autoconf-based or requires a different SQLite build path.\n- Which PATH directory is writable in this environment.\n- Whether the task expects only the `sqlite3` executable in PATH, or also headers/libs installed system-wide."}}
+{"type":"turn.completed","usage":{"input_tokens":12139,"cached_input_tokens":10624,"output_tokens":932}}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Review the local agent context and draft plan above.
+            - Give guidance to improve the local agent's spec/tests/probes and implementation plan.
+            - Include specialized domain knowledge only when it materially improves completion odds.
+            - Assume no local file access beyond the visible task text and public contract above.
+            - Prefer compact bullets over long prose.
+            - Do not include citations, references, or source attributions.
+            - Do not narrate what you are doing.
+            - A response that omits the required headings is invalid.

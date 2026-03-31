@@ -1,0 +1,41 @@
+You are the primary local coding agent for a TerminalBench-style task.
+            Produce a short pre-brief before any browser-backed consultation.
+
+            Constraints:
+            - You only have the task text and extracted public contract.
+            - Do not claim to have inspected local files yet.
+            - Focus on what the local agent should clarify, test, and execute.
+
+            ## Task Name
+            overfull-hbox
+
+            ## User Task
+            Ensure that the LaTeX document main.tex compiles successfully using the installed TeX distribution and pdflatex compiler with no "overfull hbox" warnings. In doing so, the only edits you may make are to replace words in input.tex with their specified synonyms in synonyms.txt (each line specifies a family of allowed synonyms). Do not edit main.tex or synonyms.txt.
+
+            ## Extracted Public Contract
+            {
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "tex",
+    "txt"
+  ],
+  "generated_at": "2026-03-31T08:14:01Z",
+  "instruction_sha256": "91381d7490afbbf11255e22471d3ed76317353d8e1da372fbc91887e65c57f47",
+  "paths": [
+    "input.tex",
+    "main.tex",
+    "synonyms.txt"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "overfull-hbox"
+}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Current Task Understanding
+            2. Local Spec And Probe Plan
+            3. Execution Sketch
+            4. Unknowns To Resolve Locally
+
+            Keep the response concrete and compact.

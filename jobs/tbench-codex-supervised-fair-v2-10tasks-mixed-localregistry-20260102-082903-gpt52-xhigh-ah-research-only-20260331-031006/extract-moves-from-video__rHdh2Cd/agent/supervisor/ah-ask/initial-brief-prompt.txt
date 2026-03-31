@@ -1,0 +1,30 @@
+You are assisting an automated TerminalBench-style coding harness.
+Produce the completed brief immediately. Do not narrate what you are
+checking, do not describe future actions, and do not ask follow-up
+questions.
+
+## Task Name
+extract-moves-from-video
+
+## User Task
+Download this video of someone playing zork. https://www.youtube.com/watch?v=ZCbvyPbhRfA. Then transcribe the entire contents of the text, and create a file /app/solution.txt that has all the moves they input, one per line, in the format 'n' or 'get bag' etc.
+
+## Extracted Public Contract
+- Paths: ['//www.youtube.com/watch?v=ZCbvyPbhRfA', '/app/solution.txt']
+- Ports: []
+- Formats/Tokens: ['txt']
+
+## Output Requirements
+Return Markdown with exactly these section headings:
+1. Technical Approach
+2. Dependencies And Constraints
+3. Risks And Failure Modes
+4. Verification Plan
+5. Planning Notes
+
+Constraints:
+- Be specific and actionable.
+- Prefer compact bullets over long prose.
+- Focus on correctness and benchmark pitfalls.
+- Do not say "I'm checking", "I will inspect", or similar progress narration.
+- A response that omits the required headings is invalid.

@@ -1,0 +1,5 @@
+task: sparql-university
+local_probes:
+- [PASS] file exists: /app/solution.sparql (see /logs/agent/supervisor/attempt-01/probes/01-file_exists___app_solution.sparql.txt)
+- [PASS] file exists: /app/university_graph.ttl (see /logs/agent/supervisor/attempt-01/probes/02-file_exists___app_university_graph.ttl.txt)
+local_verify: UNAVAILABLE

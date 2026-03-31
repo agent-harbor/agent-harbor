@@ -1,0 +1,7 @@
+I am updating the research plan to incorporate your request for finalized reviewer guidance for the 'make-mips-interpreter' TerminalBench-style task, ensuring all specified constraints and evaluation criteria are addressed.
+Plan edited...
+Analyze the provided ELF and source to determine MIPS ABI details.
+Identify the minimal syscall subset Doom uses from source and binary.
+Design a Node.js memory/ELF loader and MIPS execution core.
+Map guest syscalls to Node APIs and implement filesystem stubs.
+Implement framebuffer capture and validate first-frame output.

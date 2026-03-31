@@ -1,0 +1,35 @@
+{
+    "id": "48b42547-74ae-4638-8ee5-f4204533999d",
+    "started_at": "2026-03-31T14:29:01.008467",
+    "finished_at": "2026-03-31T16:25:06.961125",
+    "n_total_trials": 5,
+    "stats": {
+        "n_trials": 5,
+        "n_errors": 0,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 5,
+                "n_errors": 0,
+                "metrics": [
+                    {
+                        "mean": 0.6
+                    }
+                ],
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "extract-moves-from-video__Sj9aPYc",
+                            "kv-store-grpc__tgAXU6h",
+                            "mteb-leaderboard__Vi4NYWb"
+                        ],
+                        "0.0": [
+                            "make-mips-interpreter__7JyyHxq",
+                            "overfull-hbox__gWZ9dpf"
+                        ]
+                    }
+                },
+                "exception_stats": {}
+            }
+        }
+    }
+}

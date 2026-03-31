@@ -1,0 +1,39 @@
+#+TITLE: Harbor Trial Supervisor Status
+
+* Trial
+  :PROPERTIES:
+  :agent: codex-supervised
+  :model: gpt-5.2
+  :model_reasoning_effort: xhigh
+  :max_revisions: 3
+  :black_box_verifier: False
+  :verify_interval_sec: 120
+  :stall_timeout_sec: 300
+  :attempt_timeout_sec: 900
+  :END:
+
+* Attempts
+
+** Attempt 01
+   - state: started
+   - note: dir=attempt-01
+
+** Attempt 01
+   - state: failed
+   - note: verify failed (consecutive=1, local_available=True, black_box=False)
+
+** Attempt 02
+   - state: started
+   - note: dir=attempt-02
+
+** Attempt 02
+   - state: failed
+   - note: verify failed (consecutive=2, local_available=True, black_box=False)
+
+** Attempt 03
+   - state: started
+   - note: dir=attempt-03
+
+** Attempt 03
+   - state: failed
+   - note: verify failed (consecutive=3, local_available=True, black_box=False)

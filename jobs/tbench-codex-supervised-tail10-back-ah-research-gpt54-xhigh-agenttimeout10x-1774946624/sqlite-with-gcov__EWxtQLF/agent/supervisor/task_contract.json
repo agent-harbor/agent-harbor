@@ -1,0 +1,16 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "gz",
+    "sqlite"
+  ],
+  "generated_at": "2026-03-31T09:45:43Z",
+  "instruction_sha256": "b6ba9acf62292bc2a0bab40d4805b3abceededbb0ccd4477a1ce9ccc42c14dd9",
+  "paths": [
+    "/app/sqlite",
+    "/app/vendor/sqlite-fossil-release.tar.gz"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "sqlite-with-gcov"
+}

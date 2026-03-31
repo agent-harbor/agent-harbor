@@ -1,0 +1,5 @@
+returncode: 1
+stdout_empty: True
+stderr_empty: False
+
+Error: [chatgpt] Error: RPC error (code -32001): Element not found: Could not find Deep Research in composer menu or model selector (Research toggle button)

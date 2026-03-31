@@ -1,0 +1,41 @@
+You are reviewing the local agent's context and draft plan for a TerminalBench-style task.
+            The local agent has repository/container access. You do not.
+            Do not claim to inspect local files, run commands, or know hidden verifier output.
+            Do not try to solve the task yourself, do not draft final artifacts, and do not pretend you can execute commands.
+            Produce the completed guidance immediately with no preamble and no follow-up questions.
+
+            ## Task Name
+            overfull-hbox
+
+            ## User Task
+            Ensure that the LaTeX document main.tex compiles successfully using the installed TeX distribution and pdflatex compiler with no "overfull hbox" warnings. In doing so, the only edits you may make are to replace words in input.tex with their specified synonyms in synonyms.txt (each line specifies a family of allowed synonyms). Do not edit main.tex or synonyms.txt.
+
+            ## Extracted Public Contract
+            - Paths: ['input.tex', 'main.tex', 'synonyms.txt']
+            - Ports: []
+            - Formats/Tokens: ['tex', 'txt']
+
+            ## Local Agent Context And Draft Plan
+            WARNING: proceeding, even though we could not update PATH: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: "/tmp/ah-supervised-codex-self-research")
+{"type":"thread.started","thread_id":"019d42f4-6766-7d23-b8bb-dd90f04c2910"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"## Current Task Understanding\n\nThe local agent needs to make `main.tex` compile with the installed `pdflatex` toolchain and eliminate all `Overfull \\hbox` warnings. The only permitted changes are word-for-word replacements inside `input.tex`, and every replacement must stay within the allowed synonym families defined in `synonyms.txt`. `main.tex` and `synonyms.txt` must remain untouched.\n\n## Local Spec And Probe Plan\n\nStart by inspecting `main.tex`, `input.tex`, and `synonyms.txt` to confirm how `input.tex` is included and how synonym families are encoded. Then run `pdflatex` on `main.tex`, capture the log, and locate any `Overfull \\hbox` warnings with their line references and surrounding text. From there, identify candidate words in the affected text that can be swapped for shorter allowed synonyms, make only those substitutions in `input.tex`, and recompile until the document succeeds with no overfull hbox warnings.\n\n## Execution Sketch\n\n1. Read the three task files and understand the synonym constraints.\n2. Compile `main.tex` with `pdflatex` and save the log.\n3. Extract each `Overfull \\hbox` warning and map it back to the corresponding text in `input.tex`.\n4. Choose valid synonym substitutions that reduce line width without changing files outside `input.tex`.\n5. Recompile and repeat until compilation succeeds cleanly and the log contains no `Overfull \\hbox`.\n\n## Unknowns To Resolve Locally\n\n- Whether `main.tex` already compiles and only needs warning cleanup, or currently fails outright.\n- How `synonyms.txt` represents each synonym family and whether directionality matters.\n- Which exact words in the overfull lines are legally replaceable.\n- Whether there are multiple independent overfull boxes requiring several coordinated substitutions."}}
+{"type":"turn.completed","usage":{"input_tokens":12161,"cached_input_tokens":3456,"output_tokens":621}}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Review the local agent context and draft plan above.
+            - Give guidance to improve the local agent's spec/tests/probes and implementation plan.
+            - Include specialized domain knowledge only when it materially improves completion odds.
+            - Assume no local file access beyond the visible task text and public contract above.
+            - Prefer compact bullets over long prose.
+            - Do not include citations, references, or source attributions.
+            - Do not narrate what you are doing.
+            - A response that omits the required headings is invalid.

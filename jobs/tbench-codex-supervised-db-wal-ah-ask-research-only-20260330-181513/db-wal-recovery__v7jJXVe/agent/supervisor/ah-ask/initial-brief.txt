@@ -1,0 +1,1 @@
+I’m checking the database files under `/apI’m checking the database files under /app and comparing what SQLite can read from the main database versus the WAL-related files.

@@ -1,0 +1,1 @@
+I’m checking the database files directly so the brief can be concrete about the corruption pattern and the safest recovery path.

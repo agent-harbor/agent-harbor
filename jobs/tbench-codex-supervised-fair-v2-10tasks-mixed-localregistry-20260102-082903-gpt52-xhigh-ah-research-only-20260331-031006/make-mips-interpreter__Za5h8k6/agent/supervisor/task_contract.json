@@ -1,0 +1,13 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-30T20:49:11Z",
+  "instruction_sha256": "d25c0ed6d4697c2b2e6fe047b6cd7317f640dc84d7457ccc9d3d1b4cf8021ffd",
+  "paths": [
+    "/app/doomgeneric_mips",
+    "/write"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "make-mips-interpreter"
+}

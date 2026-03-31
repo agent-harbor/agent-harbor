@@ -1,0 +1,28 @@
+Your previous response was incomplete or too meta.
+           Return the finished brief now, with no preamble and no process narration.
+
+           Previous response:
+           ---
+           Working on the image-to-code task and writing the computed result to the required output file.
+           ---
+
+           Original task:
+           ---
+           You're given an image of a pseudocode snippet at `/app/code.png`. Implement the intended logic of that snippet in any language and produce the same final value it would print. Write the result to `/app/output.txt`.
+- Hint:
+  - For helping you make sure your solution is correct, the correct answer starts with `bee26a`
+           ---
+
+           Required section headings:
+           1. Technical Approach
+           2. Dependencies And Constraints
+           3. Risks And Failure Modes
+           4. Verification Plan
+           5. Planning Notes
+
+           Constraints:
+           - Use Markdown headings.
+           - Be specific and actionable.
+           - Prefer compact bullets.
+           - Do not include citations or references.
+           - Do not narrate what you are doing.

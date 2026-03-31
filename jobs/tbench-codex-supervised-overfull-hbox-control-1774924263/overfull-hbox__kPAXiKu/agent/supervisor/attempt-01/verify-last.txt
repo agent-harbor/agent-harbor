@@ -1,0 +1,5 @@
+task: overfull-hbox
+local_probes:
+- [FAIL] protected files unchanged (main.tex, synonyms.txt): service "main" is not running (see /logs/agent/supervisor/attempt-01/probes/01-protected_files_unchanged__main.tex__synonyms.txt_.txt)
+- [FAIL] pdflatex compiles with no Overfull \\hbox warnings: service "main" is not running (see /logs/agent/supervisor/attempt-01/probes/02-pdflatex_compiles_with_no_Overfull___hbox_warnings.txt)
+local_verify: FAIL

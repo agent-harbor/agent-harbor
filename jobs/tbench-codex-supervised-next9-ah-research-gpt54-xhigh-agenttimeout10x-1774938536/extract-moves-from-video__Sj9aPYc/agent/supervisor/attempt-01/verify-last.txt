@@ -1,0 +1,4 @@
+task: extract-moves-from-video
+local_probes:
+- [PASS] file exists: /app/solution.txt (see /logs/agent/supervisor/attempt-01/probes/01-file_exists___app_solution.txt.txt)
+local_verify: UNAVAILABLE

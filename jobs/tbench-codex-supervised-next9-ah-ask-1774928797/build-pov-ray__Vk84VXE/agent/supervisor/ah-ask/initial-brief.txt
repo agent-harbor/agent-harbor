@@ -1,0 +1,1 @@
+I’m checkinThe proof itself looks straightforward; the current issue is the local toolchain, so I’m checking for any usable Coq binary before falling back to a file-only fix.

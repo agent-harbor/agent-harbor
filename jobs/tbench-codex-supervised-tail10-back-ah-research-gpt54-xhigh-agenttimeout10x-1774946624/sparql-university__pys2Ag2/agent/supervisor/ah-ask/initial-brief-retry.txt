@@ -1,0 +1,425 @@
+I am updating the research plan to incorporate your request for improved local spec, test, and implementation guidance, focusing on the SPARQL query requirements, EU country handling, and knowledge graph structure, as well as highlighting relevant domain knowledge and common pitfalls.
+ citations
+SPARQL Query Spec Review and Implementation Plan
+SPARQL Query Spec Review and Implementation Plan
+Specialized Domain Knowledge
+
+This task is fundamentally about translating a natural-language constraint set into a SPARQL 1.1 query that is robust to ontology modeling choices (classes vs. rank literals; direct vs. reified employment; direct vs. reified enrollment) and to aggregation pitfalls (duplicate joins, ambiguous “count” semantics). The key SPARQL capabilities implicated are grouping/aggregation (GROUP BY, HAVING, COUNT, GROUP_CONCAT) and existence tests for “at least one” conditions (commonly implemented using EXISTS or subqueries). SPARQL 1.1 defines aggregates, including COUNT and GROUP_CONCAT, and provides GROUP BY and HAVING to filter groups based on aggregate results.
+1
+
+Two aggregation details matter for correctness and test design:
+
+DISTINCT affects aggregates by applying duplicate elimination to the multiset of evaluated values before aggregation, per the SPARQL 1.1 evaluation model.
+1
+GROUP_CONCAT supports a scalar separator argument, but the order of concatenation “is not specified” by the standard, which means output ordering inside the concatenated country string is inherently nondeterministic unless a specific SPARQL engine offers a non-standard extension. Don’t write tests assuming a stable order in the concatenated list.
+2
+
+On the country dimension, the prompt defines EU membership “as of 2025-08-16” and says countries are represented as ISO 3166-1 alpha-2 two-letter string codes (example: Greece = "GR"). The European Union’s official site currently enumerates “EU countries (27)” (and provides the authoritative membership list).
+3
+ The ISO 3166 standard is maintained by the ISO 3166 Maintenance Agency and supports a recommended general-purpose two-letter “alpha-2” representation; the International Organization for Standardization explains that ISO 3166 country codes can be represented as alpha-2 (two-letter) codes.
+4
+
+Given those definitions, the “EU member state codes as of 2025-08-16” are expected to be the 27 member states listed on the EU site, mapped to their ISO 3166-1 alpha-2 codes. (This mapping should be treated as an explicit VALUES list to avoid fragile inference.)
+3
+
+Spec And Test Improvements
+
+Several parts of the natural-language spec are underspecified in ways that can cause multiple “reasonable” queries to differ (and therefore cause brittle tests). The most impactful spec clarifications to add—so that a single intended query is uniquely determined—are below.
+
+Clarify what “full professor” means in this graph. Common modeling patterns include (a) a dedicated class like :FullProfessor, (b) a rank property like :rank "FullProfessor", or (c) a more complex role node with type and timeframe. Without specifying this, an implementation must probe the ontology and instance data to detect the pattern.
+
+Clarify what “work in a department” means and how “current” is represented. If “current” employment uses interval semantics, tests should specify whether:
+
+open-ended employments are represented by a missing end date vs. a sentinel value, and
+“current on 2025-08-16” should be computed as startDate <= refDate AND (endDate absent OR endDate >= refDate) (the most typical interval interpretation).
+
+If the data uses a boolean status (e.g., :isCurrent true) instead of dates, tests should accept that as an equivalent alternative.
+
+Resolve the ambiguity in criterion 3 (the >10 students condition). The phrase “more than 10 students currently enrolled in any classes taught in that department” plausibly means either:
+
+Distinct students across the department’s classes (count people): COUNT(DISTINCT ?student) > 10, or
+Total enrollments across the department’s classes (count registrations): COUNT(DISTINCT ?enrollment) or COUNT(DISTINCT CONCAT(?student,?class)).
+
+Because the spec says “10 students” (not “10 enrollments”), tests should explicitly demand the distinct-student interpretation unless the task author intended otherwise.
+
+Clarify whether the “>10 students” department must also be in the EU. The literal reading is: “Among all departments they work in, at least one has >10…”, which does not explicitly restrict that department to EU-located universities. If the intended behavior is “a department in an EU university has >10…”, tests must state that; otherwise, allow the >10 condition on any worked-in department (EU or non-EU), while separately requiring at least one EU department for criterion 2.
+
+Define the “country where professor currently works” for output. The required return value is ?countries listing “all countries where the professor currently works in.” Tests should confirm whether:
+
+this is derived from the university’s country code, not the department’s physical campus, and
+if a professor works in multiple departments in the same country, that country appears once (implying GROUP_CONCAT(DISTINCT ?country ...) is correct per the prompt).
+
+Add test guidance for nondeterministic GROUP_CONCAT ordering. Since SPARQL does not specify GROUP_CONCAT output order, tests should treat the result as an unordered set serialized into a string (e.g., split by ", " and compare as sets) rather than comparing exact concatenation order.
+2
+
+Implementation Guidance
+
+Because ontology and instance data are in /app/university_graph.ttl and the environment/prefixes are unknown here, the implementation should be driven by probe queries that discover:
+
+the class(es) for professors and the representation of “full professor,”
+the predicates linking professors ↔ departments ↔ universities ↔ country codes,
+the predicates linking departments ↔ classes ↔ enrollments ↔ students, and
+the predicates representing “current” employment and “current” enrollment as of the reference date 2025-08-16.
+
+SPARQL 1.1 mechanics to rely on (authoritative behaviors):
+
+HAVING filters groups, analogous to FILTER filtering solutions, and must be used after GROUP BY when applying an aggregate threshold.
+1
+GROUP_CONCAT(?x ; separator=", ") uses the scalar separator argument, and DISTINCT applies to the aggregate’s input multiset.
+1
+Probe queries (to discover vocabulary, not to solve)
+
+Run these probes against the loaded graph to avoid guessing prefixes/properties. They are phrased generically; the local agent should edit only the dataset load mechanics, not the intent.
+
+sparql
+Copy
+# Probe A: what classes exist for people-like nodes?
+SELECT DISTINCT ?type (COUNT(*) AS ?n)
+WHERE { ?s a ?type }
+GROUP BY ?type
+ORDER BY DESC(?n)
+LIMIT 50
+
+sparql
+Copy
+# Probe B: find predicates attached to likely professor nodes (once professor class is known)
+SELECT DISTINCT ?p
+WHERE {
+ ?prof a ?ProfessorClass .
+ ?prof ?p ?o .
+}
+LIMIT 200
+
+sparql
+Copy
+# Probe C: find how country codes appear (the prompt says they are strings like "GR")
+SELECT DISTINCT ?p ?o
+WHERE {
+ ?x ?p ?o .
+ FILTER(isLiteral(?o) && REGEX(STR(?o), "^[A-Z]{2}$"))
+}
+LIMIT 200
+
+sparql
+Copy
+# Probe D: find enrollment-like structures (student ↔ class ↔ enrollment)
+SELECT DISTINCT ?p
+WHERE {
+ ?enroll ?p ?o .
+ FILTER(CONTAINS(LCASE(STR(?p)), "enroll") || CONTAINS(LCASE(STR(?p)), "student") || CONTAINS(LCASE(STR(?p)), "class"))
+}
+LIMIT 200
+
+These probes create a data-driven map of the ontology so the final query can be assembled without fragile assumptions.
+
+Recommended query architecture (high-level)
+
+To satisfy the three criteria while producing the requested projection:
+
+Build a “current employment” view for professors → departments (as of 2025-08-16).
+From those departments, compute the professor’s current work countries via department → university → countryCode.
+Enforce criterion 2 (“at least one EU country among current work countries”) using an EXISTS condition or a subquery that checks membership in a hard-coded VALUES list of EU ISO codes. The EU membership list should be encoded explicitly to match the prompt’s definition.
+3
+Enforce criterion 3 (“at least one worked-in department has >10 currently enrolled students in any classes taught in that department”) by joining to department → class → enrollment → student, applying “current on 2025-08-16” logic, and using GROUP BY ?department with HAVING (COUNT(DISTINCT ?student) > 10) (or your clarified test target).
+Aggregate per professor name, and GROUP_CONCAT(DISTINCT ?country; separator=", ") AS ?countries in the final projection (as demanded by the prompt). DISTINCT here is important to avoid duplicates coming from multi-department joins.
+1
+Skeleton pattern (placeholders, not a final solution)
+
+This is not a complete query; it is a structural template showing where each criterion typically lives:
+
+sparql
+Copy
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?professorName (GROUP_CONCAT(DISTINCT ?country; separator=", ") AS ?countries)
+WHERE {
+ BIND("2025-08-16"^^xsd:date AS ?refDate)
+
+ # (1) Identify professors + verify "full professor" condition
+ ?prof a ?ProfessorClass .
+ ?prof ?namePredicate ?professorName .
+ # ... full-professor constraint goes here ...
+
+ # (2) Current employment: professor -> department (as-of ?refDate)
+ # ... employment pattern + date/status filtering ...
+
+ # (2) Department -> university -> country code
+ # ... link dept to uni ...
+ ?university ?countryPredicate ?country .
+
+ # (3) Existence of at least one EU-located department/university among those employments
+ FILTER EXISTS {
+ # repeat (or reference) the current employment + uni country pattern
+ # and constrain ?countryEU to EU ISO codes with VALUES
+ VALUES ?countryEU { "AT" "BE" ... "SE" } # fill 27 EU codes
+ FILTER(?country = ?countryEU)
+ }
+
+ # (3) Existence of at least one worked-in department with >10 currently enrolled distinct students
+ FILTER EXISTS {
+ # bind a department the professor works in (as-of ?refDate)
+ # join dept -> class -> enrollment -> student (current on ?refDate)
+ # aggregate per department and HAVING(COUNT(DISTINCT ?student) > 10)
+ SELECT ?dept
+ WHERE {
+ # ... dept employment subtree ...
+ # ... dept/class/enrollment subtree ...
+ }
+ GROUP BY ?dept
+ HAVING (COUNT(DISTINCT ?student) > 10)
+ }
+}
+GROUP BY ?professorName
+
+Why this structure works:
+
+It avoids accidental inflation of the country list due to enrollment joins by keeping the “>10 students” check in an EXISTS-guarded subquery.
+It lets ?countries reflect all current work countries, not only EU countries, while still requiring at least one EU work country via an EXISTS filter.
+It keeps the mandated projection form intact.
+Output verification guidance (what to test locally)
+
+Given the nondeterminism of GROUP_CONCAT ordering, verify correctness in ways aligned to the standard:
+
+For each returned professor, re-run a diagnostic query that lists their distinct current countries as individual rows and compare as a set to the split ?countries string. GROUP_CONCAT ordering is not specified, so do not compare the raw string order.
+2
+Validate criterion 3 by running a per-department diagnostic that outputs ?dept and COUNT(DISTINCT ?student) as of 2025-08-16 and checking that at least one qualifying department exists for each professor row.
+Failure Patterns And Blind Spots
+
+A small number of recurring SPARQL issues tend to break tasks exactly like this:
+
+Join explosion causing incorrect counts. If you compute department student counts in the same solution space as professor → country patterns, you will frequently multiply rows (e.g., one student enrolled in two classes, professor in two departments) and overcount. The mitigation is to aggregate counts in a subquery grouped solely by ?dept, then join/exist-test at the professor level.
+
+Counting enrollments instead of students (or vice versa). The phrase “>10 students” implies distinct people; using COUNT(?student) without DISTINCT can count duplicate bindings if the data model links students multiple ways (multiple enrollment records, multiple class sessions). Use COUNT(DISTINCT ?student) unless the spec explicitly says “enrollments.”
+
+Misapplying “current” date logic. If the data has both start and end dates, filtering only on start date (or only on status) can include former employments/enrollments incorrectly. Tests should enforce reference-date semantics and should treat missing end as “ongoing” if that is the modeling convention.
+
+Accidentally restricting output countries to EU only. Criterion 2 requires at least one EU country, but the output requires “all countries where the professor currently works.” A common mistake is to FILTER the main ?country binding list to EU values, which incorrectly drops non-EU current work countries from ?countries. Instead, apply EU as an existence condition (or a secondary binding) while leaving the main country collection unconstrained.
+
+Non-deterministic GROUP_CONCAT ordering breaking snapshot tests. SPARQL explicitly does not specify concatenation order for GROUP_CONCAT. Build tests that compare sets, not strings.
+2
+
+Aggregates projected without respecting SPARQL grouping restrictions. In grouped queries, only grouped variables or aggregated expressions can be projected; attempting to project a non-grouped variable without aggregation violates SPARQL’s aggregate projection restrictions.
+1
+
+What Not To Assume
+Do not assume any prefix names, base IRI, or that the ontology uses human-friendly local names like :worksIn—the Turtle may use different namespaces and property names.
+Do not assume “full professor” is encoded as a string literal; it may be a class membership (rdf:type) or a role node. Only probes against the ontology/instances can disambiguate.
+Do not assume the “country” is attached directly to the university resource; it may be attached to a nested location node (address/campus) or modeled via a :locatedIn relationship chain.
+Do not assume time is represented as xsd:date; it may be xsd:dateTime or even plain strings. Date filtering should be written to match observed datatypes.
+Do not assume “currently enrolled” is represented by an end date; it may be a status flag, a semester concept, or a membership in an “ActiveEnrollment” class.
+Do not assume the “>10 students” threshold must be satisfied by an EU department unless the tests explicitly require it; the natural-language requirement as written allows the qualifying department to be any worked-in department.
+Do not assume GROUP_CONCAT provides stable ordering; design tests to accept any order (or explicitly normalize order outside SPARQL), because the standard leaves it unspecified.
+2I am updating the research plan to incorporate your request for improved local spec, test, and implementation guidance, focusing on the SPARQL query requirements, EU country handling, and knowledge graph structure, as well as highlighting relevant domain knowledge and common pitfalls.
+Research completed in 3m ·
+ citations ·
+ searches
+SPARQL Query Spec Review and Implementation Plan
+SPARQL Query Spec Review and Implementation Plan
+Specialized Domain Knowledge
+
+This task is fundamentally about translating a natural-language constraint set into a SPARQL 1.1 query that is robust to ontology modeling choices (classes vs. rank literals; direct vs. reified employment; direct vs. reified enrollment) and to aggregation pitfalls (duplicate joins, ambiguous “count” semantics). The key SPARQL capabilities implicated are grouping/aggregation (GROUP BY, HAVING, COUNT, GROUP_CONCAT) and existence tests for “at least one” conditions (commonly implemented using EXISTS or subqueries). SPARQL 1.1 defines aggregates, including COUNT and GROUP_CONCAT, and provides GROUP BY and HAVING to filter groups based on aggregate results.
+1
+
+Two aggregation details matter for correctness and test design:
+
+DISTINCT affects aggregates by applying duplicate elimination to the multiset of evaluated values before aggregation, per the SPARQL 1.1 evaluation model.
+1
+GROUP_CONCAT supports a scalar separator argument, but the order of concatenation “is not specified” by the standard, which means output ordering inside the concatenated country string is inherently nondeterministic unless a specific SPARQL engine offers a non-standard extension. Don’t write tests assuming a stable order in the concatenated list.
+2
+
+On the country dimension, the prompt defines EU membership “as of 2025-08-16” and says countries are represented as ISO 3166-1 alpha-2 two-letter string codes (example: Greece = "GR"). The European Union’s official site currently enumerates “EU countries (27)” (and provides the authoritative membership list).
+3
+ The ISO 3166 standard is maintained by the ISO 3166 Maintenance Agency and supports a recommended general-purpose two-letter “alpha-2” representation; the International Organization for Standardization explains that ISO 3166 country codes can be represented as alpha-2 (two-letter) codes.
+4
+
+Given those definitions, the “EU member state codes as of 2025-08-16” are expected to be the 27 member states listed on the EU site, mapped to their ISO 3166-1 alpha-2 codes. (This mapping should be treated as an explicit VALUES list to avoid fragile inference.)
+3
+
+Spec And Test Improvements
+
+Several parts of the natural-language spec are underspecified in ways that can cause multiple “reasonable” queries to differ (and therefore cause brittle tests). The most impactful spec clarifications to add—so that a single intended query is uniquely determined—are below.
+
+Clarify what “full professor” means in this graph. Common modeling patterns include (a) a dedicated class like :FullProfessor, (b) a rank property like :rank "FullProfessor", or (c) a more complex role node with type and timeframe. Without specifying this, an implementation must probe the ontology and instance data to detect the pattern.
+
+Clarify what “work in a department” means and how “current” is represented. If “current” employment uses interval semantics, tests should specify whether:
+
+open-ended employments are represented by a missing end date vs. a sentinel value, and
+“current on 2025-08-16” should be computed as startDate <= refDate AND (endDate absent OR endDate >= refDate) (the most typical interval interpretation).
+
+If the data uses a boolean status (e.g., :isCurrent true) instead of dates, tests should accept that as an equivalent alternative.
+
+Resolve the ambiguity in criterion 3 (the >10 students condition). The phrase “more than 10 students currently enrolled in any classes taught in that department” plausibly means either:
+
+Distinct students across the department’s classes (count people): COUNT(DISTINCT ?student) > 10, or
+Total enrollments across the department’s classes (count registrations): COUNT(DISTINCT ?enrollment) or COUNT(DISTINCT CONCAT(?student,?class)).
+
+Because the spec says “10 students” (not “10 enrollments”), tests should explicitly demand the distinct-student interpretation unless the task author intended otherwise.
+
+Clarify whether the “>10 students” department must also be in the EU. The literal reading is: “Among all departments they work in, at least one has >10…”, which does not explicitly restrict that department to EU-located universities. If the intended behavior is “a department in an EU university has >10…”, tests must state that; otherwise, allow the >10 condition on any worked-in department (EU or non-EU), while separately requiring at least one EU department for criterion 2.
+
+Define the “country where professor currently works” for output. The required return value is ?countries listing “all countries where the professor currently works in.” Tests should confirm whether:
+
+this is derived from the university’s country code, not the department’s physical campus, and
+if a professor works in multiple departments in the same country, that country appears once (implying GROUP_CONCAT(DISTINCT ?country ...) is correct per the prompt).
+
+Add test guidance for nondeterministic GROUP_CONCAT ordering. Since SPARQL does not specify GROUP_CONCAT output order, tests should treat the result as an unordered set serialized into a string (e.g., split by ", " and compare as sets) rather than comparing exact concatenation order.
+2
+
+Implementation Guidance
+
+Because ontology and instance data are in /app/university_graph.ttl and the environment/prefixes are unknown here, the implementation should be driven by probe queries that discover:
+
+the class(es) for professors and the representation of “full professor,”
+the predicates linking professors ↔ departments ↔ universities ↔ country codes,
+the predicates linking departments ↔ classes ↔ enrollments ↔ students, and
+the predicates representing “current” employment and “current” enrollment as of the reference date 2025-08-16.
+
+SPARQL 1.1 mechanics to rely on (authoritative behaviors):
+
+HAVING filters groups, analogous to FILTER filtering solutions, and must be used after GROUP BY when applying an aggregate threshold.
+1
+GROUP_CONCAT(?x ; separator=", ") uses the scalar separator argument, and DISTINCT applies to the aggregate’s input multiset.
+1
+Probe queries (to discover vocabulary, not to solve)
+
+Run these probes against the loaded graph to avoid guessing prefixes/properties. They are phrased generically; the local agent should edit only the dataset load mechanics, not the intent.
+
+sparql
+Copy
+# Probe A: what classes exist for people-like nodes?
+SELECT DISTINCT ?type (COUNT(*) AS ?n)
+WHERE { ?s a ?type }
+GROUP BY ?type
+ORDER BY DESC(?n)
+LIMIT 50
+
+sparql
+Copy
+# Probe B: find predicates attached to likely professor nodes (once professor class is known)
+SELECT DISTINCT ?p
+WHERE {
+ ?prof a ?ProfessorClass .
+ ?prof ?p ?o .
+}
+LIMIT 200
+
+sparql
+Copy
+# Probe C: find how country codes appear (the prompt says they are strings like "GR")
+SELECT DISTINCT ?p ?o
+WHERE {
+ ?x ?p ?o .
+ FILTER(isLiteral(?o) && REGEX(STR(?o), "^[A-Z]{2}$"))
+}
+LIMIT 200
+
+sparql
+Copy
+# Probe D: find enrollment-like structures (student ↔ class ↔ enrollment)
+SELECT DISTINCT ?p
+WHERE {
+ ?enroll ?p ?o .
+ FILTER(CONTAINS(LCASE(STR(?p)), "enroll") || CONTAINS(LCASE(STR(?p)), "student") || CONTAINS(LCASE(STR(?p)), "class"))
+}
+LIMIT 200
+
+These probes create a data-driven map of the ontology so the final query can be assembled without fragile assumptions.
+
+Recommended query architecture (high-level)
+
+To satisfy the three criteria while producing the requested projection:
+
+Build a “current employment” view for professors → departments (as of 2025-08-16).
+From those departments, compute the professor’s current work countries via department → university → countryCode.
+Enforce criterion 2 (“at least one EU country among current work countries”) using an EXISTS condition or a subquery that checks membership in a hard-coded VALUES list of EU ISO codes. The EU membership list should be encoded explicitly to match the prompt’s definition.
+3
+Enforce criterion 3 (“at least one worked-in department has >10 currently enrolled students in any classes taught in that department”) by joining to department → class → enrollment → student, applying “current on 2025-08-16” logic, and using GROUP BY ?department with HAVING (COUNT(DISTINCT ?student) > 10) (or your clarified test target).
+Aggregate per professor name, and GROUP_CONCAT(DISTINCT ?country; separator=", ") AS ?countries in the final projection (as demanded by the prompt). DISTINCT here is important to avoid duplicates coming from multi-department joins.
+1
+Skeleton pattern (placeholders, not a final solution)
+
+This is not a complete query; it is a structural template showing where each criterion typically lives:
+
+sparql
+Copy
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?professorName (GROUP_CONCAT(DISTINCT ?country; separator=", ") AS ?countries)
+WHERE {
+ BIND("2025-08-16"^^xsd:date AS ?refDate)
+
+ # (1) Identify professors + verify "full professor" condition
+ ?prof a ?ProfessorClass .
+ ?prof ?namePredicate ?professorName .
+ # ... full-professor constraint goes here ...
+
+ # (2) Current employment: professor -> department (as-of ?refDate)
+ # ... employment pattern + date/status filtering ...
+
+ # (2) Department -> university -> country code
+ # ... link dept to uni ...
+ ?university ?countryPredicate ?country .
+
+ # (3) Existence of at least one EU-located department/university among those employments
+ FILTER EXISTS {
+ # repeat (or reference) the current employment + uni country pattern
+ # and constrain ?countryEU to EU ISO codes with VALUES
+ VALUES ?countryEU { "AT" "BE" ... "SE" } # fill 27 EU codes
+ FILTER(?country = ?countryEU)
+ }
+
+ # (3) Existence of at least one worked-in department with >10 currently enrolled distinct students
+ FILTER EXISTS {
+ # bind a department the professor works in (as-of ?refDate)
+ # join dept -> class -> enrollment -> student (current on ?refDate)
+ # aggregate per department and HAVING(COUNT(DISTINCT ?student) > 10)
+ SELECT ?dept
+ WHERE {
+ # ... dept employment subtree ...
+ # ... dept/class/enrollment subtree ...
+ }
+ GROUP BY ?dept
+ HAVING (COUNT(DISTINCT ?student) > 10)
+ }
+}
+GROUP BY ?professorName
+
+Why this structure works:
+
+It avoids accidental inflation of the country list due to enrollment joins by keeping the “>10 students” check in an EXISTS-guarded subquery.
+It lets ?countries reflect all current work countries, not only EU countries, while still requiring at least one EU work country via an EXISTS filter.
+It keeps the mandated projection form intact.
+Output verification guidance (what to test locally)
+
+Given the nondeterminism of GROUP_CONCAT ordering, verify correctness in ways aligned to the standard:
+
+For each returned professor, re-run a diagnostic query that lists their distinct current countries as individual rows and compare as a set to the split ?countries string. GROUP_CONCAT ordering is not specified, so do not compare the raw string order.
+2
+Validate criterion 3 by running a per-department diagnostic that outputs ?dept and COUNT(DISTINCT ?student) as of 2025-08-16 and checking that at least one qualifying department exists for each professor row.
+Failure Patterns And Blind Spots
+
+A small number of recurring SPARQL issues tend to break tasks exactly like this:
+
+Join explosion causing incorrect counts. If you compute department student counts in the same solution space as professor → country patterns, you will frequently multiply rows (e.g., one student enrolled in two classes, professor in two departments) and overcount. The mitigation is to aggregate counts in a subquery grouped solely by ?dept, then join/exist-test at the professor level.
+
+Counting enrollments instead of students (or vice versa). The phrase “>10 students” implies distinct people; using COUNT(?student) without DISTINCT can count duplicate bindings if the data model links students multiple ways (multiple enrollment records, multiple class sessions). Use COUNT(DISTINCT ?student) unless the spec explicitly says “enrollments.”
+
+Misapplying “current” date logic. If the data has both start and end dates, filtering only on start date (or only on status) can include former employments/enrollments incorrectly. Tests should enforce reference-date semantics and should treat missing end as “ongoing” if that is the modeling convention.
+
+Accidentally restricting output countries to EU only. Criterion 2 requires at least one EU country, but the output requires “all countries where the professor currently works.” A common mistake is to FILTER the main ?country binding list to EU values, which incorrectly drops non-EU current work countries from ?countries. Instead, apply EU as an existence condition (or a secondary binding) while leaving the main country collection unconstrained.
+
+Non-deterministic GROUP_CONCAT ordering breaking snapshot tests. SPARQL explicitly does not specify concatenation order for GROUP_CONCAT. Build tests that compare sets, not strings.
+2
+
+Aggregates projected without respecting SPARQL grouping restrictions. In grouped queries, only grouped variables or aggregated expressions can be projected; attempting to project a non-grouped variable without aggregation violates SPARQL’s aggregate projection restrictions.
+1
+
+What Not To Assume
+Do not assume any prefix names, base IRI, or that the ontology uses human-friendly local names like :worksIn—the Turtle may use different namespaces and property names.
+Do not assume “full professor” is encoded as a string literal; it may be a class membership (rdf:type) or a role node. Only probes against the ontology/instances can disambiguate.
+Do not assume the “country” is attached directly to the university resource; it may be attached to a nested location node (address/campus) or modeled via a :locatedIn relationship chain.
+Do not assume time is represented as xsd:date; it may be xsd:dateTime or even plain strings. Date filtering should be written to match observed datatypes.
+Do not assume “currently enrolled” is represented by an end date; it may be a status flag, a semester concept, or a membership in an “ActiveEnrollment” class.
+Do not assume the “>10 students” threshold must be satisfied by an EU department unless the tests explicitly require it; the natural-language requirement as written allows the qualifying department to be any worked-in department.
+Do not assume GROUP_CONCAT provides stable ordering; design tests to accept any order (or explicitly normalize order outside SPARQL), because the standard leaves it unspecified.
+2

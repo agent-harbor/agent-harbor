@@ -1,0 +1,7 @@
+I am updating the research plan to remove preamble and narration, and will provide direct, actionable guidance under the specified section headings for sanitizing the dclm GitHub repository of all API keys, ensuring no secrets remain, and avoiding changes to uncontaminated files.
+Plan edited...
+Inventory repository files and identify likely secret locations.
+Search for common API key patterns and token formats.
+Replace detected secrets with consistent placeholders.
+Verify no secrets remain and review git history.
+Document changes and recommend credential rotation.

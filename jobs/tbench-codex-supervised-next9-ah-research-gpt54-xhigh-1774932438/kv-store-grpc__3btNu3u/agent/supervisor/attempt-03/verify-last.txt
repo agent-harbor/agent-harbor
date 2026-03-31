@@ -1,0 +1,22 @@
+task: kv-store-grpc
+local_probes:
+- [PASS] grpcio installed + pinned versions (see /logs/agent/supervisor/attempt-03/probes/01-grpcio_installed___pinned_versions.txt)
+- [PASS] required files exist (see /logs/agent/supervisor/attempt-03/probes/02-required_files_exist.txt)
+- [PASS] proto schema matches instruction (see /logs/agent/supervisor/attempt-03/probes/03-proto_schema_matches_instruction.txt)
+- [FAIL] server is listening on port 5328: Traceback (most recent call last):
+  File "<stdin>", line 8, in <module>
+AssertionError: port 5328 not listening (connect_ex=111) (see /logs/agent/supervisor/attempt-03/probes/04-server_is_listening_on_port_5328.txt)
+- [FAIL] grpc smoke call (SetVal/GetVal): Traceback (most recent call last):
+  File "<stdin>", line 7, in <module>
+  File "/usr/local/lib/python3.13/site-packages/grpc/_channel.py", line 1181, in __call__
+    return _end_unary_response_blocking(state, call, False, None)
+  File "/usr/local/lib/python3.13/site-packages/grpc/_channel.py", line 1006, in _end_unary_response_blocking
+    raise _InactiveRpcError(state)  # pytype: disable=not-instantiable
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+grpc._channel._InactiveRpcError: <_InactiveRpcError of RPC that terminated with:
+	status = StatusCode.UNAVAILABLE
+	details = "failed to connect to all addresses; last error: UNKNOWN: ipv4:127.0.0.1:5328: Failed to connect to remote host: connect: Connection refused (111)"
+	debug_error_string = "UNKNOWN:Error received from peer  {grpc_message:"failed to… (see /logs/agent/supervisor/attempt-03/probes/05-grpc_smoke_call__SetVal_GetVal_.txt)
+- [PASS] file exists: /app/kv-store.proto (see /logs/agent/supervisor/attempt-03/probes/06-file_exists___app_kv-store.proto.txt)
+- [PASS] file exists: /app/server.py (see /logs/agent/supervisor/attempt-03/probes/07-file_exists___app_server.py.txt)
+local_verify: FAIL

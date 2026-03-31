@@ -1,0 +1,13 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-31T05:26:59Z",
+  "instruction_sha256": "d6efce07c47484fcd13c7918f68bd4af6314392de43751c4cad1e62530c2ad06",
+  "paths": [
+    "/tmp/CompCert",
+    "/tmp/CompCert/ccomp"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "compile-compcert"
+}

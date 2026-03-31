@@ -1,0 +1,1 @@
+Recovering the SQLite data and preparing the requested brief.

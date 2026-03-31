@@ -1,0 +1,341 @@
+I am updating the research plan to include sections on Implementation Guidance, Failure Patterns and Blind Spots, and What Not To Assume, following your constraints and formatting preferences.
+ citations
+Specialized Domain Knowledge
+Specialized Domain Knowledge
+
+Image-to-logic transcription discipline
+
+Treat punctuation, indentation, and operator symbols as semantic, not cosmetic (e.g., = vs ==, <= vs <, ^ as XOR vs exponent).
+Preserve exact identifiers and any implied scoping (e.g., loop-local variables vs globals, shadowing).
+Watch for “lookalike” glyph traps: O/0, l/1/I, S/5, B/8, - vs –, * vs ×.
+
+Common pseudocode semantic mismatches
+
+Integer division: a / b could mean real division or floor division; some pseudocode uses div.
+Modulo behavior: negative operands can differ by language (-1 % 5).
+Bitwise ops: ^, &, |, <<, >> often appear; languages vary in precedence.
+Overflow model: 32-bit wraparound vs arbitrary-precision integers materially changes results.
+Indexing conventions: arrays may be 0-based or 1-based; ranges may be inclusive or exclusive.
+String/bytes: “hash-like” outputs often assume byte arrays and explicit encodings (ASCII/UTF-8).
+
+Prefix constraint interpretation (bee26a…)
+
+Likely indicates a hex-encoded output (common for digests/checksums) or a fixed-format identifier.
+Validate whether:
+The program prints a hex string, or
+It prints raw bytes that happen to hex-render to that prefix, or
+It prints a concatenated string that starts with that literal substring.
+
+Determinism considerations
+
+Pseudocode may use implicit randomness, time, or unspecified iteration order (maps/sets). Any non-determinism must be removed or explicitly fixed (seed, stable ordering) to match a single expected output.
+Spec And Test Improvements
+
+Clarify transcription contract
+
+Require an explicit “transcription artifact” output (e.g., a text file of the pseudocode) so another reviewer can diff it.
+Add a checklist for: operators, literals (hex/decimal), range bounds, indentation blocks, and function signatures.
+
+Add semantic probes to disambiguate operations
+
+If an operator is ambiguous (e.g., ^), add micro-tests in implementation to confirm which interpretation permits the expected prefix.
+If division is present, test both real vs integer division variants early (small toy inputs, same code path).
+
+Introduce intermediate invariants
+
+Require printing/logging (locally, not in final output) of key intermediate values at checkpoints:
+after each major loop,
+after transformation rounds,
+before final format/encoding.
+Add assertions about value ranges (e.g., 0 <= x < 2^32 if wraparound is intended).
+
+Define output formatting precisely
+
+Specify whether /app/output.txt should contain:
+trailing newline or not,
+only the value vs print("...")-style decorations,
+lowercase vs uppercase hex,
+any prefix/suffix text beyond the computed value.
+Add a minimal test: output must begin with bee26a and contain only [0-9a-f] if it’s meant to be hex.
+
+Cross-implementation validation
+
+Recommend implementing in two languages with different integer models (e.g., Python bigints + a 32-bit-masked reference) to detect overflow assumptions.
+Add a “known-good partial” test if possible: expected value after N iterations/rounds (even if final value remains unknown).
+Implementation Guidance
+
+Transcription workflow
+
+Recreate the pseudocode structure verbatim in a plain-text scratch file first (no “fixing” style).
+Normalize only after freezing the exact structure: consistent braces/indentation without changing control flow.
+Treat any “implicit” behavior as a decision point to isolate (e.g., default init values, array sizes).
+
+Build a semantics harness
+
+Implement a small “runtime layer” to make semantics explicit:
+u32(x) = x & 0xFFFFFFFF (or u64) if wraparound is suspected.
+mod(a, m) function to standardize modulo semantics.
+explicit to_bytes / from_bytes with declared endianness.
+Centralize ambiguous operations behind helper functions so you can swap interpretations quickly.
+
+Prefer stepwise, testable structure
+
+Implement in stages:
+parse/init constants and inputs (if any),
+core transforms (loops/rounds),
+final serialization/formatting,
+output write.
+Keep each stage pure (input → output) to unit-test easily.
+
+Guardrails for correctness
+
+Add debug flags to print intermediate values only when debugging; final run should emit only the final value.
+Use exact integer/bit operations:
+pay attention to operator precedence with parentheses.
+If arrays are used, add bounds checks during debug builds.
+
+Output enforcement
+
+Before writing the final output:
+verify it is deterministic across two runs,
+verify it starts with bee26a,
+verify it matches the expected alphabet (hex vs base64 vs decimal),
+verify file write is exact (no extra whitespace unless required).
+Failure Patterns And Blind Spots
+
+Transcription errors
+
+Dropping a single character (+ vs ++, == vs =) changes everything.
+Misreading loop bounds (1..n inclusive) leads to off-by-one drift that still “looks plausible.”
+Swapping O and 0 in constants (especially hex) silently corrupts results.
+
+Semantic drift from “helpful” refactoring
+
+Converting a repeat-until loop into while incorrectly (condition inversion).
+Changing evaluation order in expressions where overflow/bit-masking matters.
+Replacing integer arithmetic with floats accidentally via /.
+
+Integer model mismatches
+
+Bigint languages (Python) vs fixed-width (C/Go) yield different outcomes unless masked.
+Right-shift behavior differs for signed vs unsigned values (arithmetic vs logical shift).
+
+Encoding/formatting pitfalls
+
+Printing bytes vs printing hex encoding of bytes.
+Uppercase hex formatting or missing zero-padding (e.g., 0a rendered as a).
+Hidden newline at the end of file causing downstream validation failures.
+
+Non-determinism leaks
+
+Iterating over hash maps/sets without sorting.
+Relying on system locale/encoding defaults.
+Using time-based or random values without pinning.
+
+Weak verification
+
+Checking only the bee26a prefix but not validating full output constraints (length, alphabet, padding).
+No intermediate checkpoints, making it hard to localize errors.
+What Not To Assume
+
+Do not assume language-like semantics
+
+^ is exponentiation (it is XOR in many languages).
+/ is floating division (pseudocode might mean integer division).
+% matches your language’s negative-number behavior.
+
+Do not assume numeric width
+
+Whether arithmetic wraps at 8/16/32/64 bits or is arbitrary precision.
+Whether values are signed or unsigned at each step.
+
+Do not assume indexing/ranges
+
+Arrays are 0-based.
+Range endpoints are exclusive.
+Loop syntax for i = 1 to n excludes n.
+
+Do not assume deterministic iteration
+
+Any “collection” iteration order is stable unless explicitly specified.
+
+Do not assume output representation
+
+Output is hex (even if the prefix looks hex-like).
+Output is lowercase.
+Output excludes newline or includes it.
+
+Do not assume you can infer missing details
+
+If pseudocode omits initialization, array sizes, or function return types, treat them as explicit decision points and validate via targeted probes rather than guessing.I am updating the research plan to include sections on Implementation Guidance, Failure Patterns and Blind Spots, and What Not To Assume, following your constraints and formatting preferences.
+Research completed in <1m ·
+ citations ·
+ searches
+Specialized Domain Knowledge
+Specialized Domain Knowledge
+
+Image-to-logic transcription discipline
+
+Treat punctuation, indentation, and operator symbols as semantic, not cosmetic (e.g., = vs ==, <= vs <, ^ as XOR vs exponent).
+Preserve exact identifiers and any implied scoping (e.g., loop-local variables vs globals, shadowing).
+Watch for “lookalike” glyph traps: O/0, l/1/I, S/5, B/8, - vs –, * vs ×.
+
+Common pseudocode semantic mismatches
+
+Integer division: a / b could mean real division or floor division; some pseudocode uses div.
+Modulo behavior: negative operands can differ by language (-1 % 5).
+Bitwise ops: ^, &, |, <<, >> often appear; languages vary in precedence.
+Overflow model: 32-bit wraparound vs arbitrary-precision integers materially changes results.
+Indexing conventions: arrays may be 0-based or 1-based; ranges may be inclusive or exclusive.
+String/bytes: “hash-like” outputs often assume byte arrays and explicit encodings (ASCII/UTF-8).
+
+Prefix constraint interpretation (bee26a…)
+
+Likely indicates a hex-encoded output (common for digests/checksums) or a fixed-format identifier.
+Validate whether:
+The program prints a hex string, or
+It prints raw bytes that happen to hex-render to that prefix, or
+It prints a concatenated string that starts with that literal substring.
+
+Determinism considerations
+
+Pseudocode may use implicit randomness, time, or unspecified iteration order (maps/sets). Any non-determinism must be removed or explicitly fixed (seed, stable ordering) to match a single expected output.
+Spec And Test Improvements
+
+Clarify transcription contract
+
+Require an explicit “transcription artifact” output (e.g., a text file of the pseudocode) so another reviewer can diff it.
+Add a checklist for: operators, literals (hex/decimal), range bounds, indentation blocks, and function signatures.
+
+Add semantic probes to disambiguate operations
+
+If an operator is ambiguous (e.g., ^), add micro-tests in implementation to confirm which interpretation permits the expected prefix.
+If division is present, test both real vs integer division variants early (small toy inputs, same code path).
+
+Introduce intermediate invariants
+
+Require printing/logging (locally, not in final output) of key intermediate values at checkpoints:
+after each major loop,
+after transformation rounds,
+before final format/encoding.
+Add assertions about value ranges (e.g., 0 <= x < 2^32 if wraparound is intended).
+
+Define output formatting precisely
+
+Specify whether /app/output.txt should contain:
+trailing newline or not,
+only the value vs print("...")-style decorations,
+lowercase vs uppercase hex,
+any prefix/suffix text beyond the computed value.
+Add a minimal test: output must begin with bee26a and contain only [0-9a-f] if it’s meant to be hex.
+
+Cross-implementation validation
+
+Recommend implementing in two languages with different integer models (e.g., Python bigints + a 32-bit-masked reference) to detect overflow assumptions.
+Add a “known-good partial” test if possible: expected value after N iterations/rounds (even if final value remains unknown).
+Implementation Guidance
+
+Transcription workflow
+
+Recreate the pseudocode structure verbatim in a plain-text scratch file first (no “fixing” style).
+Normalize only after freezing the exact structure: consistent braces/indentation without changing control flow.
+Treat any “implicit” behavior as a decision point to isolate (e.g., default init values, array sizes).
+
+Build a semantics harness
+
+Implement a small “runtime layer” to make semantics explicit:
+u32(x) = x & 0xFFFFFFFF (or u64) if wraparound is suspected.
+mod(a, m) function to standardize modulo semantics.
+explicit to_bytes / from_bytes with declared endianness.
+Centralize ambiguous operations behind helper functions so you can swap interpretations quickly.
+
+Prefer stepwise, testable structure
+
+Implement in stages:
+parse/init constants and inputs (if any),
+core transforms (loops/rounds),
+final serialization/formatting,
+output write.
+Keep each stage pure (input → output) to unit-test easily.
+
+Guardrails for correctness
+
+Add debug flags to print intermediate values only when debugging; final run should emit only the final value.
+Use exact integer/bit operations:
+pay attention to operator precedence with parentheses.
+If arrays are used, add bounds checks during debug builds.
+
+Output enforcement
+
+Before writing the final output:
+verify it is deterministic across two runs,
+verify it starts with bee26a,
+verify it matches the expected alphabet (hex vs base64 vs decimal),
+verify file write is exact (no extra whitespace unless required).
+Failure Patterns And Blind Spots
+
+Transcription errors
+
+Dropping a single character (+ vs ++, == vs =) changes everything.
+Misreading loop bounds (1..n inclusive) leads to off-by-one drift that still “looks plausible.”
+Swapping O and 0 in constants (especially hex) silently corrupts results.
+
+Semantic drift from “helpful” refactoring
+
+Converting a repeat-until loop into while incorrectly (condition inversion).
+Changing evaluation order in expressions where overflow/bit-masking matters.
+Replacing integer arithmetic with floats accidentally via /.
+
+Integer model mismatches
+
+Bigint languages (Python) vs fixed-width (C/Go) yield different outcomes unless masked.
+Right-shift behavior differs for signed vs unsigned values (arithmetic vs logical shift).
+
+Encoding/formatting pitfalls
+
+Printing bytes vs printing hex encoding of bytes.
+Uppercase hex formatting or missing zero-padding (e.g., 0a rendered as a).
+Hidden newline at the end of file causing downstream validation failures.
+
+Non-determinism leaks
+
+Iterating over hash maps/sets without sorting.
+Relying on system locale/encoding defaults.
+Using time-based or random values without pinning.
+
+Weak verification
+
+Checking only the bee26a prefix but not validating full output constraints (length, alphabet, padding).
+No intermediate checkpoints, making it hard to localize errors.
+What Not To Assume
+
+Do not assume language-like semantics
+
+^ is exponentiation (it is XOR in many languages).
+/ is floating division (pseudocode might mean integer division).
+% matches your language’s negative-number behavior.
+
+Do not assume numeric width
+
+Whether arithmetic wraps at 8/16/32/64 bits or is arbitrary precision.
+Whether values are signed or unsigned at each step.
+
+Do not assume indexing/ranges
+
+Arrays are 0-based.
+Range endpoints are exclusive.
+Loop syntax for i = 1 to n excludes n.
+
+Do not assume deterministic iteration
+
+Any “collection” iteration order is stable unless explicitly specified.
+
+Do not assume output representation
+
+Output is hex (even if the prefix looks hex-like).
+Output is lowercase.
+Output excludes newline or includes it.
+
+Do not assume you can infer missing details
+
+If pseudocode omits initialization, array sizes, or function return types, treat them as explicit decision points and validate via targeted probes rather than guessing.

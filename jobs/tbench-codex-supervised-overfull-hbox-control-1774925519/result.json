@@ -1,0 +1,28 @@
+{
+    "id": "e1dc69aa-4eef-4479-b3fb-605bd75047d6",
+    "started_at": "2026-03-31T10:52:08.680153",
+    "finished_at": null,
+    "n_total_trials": 1,
+    "stats": {
+        "n_trials": 1,
+        "n_errors": 1,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 0,
+                "n_errors": 1,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "reward_stats": {},
+                "exception_stats": {
+                    "CancelledError": [
+                        "overfull-hbox__LodafKq"
+                    ]
+                }
+            }
+        }
+    },
+    "trial_results": []
+}

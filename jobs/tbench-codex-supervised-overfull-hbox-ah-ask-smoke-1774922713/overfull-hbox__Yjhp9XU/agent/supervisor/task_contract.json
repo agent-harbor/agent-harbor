@@ -1,0 +1,10 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-31T02:08:32Z",
+  "instruction_sha256": "91381d7490afbbf11255e22471d3ed76317353d8e1da372fbc91887e65c57f47",
+  "paths": [],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "overfull-hbox"
+}

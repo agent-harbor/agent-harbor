@@ -1,0 +1,41 @@
+{
+    "id": "7a3569d9-e0f7-473d-a3a6-a43528de6562",
+    "started_at": "2026-03-31T03:15:38.953210",
+    "finished_at": null,
+    "n_total_trials": 10,
+    "stats": {
+        "n_trials": 7,
+        "n_errors": 2,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 7,
+                "n_errors": 2,
+                "metrics": [
+                    {
+                        "mean": 0.0
+                    }
+                ],
+                "reward_stats": {
+                    "reward": {
+                        "0.0": [
+                            "build-pov-ray__kSUqxzQ",
+                            "code-from-image__BnEvZQ5",
+                            "compile-compcert__mefXhvN",
+                            "db-wal-recovery__iKpJCDN",
+                            "extract-moves-from-video__rHdh2Cd",
+                            "kv-store-grpc__Jdtqkme",
+                            "make-mips-interpreter__Za5h8k6"
+                        ]
+                    }
+                },
+                "exception_stats": {
+                    "AgentTimeoutError": [
+                        "compile-compcert__mefXhvN",
+                        "kv-store-grpc__Jdtqkme"
+                    ]
+                }
+            }
+        }
+    },
+    "trial_results": []
+}

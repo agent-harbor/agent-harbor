@@ -1,0 +1,7 @@
+I am updating the research plan to review and enhance the agent's spec, probe plan, execution sketch, and unknowns for the db-wal-recovery task, ensuring the guidance avoids claims of direct access or execution and focuses on improving the plan's clarity and completeness.
+Plan edited...
+Enumerate and inspect files under /app to identify SQLite DB and WAL files.
+Read SQLite database header and schema to locate target table and columns.
+Analyze the WAL file header and frames to detect corruption or obfuscation.
+Attempt WAL repair or manual frame extraction to reconstruct final rows.
+Merge recovered rows and write sorted JSON to /app/recovered.json.

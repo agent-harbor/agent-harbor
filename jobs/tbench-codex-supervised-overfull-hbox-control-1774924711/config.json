@@ -1,0 +1,100 @@
+{
+    "job_name": "tbench-codex-supervised-overfull-hbox-control-1774924711",
+    "jobs_dir": "jobs",
+    "n_attempts": 1,
+    "timeout_multiplier": 1.0,
+    "agent_timeout_multiplier": null,
+    "verifier_timeout_multiplier": null,
+    "agent_setup_timeout_multiplier": null,
+    "environment_build_timeout_multiplier": null,
+    "debug": false,
+    "n_concurrent_trials": 1,
+    "quiet": false,
+    "retry": {
+        "max_retries": 0,
+        "include_exceptions": null,
+        "exclude_exceptions": [
+            "RewardFileNotFoundError",
+            "RewardFileEmptyError",
+            "VerifierTimeoutError",
+            "AgentTimeoutError",
+            "VerifierOutputParseError"
+        ],
+        "wait_multiplier": 1.0,
+        "min_wait_sec": 1.0,
+        "max_wait_sec": 60.0
+    },
+    "environment": {
+        "type": "docker",
+        "import_path": null,
+        "force_build": false,
+        "delete": true,
+        "override_cpus": null,
+        "override_memory_mb": null,
+        "override_storage_mb": null,
+        "override_gpus": null,
+        "suppress_override_warnings": false,
+        "mounts_json": null,
+        "env": {},
+        "kwargs": {}
+    },
+    "verifier": {
+        "override_timeout_sec": null,
+        "max_timeout_sec": null,
+        "disable": false
+    },
+    "metrics": [],
+    "agents": [
+        {
+            "name": "codex-supervised",
+            "import_path": "supervised_agent:SupervisedCodexAgent",
+            "model_name": "gpt-5.2",
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "kwargs": {
+                "black_box_verifier": false,
+                "max_revisions": 3,
+                "attempt_timeout_sec": 900,
+                "stall_timeout_sec": 300,
+                "verify_interval_sec": 120,
+                "verify_timeout_sec": 180,
+                "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2",
+                "instruction_preamble": "You are running under a supervisor loop.\n\n- Do NOT create/modify `/tests` (and do not create a `/tests` directory).\n- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.\n- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.\n",
+                "model_reasoning_effort": "xhigh",
+                "reviewer_after_failures": 2,
+                "reviewer_max_calls": 1,
+                "reviewer_model_name": "gpt-5.2",
+                "reviewer_reasoning_effort": "xhigh",
+                "ah_ask_browser_profile": "chatgpt-pro",
+                "ah_ask_service": "chatgpt",
+                "ah_ask_binary": "/Users/georgizlatarev/agent-harbor/target/debug/ah",
+                "ah_ask_chromium_path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "ah_ask_timeout_sec": 1200,
+                "ah_ask_enable_research": false,
+                "ah_ask_enable_planning": false,
+                "ah_ask_enable_review": false
+            },
+            "env": {}
+        }
+    ],
+    "datasets": [
+        {
+            "task_names": [
+                "overfull-hbox"
+            ],
+            "exclude_task_names": null,
+            "n_tasks": null,
+            "registry": {
+                "name": null,
+                "path": "vendor/evals/harbor/registry.json"
+            },
+            "name": "terminal-bench",
+            "version": "2.0",
+            "overwrite": false,
+            "download_dir": null
+        }
+    ],
+    "tasks": [],
+    "artifacts": []
+}

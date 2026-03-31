@@ -1,0 +1,46 @@
+Traceback (most recent call last):
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 516, in run
+    await self._setup_agent()
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 249, in _setup_agent
+    await asyncio.wait_for(
+    ...<2 lines>...
+    )
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 507, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 405, in setup
+    await installer.setup(environment=environment)
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py", line 384, in setup
+    await self.install(environment)
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/codex.py", line 92, in install
+    await self.exec_as_agent(
+    ...<15 lines>...
+    )
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py", line 358, in exec_as_agent
+    return await self._exec(
+           ^^^^^^^^^^^^^^^^^
+        environment, command, env=env, cwd=cwd, timeout_sec=timeout_sec
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/agents/installed/base.py", line 321, in _exec
+    raise NonZeroAgentExitCodeError(
+    ...<3 lines>...
+    )
+harbor.agents.installed.base.NonZeroAgentExitCodeError: Command failed (exit 127): set -euo pipefail; if ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]; then  npm install -g @openai/codex@latest; else  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.2/install.sh | bash &&  export NVM_DIR="$HOME/.nvm" &&  \. "$NVM_DIR/nvm.sh" || true &&  command -v nvm &>/dev/null || { echo 'Error: NVM failed to load' >&2; exit 1; } &&  nvm install 22 && nvm alias default 22 && npm -v &&  npm install -g @openai/codex@latest; fi && codex --version
+stdout:   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0100 16631  100 16631    0     0   131k      0 --:--:-- --:--:-- --:--:--  135k
+=> Downloading nvm as script to '/root/.nvm'
+
+=> Appending nvm source string to /root/.bashrc
+=> Appending bash_completion source string to /root/.bashrc
+=> Close and reopen your terminal to start using nvm or run the following to use it now:
+
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
+[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
+Downloading and installing node v22.22.2...
+Downloading https://nodejs.org/dist/v22.22.2/node-v22.22.2-linux-x64.tar.gz...
+#=#=#                                                                          ##O#-#                                   ... [truncated]
+stderr: None

@@ -1,0 +1,16 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "png",
+    "txt"
+  ],
+  "generated_at": "2026-03-30T19:24:09Z",
+  "instruction_sha256": "8c3af6483e409defef9786da51f318ae2ca71afe2327b94471d2f0e2e367442c",
+  "paths": [
+    "/app/code.png",
+    "/app/output.txt"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "code-from-image"
+}

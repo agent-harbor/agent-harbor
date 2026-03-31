@@ -1,0 +1,43 @@
+You are reviewing the local agent's context and draft plan for a TerminalBench-style task.
+            The local agent has repository/container access. You do not.
+            Do not claim to inspect local files, run commands, or know hidden verifier output.
+            Do not try to solve the task yourself, do not draft final artifacts, and do not pretend you can execute commands.
+            Produce the completed guidance immediately with no preamble and no follow-up questions.
+
+            ## Task Name
+            code-from-image
+
+            ## User Task
+            You're given an image of a pseudocode snippet at `/app/code.png`. Implement the intended logic of that snippet in any language and produce the same final value it would print. Write the result to `/app/output.txt`.
+ - Hint:
+   - For helping you make sure your solution is correct, the correct answer starts with `bee26a`
+
+            ## Extracted Public Contract
+            - Paths: ['/app/code.png', '/app/output.txt']
+            - Ports: []
+            - Formats/Tokens: ['png', 'txt']
+
+            ## Local Agent Context And Draft Plan
+            WARNING: proceeding, even though we could not update PATH: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: "/tmp/ah-supervised-codex-self-research")
+{"type":"thread.started","thread_id":"019d4253-371f-7491-85ba-1a1f02011eb8"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"## Current Task Understanding\nThe task is to read the pseudocode shown in `/app/code.png`, implement its logic in any convenient language, compute the exact final value it would print, and write that value to `/app/output.txt`.\n\nThe result should likely be a single final string or hash-like value, and the provided hint means the correct output is expected to start with `bee26a`.\n\n## Local Spec And Probe Plan\n- Open `/app/code.png` locally and transcribe the pseudocode exactly.\n- Resolve any ambiguous operators, loop bounds, indexing, or string/number semantics from the image itself.\n- Implement the logic in a small local script with no unnecessary dependencies.\n- Run it and compare the produced value against the hint prefix `bee26a`.\n- Write only the final printed value to `/app/output.txt`, preserving exact formatting.\n\n## Execution Sketch\n1. Inspect the image locally.\n2. Convert the pseudocode into executable code.\n3. Run the implementation and capture the printed result.\n4. Sanity-check that the result begins with `bee26a`.\n5. Save that exact result into `/app/output.txt`.\n\n## Unknowns To Resolve Locally\n- Whether the pseudocode is fully legible or needs OCR/manual interpretation.\n- Whether operations are integer, string, byte, or hash-oriented.\n- Whether indexing is 0-based or 1-based.\n- Whether the final output includes a newline, quotes, or raw text only."}}
+{"type":"turn.completed","usage":{"input_tokens":12149,"cached_input_tokens":10496,"output_tokens":709}}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Review the local agent context and draft plan above.
+            - Give guidance to improve the local agent's spec/tests/probes and implementation plan.
+            - Include specialized domain knowledge only when it materially improves completion odds.
+            - Assume no local file access beyond the visible task text and public contract above.
+            - Prefer compact bullets over long prose.
+            - Do not include citations, references, or source attributions.
+            - Do not narrate what you are doing.
+            - A response that omits the required headings is invalid.

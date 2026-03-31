@@ -1,0 +1,389 @@
+I am updating the research plan to produce a finished brief with the specified Markdown section headings and constraints, focusing on concise, actionable content without direct task solutions.
+ citations
+POV-Ray 2.2 Build Task Plan Review
+POV-Ray 2.2 Build Task Plan Review
+Specialized Domain Knowledge
+
+Install-path semantics / /usr/local/bin realities
+
+/usr/local/bin/povray must be an executable file (not just a symlink to a missing target), and the install step should be deterministic about where it places the final binary.
+A “command not found” symptom can be either a missing binary or a PATH issue; using an absolute path in tests isolates PATH problems.
+
+Source-tarball layout variance
+
+Source archives commonly extract into a top-level directory (e.g., povray-2.2/...) or sometimes multiple nested directories; the extraction plan must explicitly control the final directory layout so /app/povray-2.2/... is exactly what downstream commands expect.
+Build entrypoints can vary by tree: sometimes a root configure, sometimes a platform subdirectory, sometimes pre-generated makefiles. A robust plan needs a “locate the correct build root” decision point rather than assuming a single layout.
+
+Include-path coupling in the provided sanity command
+
+The sanity render explicitly uses +L/app/povray-2.2/povdoc/include, which implies the build/extract plan must ensure that povdoc/include exists at that exact path.
+If the scene (/app/deps/illum1.pov) has #include dependencies, +L handling becomes a primary failure source; missing includes can masquerade as “broken build.”
+
+Non-modification constraint as a build/test hazard
+
+“Do not modify /app/deps/illum1.pov” implies tests must avoid any “repair” steps that edit the scene (even whitespace), and must also avoid workflows that overwrite it (e.g., copying a patched file into place).
+“Render to /dev/null” reduces artifact output but does not remove the risk of accidental edits; the plan should treat /app/deps/illum1.pov as immutable and never write into /app/deps.
+
+Where access issues appear even when compilation succeeds
+
+Build success does not guarantee runtime success: missing shared libraries, missing runtime include assets, wrong working directory assumptions, or missing fonts/resources can surface only at execution time.
+Spec And Test Improvements
+
+Clarify acceptance criteria with explicit probes
+
+Binary location and executability:
+Probe: confirm /usr/local/bin/povray exists and is executable.
+Probe: confirm invoking /usr/local/bin/povray does not depend on PATH.
+Version correctness:
+Probe: confirm the version/identity string corresponds to “2.2” (avoid accepting an already-installed system POV-Ray by accident).
+Deterministic directory structure:
+Probe: confirm /app/povray-2.2/povdoc/include exists (since the sanity command hard-codes it).
+Sanity render success:
+Probe: the provided command completes with exit code 0 and prints rendering statistics (not just usage text).
+
+Add negative tests (to catch false positives)
+
+Detect “wrong binary” / wrong version:
+Probe: ensure which povray (if used anywhere) is not accidentally pointing to /usr/bin/povray or another preinstalled version; mandate always calling /usr/local/bin/povray in tests.
+Detect “works only in one directory”:
+Probe: run sanity render without relying on a particular working directory (the command uses absolute paths; keep it that way).
+
+Improve the spec around the PATH-related warning
+
+Add an explicit note to test harness/spec: tests will invoke /usr/local/bin/povray directly (avoids env differences).
+If an additional convenience check is desired:
+Probe: povray should work when PATH includes /usr/local/bin, but this should be secondary to the absolute-path invocation.
+
+Add a minimal runtime dependency check (if allowed by environment)
+
+If the environment supports it, add a probe to confirm the binary’s dynamic dependencies are resolvable (e.g., a runtime loader check).
+If not, at least require that runtime errors are captured and surfaced clearly (stderr/stdout).
+Implementation Guidance
+
+Guidance structure: decision points + guarded commands (placeholders only)
+
+Goal: keep commands “copy/pasteable” while making no assumptions about the build root.
+
+Acquire and stage sources (explicit layout control)
+
+Establish target directory contract:
+/app/povray-2.2/ is the source root used by both build steps and the sanity render’s include path.
+Download placeholders (do not execute here):
+sh
+Copy
+# Placeholders: replace with authoritative archive URLs and expected checksums
+SRC_URL="<POVRAY_2_2_SOURCE_ARCHIVE_URL>"
+SRC_SHA256="<EXPECTED_SHA256>"
+
+mkdir -p /app/povray-2.2
+curl -fL "$SRC_URL" -o /tmp/povray-2.2.tar.gz
+echo "$SRC_SHA256 /tmp/povray-2.2.tar.gz" | sha256sum -c -
+
+Extract with a controlled final path:
+sh
+Copy
+# If the tarball has a single top-level directory, strip it so files land in /app/povray-2.2
+tar -xzf /tmp/povray-2.2.tar.gz -C /app/povray-2.2 --strip-components=1
+
+Locate the correct build root (do not assume)
+
+Choose build entrypoint based on what exists after extraction:
+If /app/povray-2.2/configure exists → configure-from-root flow.
+Else if a platform subdir contains build scripts → configure/make inside that subdir.
+Else if only makefiles exist → direct make flow.
+Make the plan resilient by documenting a single “build root selection” step before any compilation commands.
+
+Dependency preparation (explicitly enumerated, but optional by platform)
+
+Require, at minimum: a C/C++ toolchain and make.
+Common optional dependencies that may affect features or linking (treat as “may be required”):
+image I/O libs (e.g., PNG/JPEG/TIFF), compression libs, X11-related libs (if building with display support).
+Keep spec flexible: the task’s acceptance is the sanity render, so dependencies are validated by runtime success, not by “feature completeness.”
+
+Build and install (prefix must match requirement)
+
+Configure flow (placeholder flags; adjust based on detected build system):
+sh
+Copy
+cd /app/povray-2.2
+
+# Example pattern only; actual flags depend on the source's build system
+./configure --prefix=/usr/local
+make -j"$(nproc)"
+make install
+
+If the build outputs a differently named binary (e.g., povray22), normalize to the required path:
+sh
+Copy
+# Example only: ensure final required path exists
+install -m 0755 "<BUILT_BINARY_PATH>" /usr/local/bin/povray
+
+Post-install verification (keep tests aligned to the harness)
+
+Absolute-path invocation:
+sh
+Copy
+/usr/local/bin/povray -h
+/usr/local/bin/povray -version # or equivalent option if supported
+
+Sanity render (as provided; preserve exactly):
+sh
+Copy
+/usr/local/bin/povray \
+ +L/app/povray-2.2/povdoc/include \
+ +I/app/deps/illum1.pov \
+ +O/dev/null \
+ +P -V
+
+Explicit guardrails to prevent modifying /app/deps/illum1.pov
+
+Do not run formatters, “scene fixers,” or any step that rewrites /app/deps.
+Do not copy files into /app/deps.
+Do not redirect output into /app/deps (already avoided by +O/dev/null).
+Failure Patterns And Blind Spots
+
+Wrong directory layout after extraction
+
+Symptom: +L/app/povray-2.2/povdoc/include fails because povdoc/include isn’t there.
+Root cause: tarball extracted into /app/povray-2.2/<topdir>/... rather than directly into /app/povray-2.2/....
+Fix: normalize extraction using --strip-components=1 (only if the archive structure matches) or adjust extraction to ensure the expected include path exists.
+
+Wrong build root / building the wrong thing
+
+Symptom: compilation succeeds but binary is missing or installed elsewhere.
+Root cause: building from an incorrect subdirectory or skipping the intended install target.
+Fix: add an explicit “build root selection” step and require verifying the final install path /usr/local/bin/povray.
+
+PATH confusion vs missing binary
+
+Symptom: povray: command not found but /usr/local/bin/povray exists.
+Root cause: /usr/local/bin not in PATH in the test environment.
+Fix: always test via /usr/local/bin/povray (absolute path) and treat PATH as non-authoritative.
+
+Runtime loader / missing shared libraries
+
+Symptom: executing /usr/local/bin/povray fails with loader errors even though compilation passed.
+Root cause: missing runtime libs in the environment, or linking against libs not present at runtime.
+Fix: align build deps with runtime availability; prefer build configurations that match the runtime image; add a dependency probe if permissible.
+
+Missing scopes/resources for includes
+
+Symptom: parsing errors related to missing include files referenced by the scene.
+Root cause: include search path incomplete; povdoc/include absent or incorrect.
+Fix: ensure povdoc/include exists and stays at the hard-coded path in the sanity command; avoid “fixing” the scene.
+
+Binary name mismatch
+
+Symptom: install completes, but /usr/local/bin/povray does not exist.
+Root cause: installing under a different name or location.
+Fix: explicitly copy/link the produced binary to /usr/local/bin/povray during install normalization.
+
+Hidden assumption: write permissions
+
+Symptom: install fails late.
+Root cause: insufficient permissions to write /usr/local/bin.
+Fix: ensure the plan accounts for permission model (e.g., requiring elevated permissions in the environment) or uses an allowed install path and then copies into place as permitted by the harness.
+What Not To Assume
+Do not assume /usr/local/bin is on PATH in the test harness.
+Do not assume the source archive extracts into the correct directory depth without explicit controls.
+Do not assume the build system entrypoint is at the repo root; confirm by structure-driven decision points.
+Do not assume a package manager exists or that dependencies can be installed on demand.
+Do not assume the runtime environment matches the build environment (loader/libs may differ).
+Do not assume the created binary name is exactly povray; normalize to /usr/local/bin/povray.
+Do not assume /app/deps/illum1.pov is editable or safe to touch; treat it as immutable and never write into /app/deps.
+Do not assume rendering success implies “feature completeness”; the acceptance is the provided sanity render completing successfully with statistics output.I am updating the research plan to produce a finished brief with the specified Markdown section headings and constraints, focusing on concise, actionable content without direct task solutions.
+Research completed in 11m ·
+ citations ·
+ searches
+POV-Ray 2.2 Build Task Plan Review
+POV-Ray 2.2 Build Task Plan Review
+Specialized Domain Knowledge
+
+Install-path semantics / /usr/local/bin realities
+
+/usr/local/bin/povray must be an executable file (not just a symlink to a missing target), and the install step should be deterministic about where it places the final binary.
+A “command not found” symptom can be either a missing binary or a PATH issue; using an absolute path in tests isolates PATH problems.
+
+Source-tarball layout variance
+
+Source archives commonly extract into a top-level directory (e.g., povray-2.2/...) or sometimes multiple nested directories; the extraction plan must explicitly control the final directory layout so /app/povray-2.2/... is exactly what downstream commands expect.
+Build entrypoints can vary by tree: sometimes a root configure, sometimes a platform subdirectory, sometimes pre-generated makefiles. A robust plan needs a “locate the correct build root” decision point rather than assuming a single layout.
+
+Include-path coupling in the provided sanity command
+
+The sanity render explicitly uses +L/app/povray-2.2/povdoc/include, which implies the build/extract plan must ensure that povdoc/include exists at that exact path.
+If the scene (/app/deps/illum1.pov) has #include dependencies, +L handling becomes a primary failure source; missing includes can masquerade as “broken build.”
+
+Non-modification constraint as a build/test hazard
+
+“Do not modify /app/deps/illum1.pov” implies tests must avoid any “repair” steps that edit the scene (even whitespace), and must also avoid workflows that overwrite it (e.g., copying a patched file into place).
+“Render to /dev/null” reduces artifact output but does not remove the risk of accidental edits; the plan should treat /app/deps/illum1.pov as immutable and never write into /app/deps.
+
+Where access issues appear even when compilation succeeds
+
+Build success does not guarantee runtime success: missing shared libraries, missing runtime include assets, wrong working directory assumptions, or missing fonts/resources can surface only at execution time.
+Spec And Test Improvements
+
+Clarify acceptance criteria with explicit probes
+
+Binary location and executability:
+Probe: confirm /usr/local/bin/povray exists and is executable.
+Probe: confirm invoking /usr/local/bin/povray does not depend on PATH.
+Version correctness:
+Probe: confirm the version/identity string corresponds to “2.2” (avoid accepting an already-installed system POV-Ray by accident).
+Deterministic directory structure:
+Probe: confirm /app/povray-2.2/povdoc/include exists (since the sanity command hard-codes it).
+Sanity render success:
+Probe: the provided command completes with exit code 0 and prints rendering statistics (not just usage text).
+
+Add negative tests (to catch false positives)
+
+Detect “wrong binary” / wrong version:
+Probe: ensure which povray (if used anywhere) is not accidentally pointing to /usr/bin/povray or another preinstalled version; mandate always calling /usr/local/bin/povray in tests.
+Detect “works only in one directory”:
+Probe: run sanity render without relying on a particular working directory (the command uses absolute paths; keep it that way).
+
+Improve the spec around the PATH-related warning
+
+Add an explicit note to test harness/spec: tests will invoke /usr/local/bin/povray directly (avoids env differences).
+If an additional convenience check is desired:
+Probe: povray should work when PATH includes /usr/local/bin, but this should be secondary to the absolute-path invocation.
+
+Add a minimal runtime dependency check (if allowed by environment)
+
+If the environment supports it, add a probe to confirm the binary’s dynamic dependencies are resolvable (e.g., a runtime loader check).
+If not, at least require that runtime errors are captured and surfaced clearly (stderr/stdout).
+Implementation Guidance
+
+Guidance structure: decision points + guarded commands (placeholders only)
+
+Goal: keep commands “copy/pasteable” while making no assumptions about the build root.
+
+Acquire and stage sources (explicit layout control)
+
+Establish target directory contract:
+/app/povray-2.2/ is the source root used by both build steps and the sanity render’s include path.
+Download placeholders (do not execute here):
+sh
+Copy
+# Placeholders: replace with authoritative archive URLs and expected checksums
+SRC_URL="<POVRAY_2_2_SOURCE_ARCHIVE_URL>"
+SRC_SHA256="<EXPECTED_SHA256>"
+
+mkdir -p /app/povray-2.2
+curl -fL "$SRC_URL" -o /tmp/povray-2.2.tar.gz
+echo "$SRC_SHA256 /tmp/povray-2.2.tar.gz" | sha256sum -c -
+
+Extract with a controlled final path:
+sh
+Copy
+# If the tarball has a single top-level directory, strip it so files land in /app/povray-2.2
+tar -xzf /tmp/povray-2.2.tar.gz -C /app/povray-2.2 --strip-components=1
+
+Locate the correct build root (do not assume)
+
+Choose build entrypoint based on what exists after extraction:
+If /app/povray-2.2/configure exists → configure-from-root flow.
+Else if a platform subdir contains build scripts → configure/make inside that subdir.
+Else if only makefiles exist → direct make flow.
+Make the plan resilient by documenting a single “build root selection” step before any compilation commands.
+
+Dependency preparation (explicitly enumerated, but optional by platform)
+
+Require, at minimum: a C/C++ toolchain and make.
+Common optional dependencies that may affect features or linking (treat as “may be required”):
+image I/O libs (e.g., PNG/JPEG/TIFF), compression libs, X11-related libs (if building with display support).
+Keep spec flexible: the task’s acceptance is the sanity render, so dependencies are validated by runtime success, not by “feature completeness.”
+
+Build and install (prefix must match requirement)
+
+Configure flow (placeholder flags; adjust based on detected build system):
+sh
+Copy
+cd /app/povray-2.2
+
+# Example pattern only; actual flags depend on the source's build system
+./configure --prefix=/usr/local
+make -j"$(nproc)"
+make install
+
+If the build outputs a differently named binary (e.g., povray22), normalize to the required path:
+sh
+Copy
+# Example only: ensure final required path exists
+install -m 0755 "<BUILT_BINARY_PATH>" /usr/local/bin/povray
+
+Post-install verification (keep tests aligned to the harness)
+
+Absolute-path invocation:
+sh
+Copy
+/usr/local/bin/povray -h
+/usr/local/bin/povray -version # or equivalent option if supported
+
+Sanity render (as provided; preserve exactly):
+sh
+Copy
+/usr/local/bin/povray \
+ +L/app/povray-2.2/povdoc/include \
+ +I/app/deps/illum1.pov \
+ +O/dev/null \
+ +P -V
+
+Explicit guardrails to prevent modifying /app/deps/illum1.pov
+
+Do not run formatters, “scene fixers,” or any step that rewrites /app/deps.
+Do not copy files into /app/deps.
+Do not redirect output into /app/deps (already avoided by +O/dev/null).
+Failure Patterns And Blind Spots
+
+Wrong directory layout after extraction
+
+Symptom: +L/app/povray-2.2/povdoc/include fails because povdoc/include isn’t there.
+Root cause: tarball extracted into /app/povray-2.2/<topdir>/... rather than directly into /app/povray-2.2/....
+Fix: normalize extraction using --strip-components=1 (only if the archive structure matches) or adjust extraction to ensure the expected include path exists.
+
+Wrong build root / building the wrong thing
+
+Symptom: compilation succeeds but binary is missing or installed elsewhere.
+Root cause: building from an incorrect subdirectory or skipping the intended install target.
+Fix: add an explicit “build root selection” step and require verifying the final install path /usr/local/bin/povray.
+
+PATH confusion vs missing binary
+
+Symptom: povray: command not found but /usr/local/bin/povray exists.
+Root cause: /usr/local/bin not in PATH in the test environment.
+Fix: always test via /usr/local/bin/povray (absolute path) and treat PATH as non-authoritative.
+
+Runtime loader / missing shared libraries
+
+Symptom: executing /usr/local/bin/povray fails with loader errors even though compilation passed.
+Root cause: missing runtime libs in the environment, or linking against libs not present at runtime.
+Fix: align build deps with runtime availability; prefer build configurations that match the runtime image; add a dependency probe if permissible.
+
+Missing scopes/resources for includes
+
+Symptom: parsing errors related to missing include files referenced by the scene.
+Root cause: include search path incomplete; povdoc/include absent or incorrect.
+Fix: ensure povdoc/include exists and stays at the hard-coded path in the sanity command; avoid “fixing” the scene.
+
+Binary name mismatch
+
+Symptom: install completes, but /usr/local/bin/povray does not exist.
+Root cause: installing under a different name or location.
+Fix: explicitly copy/link the produced binary to /usr/local/bin/povray during install normalization.
+
+Hidden assumption: write permissions
+
+Symptom: install fails late.
+Root cause: insufficient permissions to write /usr/local/bin.
+Fix: ensure the plan accounts for permission model (e.g., requiring elevated permissions in the environment) or uses an allowed install path and then copies into place as permitted by the harness.
+What Not To Assume
+Do not assume /usr/local/bin is on PATH in the test harness.
+Do not assume the source archive extracts into the correct directory depth without explicit controls.
+Do not assume the build system entrypoint is at the repo root; confirm by structure-driven decision points.
+Do not assume a package manager exists or that dependencies can be installed on demand.
+Do not assume the runtime environment matches the build environment (loader/libs may differ).
+Do not assume the created binary name is exactly povray; normalize to /usr/local/bin/povray.
+Do not assume /app/deps/illum1.pov is editable or safe to touch; treat it as immutable and never write into /app/deps.
+Do not assume rendering success implies “feature completeness”; the acceptance is the provided sanity render completing successfully with statistics output.

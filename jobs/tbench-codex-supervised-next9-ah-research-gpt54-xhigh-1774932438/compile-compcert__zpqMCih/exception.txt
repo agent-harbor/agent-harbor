@@ -1,0 +1,41 @@
+Traceback (most recent call last):
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 507, in wait_for
+    return await fut
+           ^^^^^^^^^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 663, in run
+    monitor = await self._monitor_until_done_or_pass(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+    )
+    ^
+  File "/Users/georgizlatarev/agent-harbor/scripts/harbor_patches/supervised_agent.py", line 1713, in _monitor_until_done_or_pass
+    await asyncio.sleep(5)
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 718, in sleep
+    return await future
+           ^^^^^^^^^^^^
+asyncio.exceptions.CancelledError
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 268, in _execute_agent
+    await asyncio.wait_for(
+    ...<6 lines>...
+    )
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/tasks.py", line 506, in wait_for
+    async with timeouts.timeout(timeout):
+               ~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/nix/store/qzgxkh5rnlswnj5ywhag0djwvn83kr3r-python3-3.13.11/lib/python3.13/asyncio/timeouts.py", line 116, in __aexit__
+    raise TimeoutError from exc_val
+TimeoutError
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 521, in run
+    await self._execute_agent()
+  File "/Users/georgizlatarev/agent-harbor/.venv-evals/harbor/lib/python3.13/site-packages/harbor/trial/trial.py", line 277, in _execute_agent
+    raise AgentTimeoutError(
+        f"Agent execution timed out after {self._agent_timeout_sec} seconds"
+    ) from e
+harbor.trial.trial.AgentTimeoutError: Agent execution timed out after 2400.0 seconds

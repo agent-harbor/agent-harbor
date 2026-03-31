@@ -1,0 +1,82 @@
+{
+  "attempt": 3,
+  "black_box_verifier": {
+    "enabled": false,
+    "passed": null,
+    "reward": null
+  },
+  "codex_pid": 4934,
+  "contract_paths": {
+    "checked_limit": 3,
+    "missing": [],
+    "present": [
+      "/app",
+      "/app/kv-store.proto",
+      "/app/server.py"
+    ]
+  },
+  "failing_required_probes": [],
+  "files": {
+    "attempt_summary": "/logs/agent/supervisor/attempt-03/attempt_summary.json",
+    "codex_log": "/logs/agent/supervisor/attempt-03/codex.txt",
+    "instruction": "/logs/agent/supervisor/attempt-03/instruction.txt",
+    "task_contract": "/logs/agent/supervisor/task_contract.json",
+    "verify_last": "/logs/agent/supervisor/attempt-03/verify-last.txt"
+  },
+  "finished_at": "2026-03-31T07:33:16Z",
+  "monitor": {
+    "local_verify": "pass",
+    "passed": true,
+    "termination_reason": "",
+    "verify_available": true
+  },
+  "next_step": "Done (verification passed).",
+  "outcome": "passed",
+  "probes": [
+    {
+      "name": "grpcio installed + pinned versions",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/01-grpcio_installed___pinned_versions.txt",
+      "required": true,
+      "status": "PASS"
+    },
+    {
+      "name": "required files exist",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/02-required_files_exist.txt",
+      "required": true,
+      "status": "PASS"
+    },
+    {
+      "name": "proto schema matches instruction",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/03-proto_schema_matches_instruction.txt",
+      "required": true,
+      "status": "PASS"
+    },
+    {
+      "name": "server is listening on port 5328",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/04-server_is_listening_on_port_5328.txt",
+      "required": true,
+      "status": "PASS"
+    },
+    {
+      "name": "grpc smoke call (SetVal/GetVal)",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/05-grpc_smoke_call__SetVal_GetVal_.txt",
+      "required": true,
+      "status": "PASS"
+    },
+    {
+      "name": "file exists",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/06-file_exists___app_kv-store.proto.txt",
+      "required": false,
+      "status": "PASS"
+    },
+    {
+      "name": "file exists",
+      "output_path": "/logs/agent/supervisor/attempt-03/probes/07-file_exists___app_server.py.txt",
+      "required": false,
+      "status": "PASS"
+    }
+  ],
+  "schema_version": 1,
+  "started_at": "2026-03-31T07:31:06Z",
+  "task_name": "kv-store-grpc"
+}

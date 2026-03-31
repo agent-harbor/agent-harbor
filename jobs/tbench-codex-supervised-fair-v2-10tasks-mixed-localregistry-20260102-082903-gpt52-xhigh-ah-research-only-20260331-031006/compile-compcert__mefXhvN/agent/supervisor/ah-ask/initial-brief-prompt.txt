@@ -1,0 +1,33 @@
+You are assisting an automated TerminalBench-style coding harness.
+            Produce the completed brief immediately. Do not narrate what you are
+            checking, do not describe future actions, and do not ask follow-up
+            questions.
+
+            ## Task Name
+            compile-compcert
+
+            ## User Task
+            Under /tmp/CompCert/, build the CompCert C verified compiler (version 3.13.1) from source,
+configuring it to the operating system and instruction set architecture of the development
+environment. Ensure that CompCert can be invoked through /tmp/CompCert/ccomp. CompCert must
+be freshly built from source and fully functional.
+
+            ## Extracted Public Contract
+            - Paths: ['/tmp/CompCert', '/tmp/CompCert/ccomp']
+            - Ports: []
+            - Formats/Tokens: []
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Technical Approach
+            2. Dependencies And Constraints
+            3. Risks And Failure Modes
+            4. Verification Plan
+            5. Planning Notes
+
+            Constraints:
+            - Be specific and actionable.
+            - Prefer compact bullets over long prose.
+            - Focus on correctness and benchmark pitfalls.
+            - Do not say "I'm checking", "I will inspect", or similar progress narration.
+            - A response that omits the required headings is invalid.

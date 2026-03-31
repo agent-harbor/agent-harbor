@@ -1,0 +1,46 @@
+{
+    "id": "374b6888-b424-4dc6-9738-62057cf1c801",
+    "started_at": "2026-03-31T12:49:13.996556",
+    "finished_at": "2026-03-31T16:27:22.205529",
+    "n_total_trials": 9,
+    "stats": {
+        "n_trials": 9,
+        "n_errors": 4,
+        "evals": {
+            "codex-supervised__terminal-bench": {
+                "n_trials": 9,
+                "n_errors": 4,
+                "metrics": [
+                    {
+                        "mean": 0.4444444444444444
+                    }
+                ],
+                "reward_stats": {
+                    "reward": {
+                        "1.0": [
+                            "build-pov-ray__Ki2KJTW",
+                            "code-from-image__SrevZQF",
+                            "db-wal-recovery__HjEeY52",
+                            "mteb-leaderboard__BWJfWuF"
+                        ],
+                        "0.0": [
+                            "compile-compcert__zpqMCih",
+                            "extract-moves-from-video__KvGXUi9",
+                            "kv-store-grpc__3btNu3u",
+                            "make-mips-interpreter__SYFW36D",
+                            "overfull-hbox__VEH2MmG"
+                        ]
+                    }
+                },
+                "exception_stats": {
+                    "AgentTimeoutError": [
+                        "compile-compcert__zpqMCih",
+                        "db-wal-recovery__HjEeY52",
+                        "extract-moves-from-video__KvGXUi9",
+                        "overfull-hbox__VEH2MmG"
+                    ]
+                }
+            }
+        }
+    }
+}

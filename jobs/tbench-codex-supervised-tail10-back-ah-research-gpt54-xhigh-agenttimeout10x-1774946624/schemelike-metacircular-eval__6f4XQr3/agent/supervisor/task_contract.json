@@ -1,0 +1,18 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "py",
+    "scm",
+    "scm\\n(+"
+  ],
+  "generated_at": "2026-03-31T08:57:07Z",
+  "instruction_sha256": "3af5f9567b62f93683db7518ec6fcb609f83796258aa02166b5a7091c5b69031",
+  "paths": [
+    "/calculator.scm",
+    "/calculator.scm\\n(+",
+    "interp.py"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "schemelike-metacircular-eval"
+}

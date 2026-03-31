@@ -1,0 +1,112 @@
+{
+    "id": "8c205b4d-5d95-4d00-94ad-d2184be4db58",
+    "task_name": "prove-plus-comm",
+    "trial_name": "prove-plus-comm__2zXQwL9",
+    "trial_uri": "file:///Users/georgizlatarev/agent-harbor/jobs/tbench-codex-supervised-prove-plus-comm-control/prove-plus-comm__2zXQwL9",
+    "task_id": {
+        "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+        "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+        "path": "prove-plus-comm"
+    },
+    "source": "terminal-bench",
+    "task_checksum": "c2e6faf1396913cf529854f75a27939b6f05ac811f1415150312aa6d22248a1c",
+    "config": {
+        "task": {
+            "path": "prove-plus-comm",
+            "git_url": "https://github.com/laude-institute/terminal-bench-2.git",
+            "git_commit_id": "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c",
+            "overwrite": false,
+            "download_dir": null,
+            "source": "terminal-bench"
+        },
+        "trial_name": "prove-plus-comm__2zXQwL9",
+        "trials_dir": "jobs/tbench-codex-supervised-prove-plus-comm-control",
+        "timeout_multiplier": 1.0,
+        "agent_timeout_multiplier": null,
+        "verifier_timeout_multiplier": null,
+        "agent_setup_timeout_multiplier": null,
+        "environment_build_timeout_multiplier": null,
+        "agent": {
+            "name": "codex-supervised",
+            "import_path": "supervised_agent:SupervisedCodexAgent",
+            "model_name": "gpt-5.2",
+            "override_timeout_sec": null,
+            "override_setup_timeout_sec": null,
+            "max_timeout_sec": null,
+            "kwargs": {
+                "black_box_verifier": false,
+                "max_revisions": 3,
+                "attempt_timeout_sec": 900,
+                "stall_timeout_sec": 300,
+                "verify_interval_sec": 120,
+                "verify_timeout_sec": 180,
+                "prompt_template_path": "bench/terminalbench/prompts/codex-ah/v30-terminalbench-minimal-cwd-agnostic.md.j2",
+                "instruction_preamble": "You are running under a supervisor loop.\n\n- Do NOT create/modify `/tests` (and do not create a `/tests` directory).\n- After you finish an attempt (or periodically), read `/logs/agent/supervisor/attempt-*/verify-last.txt` for supervisor-run local probes derived from the task instruction.\n- You do NOT have access to hidden verifier output. If local probes are insufficient, you must self-verify by re-reading the instruction and checking your artifacts directly.\n",
+                "model_reasoning_effort": "xhigh",
+                "reviewer_after_failures": 2,
+                "reviewer_max_calls": 1,
+                "reviewer_model_name": "gpt-5.2",
+                "reviewer_reasoning_effort": "xhigh"
+            },
+            "env": {}
+        },
+        "environment": {
+            "type": "docker",
+            "import_path": null,
+            "force_build": false,
+            "delete": true,
+            "override_cpus": null,
+            "override_memory_mb": null,
+            "override_storage_mb": null,
+            "override_gpus": null,
+            "suppress_override_warnings": false,
+            "mounts_json": null,
+            "env": {},
+            "kwargs": {}
+        },
+        "verifier": {
+            "override_timeout_sec": null,
+            "max_timeout_sec": null,
+            "disable": false
+        },
+        "artifacts": [],
+        "job_id": "95fdd8c2-314e-4c95-9248-2d7d4468d924"
+    },
+    "agent_info": {
+        "name": "codex-supervised",
+        "version": "unknown",
+        "model_info": null
+    },
+    "agent_result": {
+        "n_input_tokens": null,
+        "n_cache_tokens": null,
+        "n_output_tokens": null,
+        "cost_usd": null,
+        "rollout_details": null,
+        "metadata": null
+    },
+    "verifier_result": {
+        "rewards": {
+            "reward": 1.0
+        }
+    },
+    "exception_info": null,
+    "started_at": "2026-03-31T03:29:19.250381Z",
+    "finished_at": "2026-03-31T03:37:22.695546Z",
+    "environment_setup": {
+        "started_at": "2026-03-31T03:29:19.250984Z",
+        "finished_at": "2026-03-31T03:32:39.619623Z"
+    },
+    "agent_setup": {
+        "started_at": "2026-03-31T03:32:39.621193Z",
+        "finished_at": "2026-03-31T03:34:02.739660Z"
+    },
+    "agent_execution": {
+        "started_at": "2026-03-31T03:34:02.744936Z",
+        "finished_at": "2026-03-31T03:36:43.078595Z"
+    },
+    "verifier": {
+        "started_at": "2026-03-31T03:36:43.084865Z",
+        "finished_at": "2026-03-31T03:37:10.655068Z"
+    }
+}

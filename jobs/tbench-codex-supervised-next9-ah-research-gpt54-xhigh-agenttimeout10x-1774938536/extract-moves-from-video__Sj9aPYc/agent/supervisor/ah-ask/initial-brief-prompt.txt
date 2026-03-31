@@ -1,0 +1,42 @@
+You are reviewing the local agent's context and draft plan for a TerminalBench-style task.
+            The local agent has repository/container access. You do not.
+            Do not claim to inspect local files, run commands, or know hidden verifier output.
+            Do not try to solve the task yourself, do not draft final artifacts, and do not pretend you can execute commands.
+            Produce the completed guidance immediately with no preamble and no follow-up questions.
+
+            ## Task Name
+            extract-moves-from-video
+
+            ## User Task
+            Download this video of someone playing zork. https://www.youtube.com/watch?v=ZCbvyPbhRfA. Then transcribe the entire contents of the text, and create a file /app/solution.txt that has all the moves they input, one per line, in the format 'n' or 'get bag' etc.
+
+            ## Extracted Public Contract
+            - Paths: ['//www.youtube.com/watch?v=ZCbvyPbhRfA', '/app/solution.txt']
+            - Ports: []
+            - Formats/Tokens: ['txt']
+
+            ## Local Agent Context And Draft Plan
+            WARNING: proceeding, even though we could not update PATH: Refusing to create helper binaries under temporary dir "/tmp" (codex_home: "/tmp/ah-supervised-codex-self-research")
+2026-03-31T06:30:53.478387Z ERROR codex_core::models_manager::manager: failed to refresh available models: timeout waiting for child process to exit
+{"type":"thread.started","thread_id":"019d4296-832e-7792-abfb-117a52009831"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"## Current Task Understanding\nThe local goal is to obtain the YouTube video at `https://www.youtube.com/watch?v=ZCbvyPbhRfA`, recover the full sequence of player-entered Zork commands, and write `/app/solution.txt` with exactly one move per line. The file should contain only the inputs the player typed, in order, preserving short forms like `n` and multi-word commands like `get bag`.\n\n## Local Spec And Probe Plan\nFirst clarify the effective spec from the artifact itself: whether commands are visible as echoed input, whether any are repeated/corrected, and whether non-command text ever appears in the same line region. Then probe locally for the minimum toolchain needed: video fetch capability, frame/audio extraction, OCR availability, and the ability to write `/app/solution.txt`. Finally, define the acceptance check: ordered command list only, no narration, no parser responses, plain `.txt`.\n\n## Execution Sketch\nDownload the video locally, sample the gameplay frames, and identify the text region where commands are entered or echoed. Run OCR over that region across the full playthrough, reconstruct the typed command stream, deduplicate OCR noise without collapsing real repeated moves, and normalize each move to the literal command text shown in the video. Write the final ordered list to `/app/solution.txt` and do a final pass for missed/garbled commands.\n\n## Unknowns To Resolve Locally\nNeed to verify whether the video has usable on-screen text quality for OCR or requires frame-by-frame/manual extraction. Need to determine whether every move is visibly echoed in full, including abbreviations, typos, edits, deaths/restarts, and save/restore commands. Need to confirm local access constraints: network/video download support, OCR tooling, and write access for `/app/solution.txt`."}}
+{"type":"turn.completed","usage":{"input_tokens":11154,"cached_input_tokens":6656,"output_tokens":866}}
+
+            ## Output Requirements
+            Return Markdown with exactly these section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Review the local agent context and draft plan above.
+            - Give guidance to improve the local agent's spec/tests/probes and implementation plan.
+            - Include specialized domain knowledge only when it materially improves completion odds.
+            - Assume no local file access beyond the visible task text and public contract above.
+            - Prefer compact bullets over long prose.
+            - Do not include citations, references, or source attributions.
+            - Do not narrate what you are doing.
+            - A response that omits the required headings is invalid.

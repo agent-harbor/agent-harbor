@@ -1,0 +1,1 @@
+Working on the image-to-code task and writing the computed result to the required output file.

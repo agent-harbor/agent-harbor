@@ -1,0 +1,10 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [],
+  "generated_at": "2026-03-31T03:34:02Z",
+  "instruction_sha256": "7618ac930d942f27376189fe6535d0e69150fa3eba2db24759ae86b2675d21fe",
+  "paths": [],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "prove-plus-comm"
+}

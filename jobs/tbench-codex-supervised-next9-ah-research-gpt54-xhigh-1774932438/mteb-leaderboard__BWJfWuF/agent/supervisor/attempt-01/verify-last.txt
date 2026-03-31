@@ -1,0 +1,5 @@
+task: mteb-leaderboard
+local_probes:
+- [PASS] result.txt is org/model format (see /logs/agent/supervisor/attempt-01/probes/01-result.txt_is_org_model_format.txt)
+- [PASS] file exists: /app/result.txt (see /logs/agent/supervisor/attempt-01/probes/02-file_exists___app_result.txt.txt)
+local_verify: UNAVAILABLE

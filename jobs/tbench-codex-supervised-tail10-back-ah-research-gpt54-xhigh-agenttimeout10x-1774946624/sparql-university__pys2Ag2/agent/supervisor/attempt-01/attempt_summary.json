@@ -1,0 +1,51 @@
+{
+  "attempt": 1,
+  "black_box_verifier": {
+    "enabled": false,
+    "passed": null,
+    "reward": null
+  },
+  "codex_pid": 4428,
+  "contract_paths": {
+    "checked_limit": 2,
+    "missing": [],
+    "present": [
+      "/app/solution.sparql",
+      "/app/university_graph.ttl"
+    ]
+  },
+  "failing_required_probes": [],
+  "files": {
+    "attempt_summary": "/logs/agent/supervisor/attempt-01/attempt_summary.json",
+    "codex_log": "/logs/agent/supervisor/attempt-01/codex.txt",
+    "instruction": "/logs/agent/supervisor/attempt-01/instruction.txt",
+    "task_contract": "/logs/agent/supervisor/task_contract.json",
+    "verify_last": "/logs/agent/supervisor/attempt-01/verify-last.txt"
+  },
+  "finished_at": "2026-03-31T09:40:38Z",
+  "monitor": {
+    "local_verify": "unavailable",
+    "passed": false,
+    "termination_reason": "",
+    "verify_available": false
+  },
+  "next_step": "No supervisor verifier-equivalent checks were available. Self-verify against the instruction.",
+  "outcome": "unverified",
+  "probes": [
+    {
+      "name": "file exists",
+      "output_path": "/logs/agent/supervisor/attempt-01/probes/01-file_exists___app_solution.sparql.txt",
+      "required": false,
+      "status": "PASS"
+    },
+    {
+      "name": "file exists",
+      "output_path": "/logs/agent/supervisor/attempt-01/probes/02-file_exists___app_university_graph.ttl.txt",
+      "required": false,
+      "status": "PASS"
+    }
+  ],
+  "schema_version": 1,
+  "started_at": "2026-03-31T09:29:24Z",
+  "task_name": "sparql-university"
+}

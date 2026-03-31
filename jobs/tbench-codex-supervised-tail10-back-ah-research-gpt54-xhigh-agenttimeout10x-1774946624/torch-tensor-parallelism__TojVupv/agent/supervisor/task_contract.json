@@ -1,0 +1,14 @@
+{
+  "agent_visible_path": "/logs/agent/supervisor/task_contract.json",
+  "format_tokens": [
+    "py"
+  ],
+  "generated_at": "2026-03-31T10:18:36Z",
+  "instruction_sha256": "121d36637699e55f88943be97ec22aaefc287abf072d8d3acaa42718ea72f7e1",
+  "paths": [
+    "/app/parallel_linear.py"
+  ],
+  "ports": [],
+  "schema_version": 1,
+  "task_name": "torch-tensor-parallelism"
+}

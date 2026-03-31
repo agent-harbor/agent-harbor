@@ -1,0 +1,34 @@
+Your previous response was incomplete or too meta.
+            Return the finished brief now, with no preamble and no process narration.
+
+            Previous response:
+            ---
+            I am updating the research plan to incorporate your request for finalized reviewer guidance for the 'make-mips-interpreter' TerminalBench-style task, ensuring all specified constraints and evaluation criteria are addressed.
+Plan edited...
+Analyze the provided ELF and source to determine MIPS ABI details.
+Identify the minimal syscall subset Doom uses from source and binary.
+Design a Node.js memory/ELF loader and MIPS execution core.
+Map guest syscalls to Node APIs and implement filesystem stubs.
+Implement framebuffer capture and validate first-frame output.
+            ---
+
+            Original task:
+            ---
+            I have provided /app/doomgeneric_mips, a MIPS elf file, along with doomgeneric/, the corresponding source code. Please implement a MIPS interpreter complete with handling system calls called vm.js so that I can run `node vm.js` and this should run the MIPS file and read/write any files as necessary. Running this file should result in saving the frames as they are rendered, one at a time. I will check that you booted doom correctly, and check that the first frame is correctly created and saved.
+            ---
+
+            Required section headings:
+            1. Specialized Domain Knowledge
+            2. Spec And Test Improvements
+            3. Implementation Guidance
+            4. Failure Patterns And Blind Spots
+            5. What Not To Assume
+
+            Constraints:
+            - Use Markdown headings.
+            - Review the local agent context and draft plan instead of solving the task directly.
+            - Assume no local file access beyond the task text, public contract, and local-agent notes.
+            - Focus on better local spec/tests/probes, implementation guidance, and specialized domain knowledge.
+            - Prefer compact bullets.
+            - Do not include citations or references.
+            - Do not narrate what you are doing.

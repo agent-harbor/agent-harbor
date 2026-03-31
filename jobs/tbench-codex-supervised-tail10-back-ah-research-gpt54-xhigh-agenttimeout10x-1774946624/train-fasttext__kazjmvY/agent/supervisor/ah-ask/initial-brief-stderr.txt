@@ -1,0 +1,5 @@
+returncode: 1
+stdout_empty: True
+stderr_empty: False
+
+Error: [chatgpt] Error: Timeout waiting for response from chat service. The request took longer than 1200 seconds.
