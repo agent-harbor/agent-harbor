@@ -1373,6 +1373,13 @@ pub struct ExploreArgs {
     #[arg(long, value_name = "CMD")]
     pub llm_command: Option<String>,
 
+    /// Working directory used for `--llm-command`.
+    ///
+    /// Defaults to an isolated temp directory so tools like `codex exec`
+    /// don't snapshot the whole repository on every policy turn.
+    #[arg(long, value_name = "DIR")]
+    pub llm_command_cwd: Option<PathBuf>,
+
     /// OpenAI API key used by `--policy llm-openai`.
     #[arg(long, env = "OPENAI_API_KEY")]
     pub openai_api_key: Option<String>,
@@ -1431,10 +1438,83 @@ struct ExploreCoverageSummary {
     most_visited_states: Vec<ExploreCoverageStateStat>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ExploreDecisionCacheKey {
+    episode: ExploreEpisodeKind,
+    state_signature: ExploreStateSignature,
+    candidate_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ExploreCachedDecision {
+    action_id: String,
+    reason: Option<String>,
+    reuse_count: usize,
+}
+
+#[derive(Default)]
+struct ExploreDecisionCache {
+    entries: HashMap<ExploreDecisionCacheKey, ExploreCachedDecision>,
+}
+
+const EXPLORE_DECISION_CACHE_REUSE_LIMIT: usize = 2;
+
+impl ExploreDecisionCache {
+    fn insert(&mut self, key: ExploreDecisionCacheKey, action_id: String, reason: Option<String>) {
+        self.entries.insert(
+            key,
+            ExploreCachedDecision {
+                action_id,
+                reason,
+                reuse_count: 0,
+            },
+        );
+    }
+
+    fn take_reusable(
+        &mut self,
+        key: &ExploreDecisionCacheKey,
+        actions: &[ExploreAction],
+    ) -> Option<ExploreCachedDecision> {
+        let action_id = self.entries.get(key)?.action_id.clone();
+        if !actions.iter().any(|candidate| candidate.id() == action_id) {
+            return None;
+        }
+
+        let entry = self.entries.get_mut(key)?;
+        if entry.reuse_count >= EXPLORE_DECISION_CACHE_REUSE_LIMIT {
+            return None;
+        }
+
+        entry.reuse_count += 1;
+        Some(entry.clone())
+    }
+
+    fn remove(&mut self, key: &ExploreDecisionCacheKey) {
+        self.entries.remove(key);
+    }
+}
+
+#[derive(Default)]
+struct ExploreLlmBackoffMap {
+    blocked_keys: HashSet<ExploreDecisionCacheKey>,
+}
+
+impl ExploreLlmBackoffMap {
+    fn is_blocked(&self, key: &ExploreDecisionCacheKey) -> bool {
+        self.blocked_keys.contains(key)
+    }
+
+    fn block(&mut self, key: &ExploreDecisionCacheKey) {
+        self.blocked_keys.insert(key.clone());
+    }
+}
+
 #[derive(Default)]
 struct ExploreCoverageMap {
     visit_counts: HashMap<ExploreStateSignature, usize>,
-    transitions: HashMap<(ExploreStateSignature, String), usize>,
+    action_counts: HashMap<(ExploreStateSignature, String), usize>,
+    transitions: HashMap<(ExploreStateSignature, String, ExploreStateSignature), usize>,
 }
 
 impl ExploreCoverageMap {
@@ -1442,8 +1522,24 @@ impl ExploreCoverageMap {
         *self.visit_counts.entry(signature.clone()).or_insert(0) += 1;
     }
 
-    fn record_transition(&mut self, signature: &ExploreStateSignature, action_id: &str) {
-        *self.transitions.entry((signature.clone(), action_id.to_string())).or_insert(0) += 1;
+    fn record_transition(
+        &mut self,
+        signature: &ExploreStateSignature,
+        action_id: &str,
+        after_signature: &ExploreStateSignature,
+    ) {
+        *self
+            .action_counts
+            .entry((signature.clone(), action_id.to_string()))
+            .or_insert(0) += 1;
+        *self
+            .transitions
+            .entry((
+                signature.clone(),
+                action_id.to_string(),
+                after_signature.clone(),
+            ))
+            .or_insert(0) += 1;
     }
 
     fn visit_count(&self, signature: &ExploreStateSignature) -> usize {
@@ -1451,7 +1547,7 @@ impl ExploreCoverageMap {
     }
 
     fn transition_count(&self, signature: &ExploreStateSignature, action_id: &str) -> usize {
-        self.transitions
+        self.action_counts
             .get(&(signature.clone(), action_id.to_string()))
             .copied()
             .unwrap_or_default()
@@ -1459,6 +1555,17 @@ impl ExploreCoverageMap {
 
     fn novelty_bonus(&self, signature: &ExploreStateSignature, action_id: &str) -> f64 {
         (1.0 / (1.0 + self.transition_count(signature, action_id) as f64)).max(0.1)
+    }
+
+    fn no_progress_count(&self, signature: &ExploreStateSignature, action_id: &str) -> usize {
+        self.transitions
+            .get(&(signature.clone(), action_id.to_string(), signature.clone()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn no_progress_penalty(&self, signature: &ExploreStateSignature, action_id: &str) -> f64 {
+        (1.0 / (1.0 + self.no_progress_count(signature, action_id) as f64)).max(0.05)
     }
 
     fn summary(&self) -> ExploreCoverageSummary {
@@ -1489,6 +1596,7 @@ impl ExploreCoverageMap {
 #[derive(Clone, Debug, serde::Serialize)]
 struct ExploreActionEvaluation {
     novelty_bonus: f64,
+    no_progress_penalty: f64,
     episode_bonus: f64,
     effective_weight: f64,
 }
@@ -1561,6 +1669,43 @@ enum ExploreAction {
     },
 }
 
+impl ExploreClickSelector {
+    fn policy_hint(&self) -> String {
+        match self {
+            ExploreClickSelector::DraftAction { action } => format!("draft:{action}"),
+            ExploreClickSelector::TaskCard { task_id } => {
+                format!("task-card:{}", &task_id[..task_id.len().min(8)])
+            }
+            ExploreClickSelector::TaskAction { task_id, action } => {
+                format!("task:{}/{}", &task_id[..task_id.len().min(8)], action)
+            }
+            ExploreClickSelector::ModalButton { modal_kind, action } => {
+                format!("modal:{modal_kind}/button:{action}")
+            }
+            ExploreClickSelector::ModalField {
+                modal_kind,
+                field_slug,
+                occurrence,
+            } => format!("modal:{modal_kind}/field:{field_slug}#{occurrence}"),
+            ExploreClickSelector::ModalEntry {
+                modal_kind,
+                entry_kind,
+                text,
+                occurrence,
+            } => format!(
+                "modal:{}/{}:{}#{}",
+                modal_kind.as_deref().unwrap_or("unknown"),
+                entry_kind,
+                truncate_for_policy(text, 48),
+                occurrence
+            ),
+            ExploreClickSelector::StableTarget { target_id } => {
+                format!("stable:{}", truncate_for_policy(target_id, 48))
+            }
+        }
+    }
+}
+
 impl ExploreAction {
     fn id(&self) -> &str {
         match self {
@@ -1598,8 +1743,24 @@ impl ExploreAction {
             "label": self.label(),
             "weight": self.weight(),
             "evaluation": evaluation,
-            "detail": self,
+            "hint": self.policy_hint(),
         })
+    }
+
+    fn policy_hint(&self) -> String {
+        match self {
+            ExploreAction::ClickTarget { selector, .. } => selector.policy_hint(),
+            ExploreAction::DashboardKeys { keys, .. } => {
+                format!("dashboard_keys:{}", keys.join("+"))
+            }
+            ExploreAction::ActiveKeys { keys, .. } => format!("active_keys:{}", keys.join("+")),
+            ExploreAction::ReplaceDraftText { text, .. } => {
+                format!("replace_draft:{}", truncate_for_policy(text, 64))
+            }
+            ExploreAction::DashboardLiteral { text, .. } => {
+                format!("dashboard_literal:{}", truncate_for_policy(text, 64))
+            }
+        }
     }
 }
 
@@ -1635,6 +1796,7 @@ struct ExploreDecision {
     reason: Option<String>,
     prompt_text: Option<String>,
     raw_output: Option<String>,
+    llm_timeout_fallback: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1756,6 +1918,7 @@ struct ExploreManifest {
     max_failures: usize,
     instance_name: Option<String>,
     dashboard_socket: Option<String>,
+    llm_command_cwd: Option<String>,
     out_dir: String,
     prompt_file: Option<String>,
     oracle: ExploreOracleManifest,
@@ -1788,6 +1951,9 @@ struct ExploreDecisionInputs<'a> {
     state_signature: &'a ExploreStateSignature,
     coverage: &'a ExploreCoverageMap,
     episode: ExploreEpisodeKind,
+    decision_cache_key: &'a ExploreDecisionCacheKey,
+    decision_cache: &'a mut ExploreDecisionCache,
+    llm_backoff: &'a ExploreLlmBackoffMap,
 }
 
 // The explorer loads its active oracle surface from the same spec documents that
@@ -1923,10 +2089,29 @@ fn extract_scenario_ids(body: &str) -> Vec<String> {
 }
 
 impl ExploreArgs {
+    fn resolved_llm_command_cwd(&self) -> anyhow::Result<PathBuf> {
+        let cwd = self
+            .llm_command_cwd
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("ah-tui-explore-llm"));
+        std::fs::create_dir_all(&cwd)
+            .with_context(|| format!("Failed to create llm command cwd {}", cwd.display()))?;
+        Ok(cwd)
+    }
+
     #[allow(clippy::disallowed_methods)]
     async fn run(self, name: Option<&str>, dashboard_socket: Option<&Path>) -> anyhow::Result<()> {
         self.validate()?;
         let oracle = load_explore_oracle_catalog()?;
+        let llm_command_cwd = if matches!(
+            self.policy,
+            ExplorePolicyKind::Mixed | ExplorePolicyKind::LlmCommand
+        ) && self.llm_command.is_some()
+        {
+            Some(self.resolved_llm_command_cwd()?)
+        } else {
+            None
+        };
 
         let seed = self.seed.unwrap_or_else(|| {
             let now = std::time::SystemTime::now()
@@ -1967,6 +2152,7 @@ impl ExploreArgs {
             max_failures: self.max_failures,
             instance_name: name.map(str::to_string),
             dashboard_socket: dashboard_socket.map(|path| path.display().to_string()),
+            llm_command_cwd: llm_command_cwd.as_ref().map(|path| path.display().to_string()),
             out_dir: out_dir.display().to_string(),
             prompt_file: self.prompt_file.as_ref().map(|path| path.display().to_string()),
             oracle: oracle.manifest(),
@@ -1986,6 +2172,8 @@ impl ExploreArgs {
         let mut failure_count = 0usize;
         let mut stopped_early = false;
         let mut coverage = ExploreCoverageMap::default();
+        let mut decision_cache = ExploreDecisionCache::default();
+        let mut llm_backoff = ExploreLlmBackoffMap::default();
         let mut episodes_visited = HashSet::new();
 
         for step in 0..self.steps {
@@ -1995,6 +2183,8 @@ impl ExploreArgs {
             coverage.record_visit(&before_state_signature);
             let episode = current_episode_kind(seed, step, self.episode_length);
             episodes_visited.insert(episode.as_str().to_string());
+            let active_client_available =
+                active_client_available_for_snapshot(&before_snapshot, name);
             let before_snapshot_path =
                 snapshots_dir.join(format!("step-{step:04}-before.inspect.json"));
             write_json_file(&before_snapshot_path, &before_snapshot)?;
@@ -2005,7 +2195,10 @@ impl ExploreArgs {
                 &prompts,
                 self.allow_launches,
                 self.max_visible_tasks,
+                active_client_available,
             );
+            let decision_cache_key =
+                build_explore_decision_cache_key(&before_state_signature, episode, &actions);
             if actions.is_empty() {
                 failures.push(ExploreFailure::new(
                     "no_actions",
@@ -2036,8 +2229,12 @@ impl ExploreArgs {
                             state_signature: &before_state_signature,
                             coverage: &coverage,
                             episode,
+                            decision_cache_key: &decision_cache_key,
+                            decision_cache: &mut decision_cache,
+                            llm_backoff: &llm_backoff,
                         },
                         &mut rng,
+                        llm_command_cwd.as_deref(),
                     )
                     .await
                 {
@@ -2056,6 +2253,10 @@ impl ExploreArgs {
                         }
                         decision_reason = decision.reason.clone();
                         decision_source = Some(decision.source.clone());
+                        if decision.llm_timeout_fallback {
+                            notes.push("llm_timeout_fallback".to_string());
+                            llm_backoff.block(&decision_cache_key);
+                        }
 
                         if let Some(action) = actions
                             .iter()
@@ -2103,6 +2304,9 @@ impl ExploreArgs {
                     write_json_file(&after_path, &after_snapshot)?;
                     after_fingerprint = Some(snapshot_fingerprint(&after_snapshot));
                     let after_signature = compute_state_signature(&after_snapshot);
+                    if after_signature == before_state_signature {
+                        notes.push("semantic_state_unchanged".to_string());
+                    }
                     after_state_signature = Some(after_signature.clone());
                     after_snapshot_path = Some(after_path.display().to_string());
                     notes.extend(extract_interesting_signals(
@@ -2112,7 +2316,11 @@ impl ExploreArgs {
                     ));
                     failures.extend(evaluate_snapshot_oracle(&after_snapshot, &oracle));
                     if let Some(action) = chosen_action.as_ref() {
-                        coverage.record_transition(&before_state_signature, action.id());
+                        coverage.record_transition(
+                            &before_state_signature,
+                            action.id(),
+                            &after_signature,
+                        );
                         failures.extend(evaluate_transition_invariants(
                             action,
                             &before_state_signature,
@@ -2141,12 +2349,12 @@ impl ExploreArgs {
                 step,
                 policy: self.policy.as_str().to_string(),
                 episode: episode.as_str().to_string(),
-                decision_source,
+                decision_source: decision_source.clone(),
                 chosen_action_id: chosen_action.as_ref().map(|action| action.id().to_string()),
                 chosen_action_label: chosen_action
                     .as_ref()
                     .map(|action| action.label().to_string()),
-                decision_reason,
+                decision_reason: decision_reason.clone(),
                 before_state_signature: before_state_signature.clone(),
                 after_state_signature: after_state_signature.clone(),
                 before_fingerprint: before_fingerprint.clone(),
@@ -2159,6 +2367,31 @@ impl ExploreArgs {
                 failures: failures.clone(),
             };
             append_jsonl_record(&mut action_log, &step_record)?;
+
+            if let Some(action) = chosen_action.as_ref() {
+                let timed_out_llm = failures.iter().any(|failure| {
+                    failure.code == "policy_error"
+                        && failure.message.contains("Timed out while waiting for the llm command")
+                });
+                let semantic_progress = failures.is_empty()
+                    && after_state_signature
+                        .as_ref()
+                        .is_some_and(|after| after != &before_state_signature);
+                if timed_out_llm {
+                    llm_backoff.block(&decision_cache_key);
+                }
+
+                if decision_source.as_deref() == Some("decision-cache") && !semantic_progress {
+                    decision_cache.remove(&decision_cache_key);
+                } else if semantic_progress && decision_source.as_deref() != Some("decision-cache")
+                {
+                    decision_cache.insert(
+                        decision_cache_key.clone(),
+                        action.id().to_string(),
+                        decision_reason.clone(),
+                    );
+                }
+            }
 
             if let (Some(action), Some(after)) =
                 (chosen_action.as_ref(), after_fingerprint.as_ref())
@@ -2305,6 +2538,7 @@ impl ExploreArgs {
         &self,
         inputs: ExploreDecisionInputs<'_>,
         rng: &mut StdRng,
+        llm_command_cwd: Option<&Path>,
     ) -> anyhow::Result<ExploreDecision> {
         if inputs.step.is_multiple_of(self.episode_length.max(1)) {
             if let Some(action) = maybe_choose_episode_setup_action(
@@ -2322,6 +2556,26 @@ impl ExploreArgs {
                     )),
                     prompt_text: None,
                     raw_output: None,
+                    llm_timeout_fallback: false,
+                });
+            }
+        }
+
+        if inputs.llm_backoff.is_blocked(inputs.decision_cache_key)
+            || inputs.coverage.visit_count(inputs.state_signature) >= 3
+        {
+            if let Some(cached) =
+                inputs.decision_cache.take_reusable(inputs.decision_cache_key, inputs.actions)
+            {
+                return Ok(ExploreDecision {
+                    action_id: cached.action_id,
+                    source: "decision-cache".to_string(),
+                    reason: cached.reason.or_else(|| {
+                        Some("reused cached decision for a repeated dashboard state".to_string())
+                    }),
+                    prompt_text: None,
+                    raw_output: None,
+                    llm_timeout_fallback: false,
                 });
             }
         }
@@ -2337,20 +2591,13 @@ impl ExploreArgs {
             state_signature: inputs.state_signature.clone(),
             coverage: coverage_summary,
             recent_steps: inputs.recent_steps.iter().cloned().collect(),
-            candidate_actions: inputs
-                .actions
-                .iter()
-                .map(|action| {
-                    let evaluation = evaluate_action(
-                        action,
-                        inputs.coverage,
-                        inputs.state_signature,
-                        inputs.episode,
-                        inputs.snapshot,
-                    );
-                    action.summary_value(Some(&evaluation))
-                })
-                .collect(),
+            candidate_actions: summarize_candidate_actions_for_policy(
+                inputs.actions,
+                inputs.coverage,
+                inputs.state_signature,
+                inputs.episode,
+                inputs.snapshot,
+            ),
         };
 
         match self.policy {
@@ -2372,6 +2619,7 @@ impl ExploreArgs {
                     )),
                     prompt_text: None,
                     raw_output: None,
+                    llm_timeout_fallback: false,
                 })
             }
             ExplorePolicyKind::Mixed => {
@@ -2381,17 +2629,20 @@ impl ExploreArgs {
                     inputs.coverage,
                     inputs.episode,
                     inputs.actions,
+                    inputs.decision_cache_key,
+                    inputs.llm_backoff,
                 ) {
                     let prompt_text = build_llm_policy_prompt(&request)?;
-                    let mut decision = match self.mixed_llm_backend()? {
+                    let decision = match self.mixed_llm_backend()? {
                         ExplorePolicyKind::LlmCommand => {
                             query_llm_command_policy(
                                 self.llm_command.as_deref().expect("validated llm command"),
+                                llm_command_cwd,
                                 &prompt_text,
                                 inputs.actions,
                                 self.llm_timeout_secs,
                             )
-                            .await?
+                            .await
                         }
                         ExplorePolicyKind::LlmOpenai => {
                             query_openai_policy(
@@ -2402,14 +2653,40 @@ impl ExploreArgs {
                                 inputs.actions,
                                 self.llm_timeout_secs,
                             )
-                            .await?
+                            .await
                         }
                         ExplorePolicyKind::Random | ExplorePolicyKind::Mixed => {
                             unreachable!("mixed_llm_backend only returns llm policies")
                         }
                     };
-                    decision.source = "mixed-llm".to_string();
-                    Ok(decision)
+                    match decision {
+                        Ok(mut decision) => {
+                            decision.source = "mixed-llm".to_string();
+                            Ok(decision)
+                        }
+                        Err(err) if is_llm_timeout_error(&err) => {
+                            let action = choose_weighted_random_action(
+                                inputs.actions,
+                                rng,
+                                inputs.coverage,
+                                inputs.state_signature,
+                                inputs.episode,
+                                inputs.snapshot,
+                            )?;
+                            Ok(ExploreDecision {
+                                action_id: action.id().to_string(),
+                                source: "mixed-local-timeout-fallback".to_string(),
+                                reason: Some(
+                                    "llm policy timed out; fell back to local weighted choice"
+                                        .to_string(),
+                                ),
+                                prompt_text: Some(prompt_text),
+                                raw_output: None,
+                                llm_timeout_fallback: true,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
                 } else {
                     let action = choose_weighted_random_action(
                         inputs.actions,
@@ -2428,6 +2705,7 @@ impl ExploreArgs {
                         )),
                         prompt_text: None,
                         raw_output: None,
+                        llm_timeout_fallback: false,
                     })
                 }
             }
@@ -2435,6 +2713,7 @@ impl ExploreArgs {
                 let prompt_text = build_llm_policy_prompt(&request)?;
                 query_llm_command_policy(
                     self.llm_command.as_deref().expect("validated llm command"),
+                    llm_command_cwd,
                     &prompt_text,
                     inputs.actions,
                     self.llm_timeout_secs,
@@ -2483,6 +2762,32 @@ fn snapshot_fingerprint(snapshot: &serde_json::Value) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+fn truncate_for_policy(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let truncated = chars.by_ref().take(max_chars).collect::<String>();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+fn build_explore_decision_cache_key(
+    state_signature: &ExploreStateSignature,
+    episode: ExploreEpisodeKind,
+    actions: &[ExploreAction],
+) -> ExploreDecisionCacheKey {
+    let mut candidate_ids =
+        actions.iter().map(|action| action.id().to_string()).collect::<Vec<_>>();
+    candidate_ids.sort();
+    ExploreDecisionCacheKey {
+        episode,
+        state_signature: state_signature.clone(),
+        candidate_ids,
+    }
 }
 
 fn load_explore_prompt_templates(
@@ -2801,11 +3106,26 @@ fn dashboard_target_id_set(snapshot: &serde_json::Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+fn modal_scoped_target(target_id: &str) -> bool {
+    target_id.starts_with("modal-button:") || target_id.starts_with("modal-field:")
+}
+
+fn active_client_available_for_snapshot(snapshot: &serde_json::Value, name: Option<&str>) -> bool {
+    let socket = tmux_socket_name_for_snapshot(snapshot, name);
+    let Ok(session_name) = dashboard_session_name(snapshot) else {
+        return false;
+    };
+    resolve_active_client_target(&socket, &session_name)
+        .map(|client| client.is_some())
+        .unwrap_or(false)
+}
+
 fn enumerate_explore_actions(
     snapshot: &serde_json::Value,
     prompts: &[ExplorePromptTemplate],
     allow_launches: bool,
     max_visible_tasks: usize,
+    active_client_available: bool,
 ) -> Vec<ExploreAction> {
     let mut actions = Vec::new();
     let mut seen = HashSet::new();
@@ -2831,6 +3151,9 @@ fn enumerate_explore_actions(
                 continue;
             };
             if target_id.starts_with("modal-option:") || target_id.starts_with("modal-group:") {
+                continue;
+            }
+            if active_modal_kind.is_some() && !modal_scoped_target(target_id) {
                 continue;
             }
             if !is_safe_explore_target(target_id, allow_launches) {
@@ -2948,7 +3271,7 @@ fn enumerate_explore_actions(
         }
     }
 
-    if seen.insert("active:F1".to_string()) {
+    if active_client_available && seen.insert("active:F1".to_string()) {
         actions.push(ExploreAction::ActiveKeys {
             id: "active:F1".to_string(),
             label: "Return the active client to the dashboard (F1)".to_string(),
@@ -3245,13 +3568,16 @@ fn dashboard_navigation_actions(
         ),
         ("dashboard:Down", "Send Down to dashboard", 2, &["Down"][..]),
         ("dashboard:Up", "Send Up to dashboard", 2, &["Up"][..]),
-        (
+    ];
+
+    if active_modal_kind.is_some() {
+        actions.push((
             "dashboard:Escape",
             "Send Escape to dashboard",
             4,
             &["Escape"][..],
-        ),
-    ];
+        ));
+    }
 
     if active_modal_kind.is_none()
         || !matches!(
@@ -3374,11 +3700,16 @@ fn evaluate_action(
     snapshot: &serde_json::Value,
 ) -> ExploreActionEvaluation {
     let novelty_bonus = coverage.novelty_bonus(state_signature, action.id());
+    let no_progress_penalty = coverage.no_progress_penalty(state_signature, action.id());
     let episode_bonus = episode_bonus_for_action(episode, action, snapshot);
     ExploreActionEvaluation {
         novelty_bonus,
+        no_progress_penalty,
         episode_bonus,
-        effective_weight: f64::from(action.weight().max(1)) * novelty_bonus * episode_bonus,
+        effective_weight: f64::from(action.weight().max(1))
+            * novelty_bonus
+            * no_progress_penalty
+            * episode_bonus,
     }
 }
 
@@ -3388,33 +3719,92 @@ fn should_use_llm_for_step(
     coverage: &ExploreCoverageMap,
     episode: ExploreEpisodeKind,
     actions: &[ExploreAction],
+    decision_cache_key: &ExploreDecisionCacheKey,
+    llm_backoff: &ExploreLlmBackoffMap,
 ) -> bool {
+    if llm_backoff.is_blocked(decision_cache_key) {
+        return false;
+    }
+
+    let active_modal_kind = snapshot
+        .pointer("/dashboard/active_modal/kind")
+        .and_then(|value| value.as_str());
+    if active_modal_kind == Some("task_info") {
+        return false;
+    }
+
+    let has_high_value_action =
+        actions.iter().any(|action| is_high_value_llm_action(action, active_modal_kind));
+    if !has_high_value_action {
+        return false;
+    }
+
     if state_signature.status_class.as_deref() == Some("error") {
         return true;
     }
-    if coverage.visit_count(state_signature) >= 3 {
+    if coverage.visit_count(state_signature) >= 4 {
         return true;
     }
-    if snapshot.pointer("/dashboard/active_modal/kind").is_some() {
-        return actions.iter().any(|action| {
-            matches!(
-                action,
-                ExploreAction::ClickTarget {
-                    selector: ExploreClickSelector::ModalEntry { .. }
-                        | ExploreClickSelector::ModalButton { .. }
-                        | ExploreClickSelector::ModalField { .. },
-                    ..
-                }
-            )
-        });
+    if matches!(active_modal_kind, Some("launch_options" | "agent_selector")) {
+        return true;
     }
     matches!(
         episode,
         ExploreEpisodeKind::LaunchOptions
             | ExploreEpisodeKind::AgentSelection
             | ExploreEpisodeKind::OpponentSelection
-            | ExploreEpisodeKind::TaskInfo
     )
+}
+
+fn is_high_value_llm_action(action: &ExploreAction, active_modal_kind: Option<&str>) -> bool {
+    match action {
+        ExploreAction::ClickTarget { selector, .. } => match selector {
+            ExploreClickSelector::DraftAction { action } => {
+                matches!(
+                    action.as_str(),
+                    "advanced" | "agent" | "opponent-agent" | "arena"
+                )
+            }
+            ExploreClickSelector::ModalButton { modal_kind, .. }
+            | ExploreClickSelector::ModalField { modal_kind, .. } => {
+                matches!(modal_kind.as_str(), "launch_options" | "agent_selector")
+            }
+            ExploreClickSelector::ModalEntry { modal_kind, .. } => {
+                matches!(
+                    modal_kind.as_deref(),
+                    Some("launch_options") | Some("agent_selector")
+                )
+            }
+            _ => false,
+        },
+        ExploreAction::DashboardKeys { id, .. } => {
+            id == "dashboard:Escape"
+                && matches!(active_modal_kind, Some("launch_options" | "agent_selector"))
+        }
+        _ => false,
+    }
+}
+
+fn summarize_candidate_actions_for_policy(
+    actions: &[ExploreAction],
+    coverage: &ExploreCoverageMap,
+    state_signature: &ExploreStateSignature,
+    episode: ExploreEpisodeKind,
+    snapshot: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let mut candidates = actions
+        .iter()
+        .map(|action| {
+            let evaluation = evaluate_action(action, coverage, state_signature, episode, snapshot);
+            (
+                evaluation.effective_weight,
+                action.summary_value(Some(&evaluation)),
+            )
+        })
+        .collect::<Vec<_>>();
+    candidates
+        .sort_by(|left, right| right.0.partial_cmp(&left.0).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.into_iter().take(12).map(|(_, value)| value).collect()
 }
 
 fn maybe_choose_episode_setup_action<'a>(
@@ -3433,6 +3823,30 @@ fn maybe_choose_episode_setup_action<'a>(
         .and_then(|value| value.as_array())
         .map(Vec::len)
         .unwrap_or_default();
+
+    let close_modal_action = || {
+        actions
+            .iter()
+            .find(|action| {
+                matches!(
+                    action,
+                    ExploreAction::ClickTarget {
+                        selector: ExploreClickSelector::ModalButton { action, .. },
+                        ..
+                    } if action == "cancel"
+                )
+            })
+            .or_else(|| actions.iter().find(|action| action.id() == "dashboard:Escape"))
+    };
+
+    match (episode, active_modal_kind) {
+        (ExploreEpisodeKind::LaunchOptions, Some("launch_options"))
+        | (ExploreEpisodeKind::AgentSelection, Some("agent_selector"))
+        | (ExploreEpisodeKind::OpponentSelection, Some("agent_selector"))
+        | (ExploreEpisodeKind::TaskInfo, Some("task_info")) => {}
+        (_, Some(_)) => return close_modal_action(),
+        _ => {}
+    }
 
     match episode {
         ExploreEpisodeKind::DraftAuthoring => actions
@@ -3532,44 +3946,34 @@ fn choose_weighted_random_action<'a>(
 }
 
 fn summarize_snapshot_for_policy(snapshot: &serde_json::Value) -> serde_json::Value {
-    let focus = snapshot.pointer("/dashboard/focus").cloned().unwrap_or_default();
+    let focus = snapshot
+        .pointer("/dashboard/focus")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
     let status_bar = dashboard_status_text(snapshot)
         .map(serde_json::Value::String)
         .unwrap_or(serde_json::Value::Null);
-    let draft = selected_draft_snapshot(snapshot)
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let modal = snapshot
-        .pointer("/dashboard/active_modal")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
+    let draft = summarize_draft_for_policy(selected_draft_snapshot(snapshot));
+    let modal = summarize_modal_for_policy(snapshot.pointer("/dashboard/active_modal"));
     let visible_tasks = snapshot
         .pointer("/dashboard/visible_tasks")
         .and_then(|value| value.as_array())
         .map(|tasks| {
             tasks
                 .iter()
-                .take(6)
+                .take(4)
                 .map(|task| {
                     serde_json::json!({
                         "task_id": task.get("task_id"),
-                        "title": task.get("title"),
+                        "title": task
+                            .get("title")
+                            .and_then(|value| value.as_str())
+                            .map(|value| truncate_for_policy(value, 72)),
                         "status": task.get("status"),
-                        "target_id": task.get("target_id"),
                         "session_count": task.get("session_count"),
+                        "actions": task.get("actions"),
                     })
                 })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let target_ids = snapshot
-        .pointer("/dashboard/targets")
-        .and_then(|value| value.as_array())
-        .map(|targets| {
-            targets
-                .iter()
-                .filter_map(|target| target.get("id").and_then(|value| value.as_str()))
-                .take(32)
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -3581,7 +3985,80 @@ fn summarize_snapshot_for_policy(snapshot: &serde_json::Value) -> serde_json::Va
         "draft": draft,
         "active_modal": modal,
         "visible_tasks": visible_tasks,
-        "target_ids": target_ids,
+    })
+}
+
+fn summarize_draft_for_policy(draft: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(draft) = draft else {
+        return serde_json::json!({});
+    };
+    serde_json::json!({
+        "description": draft
+            .get("description")
+            .and_then(|value| value.as_str())
+            .map(|value| truncate_for_policy(value, 96)),
+        "repository": draft.get("repository"),
+        "branch": draft.get("branch"),
+        "selected_agents": draft.get("selected_agents"),
+        "arena_mode_enabled": draft.get("arena_mode_enabled"),
+        "arena_non_interactive": draft.get("arena_non_interactive"),
+        "arena_opponent": draft.get("arena_opponent"),
+        "working_copy_mode": draft.get("working_copy_mode"),
+        "fs_snapshots": draft.get("fs_snapshots"),
+        "sandbox_profile": draft.get("sandbox_profile"),
+    })
+}
+
+fn summarize_modal_for_policy(modal: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(modal) = modal else {
+        return serde_json::Value::Null;
+    };
+
+    let selected_index =
+        modal.get("selected_index").and_then(|value| value.as_u64()).unwrap_or_default() as usize;
+    let options = modal
+        .get("options")
+        .and_then(|value| value.as_array())
+        .map(|options| {
+            options
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index.abs_diff(selected_index) <= 2)
+                .map(|(_, option)| {
+                    serde_json::json!({
+                        "kind": option.get("kind"),
+                        "text": option
+                            .get("text")
+                            .and_then(|value| value.as_str())
+                            .map(|value| truncate_for_policy(value, 72)),
+                        "selected": option.get("selected"),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    serde_json::json!({
+        "kind": modal.get("kind"),
+        "title": modal
+            .get("title")
+            .and_then(|value| value.as_str())
+            .map(|value| truncate_for_policy(value, 72)),
+        "selected_index": modal.get("selected_index"),
+        "option_count": modal.get("option_count"),
+        "input_value": modal
+            .get("input_value")
+            .and_then(|value| value.as_str())
+            .map(|value| truncate_for_policy(value, 72)),
+        "message": modal
+            .get("message")
+            .and_then(|value| value.as_str())
+            .map(|value| truncate_for_policy(value, 72)),
+        "restriction_hint": modal
+            .get("restriction_hint")
+            .and_then(|value| value.as_str())
+            .map(|value| truncate_for_policy(value, 72)),
+        "options_near_selection": options,
     })
 }
 
@@ -3591,23 +4068,34 @@ fn build_llm_policy_prompt(request: &ExplorePolicyRequest) -> anyhow::Result<Str
 Return JSON only with this schema: {{\"action_id\":\"<candidate id>\",\"reason\":\"short reason\"}}.\n\
 Choose exactly one action from the provided candidate list.\n\
 Prefer legal state transitions, high novelty bonus, the current episode focus, and actions with high effective_weight.\n\
-Avoid repetitive no-ops and low-signal loops.\n\n\
+Avoid repetitive no-ops and low-signal loops.\n\
+Do not ask for more context or propose actions outside the candidate list.\n\n\
 Exploration state:\n{}\n",
         serde_json::to_string_pretty(request)?
     ))
 }
 
+fn is_llm_timeout_error(err: &anyhow::Error) -> bool {
+    err.to_string().contains("Timed out while waiting for the llm command")
+}
+
 async fn query_llm_command_policy(
     command: &str,
+    current_dir: Option<&Path>,
     prompt_text: &str,
     actions: &[ExploreAction],
     timeout_secs: u64,
 ) -> anyhow::Result<ExploreDecision> {
-    let mut child = tokio::process::Command::new("bash")
+    let mut child = tokio::process::Command::new("bash");
+    child
         .args(["-lc", command])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(current_dir) = current_dir {
+        child.current_dir(current_dir);
+    }
+    let mut child = child
         .spawn()
         .with_context(|| format!("Failed to spawn llm command `{command}`"))?;
 
@@ -3680,6 +4168,7 @@ async fn query_llm_command_policy(
         reason,
         prompt_text: Some(prompt_text.to_string()),
         raw_output: Some(stdout),
+        llm_timeout_fallback: false,
     })
 }
 
@@ -3732,6 +4221,7 @@ async fn query_openai_policy(
         reason,
         prompt_text: Some(prompt_text.to_string()),
         raw_output: Some(body),
+        llm_timeout_fallback: false,
     })
 }
 
@@ -3952,7 +4442,8 @@ async fn dispatch_explore_click(
     let current_snapshot = load_dashboard_snapshot(name, dashboard_socket)
         .await
         .unwrap_or_else(|_| snapshot.clone());
-    let target_id = resolve_click_target_id(selector, &current_snapshot)?;
+    let target_id = resolve_click_target_id(selector, &current_snapshot)
+        .or_else(|_| resolve_click_target_id(selector, snapshot))?;
     let params = serde_json::json!({
         "target_id": target_id,
         "button": "left",
@@ -4054,6 +4545,21 @@ fn resolve_click_target_id(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            if matches.is_empty() {
+                let modal_kind = modal_kind.as_deref().unwrap_or("modal");
+                let slug = slugify_explore_id_fragment(text);
+                matches = target_ids
+                    .iter()
+                    .filter(|target_id| {
+                        target_id.starts_with(&format!("modal-{entry_kind}:{modal_kind}:"))
+                            && (target_id.ends_with(&format!(":{slug}"))
+                                || target_id
+                                    .strip_prefix(&format!("modal-{entry_kind}:{modal_kind}:"))
+                                    .is_some_and(|rest| rest == slug))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+            }
             matches.sort();
             matches.get(*occurrence).cloned().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -4249,7 +4755,10 @@ fn evaluate_transition_invariants(
         ExploreAction::ClickTarget {
             selector: ExploreClickSelector::DraftAction { action },
             ..
-        } if action == "agent" && oracle.has_scenario("DS-292") => {
+        } if action == "agent"
+            && before_signature.modal_kind.is_none()
+            && oracle.has_scenario("DS-292") =>
+        {
             if after_signature.modal_kind.as_deref() != Some("agent_selector") {
                 failures.push(ExploreFailure::from_scenarios(
                     "transition_agent_selector_not_opened",
@@ -4261,7 +4770,10 @@ fn evaluate_transition_invariants(
         ExploreAction::ClickTarget {
             selector: ExploreClickSelector::DraftAction { action },
             ..
-        } if action == "opponent-agent" && oracle.has_scenario("DS-286") => {
+        } if action == "opponent-agent"
+            && before_signature.modal_kind.is_none()
+            && oracle.has_scenario("DS-286") =>
+        {
             if after_signature.modal_kind.as_deref() != Some("agent_selector") {
                 failures.push(ExploreFailure::from_scenarios(
                     "transition_opponent_selector_not_opened",
@@ -7899,7 +8411,7 @@ mod tests {
             text: "Reply ONLY READY.".to_string(),
         }];
 
-        let blocked = enumerate_explore_actions(&snapshot, &prompts, false, 4);
+        let blocked = enumerate_explore_actions(&snapshot, &prompts, false, 4, false);
         assert!(
             blocked.iter().all(|action| action.id() != "click:draft-action:go"),
             "GO should be filtered without --allow-launches"
@@ -7911,10 +8423,69 @@ mod tests {
             "draft replacement should remain available"
         );
 
-        let allowed = enumerate_explore_actions(&snapshot, &prompts, true, 4);
+        let allowed = enumerate_explore_actions(&snapshot, &prompts, true, 4, false);
         assert!(
             allowed.iter().any(|action| action.id() == "click:draft-action:go"),
             "GO should be present when launches are allowed"
+        );
+    }
+
+    #[test]
+    fn enumerate_explore_actions_hides_background_click_targets_while_modal_is_open() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "focus": {"kind": "task_card", "task_id": "abc12345", "task_index": 0},
+                "drafts": [{
+                    "description": "Reply ONLY OK.",
+                }],
+                "targets": [
+                    {"id": "draft-action:agent"},
+                    {"id": "task-card:abc12345"},
+                    {"id": "modal-button:task_info:cancel"}
+                ],
+                "active_modal": {
+                    "kind": "task_info",
+                    "title": "Task Info",
+                    "options": []
+                },
+                "visible_tasks": [{
+                    "task_id": "abc12345",
+                    "target_id": "task-card:abc12345",
+                    "status": "running"
+                }]
+            }
+        });
+
+        let actions = enumerate_explore_actions(&snapshot, &[], true, 4, false);
+        assert!(
+            actions.iter().all(|action| {
+                action.id() != "click:draft-action:agent"
+                    && action.id() != "click:task-card:abc12345"
+            }),
+            "background draft/task clicks should be suppressed while a modal is open"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|action| action.id() == "click:modal-button:task_info:cancel"),
+            "modal controls should remain available"
+        );
+    }
+
+    #[test]
+    fn enumerate_explore_actions_only_offers_active_f1_when_an_active_client_exists() {
+        let snapshot = sample_explorer_snapshot();
+
+        let without_active = enumerate_explore_actions(&snapshot, &[], true, 4, false);
+        assert!(
+            without_active.iter().all(|action| action.id() != "active:F1"),
+            "synthetic F1 should stay hidden when no active client is available"
+        );
+
+        let with_active = enumerate_explore_actions(&snapshot, &[], true, 4, true);
+        assert!(
+            with_active.iter().any(|action| action.id() == "active:F1"),
+            "synthetic F1 should remain available when an active client exists"
         );
     }
 
@@ -7944,12 +8515,52 @@ mod tests {
         let signature = compute_state_signature(&sample_explorer_snapshot());
         let mut coverage = ExploreCoverageMap::default();
         assert_eq!(coverage.novelty_bonus(&signature, "dashboard:Enter"), 1.0);
-        coverage.record_transition(&signature, "dashboard:Enter");
+        coverage.record_transition(&signature, "dashboard:Enter", &signature);
         assert!(coverage.novelty_bonus(&signature, "dashboard:Enter") < 1.0);
-        coverage.record_transition(&signature, "dashboard:Enter");
+        coverage.record_transition(&signature, "dashboard:Enter", &signature);
         assert!(
             coverage.novelty_bonus(&signature, "dashboard:Enter")
                 < coverage.novelty_bonus(&signature, "dashboard:Escape")
+        );
+    }
+
+    #[test]
+    fn coverage_summary_counts_destination_aware_transitions() {
+        let before = compute_state_signature(&sample_explorer_snapshot());
+        let mut launch_options = before.clone();
+        launch_options.modal_kind = Some("launch_options".to_string());
+        let mut agent_selector = before.clone();
+        agent_selector.modal_kind = Some("agent_selector".to_string());
+
+        let mut coverage = ExploreCoverageMap::default();
+        coverage.record_transition(&before, "click:draft-action:advanced", &launch_options);
+        coverage.record_transition(&before, "click:draft-action:advanced", &launch_options);
+        coverage.record_transition(&before, "click:draft-action:advanced", &agent_selector);
+
+        let summary = coverage.summary();
+        assert_eq!(summary.distinct_transitions, 2);
+        assert_eq!(
+            coverage.transition_count(&before, "click:draft-action:advanced"),
+            3
+        );
+    }
+
+    #[test]
+    fn coverage_map_penalizes_semantic_self_loops() {
+        let before = compute_state_signature(&sample_explorer_snapshot());
+        let mut progressed = before.clone();
+        progressed.modal_kind = Some("launch_options".to_string());
+
+        let mut coverage = ExploreCoverageMap::default();
+        assert_eq!(coverage.no_progress_penalty(&before, "dashboard:Tab"), 1.0);
+        coverage.record_transition(&before, "dashboard:Tab", &before);
+        coverage.record_transition(&before, "dashboard:Tab", &before);
+        coverage.record_transition(&before, "dashboard:Enter", &progressed);
+
+        assert!(
+            coverage.no_progress_penalty(&before, "dashboard:Tab")
+                < coverage.no_progress_penalty(&before, "dashboard:Enter"),
+            "actions that repeatedly preserve the same semantic state should lose weight"
         );
     }
 
@@ -8047,7 +8658,7 @@ mod tests {
             }
         });
 
-        let actions = enumerate_explore_actions(&snapshot, &[], true, 4);
+        let actions = enumerate_explore_actions(&snapshot, &[], true, 4, false);
         assert!(
             actions
                 .iter()
@@ -8086,6 +8697,32 @@ mod tests {
         assert_eq!(
             resolve_click_target_id(&selector, &snapshot).expect("selector should resolve"),
             "modal-option:agent_selector:22:google-gemini-gemini-2-5-pro"
+        );
+    }
+
+    #[test]
+    fn resolve_click_target_id_falls_back_to_modal_target_slug() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "targets": [
+                    {"id": "modal-option:agent_selector:8:github-copilot-claude-sonnet-4-5"}
+                ],
+                "active_modal": {
+                    "kind": "agent_selector",
+                    "options": []
+                }
+            }
+        });
+        let selector = ExploreClickSelector::ModalEntry {
+            modal_kind: Some("agent_selector".to_string()),
+            entry_kind: "option".to_string(),
+            text: "GitHub Copilot (Claude Sonnet 4.5)".to_string(),
+            occurrence: 0,
+        };
+
+        assert_eq!(
+            resolve_click_target_id(&selector, &snapshot).expect("selector should resolve by slug"),
+            "modal-option:agent_selector:8:github-copilot-claude-sonnet-4-5"
         );
     }
 
@@ -8129,7 +8766,7 @@ mod tests {
              while true; do printf 'tick\\n' >> \"$HEARTBEAT_FILE\"; sleep 0.1; done"
         );
 
-        let err = query_llm_command_policy(&command, "{}", &[], 1)
+        let err = query_llm_command_policy(&command, None, "{}", &[], 1)
             .await
             .expect_err("the heartbeat command should time out");
         assert!(
@@ -8152,6 +8789,37 @@ mod tests {
         assert_eq!(
             later_size, initial_size,
             "timed out llm-command child should be terminated instead of continuing to write"
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_command_policy_uses_explicit_workdir() {
+        let workdir = tempfile::tempdir().expect("temp workdir");
+        let actions = vec![ExploreAction::DashboardKeys {
+            id: "dashboard:Enter".to_string(),
+            label: "Enter".to_string(),
+            weight: 1,
+            keys: vec!["Enter".to_string()],
+        }];
+
+        let decision = query_llm_command_policy(
+            "python - <<'PY'\nimport json, os\nprint(json.dumps({\"action_id\":\"dashboard:Enter\",\"reason\":os.getcwd()}))\nPY",
+            Some(workdir.path()),
+            "{}",
+            &actions,
+            5,
+        )
+        .await
+        .expect("llm command should succeed");
+
+        assert_eq!(decision.action_id, "dashboard:Enter");
+        assert!(
+            decision
+                .raw_output
+                .as_deref()
+                .unwrap_or_default()
+                .contains(workdir.path().to_string_lossy().as_ref()),
+            "raw output should reflect the configured llm command cwd"
         );
     }
 
@@ -8227,6 +8895,309 @@ mod tests {
     }
 
     #[test]
+    fn summarize_snapshot_for_policy_compacts_modal_options() {
+        let snapshot = serde_json::json!({
+            "instance": "qa",
+            "dashboard": {
+                "focus": {"kind": "task_card", "task_id": "abc12345"},
+                "status_bar": {"error_message": null, "status_message": "Ready"},
+                "drafts": [{
+                    "description": "This is a deliberately long prompt that should be shortened when rendered into the LLM prompt payload for the policy chooser.",
+                    "repository": "/tmp/repo",
+                    "branch": "main",
+                    "selected_agents": ["Claude Opus 4.6", "GPT-5.4"],
+                    "working_copy_mode": "auto",
+                    "fs_snapshots": "auto",
+                    "sandbox_profile": "disabled",
+                    "arena_mode_enabled": true,
+                    "arena_non_interactive": false,
+                    "arena_opponent": "GPT-5.4",
+                }],
+                "active_modal": {
+                    "kind": "task_info",
+                    "title": "Task Information",
+                    "selected_index": 4,
+                    "option_count": 20,
+                    "options": [
+                        {"kind": "option", "text": "row-0"},
+                        {"kind": "option", "text": "row-1"},
+                        {"kind": "option", "text": "row-2"},
+                        {"kind": "option", "text": "row-3"},
+                        {"kind": "option", "text": "row-4"},
+                        {"kind": "option", "text": "row-5"},
+                        {"kind": "option", "text": "row-6"},
+                        {"kind": "option", "text": "row-7"}
+                    ]
+                },
+                "visible_tasks": []
+            }
+        });
+
+        let summary = summarize_snapshot_for_policy(&snapshot);
+        let options = summary
+            .pointer("/active_modal/options_near_selection")
+            .and_then(|value| value.as_array())
+            .expect("modal summary should include nearby options");
+        assert!(
+            options.len() <= 5,
+            "policy modal summary should include only nearby options"
+        );
+        assert!(
+            summary.to_string().contains("..."),
+            "policy summary should truncate long text fields"
+        );
+        assert!(
+            summary.pointer("/target_ids").is_none(),
+            "policy summary should omit the bulky raw target id dump"
+        );
+    }
+
+    #[test]
+    fn should_use_llm_for_step_skips_task_info_modal() {
+        let snapshot = serde_json::json!({
+            "dashboard": {
+                "active_modal": {
+                    "kind": "task_info"
+                }
+            }
+        });
+        let state_signature = ExploreStateSignature {
+            focus_kind: "task_card".to_string(),
+            focus_element: Some("task:abc12345".to_string()),
+            modal_kind: Some("task_info".to_string()),
+            visible_task_count: 1,
+            task_statuses: vec!["paused".to_string()],
+            selected_task_actions: vec!["info".to_string(), "open".to_string()],
+            draft_filled: true,
+            arena_enabled: false,
+            arena_non_interactive: false,
+            sandbox_profile: Some("disabled".to_string()),
+            working_copy_mode: Some("auto".to_string()),
+            fs_snapshots: Some("auto".to_string()),
+            provider_families: vec!["openai".to_string()],
+            status_class: Some("status".to_string()),
+        };
+        let actions = vec![
+            ExploreAction::DashboardKeys {
+                id: "dashboard:Escape".to_string(),
+                label: "Escape".to_string(),
+                weight: 2,
+                keys: vec!["Escape".to_string()],
+            },
+            ExploreAction::ClickTarget {
+                id: "click:modal-button:task_info:cancel".to_string(),
+                label: "Close task info".to_string(),
+                weight: 2,
+                selector: ExploreClickSelector::ModalButton {
+                    modal_kind: "task_info".to_string(),
+                    action: "cancel".to_string(),
+                },
+            },
+        ];
+        let key = build_explore_decision_cache_key(
+            &state_signature,
+            ExploreEpisodeKind::TaskInfo,
+            &actions,
+        );
+
+        assert!(
+            !should_use_llm_for_step(
+                &snapshot,
+                &state_signature,
+                &ExploreCoverageMap::default(),
+                ExploreEpisodeKind::TaskInfo,
+                &actions,
+                &key,
+                &ExploreLlmBackoffMap::default(),
+            ),
+            "task_info modal should stay on the local policy path"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_policy_timeout_falls_back_to_local() {
+        let snapshot = launch_options_snapshot();
+        let state_signature = compute_state_signature(&snapshot);
+        let actions = enumerate_explore_actions(&snapshot, &[], true, 4, false);
+        let key = build_explore_decision_cache_key(
+            &state_signature,
+            ExploreEpisodeKind::LaunchOptions,
+            &actions,
+        );
+        let args = ExploreArgs {
+            policy: ExplorePolicyKind::Mixed,
+            seed: Some(7),
+            steps: 10,
+            settle_ms: 0,
+            max_visible_tasks: 4,
+            allow_launches: true,
+            stop_on_failure: false,
+            max_failures: 5,
+            history_window: 4,
+            episode_length: 16,
+            out_dir: None,
+            prompt_file: None,
+            llm_command: Some("sleep 2".to_string()),
+            llm_command_cwd: None,
+            openai_api_key: None,
+            openai_model: "gpt-5.4-mini".to_string(),
+            openai_base_url: "https://api.openai.com/v1".to_string(),
+            llm_timeout_secs: 1,
+            json: false,
+        };
+        let recent_steps = VecDeque::new();
+        let coverage = ExploreCoverageMap::default();
+        let mut decision_cache = ExploreDecisionCache::default();
+        let llm_backoff = ExploreLlmBackoffMap::default();
+        let mut rng = StdRng::seed_from_u64(7);
+        let llm_cwd = std::env::temp_dir();
+
+        let decision = args
+            .choose_action(
+                ExploreDecisionInputs {
+                    run_id: "run-123",
+                    step: 1,
+                    seed: 7,
+                    snapshot: &snapshot,
+                    recent_steps: &recent_steps,
+                    actions: &actions,
+                    state_signature: &state_signature,
+                    coverage: &coverage,
+                    episode: ExploreEpisodeKind::LaunchOptions,
+                    decision_cache_key: &key,
+                    decision_cache: &mut decision_cache,
+                    llm_backoff: &llm_backoff,
+                },
+                &mut rng,
+                Some(llm_cwd.as_path()),
+            )
+            .await
+            .expect("mixed policy should fall back locally on timeout");
+
+        assert_eq!(decision.source, "mixed-local-timeout-fallback");
+        assert!(decision.llm_timeout_fallback);
+    }
+
+    #[tokio::test]
+    async fn choose_action_limits_decision_cache_reuse() {
+        let snapshot = sample_explorer_snapshot();
+        let state_signature = compute_state_signature(&snapshot);
+        let actions = vec![ExploreAction::DashboardKeys {
+            id: "dashboard:Enter".to_string(),
+            label: "Enter".to_string(),
+            weight: 1,
+            keys: vec!["Enter".to_string()],
+        }];
+        let key = build_explore_decision_cache_key(
+            &state_signature,
+            ExploreEpisodeKind::DraftAuthoring,
+            &actions,
+        );
+        let args = ExploreArgs {
+            policy: ExplorePolicyKind::Random,
+            seed: Some(7),
+            steps: 10,
+            settle_ms: 0,
+            max_visible_tasks: 4,
+            allow_launches: true,
+            stop_on_failure: false,
+            max_failures: 5,
+            history_window: 4,
+            episode_length: 16,
+            out_dir: None,
+            prompt_file: None,
+            llm_command: None,
+            llm_command_cwd: None,
+            openai_api_key: None,
+            openai_model: "gpt-5.4-mini".to_string(),
+            openai_base_url: "https://api.openai.com/v1".to_string(),
+            llm_timeout_secs: 1,
+            json: false,
+        };
+        let recent_steps = VecDeque::new();
+        let mut coverage = ExploreCoverageMap::default();
+        for _ in 0..3 {
+            coverage.record_visit(&state_signature);
+        }
+        let mut decision_cache = ExploreDecisionCache::default();
+        decision_cache.insert(
+            key.clone(),
+            "dashboard:Enter".to_string(),
+            Some("cached choice".to_string()),
+        );
+        let llm_backoff = ExploreLlmBackoffMap::default();
+        let mut rng = StdRng::seed_from_u64(7);
+
+        let first = args
+            .choose_action(
+                ExploreDecisionInputs {
+                    run_id: "run-123",
+                    step: 1,
+                    seed: 7,
+                    snapshot: &snapshot,
+                    recent_steps: &recent_steps,
+                    actions: &actions,
+                    state_signature: &state_signature,
+                    coverage: &coverage,
+                    episode: ExploreEpisodeKind::DraftAuthoring,
+                    decision_cache_key: &key,
+                    decision_cache: &mut decision_cache,
+                    llm_backoff: &llm_backoff,
+                },
+                &mut rng,
+                None,
+            )
+            .await
+            .expect("first decision should succeed");
+        let second = args
+            .choose_action(
+                ExploreDecisionInputs {
+                    run_id: "run-123",
+                    step: 1,
+                    seed: 7,
+                    snapshot: &snapshot,
+                    recent_steps: &recent_steps,
+                    actions: &actions,
+                    state_signature: &state_signature,
+                    coverage: &coverage,
+                    episode: ExploreEpisodeKind::DraftAuthoring,
+                    decision_cache_key: &key,
+                    decision_cache: &mut decision_cache,
+                    llm_backoff: &llm_backoff,
+                },
+                &mut rng,
+                None,
+            )
+            .await
+            .expect("second decision should succeed");
+        let third = args
+            .choose_action(
+                ExploreDecisionInputs {
+                    run_id: "run-123",
+                    step: 1,
+                    seed: 7,
+                    snapshot: &snapshot,
+                    recent_steps: &recent_steps,
+                    actions: &actions,
+                    state_signature: &state_signature,
+                    coverage: &coverage,
+                    episode: ExploreEpisodeKind::DraftAuthoring,
+                    decision_cache_key: &key,
+                    decision_cache: &mut decision_cache,
+                    llm_backoff: &llm_backoff,
+                },
+                &mut rng,
+                None,
+            )
+            .await
+            .expect("third decision should succeed");
+
+        assert_eq!(first.source, "decision-cache");
+        assert_eq!(second.source, "decision-cache");
+        assert_eq!(third.source, "random");
+    }
+
+    #[test]
     fn choose_weighted_random_action_is_seeded() {
         let actions = vec![
             ExploreAction::DashboardKeys {
@@ -8298,7 +9269,7 @@ mod tests {
         let state_signature = compute_state_signature(&snapshot);
         let mut coverage = ExploreCoverageMap::default();
         for _ in 0..30 {
-            coverage.record_transition(&state_signature, "dashboard:Enter");
+            coverage.record_transition(&state_signature, "dashboard:Enter", &state_signature);
         }
         let mut rng = StdRng::seed_from_u64(17);
         let mut enter = 0usize;
@@ -8401,6 +9372,54 @@ mod tests {
             "transition_arena_opponent_visible_option_rejected"
         );
         assert_eq!(failures[0].scenarios[0].id, "DS-286");
+    }
+
+    #[test]
+    fn evaluate_transition_invariants_ignores_selector_open_checks_when_another_modal_is_open() {
+        let before_snapshot = serde_json::json!({
+            "dashboard": {
+                "focus": {"kind": "task_card", "task_id": "abc12345", "task_index": 0},
+                "status_bar": {"error_message": null, "status_message": "Ready"},
+                "drafts": [{
+                    "description": "Reply ONLY OK.",
+                    "selected_agents": ["GPT-5.4 Mini"],
+                    "arena_mode_enabled": false,
+                    "arena_non_interactive": false
+                }],
+                "active_modal": {"kind": "task_info", "options": []},
+                "targets": [{"id": "modal-button:task_info:cancel"}],
+                "visible_tasks": [{
+                    "task_id": "abc12345",
+                    "target_id": "task-card:abc12345",
+                    "status": "running"
+                }]
+            }
+        });
+        let after_snapshot = before_snapshot.clone();
+        let action = ExploreAction::ClickTarget {
+            id: "click:draft-action:agent".to_string(),
+            label: "draft action agent".to_string(),
+            weight: 5,
+            selector: ExploreClickSelector::DraftAction {
+                action: "agent".to_string(),
+            },
+        };
+
+        let failures = evaluate_transition_invariants(
+            &action,
+            &compute_state_signature(&before_snapshot),
+            &compute_state_signature(&after_snapshot),
+            &before_snapshot,
+            &after_snapshot,
+            &sample_explore_oracle_catalog(),
+        );
+
+        assert!(
+            failures
+                .iter()
+                .all(|failure| failure.code != "transition_agent_selector_not_opened"),
+            "selector-open invariants should not fire while another modal is already open"
+        );
     }
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -8513,6 +9532,51 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
                 "socket_name": "agent-harbor-qa",
                 "window_index": 0,
                 "pane_id": "%0"
+            }
+        })
+    }
+
+    fn launch_options_snapshot() -> serde_json::Value {
+        serde_json::json!({
+            "instance": "qa",
+            "dashboard": {
+                "focus": {"kind": "draft_task", "draft_index": 0, "element": "WorkingCopyModeButton"},
+                "status_bar": {"error_message": null, "status_message": "Ready"},
+                "drafts": [{
+                    "description": "Reply ONLY READY.",
+                    "repository": "/tmp/repo",
+                    "branch": "main",
+                    "selected_agents": ["GPT-5.4 Mini"],
+                    "working_copy_mode": "auto",
+                    "fs_snapshots": "auto",
+                    "sandbox_profile": "disabled",
+                    "arena_mode_enabled": false,
+                    "arena_non_interactive": false
+                }],
+                "active_modal": {
+                    "kind": "launch_options",
+                    "title": "Launch Options",
+                    "selected_index": 0,
+                    "option_count": 2,
+                    "options": [
+                        {
+                            "kind": "option",
+                            "selected": true,
+                            "text": "Working copy mode"
+                        },
+                        {
+                            "kind": "option",
+                            "selected": false,
+                            "text": "FS snapshots"
+                        }
+                    ]
+                },
+                "targets": [
+                    {"id": "modal-field:launch_options:working_copy_mode:auto"},
+                    {"id": "modal-button:launch_options:accept"},
+                    {"id": "modal-button:launch_options:cancel"}
+                ],
+                "visible_tasks": []
             }
         })
     }

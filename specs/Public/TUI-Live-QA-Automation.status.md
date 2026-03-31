@@ -1,7 +1,7 @@
 ---
 title: TUI Live QA Automation - Implementation Plan and Status
 started: 2026-03-24
-last_updated: 2026-03-30
+last_updated: 2026-03-31
 ---
 
 # TUI Live QA Automation - Implementation Plan and Status
@@ -2509,3 +2509,38 @@ requires a live dashboard control socket` followed by tmux session loss).
     agent/opponent selection, task lifecycle, and task-info flows
   - `--policy mixed` now keeps routine exploration local and only escalates to
     the configured LLM for higher-value modal/repeated states
+- Follow-up mixed-policy retry on a fresh named dashboard:
+  `/tmp/ah-tui-explore-20260331-122001-explore201-retry`
+  - completed `200/200` steps in about `17m 23s`
+  - coverage summary: `56` distinct semantic states, `101` distinct semantic
+    transitions
+  - recorded `2` failures, both explorer-side stale modal-entry dispatches
+    (`action_dispatch` at steps `20` and `71`)
+  - no product/invariant failures were confirmed in that retry run
+- Longer mixed-policy soak on a fresh named dashboard:
+  `/tmp/ah-tui-explore-20260331-135631-explore1000c`
+  - completed `1000/1000` steps in about `33m 26s`
+  - coverage summary: `42` distinct semantic states, `116` distinct semantic
+    transitions
+  - recorded `5` failures total:
+    - stale modal-entry dispatches at steps `147`, `566`, and `865`
+    - `transition_opponent_selector_not_opened` at step `151`
+    - `transition_agent_selector_not_opened` at step `227`
+  - Current assessment of those `5` failures:
+    - `3` are clear explorer/harness stale-target failures
+    - `2` are most likely explorer-side false positives from selector-open
+      expectations in semantically unsuitable states
+    - `0` confirmed new product bugs were found in the `1000`-step soak
+  - The earlier arena-opponent picker inconsistency remains the only likely
+    product issue reproduced across guided runs.
+- The latest local explorer follow-up now in the branch targets the loop ceiling
+  exposed by the `1000`-step soak:
+  - transition accounting is now destination-aware (`before + action + after`)
+    instead of counting only `before + action`
+  - repeated semantic self-loops now receive an explicit no-progress penalty in
+    local action weighting
+  - cached decisions can only be reused a bounded number of times and are
+    dropped when they stop making semantic progress
+  - focused explorer regressions for transition accounting, self-loop
+    penalization, bounded cache reuse, and mixed-policy timeout fallback pass
+    under `just test-rust-single`, and `just lint-rust` is green

@@ -156,6 +156,9 @@ export default function SandboxDemo() {
       </div>
 
       <div className="mt-auto pt-1 sm:pt-2 pb-1 sm:pb-2 px-2 sm:px-4 border-t border-gray-800 text-gray-600 flex gap-4 text-[9px] bg-[#0d1117] shrink-0">
+        <span>
+          <span className="text-gray-400 font-bold">I</span> Task info
+        </span>
         {/* <span>
           <span className="text-gray-400 font-bold">FS</span> CoW
         </span>
