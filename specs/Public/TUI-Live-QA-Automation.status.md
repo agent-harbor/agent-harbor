@@ -253,9 +253,19 @@ Build a "Playwright for the TUI" workflow that can:
   canonical scenario catalog or remove them from the historical shell runner.
 - Promote demoted deterministic families into Rust-owned regression coverage so
   the live runner stops carrying them as historical-only shell logic.
-- Treat exploratory `random(seed)` mode, soak profiles, bug-bundle generation,
-  and novelty triage as the next feature wave now that the frozen live-pack
-  boundary is codified.
+- Build the next explorer wave in this order:
+  - semantic actions with late target resolution so modal and task actions stop
+    depending on stale inspect ids
+  - richer state signatures plus a coverage map so both random and guided runs
+    bias toward novel transitions instead of local loops
+  - spec-backed transition invariants so failures are tied to active product
+    contracts rather than generic explorer heuristics
+  - episode/preamble diversification so repeated runs cover different starting
+    states instead of one long flat walk
+  - mixed local/LLM policy so the LLM is reserved for higher-value choices
+    instead of every routine navigation step
+  - keep visual verification as a later advisory layer after the structured
+    explorer fundamentals are stable
 
 ## Key Source Files
 
@@ -2429,6 +2439,8 @@ requires a live dashboard control socket` followed by tmux session loss).
 
 ### Guided Explorer Findings (`2026-03-31`)
 
+<!-- cspell:ignore checkcheck -->
+
 - New `ah tui explore --policy llm-command --llm-command 'codex exec --json -'`
   live runs on a fresh named dashboard instance now complete cleanly after the
   explorer-side fixes for Codex JSON event-stream parsing, timed-out policy
@@ -2460,3 +2472,21 @@ requires a live dashboard control socket` followed by tmux session loss).
     picker/filtering path rather than a live-runner artifact, because the
     invalid candidate was present in the product-owned inspect surface before
     the click.
+- The longer guided exploration run on `checkcheck17` was stopped manually at
+  `111/200` recorded steps so the next explorer wave could land without
+  waiting for more LLM-policy latency:
+  `/tmp/ah-tui-explore-20260331-200step-checkcheck17`
+  - Explorer-only failures recorded before stop:
+    - step `43`: stale `modal-option:*` target id resolved to
+      `Unknown dashboard target_id`, which confirms the current raw-target
+      action contract is still too brittle for modal exploration
+    - steps `67`, `83`, and `93`: `codex exec` policy timeouts after `120s`
+      with partial stdout captured, which makes the current all-LLM policy too
+      slow and noisy for long horizon runs
+  - No second product bug was confirmed in the halted `200`-step campaign.
+  - The earlier arena-opponent picker inconsistency remained the only likely
+    product issue reproduced across guided runs.
+  - The halted run sharpened the implementation priority for the next wave:
+    semantic late-bound actions first, then coverage/novelty, then
+    spec-backed transition invariants, then diversified episodes, then mixed
+    local/LLM policy.
