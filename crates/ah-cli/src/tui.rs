@@ -38,7 +38,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 use tokio::time::{Duration, sleep};
 use uuid::Uuid;
@@ -1338,7 +1338,7 @@ pub struct ExploreArgs {
     pub openai_base_url: String,
 
     /// Timeout applied to each LLM policy query.
-    #[arg(long, default_value_t = 45)]
+    #[arg(long, default_value_t = 120)]
     pub llm_timeout_secs: u64,
 
     /// Emit a machine-readable JSON summary.
@@ -2595,16 +2595,60 @@ async fn query_llm_command_policy(
     stdin.write_all(prompt_text.as_bytes()).await?;
     drop(stdin);
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .context("Timed out while waiting for the llm command")??;
+    let mut stdout_reader = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Failed to open llm command stdout"))?;
+    let stdout_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stdout_reader.read_to_end(&mut bytes).await?;
+        Ok::<Vec<u8>, std::io::Error>(bytes)
+    });
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stderr_reader = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Failed to open llm command stderr"))?;
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        stderr_reader.read_to_end(&mut bytes).await?;
+        Ok::<Vec<u8>, std::io::Error>(bytes)
+    });
+
+    let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+        Ok(status) => status.context("Failed to wait for the llm command")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stdout =
+                stdout_task.await.context("Failed to collect timed-out llm command stdout")??;
+            let stderr =
+                stderr_task.await.context("Failed to collect timed-out llm command stderr")??;
+            let stdout = String::from_utf8_lossy(&stdout);
+            let stderr = String::from_utf8_lossy(&stderr);
+            let mut detail = format!(
+                "Timed out while waiting for the llm command after {}s",
+                timeout_secs
+            );
+            if !stdout.trim().is_empty() {
+                detail.push_str("; partial stdout captured");
+            }
+            if !stderr.trim().is_empty() {
+                detail.push_str(&format!("; stderr: {}", stderr.trim()));
+            }
+            anyhow::bail!(detail);
+        }
+    };
+
+    let stdout = stdout_task.await.context("Failed to collect llm command stdout")??;
+    let stderr = stderr_task.await.context("Failed to collect llm command stderr")??;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
         anyhow::bail!("llm command failed: {}", stderr.trim());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stdout = String::from_utf8_lossy(&stdout).to_string();
     let action_id = parse_policy_action_id(&stdout, actions)?;
     let reason = parse_policy_reason(&stdout);
     Ok(ExploreDecision {
@@ -2713,10 +2757,12 @@ fn parse_policy_reason(body: &str) -> Option<String> {
         .and_then(|json| json.get("reason").and_then(|value| value.as_str()).map(str::to_string))
 }
 
-fn parse_embedded_json_object(body: &str) -> anyhow::Result<serde_json::Value> {
+fn parse_json_object_from_text(body: &str) -> anyhow::Result<serde_json::Value> {
     let trimmed = body.trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return Ok(value);
+        if value.is_object() {
+            return Ok(value);
+        }
     }
 
     let Some(start) = trimmed.find('{') else {
@@ -2728,6 +2774,63 @@ fn parse_embedded_json_object(body: &str) -> anyhow::Result<serde_json::Value> {
     serde_json::from_str(&trimmed[start..=end]).context("Failed to parse embedded JSON object")
 }
 
+fn extract_policy_json_object_from_value(
+    value: &serde_json::Value,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    if value.get("action_id").is_some() {
+        return Ok(Some(value.clone()));
+    }
+
+    if let Some(item) = value.get("item") {
+        if let Some(extracted) = extract_policy_json_object_from_value(item)? {
+            return Ok(Some(extracted));
+        }
+    }
+
+    if let Some(text) = value.get("text").and_then(|value| value.as_str()) {
+        if let Ok(extracted) = parse_json_object_from_text(text) {
+            if extracted.get("action_id").is_some() {
+                return Ok(Some(extracted));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn extract_policy_json_object_from_event_stream(
+    body: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let mut candidate = None;
+
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(extracted) = extract_policy_json_object_from_value(&value)? {
+            candidate = Some(extracted);
+        }
+    }
+
+    Ok(candidate)
+}
+
+fn parse_embedded_json_object(body: &str) -> anyhow::Result<serde_json::Value> {
+    let trimmed = body.trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(extracted) = extract_policy_json_object_from_value(&value)? {
+            return Ok(extracted);
+        }
+        return Ok(value);
+    }
+
+    if let Some(extracted) = extract_policy_json_object_from_event_stream(trimmed)? {
+        return Ok(extracted);
+    }
+
+    parse_json_object_from_text(trimmed)
+}
+
 async fn execute_explore_action(
     action: &ExploreAction,
     name: Option<&str>,
@@ -2736,21 +2839,34 @@ async fn execute_explore_action(
 ) -> anyhow::Result<()> {
     match action {
         ExploreAction::ClickTarget { target_id, .. } => {
-            let params = serde_json::json!({
-                "target_id": target_id,
-                "button": "left",
-                "count": 1,
-            });
-            let response = if let Some(path) = dashboard_socket {
-                crate::tui_bridge::click_tui_path(path, params).await
-            } else {
-                crate::tui_bridge::click_tui_named(name, params).await
+            match dispatch_explore_click(name, dashboard_socket, target_id).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let error_message = error.to_string();
+                    if should_retry_task_action_click(target_id, &error_message) {
+                        if let Some(task_card_target) = task_card_target_for_task_action(target_id)
+                        {
+                            dispatch_explore_click(name, dashboard_socket, &task_card_target)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to re-focus task card '{task_card_target}' before retrying '{target_id}'"
+                                    )
+                                })?;
+                            sleep(Duration::from_millis(100)).await;
+                            dispatch_explore_click(name, dashboard_socket, target_id)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to retry focus-sensitive task action '{target_id}'"
+                                    )
+                                })?;
+                            return Ok(());
+                        }
+                    }
+                    anyhow::bail!("{error_message}");
+                }
             }
-            .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
-            if let Some(error) = response.error {
-                anyhow::bail!("{}", error.message);
-            }
-            Ok(())
         }
         ExploreAction::DashboardKeys { keys, .. } => {
             send_explore_dashboard_keys(name, dashboard_socket, keys).await
@@ -2785,6 +2901,43 @@ async fn execute_explore_action(
             Ok(())
         }
     }
+}
+
+async fn dispatch_explore_click(
+    name: Option<&str>,
+    dashboard_socket: Option<&Path>,
+    target_id: &str,
+) -> anyhow::Result<()> {
+    let params = serde_json::json!({
+        "target_id": target_id,
+        "button": "left",
+        "count": 1,
+    });
+    let response = if let Some(path) = dashboard_socket {
+        crate::tui_bridge::click_tui_path(path, params).await
+    } else {
+        crate::tui_bridge::click_tui_named(name, params).await
+    }
+    .ok_or_else(|| anyhow::anyhow!("No live dashboard control socket is available"))?;
+    if let Some(error) = response.error {
+        anyhow::bail!("{}", error.message);
+    }
+    Ok(())
+}
+
+fn should_retry_task_action_click(target_id: &str, error_message: &str) -> bool {
+    target_id.starts_with("task-action:")
+        && error_message.contains("Unknown dashboard target_id")
+        && task_card_target_for_task_action(target_id).is_some()
+}
+
+fn task_card_target_for_task_action(target_id: &str) -> Option<String> {
+    let rest = target_id.strip_prefix("task-action:")?;
+    let task_id = rest.split(':').next()?.trim();
+    if task_id.is_empty() {
+        return None;
+    }
+    Some(format!("task-card:{task_id}"))
 }
 
 async fn send_explore_dashboard_keys(
@@ -6563,6 +6716,75 @@ mod tests {
         assert_eq!(
             parsed.get("action_id").and_then(|value| value.as_str()),
             Some("click:draft-action:advanced")
+        );
+    }
+
+    #[test]
+    fn parse_embedded_json_object_accepts_codex_json_event_stream() {
+        let body = concat!(
+            "{\"type\":\"thread.started\",\"thread_id\":\"thread-123\"}\n",
+            "{\"type\":\"turn.started\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"{\\\"action_id\\\":\\\"click:draft-action:go\\\",\\\"reason\\\":\\\"Launch the configured draft.\\\"}\"}}\n",
+            "{\"type\":\"turn.completed\"}\n"
+        );
+
+        let parsed = parse_embedded_json_object(body).expect("event stream JSON should parse");
+        assert_eq!(
+            parsed.get("action_id").and_then(|value| value.as_str()),
+            Some("click:draft-action:go")
+        );
+        assert_eq!(
+            parsed.get("reason").and_then(|value| value.as_str()),
+            Some("Launch the configured draft.")
+        );
+    }
+
+    #[tokio::test]
+    async fn llm_command_timeout_kills_the_child_process() {
+        let heartbeats_dir = tempfile::tempdir().expect("heartbeats dir");
+        let heartbeat_path = heartbeats_dir.path().join("heartbeat.log");
+        let escaped_path = heartbeat_path.display().to_string().replace('\'', "'\\''");
+        let command = format!(
+            "HEARTBEAT_FILE='{escaped_path}'; \
+             while true; do printf 'tick\\n' >> \"$HEARTBEAT_FILE\"; sleep 0.1; done"
+        );
+
+        let err = query_llm_command_policy(&command, "{}", &[], 1)
+            .await
+            .expect_err("the heartbeat command should time out");
+        assert!(
+            err.to_string().contains("Timed out while waiting for the llm command after 1s"),
+            "timeout error should mention the llm command timeout, got: {err:#}"
+        );
+
+        let initial_size =
+            std::fs::metadata(&heartbeat_path).expect("heartbeat file should exist").len();
+        assert!(
+            initial_size > 0,
+            "timed out command should have written heartbeats"
+        );
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let later_size = std::fs::metadata(&heartbeat_path)
+            .expect("heartbeat file should still exist")
+            .len();
+        assert_eq!(
+            later_size, initial_size,
+            "timed out llm-command child should be terminated instead of continuing to write"
+        );
+    }
+
+    #[test]
+    fn task_action_unknown_target_errors_retry_via_parent_task_card() {
+        let target_id = "task-action:fb2e10a0-cfa5-4c22-8c59-66672fc03a94:info";
+        let error_message =
+            "Unknown dashboard target_id 'task-action:fb2e10a0-cfa5-4c22-8c59-66672fc03a94:info'";
+
+        assert!(should_retry_task_action_click(target_id, error_message));
+        assert_eq!(
+            task_card_target_for_task_action(target_id),
+            Some("task-card:fb2e10a0-cfa5-4c22-8c59-66672fc03a94".to_string())
         );
     }
 
