@@ -331,6 +331,7 @@ class AgentFsVolume: FSVolume {
 
     private let root: AgentFsItem
     private var processCache: [ProcessIdentityKey: UInt32] = [:] // caller identity -> registered PID
+    private let processCacheLock = NSLock()
     private var handleToPid: [UInt64: UInt32] = [:] // Map from handle ID to registered PID
     private var opensByItem: [FSItem.Identifier: [UInt64]] = [:]
     private let handleStateQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.handleState")
@@ -414,10 +415,16 @@ class AgentFsVolume: FSVolume {
     /// Get or register a process and return the registered PID.
     private func getRegisteredPid(for identity: ProcessIdentity) -> UInt32 {
         let key = ProcessIdentityKey(pid: identity.pid, pidVersion: identity.pidVersion)
+
+        // Check cache under lock
+        processCacheLock.lock()
         if let cached = processCache[key] {
+            processCacheLock.unlock()
             return cached
         }
+        processCacheLock.unlock()
 
+        // Registration is idempotent — harmless if two threads race here
         var registeredPid: UInt32 = 0
         let result = af_register_process(
             fsHandle,
@@ -428,16 +435,19 @@ class AgentFsVolume: FSVolume {
             &registeredPid
         )
 
+        let value: UInt32
         if result == 0 {
-            processCache[key] = registeredPid
+            value = registeredPid
             logger.debug("Registered PID \(identity.pid)@\(identity.pidVersion) as \(registeredPid) uid=\(identity.uid) gid=\(identity.gid)")
-            return registeredPid
         } else {
             logger.error("Failed to register PID \(identity.pid)@\(identity.pidVersion); result=\(result)")
-            let fallback = UInt32(identity.pid)
-            processCache[key] = fallback
-            return fallback
+            value = UInt32(identity.pid)
         }
+
+        processCacheLock.lock()
+        processCache[key] = value
+        processCacheLock.unlock()
+        return value
     }
 
     /// Get the registered PID for a handle.
