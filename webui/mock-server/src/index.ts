@@ -204,8 +204,8 @@ const server = http.createServer((req, res) => {
           daemon: {
             installed: false,
             running: false,
-            plist_path: '/Library/LaunchDaemons/com.agent-harbor.daemon.plist',
-            socket_path: '/var/run/agent-harbor-daemon.sock',
+            plist_path: '/Library/LaunchDaemons/com.agentharbor.daemon.plist',
+            socket_path: '/var/run/agent-harbor/ah-fs-snapshots-daemon',
           },
           cli_symlink: {
             exists: false,

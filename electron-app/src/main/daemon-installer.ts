@@ -56,13 +56,13 @@ function resolveDaemonBinaryPath(): string {
 /**
  * Get the expected daemon socket path on macOS.
  *
- * The socket is created at:
- * ~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon
+ * The daemon runs as a system-wide LaunchDaemon, so the socket is at a
+ * system-wide path accessible to all users (not under $HOME).
  *
  * @returns Absolute path to the daemon socket.
  */
 function getDaemonSocketPath(): string {
-  return join(os.homedir(), 'Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon');
+  return '/var/run/agent-harbor/ah-fs-snapshots-daemon';
 }
 
 /**

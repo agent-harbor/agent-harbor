@@ -258,8 +258,7 @@ pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
                 installed: state.daemon_installed,
                 running: false, // TODO: Check if daemon is running
                 plist_path: "/Library/LaunchDaemons/com.agentharbor.daemon.plist".to_string(),
-                socket_path: "~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon"
-                    .to_string(),
+                socket_path: "/var/run/agent-harbor/ah-fs-snapshots-daemon".to_string(),
             }),
             Some(CliSymlinkStatus {
                 exists: state.cli_symlink_exists,

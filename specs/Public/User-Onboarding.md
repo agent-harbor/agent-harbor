@@ -127,7 +127,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
     "installed": false,
     "running": false,
     "plist_path": "/Library/LaunchDaemons/com.agentharbor.daemon.plist",
-    "socket_path": "~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon"
+    "socket_path": "/var/run/agent-harbor/ah-fs-snapshots-daemon"
   },
   "cli_symlink": {
     "exists": false,

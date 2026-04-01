@@ -121,3 +121,17 @@ mmap_rw_*
 lnke_*
 symt_*
 chdir_*
+cnc_*
+cto_*
+eacces_*
+entl_*
+ftr_*
+large_*
+pdt_*
+rnctime_*
+rneisdir_*
+rnhl_*
+sat_*
+sbn_*
+trunc_eacces_*
+trunc_ts_*

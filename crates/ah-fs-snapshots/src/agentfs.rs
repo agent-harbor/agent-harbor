@@ -700,10 +700,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                     .ok()
                     .map(PathBuf::from)
                     .or_else(|| {
-                        std::env::var("HOME").ok().map(|home| {
-                            PathBuf::from(&home)
-                                .join("Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon")
-                        })
+                        Some(ah_domain_types::get_default_socket_path())
                     });
 
                 if let Some(daemon_socket) = daemon_socket {
