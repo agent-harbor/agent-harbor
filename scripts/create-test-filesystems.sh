@@ -179,7 +179,19 @@ for profile in debug release; do
 done
 
 if [ -z "$FUSE_HOST" ]; then
-  echo "⚠️  agentfs-fuse-host not found. Build with: cargo build -p agentfs-fuse-host --features fuse"
+  echo "agentfs-fuse-host not found, building..."
+  cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
+  for profile in debug release; do
+    candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
+    if [ -x "$candidate" ]; then
+      FUSE_HOST="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -z "$FUSE_HOST" ]; then
+  echo "❌ Failed to build agentfs-fuse-host"
   echo "   Skipping FUSE setup."
 else
   echo "Found agentfs-fuse-host: $FUSE_HOST"
