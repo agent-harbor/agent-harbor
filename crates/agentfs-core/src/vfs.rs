@@ -676,6 +676,118 @@ impl FsCore {
         }
     }
 
+    /// Register a VFS node for a file that was copied up in the fd_open path.
+    ///
+    /// The fd_open path copies files from lower to backstore on disk but doesn't
+    /// create VFS nodes. Without this registration, subsequent fd_open calls
+    /// fail resolve_path and re-copy from lower, overwriting any user writes.
+    ///
+    /// `host_path` is the original host filesystem path (used for resolve_path which
+    /// does its own interpose normalization). `vfs_path` is the VFS-relative path
+    /// (used for lower_fs lookups and file name extraction).
+    fn register_fd_copyup_node(
+        &self,
+        pid: &PID,
+        host_path: &Path,
+        vfs_path: &Path,
+        attrs: &Attributes,
+    ) -> FsResult<()> {
+        // Ensure parent directories exist in VFS
+        if let Some(host_parent) = host_path.parent() {
+            if let Some(vfs_parent) = vfs_path.parent() {
+                let vfs_parent_str = vfs_parent.to_string_lossy();
+                if vfs_parent_str != "/"
+                    && !vfs_parent_str.is_empty()
+                    && self.resolve_path(pid, host_parent).is_err()
+                {
+                    // Parent doesn't exist in VFS; check if it's a directory in lower
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(parent_attrs) = lower_fs.stat(vfs_parent) {
+                            if parent_attrs.is_dir {
+                                self.register_fd_copyup_node(
+                                    pid,
+                                    host_parent,
+                                    vfs_parent,
+                                    &parent_attrs,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve parent to get the parent node ID (use host path for interpose compat)
+        let host_parent = host_path.parent().unwrap_or(host_path);
+        let (parent_node_id, _) = self.resolve_path(pid, host_parent)?;
+
+        let file_name = vfs_path
+            .file_name()
+            .ok_or(FsError::InvalidArgument)?
+            .to_string_lossy()
+            .to_string();
+
+        // Check if node already exists (avoid duplicates)
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(parent_node) = nodes.get(&parent_node_id) {
+                if let NodeKind::Directory { children } = &parent_node.kind {
+                    if children.contains_key(&file_name) {
+                        return Ok(()); // Already registered
+                    }
+                }
+            }
+        }
+
+        let node_id = self.allocate_node_id();
+
+        let node = if attrs.is_dir {
+            Node {
+                id: node_id,
+                kind: NodeKind::Directory {
+                    children: HashMap::new(),
+                },
+                times: attrs.times,
+                mode: attrs.mode_bits & 0o7777,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 2,
+            }
+        } else {
+            Node {
+                id: node_id,
+                kind: NodeKind::File {
+                    streams: HashMap::new(),
+                },
+                times: attrs.times,
+                mode: attrs.mode_bits & 0o7777,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 1,
+            }
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+
+        // Link into parent directory
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
+            if let NodeKind::Directory { children } = &mut parent_node.kind {
+                children.insert(file_name, node_id);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Copy a file from the lower layer to the upper layer (VFS + storage).
     /// This is the overlay copy-on-write operation: the file is read from the lower
     /// filesystem and created as a full upper entry so subsequent operations work normally.
@@ -4146,6 +4258,23 @@ impl FsCore {
 
                                 match copy_result {
                                     Ok(()) => {
+                                        // Register the copied-up file in the VFS node tree so
+                                        // subsequent resolve_path() calls find it in the upper
+                                        // layer rather than re-copying from lower (which would
+                                        // overwrite any writes made through the returned fd).
+                                        if let Err(e) = self.register_fd_copyup_node(
+                                            &pid_struct,
+                                            path,
+                                            &vfs_path,
+                                            &attrs,
+                                        ) {
+                                            warn!(
+                                                ?vfs_path,
+                                                ?e,
+                                                "VFS node registration after fd_open copy-up failed"
+                                            );
+                                        }
+
                                         // Now open the upper file with proper flags
                                         use std::os::unix::io::IntoRawFd;
 
@@ -4314,7 +4443,11 @@ impl FsCore {
                                     }
 
                                     match open_options.open(&upper_path) {
-                                        Ok(file) => Ok(file.into_raw_fd() as i64),
+                                        Ok(file) => {
+                                            // Clear any whiteout so the new file is visible
+                                            self.clear_whiteout(&pid_struct, &vfs_path);
+                                            Ok(file.into_raw_fd() as i64)
+                                        }
                                         Err(e) => Err(format!("Failed to create new file: {}", e)),
                                     }
                                 } else {
@@ -6527,6 +6660,16 @@ impl FsCore {
 
                 self.unlink_child_from_parent(parent_id, &name);
 
+                // If the file also exists in the lower layer, record a whiteout
+                // so that stat/readdir don't fall back and "resurrect" the lower entry.
+                if self.should_fallback_to_lower(pid) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            self.record_whiteout(pid, path);
+                        }
+                    }
+                }
+
                 // Emit event
                 let path_str = path.to_string_lossy().to_string();
                 #[cfg(feature = "events")]
@@ -6823,7 +6966,7 @@ impl FsCore {
                 }
             }
             Err(FsError::NotFound) => {
-                if self.should_fallback_to_lower(pid) {
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         let attrs = lower_fs.stat(path)?;
                         return self.attributes_to_stat_data(attrs, None, Some(path));
