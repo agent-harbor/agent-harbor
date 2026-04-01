@@ -211,6 +211,7 @@ fn main() {
         "overlay-readdir-merge" => overlay_ops::test_overlay_readdir_merge(test_args),
         "overlay-recreate" => overlay_ops::test_overlay_recreate(test_args),
         "overlay-comprehensive" => overlay_ops::test_overlay_comprehensive(test_args),
+        "overlay-metadata-mutation" => overlay_ops::test_overlay_metadata_mutation(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

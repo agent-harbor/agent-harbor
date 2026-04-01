@@ -853,3 +853,4 @@ overlay_fs_test!(test_overlay_whiteout, "overlay-whiteout");
 overlay_fs_test!(test_overlay_readdir_merge, "overlay-readdir-merge");
 overlay_fs_test!(test_overlay_recreate, "overlay-recreate");
 overlay_fs_test!(test_overlay_comprehensive, "overlay-comprehensive");
+overlay_fs_test!(test_overlay_metadata_mutation, "overlay-metadata-mutation");

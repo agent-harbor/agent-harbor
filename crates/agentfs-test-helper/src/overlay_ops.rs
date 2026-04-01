@@ -578,3 +578,141 @@ pub fn test_overlay_comprehensive(args: &[String]) {
 
     println!("All overlay-comprehensive checks passed");
 }
+
+/// Test metadata mutations on lower-only files.
+///
+/// Exercises chmod, truncate, and utimes on files that exist only in the
+/// lower layer (never written to). These operations require transparent
+/// copy-up in FsCore — a previously-undetected gap where set_mode,
+/// set_owner, set_times, and truncate would fail with NotFound.
+///
+/// After each mutation, verifies:
+/// 1. The operation succeeded (no ENOENT)
+/// 2. The metadata change is visible via stat
+/// 3. File content is preserved (for chmod/utimes) or correctly changed (for truncate)
+pub fn test_overlay_metadata_mutation(args: &[String]) {
+    if args.is_empty() {
+        eprintln!("Usage: overlay-metadata-mutation <test_directory>");
+        std::process::exit(1);
+    }
+    let dir = &args[0];
+
+    unsafe {
+        // === Phase 1: chmod on lower-only file ===
+        println!("--- Phase 1: chmod on lower-only file ---");
+        let path = format!("{dir}/lower_file.txt");
+        let c_path = CString::new(path.as_str()).unwrap();
+
+        // Verify file is readable from lower
+        let content = read_file(&path).unwrap_or_else(|e| {
+            eprintln!("FAIL: initial read: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(content, b"LOWER_CONTENT");
+
+        // chmod to 0o444 (read-only)
+        let ret = libc::chmod(c_path.as_ptr(), 0o444);
+        assert_eq!(ret, 0, "chmod should succeed on lower-only file");
+
+        // Verify mode changed via stat
+        let mut st: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::stat(c_path.as_ptr(), &mut st), 0);
+        assert_eq!(
+            st.st_mode & 0o7777,
+            0o444,
+            "mode should be 0o444 after chmod"
+        );
+
+        // Verify content preserved after chmod copy-up
+        let content = read_file(&path).unwrap_or_else(|e| {
+            eprintln!("FAIL: read after chmod: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(content, b"LOWER_CONTENT");
+        println!("OK: chmod on lower-only file succeeded, content preserved");
+
+        // Restore mode for subsequent operations
+        libc::chmod(c_path.as_ptr(), 0o644);
+
+        // === Phase 2: truncate on a different lower-only file ===
+        println!("--- Phase 2: truncate on lower-only file ---");
+        let trunc_path = format!("{dir}/lower_dir/nested.txt");
+        let c_trunc = CString::new(trunc_path.as_str()).unwrap();
+
+        // Verify original content
+        let content = read_file(&trunc_path).unwrap_or_else(|e| {
+            eprintln!("FAIL: read before truncate: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(content, b"NESTED_LOWER");
+
+        // Truncate to 6 bytes
+        let ret = libc::truncate(c_trunc.as_ptr(), 6);
+        assert_eq!(ret, 0, "truncate should succeed on lower-only file");
+
+        // Verify size changed
+        let mut st: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::stat(c_trunc.as_ptr(), &mut st), 0);
+        assert_eq!(st.st_size, 6, "size should be 6 after truncate");
+
+        // Verify content is first 6 bytes of original
+        let content = read_file(&trunc_path).unwrap_or_else(|e| {
+            eprintln!("FAIL: read after truncate: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(content, b"NESTED");
+        println!("OK: truncate on lower-only file succeeded, content correct");
+
+        // === Phase 3: utimes on lower-only file ===
+        println!("--- Phase 3: utimes on lower-only file ---");
+        // Use lower_only.txt which hasn't been touched yet
+        let utime_path = format!("{dir}/lower_only.txt");
+        let c_utime = CString::new(utime_path.as_str()).unwrap();
+
+        // Verify readable
+        let content = read_file(&utime_path).unwrap_or_else(|e| {
+            eprintln!("FAIL: read before utimes: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(content, b"DELETE_ME");
+
+        // Set custom times
+        let times = [
+            libc::timeval {
+                tv_sec: 1000000,
+                tv_usec: 0,
+            }, // atime
+            libc::timeval {
+                tv_sec: 2000000,
+                tv_usec: 0,
+            }, // mtime
+        ];
+        let ret = libc::utimes(c_utime.as_ptr(), times.as_ptr());
+        assert_eq!(ret, 0, "utimes should succeed on lower-only file");
+
+        // Verify times changed
+        let mut st: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::stat(c_utime.as_ptr(), &mut st), 0);
+        assert_eq!(st.st_atime, 1000000, "atime should be 1000000");
+        assert_eq!(st.st_mtime, 2000000, "mtime should be 2000000");
+
+        // Verify content preserved
+        let content = read_file(&utime_path).unwrap_or_else(|e| {
+            eprintln!("FAIL: read after utimes: {e}");
+            std::process::exit(1);
+        });
+        assert_eq!(content, b"DELETE_ME");
+        println!("OK: utimes on lower-only file succeeded, content preserved");
+
+        // === Phase 4: chmod + unlink sequence ===
+        println!("--- Phase 4: metadata then delete ---");
+        // lower_only.txt was already touched by utimes (copy-up happened)
+        // Now unlink it — should still work
+        let ret = libc::unlink(c_utime.as_ptr());
+        assert_eq!(ret, 0, "unlink after metadata op should succeed");
+        assert!(!path_exists(&utime_path).unwrap());
+        println!("OK: unlink after metadata mutation works");
+    }
+
+    println!("All overlay-metadata-mutation checks passed");
+}
