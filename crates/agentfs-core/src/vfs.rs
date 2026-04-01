@@ -860,6 +860,28 @@ impl FsCore {
         Ok(())
     }
 
+    /// Ensures a lower-layer file is copied up to the VFS before a mutation.
+    ///
+    /// If the file already exists in the VFS, this is a no-op.
+    /// If it exists only in the lower layer (and is not whited out), it is
+    /// copied up so that subsequent `resolve_path` / `resolve_following_symlinks`
+    /// calls will find it. If it doesn't exist in either layer, returns Ok(())
+    /// and lets the caller's own resolve produce the appropriate error.
+    fn ensure_overlay_copy_up(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Already materialised in the VFS — nothing to do.
+        if self.resolve_path(pid, path).is_ok() {
+            return Ok(());
+        }
+        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+            if let Some(lower_fs) = &self.lower_fs {
+                if lower_fs.stat(path).is_ok() {
+                    return self.copy_up_from_lower(pid, path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Collect all upper layer files for a given branch root
     /// Returns a list of (upper_file_path, overlay_path) pairs
     fn collect_upper_layer_files(
@@ -1746,6 +1768,8 @@ impl FsCore {
 
     /// Change ownership of a node addressed by path
     pub fn set_owner(&self, pid: &PID, path: &Path, uid: u32, gid: u32) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, parent_info) = match self.resolve_path(pid, path) {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -3947,21 +3971,7 @@ impl FsCore {
                 self.handles.lock().unwrap().insert(handle_id, handle);
                 Ok(handle_id)
             }
-            Err(FsError::NotFound) => {
-                // No upper entry, check if we can open from lower filesystem in overlay mode.
-                if self.should_fallback_to_lower_for_branch(branch)
-                    && opts.read
-                    && !opts.write
-                    && !opts.create
-                {
-                    if let Some(lower_fs) = &self.lower_fs {
-                        if lower_fs.stat(path).is_ok() {
-                            return Err(FsError::Unsupported);
-                        }
-                    }
-                }
-                Err(FsError::NotFound)
-            }
+            Err(FsError::NotFound) => Err(FsError::NotFound),
             Err(e) => Err(e),
         }
     }
@@ -5256,6 +5266,8 @@ impl FsCore {
     }
 
     pub fn set_times(&self, pid: &PID, path: &Path, times: FileTimes) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         self.update_node_times(node_id, times);
 
@@ -6840,6 +6852,8 @@ impl FsCore {
 
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
         // Fix 5: chmod follows symlinks - resolve the symlink target first
         let node_id = self.resolve_following_symlinks(pid, path, 0)?;
         let mut nodes = self.nodes.lock().unwrap();
@@ -7319,6 +7333,8 @@ impl FsCore {
     /// This is the path-based variant of `ftruncate`, used by FSKit's
     /// `setAttributes(.size)` which doesn't have an open file handle.
     pub fn truncate(&self, pid: &PID, path: &Path, length: u64) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
 
         let mut nodes = self.nodes.lock().unwrap();

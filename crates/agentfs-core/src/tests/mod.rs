@@ -1621,13 +1621,14 @@ fn test_u12_metadata_only_overlay() {
     let attrs_before = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
     assert_eq!(attrs_before.len, 5);
 
-    // Change mode to create metadata overlay - this should fail since there's no upper entry
-    // In the current simplified implementation, set_mode requires an upper entry
-    assert!(core.set_mode(&pid, "/file.txt".as_ref(), 0o600).is_err());
+    // set_mode on a lower-only file triggers automatic copy-up
+    core.set_mode(&pid, "/file.txt".as_ref(), 0o600).unwrap();
 
-    // For now, just verify that lower file attributes are accessible
+    // File should now be in the upper layer with the new mode
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
     let attrs_after = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
-    assert_eq!(attrs_after.len, 5); // Still shows lower file attributes
+    assert_eq!(attrs_after.len, 5); // Content preserved from lower
+    assert_eq!(attrs_after.mode_bits & 0o7777, 0o600); // Mode updated
 }
 
 /// U13. Whiteout on Unlink
