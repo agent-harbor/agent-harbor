@@ -15,7 +15,7 @@ use agentfs_core::{
     SpecialNodeKind, error::FsResult, vfs::PID,
 };
 use agentfs_proto::messages::{StatData, TimespecData};
-use crossbeam_queue::SegQueue;
+
 use fuser::{
     FUSE_ROOT_ID, FileAttr, FileType, Notifier, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
@@ -39,10 +39,10 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Condvar, Mutex, Weak,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, Weak,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
@@ -398,142 +398,6 @@ impl WriteTrace {
     }
 }
 
-struct WriteJob {
-    pid: PID,
-    handle_id: HandleId,
-    offset: u64,
-    data: Vec<u8>,
-    completion: Arc<WriteHandleState>,
-    trace: Option<WriteTrace>,
-}
-
-struct WriteHandleState {
-    inflight: AtomicUsize,
-    waiter: (Mutex<()>, Condvar),
-    error: Mutex<Option<i32>>,
-}
-
-impl WriteHandleState {
-    fn new() -> Self {
-        Self {
-            inflight: AtomicUsize::new(0),
-            waiter: (Mutex::new(()), Condvar::new()),
-            error: Mutex::new(None),
-        }
-    }
-
-    fn begin_write(&self) {
-        self.inflight.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn finish_write(&self) {
-        if self.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let (lock, cvar) = &self.waiter;
-            if let Ok(guard) = lock.lock() {
-                cvar.notify_all();
-                drop(guard);
-            }
-        }
-    }
-
-    fn wait_for_all(&self) {
-        let (lock, cvar) = &self.waiter;
-        let mut guard = lock.lock().unwrap();
-        while self.inflight.load(Ordering::Acquire) > 0 {
-            guard = cvar.wait(guard).unwrap();
-        }
-    }
-
-    fn record_error(&self, errno: i32) {
-        let mut guard = self.error.lock().unwrap();
-        *guard = Some(errno);
-    }
-
-    fn current_error(&self) -> Option<i32> {
-        *self.error.lock().unwrap()
-    }
-}
-
-struct WriteDispatcher {
-    queue: Arc<SegQueue<WriteJob>>,
-    signal: Arc<(Mutex<bool>, Condvar)>,
-    shutdown: Arc<AtomicBool>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl WriteDispatcher {
-    fn new(core: Arc<FsCore>, thread_count: usize) -> Self {
-        let queue = Arc::new(SegQueue::<WriteJob>::new());
-        let signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut handles = Vec::with_capacity(thread_count);
-
-        for _ in 0..thread_count {
-            let queue_clone = Arc::clone(&queue);
-            let signal_clone = Arc::clone(&signal);
-            let shutdown_clone = Arc::clone(&shutdown);
-            let core_clone = Arc::clone(&core);
-            handles.push(thread::spawn(move || {
-                loop {
-                    if shutdown_clone.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    match queue_clone.pop() {
-                        Some(mut job) => {
-                            let result =
-                                core_clone.write(&job.pid, job.handle_id, job.offset, &job.data);
-                            if let Err(err) = result {
-                                let errno = errno_from_fs_error(&err);
-                                job.completion.record_error(errno);
-                            }
-                            job.completion.finish_write();
-                            if let Some(trace) = job.trace.take() {
-                                trace.finish();
-                            }
-                        }
-                        None => {
-                            let (lock, cvar) = &*signal_clone;
-                            let guard = lock.lock().unwrap();
-                            let _ = cvar.wait_timeout(guard, Duration::from_millis(5)).unwrap();
-                        }
-                    }
-                }
-            }));
-        }
-
-        Self {
-            queue,
-            signal,
-            shutdown,
-            handles,
-        }
-    }
-
-    fn submit(&self, job: WriteJob) {
-        self.queue.push(job);
-        let (lock, cvar) = &*self.signal;
-        if let Ok(mut pending) = lock.lock() {
-            *pending = true;
-            cvar.notify_one();
-        }
-    }
-}
-
-impl Drop for WriteDispatcher {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let (lock, cvar) = &*self.signal;
-        if let Ok(mut pending) = lock.lock() {
-            *pending = true;
-            cvar.notify_all();
-        }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
 struct RemovalOutcome {
     node_id: u64,
     has_other_bindings: bool,
@@ -588,8 +452,6 @@ pub struct AgentFsFuse {
     inode_handles: HashMap<u64, HashSet<u64>>,
     /// Map handle IDs to (inode, owning pid)
     handle_index: HashMap<u64, (u64, u32)>,
-    /// Per-handle write back state
-    handle_write_states: HashMap<u64, Arc<WriteHandleState>>,
     /// Cache of special node kinds keyed by canonical path
     path_special_kinds: HashMap<Vec<u8>, SpecialNodeKind>,
     /// If true, force DIRECT_IO on opened files to bypass the kernel page cache
@@ -621,8 +483,6 @@ pub struct AgentFsFuse {
     inflight_writes: Arc<AtomicU64>,
     /// Max observed concurrent write depth
     max_write_depth: Arc<AtomicU64>,
-    /// Worker dispatcher for offloading writes
-    write_dispatcher: WriteDispatcher,
     /// Optional kernel notifier for cache invalidation
     notifier_slot: Arc<Mutex<Option<Notifier>>>,
     /// Outstanding lookup refcounts per inode
@@ -701,7 +561,6 @@ impl AgentFsFuse {
 
         let inflight_writes = Arc::new(AtomicU64::new(0));
         let max_write_depth = Arc::new(AtomicU64::new(0));
-        let write_dispatcher = WriteDispatcher::new(Arc::clone(&core), write_worker_count());
         let notifier_slot = Arc::new(Mutex::new(None));
 
         // Get the process UID/GID to use for control file ownership.
@@ -729,7 +588,6 @@ impl AgentFsFuse {
             paths,
             inode_handles: HashMap::new(),
             handle_index: HashMap::new(),
-            handle_write_states: HashMap::new(),
             path_special_kinds: HashMap::new(),
             force_direct_io,
             #[cfg(target_os = "linux")]
@@ -748,7 +606,6 @@ impl AgentFsFuse {
             trace_writes,
             inflight_writes,
             max_write_depth,
-            write_dispatcher,
             notifier_slot,
             lookup_refcounts: HashMap::new(),
             tombstoned_inodes: HashSet::new(),
@@ -1456,9 +1313,6 @@ impl AgentFsFuse {
     fn track_handle(&mut self, ino: u64, fh: u64, pid: &PID) {
         self.inode_handles.entry(ino).or_default().insert(fh);
         self.handle_index.insert(fh, (ino, pid.as_u32()));
-        self.handle_write_states
-            .entry(fh)
-            .or_insert_with(|| Arc::new(WriteHandleState::new()));
     }
 
     fn untrack_handle(&mut self, ino: u64, fh: u64) {
@@ -1469,7 +1323,6 @@ impl AgentFsFuse {
             }
         }
         self.handle_index.remove(&fh);
-        self.handle_write_states.remove(&fh);
     }
 
     fn handle_for_inode(&self, ino: u64) -> Option<(u64, PID)> {
@@ -1477,20 +1330,6 @@ impl AgentFsFuse {
             .get(&ino)
             .and_then(|handles| handles.iter().next())
             .and_then(|fh| self.handle_index.get(fh).map(|(_, pid)| (*fh, PID::new(*pid))))
-    }
-
-    fn handle_write_state(&self, fh: u64) -> Option<Arc<WriteHandleState>> {
-        self.handle_write_states.get(&fh).cloned()
-    }
-
-    fn wait_for_handle_writes(&self, fh: u64) -> Result<(), i32> {
-        if let Some(state) = self.handle_write_state(fh) {
-            state.wait_for_all();
-            if let Some(errno) = state.current_error() {
-                return Err(errno);
-            }
-        }
-        Ok(())
     }
 
     fn forget_inode(&mut self, inode: u64) {
@@ -2158,18 +1997,6 @@ impl AgentFsFuse {
     }
 }
 
-fn write_worker_count() -> usize {
-    if let Ok(value) = std::env::var("AGENTFS_FUSE_WRITE_THREADS") {
-        value
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| if n == 0 { None } else { Some(n) })
-            .unwrap_or_else(|| thread::available_parallelism().map(|p| p.get()).unwrap_or(1))
-    } else {
-        thread::available_parallelism().map(|p| p.get()).unwrap_or(1).max(2)
-    }
-}
-
 const DEFAULT_MAX_WRITE_BYTES: u32 = 4 * 1024 * 1024;
 const DEFAULT_MAX_BACKGROUND: u16 = 64;
 const MAX_SUPPORTED_WRITE_BYTES: u32 = 16 * 1024 * 1024;
@@ -2317,8 +2144,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         info!(
-            "AgentFS FUSE adapter initialized (write_threads={}, trace_writes={})",
-            self.write_dispatcher.handles.len(),
+            "AgentFS FUSE adapter initialized (trace_writes={})",
             self.trace_writes
         );
         Ok(())
@@ -2548,10 +2374,6 @@ impl fuser::Filesystem for AgentFsFuse {
 
         if let Some((fh_raw, owner_pid)) = fh_candidate {
             debug!("getattr using fh {} for ino {}", fh_raw, ino);
-            if let Err(errno) = self.wait_for_handle_writes(fh_raw) {
-                reply.error(errno);
-                return;
-            }
             let handle_id = HandleId(fh_raw);
             match self.core.fstat(&owner_pid, handle_id) {
                 Ok(stat) => {
@@ -3127,42 +2949,18 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let handle_id = HandleId(fh);
         let client_pid = self.get_client_pid(req);
-        let mut buffer = Vec::with_capacity(data.len());
-        buffer.extend_from_slice(data);
-        let trace = self.start_write_trace(req, ino, fh, offset, buffer.len());
+        let trace = self.start_write_trace(req, ino, fh, offset, data.len());
 
-        let state = match self.handle_write_state(fh) {
-            Some(state) => state,
-            None => {
-                if let Some(trace) = trace {
-                    trace.finish();
-                }
-                reply.error(EIO);
-                return;
-            }
-        };
+        let result = self.core.write(&client_pid, handle_id, offset as u64, data);
 
-        if let Some(errno) = state.current_error() {
-            if let Some(trace) = trace {
-                trace.finish();
-            }
-            reply.error(errno);
-            return;
+        if let Some(trace) = trace {
+            trace.finish();
         }
 
-        state.begin_write();
-
-        let job = WriteJob {
-            pid: client_pid,
-            handle_id,
-            offset: offset as u64,
-            data: buffer,
-            completion: state.clone(),
-            trace,
-        };
-
-        self.write_dispatcher.submit(job);
-        reply.written(data.len() as u32);
+        match result {
+            Ok(n) => reply.written(n as u32),
+            Err(e) => reply.error(errno_from_fs_error(&e)),
+        }
     }
 
     fn release(
@@ -3178,11 +2976,6 @@ impl fuser::Filesystem for AgentFsFuse {
         // Control file has no handle to release
         if ino == CONTROL_FILE_INO {
             reply.ok();
-            return;
-        }
-
-        if let Err(errno) = self.wait_for_handle_writes(fh) {
-            reply.error(errno);
             return;
         }
 
@@ -4202,11 +3995,6 @@ impl fuser::Filesystem for AgentFsFuse {
         let handle_id = HandleId(fh);
         let client_pid = self.get_client_pid(req);
 
-        if let Err(errno) = self.wait_for_handle_writes(fh) {
-            reply.error(errno);
-            return;
-        }
-
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
             self.maybe_refresh_passthrough_metadata(fh);
@@ -4222,6 +4010,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        let _ = fh; // used on Linux for passthrough
         if ino == CONTROL_FILE_INO {
             reply.ok(); // No-op for control file
             return;
@@ -4232,11 +4021,7 @@ impl fuser::Filesystem for AgentFsFuse {
             self.maybe_refresh_passthrough_metadata(fh);
         }
 
-        if let Err(errno) = self.wait_for_handle_writes(fh) {
-            reply.error(errno);
-        } else {
-            reply.ok();
-        }
+        reply.ok();
     }
 
     fn getxattr(&mut self, req: &Request, ino: u64, name: &OsStr, size: u32, reply: ReplyXattr) {

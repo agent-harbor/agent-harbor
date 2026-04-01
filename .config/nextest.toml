@@ -37,20 +37,7 @@ store-failure-output = true
 # mounts through the daemon).
 agentfs-daemon = { max-threads = 1 }
 # Cap parallelism for FUSE/FSKit tests sharing a pre-existing mount.
-# Each test gets its own subdirectory so there's no data conflict, but high
-# concurrent I/O triggers a macFUSE attribute cache race: a stale FUSE_GETATTR
-# response (dispatched before FUSE_SETATTR) can overwrite the fresh attributes
-# in the kernel cache. Linux FUSE fixed this in 2.6.24 with an attr_version
-# counter (fs/fuse/inode.c fuse_change_attributes_i); macFUSE lacks this.
-#
-# Affected tests under load: test_sparse_file_ops, test_mmap_rw_ops,
-# test_mmap_consistency_ops (ftruncate size or mmap coherency assertions).
-#
-# References:
-#   Linux fix: https://github.com/torvalds/linux/blob/master/fs/fuse/inode.c
-#   Fix proposal: https://fuse-devel.narkive.com/5k4cf7XX
-#   macFUSE kext (no attr_version): https://github.com/osxfuse/kext/blob/master/osxfuse/fuse_node.h
-#   Prior macFUSE stale-attr bug: https://github.com/osxfuse/osxfuse/issues/229
+# Each test gets its own subdirectory so there's no data conflict.
 agentfs-shared-mount = { max-threads = 8 }
 # Serialize tests that spawn access-point daemons to prevent resource contention
 # under high parallel test load. These tests create UDS sockets and spawn child

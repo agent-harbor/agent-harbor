@@ -566,10 +566,6 @@ fs_test!(test_readlink_ops, "readlink-ops");
 fs_test!(test_unlink_open_fd_ops, "unlink-open-fd-ops");
 fs_test!(test_error_path_ops, "error-path-ops");
 fs_test!(test_fd_lifecycle_ops, "fd-lifecycle-ops");
-// NOTE: test_sparse_file_ops::case_2_fuse can flake under concurrent load due to a
-// macFUSE kernel attribute cache race — a stale FUSE_GETATTR response overwrites the
-// fresh FUSE_SETATTR response. Linux FUSE fixed this with attr_version (2.6.24);
-// macFUSE lacks the fix. See .config/nextest.toml agentfs-shared-mount for details.
 fs_test!(test_sparse_file_ops, "sparse-file-ops");
 fs_test!(test_chmod_perm_ops, "chmod-perm-ops");
 fs_test!(test_large_dir_ops, "large-dir-ops");
