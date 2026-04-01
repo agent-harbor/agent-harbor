@@ -452,8 +452,6 @@ pub struct AgentFsFuse {
     inode_handles: HashMap<u64, HashSet<u64>>,
     /// Map handle IDs to (inode, owning pid)
     handle_index: HashMap<u64, (u64, u32)>,
-    /// Cache of special node kinds keyed by canonical path
-    path_special_kinds: HashMap<Vec<u8>, SpecialNodeKind>,
     /// If true, force DIRECT_IO on opened files to bypass the kernel page cache
     force_direct_io: bool,
     /// Whether to attempt Linux passthrough fast-path (Linux only)
@@ -489,8 +487,6 @@ pub struct AgentFsFuse {
     lookup_refcounts: HashMap<u64, u64>,
     /// Inodes that have been unlinked but not yet forgotten by the kernel
     tombstoned_inodes: HashSet<u64>,
-    /// Global mutex to serialize metadata mutations (chmod/chown/utimens)
-    metadata_lock: Arc<Mutex<()>>,
     /// Counter for assigning unique synthetic PIDs when the kernel reports pid=0
     pseudo_pid_counter: AtomicU32,
     /// Cached synthetic PID per (uid, gid, groups_hash) tuple for pid=0 requests
@@ -588,7 +584,6 @@ impl AgentFsFuse {
             paths,
             inode_handles: HashMap::new(),
             handle_index: HashMap::new(),
-            path_special_kinds: HashMap::new(),
             force_direct_io,
             #[cfg(target_os = "linux")]
             enable_passthrough,
@@ -609,7 +604,6 @@ impl AgentFsFuse {
             notifier_slot,
             lookup_refcounts: HashMap::new(),
             tombstoned_inodes: HashSet::new(),
-            metadata_lock: Arc::new(Mutex::new(())),
             pseudo_pid_counter: AtomicU32::new(0),
             pseudo_pid_map: Mutex::new(HashMap::new()),
         })
@@ -1046,30 +1040,6 @@ impl AgentFsFuse {
         inode
     }
 
-    fn cache_special_kind_for_inode(&mut self, inode: u64, special: Option<&SpecialNodeKind>) {
-        if let (Some(kind), Some(path_bytes)) = (special, self.inodes.get(&inode)) {
-            let path = path_bytes.clone();
-            debug!(
-                target: "agentfs::fuse",
-                event = "cache_special_kind",
-                ino = inode,
-                path = %self.path_from_bytes(&path).display(),
-                special = ?kind
-            );
-            self.path_special_kinds.insert(path, kind.clone());
-        }
-    }
-
-    fn clear_cached_special_kind(&mut self, path: &[u8]) {
-        if self.path_special_kinds.remove(path).is_some() {
-            debug!(
-                target: "agentfs::fuse",
-                event = "drop_special_kind",
-                path = %self.path_from_bytes(path).display()
-            );
-        }
-    }
-
     fn clear_whiteout(&mut self, path: &[u8]) {
         self.whiteouts.remove(path);
     }
@@ -1265,7 +1235,6 @@ impl AgentFsFuse {
         name_hint: Option<&[u8]>,
     ) -> Option<RemovalOutcome> {
         let removal = self.remove_path_mapping(canonical_path)?;
-        self.clear_cached_special_kind(canonical_path);
 
         if !removal.has_other_bindings {
             let inode = self.fuse_ino_from_node(removal.node_id);
@@ -1404,8 +1373,7 @@ impl AgentFsFuse {
     }
 
     /// Convert FsCore Attributes to FUSE FileAttr
-    fn attr_to_fuse(&mut self, attr: &Attributes, ino: u64) -> FileAttr {
-        self.cache_special_kind_for_inode(ino, attr.special_kind.as_ref());
+    fn attr_to_fuse(&self, attr: &Attributes, ino: u64) -> FileAttr {
         let (kind, rdev) = if attr.is_dir {
             (FileType::Directory, 0)
         } else if attr.is_symlink {
@@ -2542,22 +2510,16 @@ impl fuser::Filesystem for AgentFsFuse {
         let req_uid = req.uid();
         let req_gid = req.gid();
 
-        let cached_special = self.path_special_kinds.get(&canonical_path).cloned();
-        let mut is_fifo = matches!(cached_special, Some(SpecialNodeKind::Fifo));
-        if !is_fifo {
-            if let Some(node_id_u64) = self.node_id_from_inode(ino) {
-                if matches!(
-                    self.core.node_special_kind(node_id_u64),
-                    Some(SpecialNodeKind::Fifo)
-                ) {
-                    is_fifo = true;
-                }
-            }
+        let mut is_fifo = false;
+        if let Some(node_id_u64) = self.node_id_from_inode(ino) {
+            is_fifo = matches!(
+                self.core.node_special_kind(node_id_u64),
+                Some(SpecialNodeKind::Fifo)
+            );
         }
         match self.branch_getattr(&client_pid, path) {
             Ok(attrs) => {
                 if let Some(kind) = attrs.special_kind.as_ref() {
-                    self.cache_special_kind_for_inode(ino, Some(kind));
                     is_fifo = matches!(kind, SpecialNodeKind::Fifo);
                 }
                 debug!(
@@ -2568,7 +2530,6 @@ impl fuser::Filesystem for AgentFsFuse {
                     uid = req_uid,
                     gid = req_gid,
                     special = ?attrs.special_kind,
-                    cached_special = ?cached_special,
                     fifo = is_fifo
                 );
             }
@@ -2580,7 +2541,6 @@ impl fuser::Filesystem for AgentFsFuse {
                     path = %user_path.display(),
                     uid = req_uid,
                     gid = req_gid,
-                    cached_special = ?cached_special,
                     fifo = is_fifo,
                     ?err
                 );
@@ -3732,15 +3692,8 @@ impl fuser::Filesystem for AgentFsFuse {
             Ok(()) => {
                 self.purge_by_canonical_path(&new_path, Some(newparent), Some(new_name_bytes));
 
-                let moved_special = self.path_special_kinds.remove(&old_path);
                 if let Some(removal) = self.remove_path_mapping(&old_path) {
                     let _inode = self.record_path_for_node(new_path.clone(), removal.node_id);
-                    if let Some(kind) = moved_special {
-                        self.path_special_kinds.insert(new_path.clone(), kind);
-                    }
-                } else if let Some(kind) = moved_special {
-                    // Restore metadata if the mapping removal failed.
-                    self.path_special_kinds.insert(old_path.clone(), kind);
                 }
 
                 self.invalidate_entry(parent, old_name_bytes);
@@ -4332,8 +4285,6 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let path = self.path_from_bytes(&canonical_path);
         let client_pid = self.get_client_pid(req);
-        let metadata_lock = Arc::clone(&self.metadata_lock);
-        let _metadata_guard = metadata_lock.lock().unwrap();
         let mut metadata_changed = false;
 
         let needs_materialization = mode.is_some()

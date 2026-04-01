@@ -320,7 +320,7 @@ class AgentFsVolume: FSVolume {
     /// Used by `FSVolumeKernelOffloadedIOOperations` to pack extents.
     fileprivate var blockDeviceResource: FSBlockDeviceResource?
     fileprivate let coreHandle: UnsafeMutableRawPointer?
-    fileprivate let coreQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.core")
+    fileprivate let coreQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.core", attributes: .concurrent)
 
     /// Generate unique item IDs using the shared generator
     private static func generateItemID() -> UInt64 {
