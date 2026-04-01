@@ -10,6 +10,8 @@ Running `ah` without arguments launches the TUI dashboard.
 
 ## Commands
 
+### Core
+
 | Command                                                  | Description              |
 | -------------------------------------------------------- | ------------------------ |
 | [agent start](/cli/commands/agent-start)                 | Start an agent session   |
@@ -23,6 +25,43 @@ Running `ah` without arguments launches the TUI dashboard.
 | [config](/cli/commands/config)                           | Configuration management |
 | [health](/cli/commands/health)                           | System health checks     |
 | [credentials](/cli/commands/credentials)                 | Credential management    |
+
+### Research & Web
+
+| Command    | Description                                                         |
+| ---------- | ------------------------------------------------------------------- |
+| `ask`      | Ask AI a question (quick answer from chat services or local agents) |
+| `research` | Deep research using AI (produces research documents)                |
+
+### Agent Operations
+
+| Command                   | Description                                 |
+| ------------------------- | ------------------------------------------- |
+| `agent access-point`      | Run a local ACP access point daemon         |
+| `agent enroll`            | Enroll this host as a fleet follower        |
+| `agent followers`         | Fleet follower operations (run, list, sync) |
+| `agent status`            | Display session/fleet status                |
+| `agent ask-expert`        | Submit research brief to cloud AI service   |
+| `agent follow-cloud-task` | Follow and monitor a cloud coding task      |
+| `agent audit`             | Query sandbox filesystem access audit logs  |
+| `agent fs`                | AgentFS filesystem operations               |
+| `agent workspace`         | Workspace management                        |
+| `agent sandbox`           | Run a command inside a sandbox              |
+
+### System
+
+| Command            | Description                              |
+| ------------------ | ---------------------------------------- |
+| `acp`              | Connect to an ACP access point           |
+| `repo`             | Repository management                    |
+| `starting-points`  | Starting-point management                |
+| `browser-profiles` | Browser profile management               |
+| `webui`            | Start the Agent Harbor WebUI server      |
+| `onboard`          | Launch the interactive onboarding wizard |
+| `completions`      | Generate shell completions               |
+| `gc`               | Garbage collection                       |
+| `vm`               | VM management                            |
+| `executor`         | Executor management                      |
 
 ## Global Flags
 

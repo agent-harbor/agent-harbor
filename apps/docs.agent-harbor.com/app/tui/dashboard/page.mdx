@@ -20,16 +20,42 @@ ah tui
 
 The TUI integrates with terminal multiplexers to manage agent task windows. When you launch a task, Agent Harbor creates a new multiplexer window with the agent.
 
-### Supported Multiplexers
+### Supported Environments
 
-| Environment | Platform     | Notes                      |
-| ----------- | ------------ | -------------------------- |
-| tmux        | Linux, macOS | Most widely used           |
-| zellij      | Linux, macOS | Modern alternative to tmux |
-| iTerm2      | macOS        | Native macOS terminal      |
-| kitty       | Linux, macOS | GPU-accelerated terminal   |
-| WezTerm     | Linux, macOS | Cross-platform terminal    |
-| Tilix       | Linux        | Tiling terminal emulator   |
+Agent Harbor distinguishes between **multiplexers** (which manage windows/panes) and **terminal emulators** (which provide the rendering surface). The `--multiplexer` flag selects which multiplexer to use for task windows; the terminal emulator is auto-detected.
+
+**Multiplexers:**
+
+| Multiplexer | Platform     | Stability | Notes                          |
+| ----------- | ------------ | --------- | ------------------------------ |
+| tmux        | Linux, macOS | Stable    | Recommended — most widely used |
+| zellij      | Linux, macOS | Beta      | May contain UI bugs            |
+| GNU Screen  | Linux, macOS | Beta      | May contain UI bugs            |
+
+<Callout type="info">
+  **tmux is the recommended multiplexer.** Zellij and GNU Screen support is functional but may have
+  UI rendering issues. If you encounter visual glitches, switch to tmux with `ah tui --multiplexer
+  tmux`.
+</Callout>
+
+**Terminal emulators** (auto-detected):
+
+| Emulator         | Platform     | Notes                    |
+| ---------------- | ------------ | ------------------------ |
+| kitty            | Linux, macOS | GPU-accelerated terminal |
+| iTerm2           | macOS        | Native macOS terminal    |
+| WezTerm          | Linux, macOS | Cross-platform terminal  |
+| Tilix            | Linux        | Tiling terminal emulator |
+| Ghostty          | macOS        | GPU-accelerated terminal |
+| Windows Terminal | Windows      | Native Windows terminal  |
+
+**Editor terminals** (auto-detected):
+
+| Editor | Platform     | Notes                     |
+| ------ | ------------ | ------------------------- |
+| Neovim | Linux, macOS | Terminal mode integration |
+| Vim    | Linux, macOS | Terminal mode integration |
+| Emacs  | Linux, macOS | Terminal mode integration |
 
 ### Specify Multiplexer
 
@@ -40,7 +66,7 @@ ah tui
 # Use specific multiplexer
 ah tui --multiplexer tmux
 ah tui --multiplexer zellij
-ah tui --multiplexer kitty
+ah tui --multiplexer screen
 ```
 
 ## Dashboard Layout

@@ -107,11 +107,15 @@ Uses the same fields as HTTP transport.
 
 ## Common Configuration Fields
 
-| Field            | Description                               |
-| ---------------- | ----------------------------------------- |
-| `enabled_tools`  | Array of tool names to enable (allowlist) |
-| `disabled_tools` | Array of tool names to disable (denylist) |
-| `timeout`        | Request timeout in milliseconds           |
+| Field     | Description                                                                 |
+| --------- | --------------------------------------------------------------------------- |
+| `tools`   | Array of tool names to enable (allowlist). Use `["*"]` to enable all tools. |
+| `timeout` | Request timeout in milliseconds                                             |
+
+<Callout type="info">
+  Tool filtering uses the `tools` field in the JSON configuration. When generating agent-specific
+  configs, Agent Harbor maps this to the native format (e.g., `enabled_tools` in Codex TOML).
+</Callout>
 
 ## Environment Variable Resolution
 

@@ -24,11 +24,12 @@ This launches both Claude and Codex on the same task, each in their own isolated
 
 ### Why Use Multiple Agents?
 
-| Agent     | Strengths                                            |
-| --------- | ---------------------------------------------------- |
-| Claude    | Strong reasoning, documentation, complex refactoring |
-| Codex     | Fast implementation, familiar with many codebases    |
-| OpenHands | Autonomous exploration, web research                 |
+| Agent   | Strengths                                            |
+| ------- | ---------------------------------------------------- |
+| Claude  | Strong reasoning, documentation, complex refactoring |
+| Codex   | Fast implementation, familiar with many codebases    |
+| Copilot | Deep GitHub integration, repository context          |
+| Gemini  | Multi-modal reasoning, large context windows         |
 
 ## Multiple Instances
 
@@ -64,7 +65,7 @@ This launches:
 - 2 Claude instances
 - 1 Codex instance
 
-All working in parallel on the same task.
+All working in parallel on the same task, each in its own isolated filesystem branch.
 
 ## Parameter Behavior
 
@@ -76,10 +77,10 @@ ah task create \
   --agent claude --model sonnet --instances 2 \
   --agent codex
 
-# 1 Claude, 3 OpenHands instances
+# 1 Claude, 3 Codex instances
 ah task create \
   --agent claude \
-  --agent openhands --instances 3
+  --agent codex --instances 3
 ```
 
 ## Filesystem Isolation
@@ -190,30 +191,8 @@ Compare agent performance on your specific codebase:
 
 ```bash
 ah task create \
-  --agent claude --agent codex --agent openhands \
+  --agent claude --agent codex --agent gemini \
   --prompt "Implement feature X according to spec.md"
-```
-
-## Configuration
-
-Configure default parallel execution behavior:
-
-```toml
-# .agents/config.toml
-
-[parallel]
-# Default number of instances when --instances not specified
-default_instances = 1
-
-# Maximum concurrent agents per task
-max_concurrent = 5
-
-# Snapshot provider for branch isolation
-snapshot_provider = "auto"  # zfs, btrfs, agentfs, git
-
-[parallel.branch_naming]
-# Template for branch names
-template = "task-{agent}-{instance}"
 ```
 
 ## Resource Considerations
