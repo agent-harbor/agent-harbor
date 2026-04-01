@@ -137,10 +137,18 @@ impl DaemonPaths {
 
         #[cfg(target_os = "macos")]
         {
-            // The daemon runs as a system-wide LaunchDaemon (root), so the socket
-            // must be at a system-wide path accessible to all users — not under $HOME.
+            // Production: the daemon runs as a system-wide LaunchDaemon (root),
+            // so the socket lives at a system-wide path accessible to all users.
+            // Dev mode: use a per-user path to avoid permission issues and
+            // collisions between users on the same machine.
+            let socket_base = if is_dev_mode() {
+                PathBuf::from(std::env::var("HOME").expect("HOME must be set"))
+                    .join("Library/Caches/agent-harbor/run")
+            } else {
+                PathBuf::from("/var/run/agent-harbor")
+            };
             Self {
-                socket_base: PathBuf::from("/var/run/agent-harbor"),
+                socket_base,
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from("/tmp"),
                 mount_prefix: "agentfs-fuse".to_string(),
