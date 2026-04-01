@@ -13,7 +13,7 @@
 use agentfs_e2e_tests::macos;
 
 // Use filesystem-agnostic test commands from agentfs-test-helper (all platforms)
-use agentfs_test_helper::{attr_ops, dir_ops, file_ops, special};
+use agentfs_test_helper::{attr_ops, dir_ops, file_ops, overlay_ops, special};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -204,6 +204,13 @@ fn main() {
         "chown-noop-ctime-ops" => special::test_chown_noop_ctime_ops(test_args),
         "ftruncate-rdonly-ops" => special::test_ftruncate_rdonly_ops(test_args),
         "sticky-bit-nondir-ops" => special::test_sticky_bit_nondir_ops(test_args),
+        // Overlay filesystem tests (require populated lower layer)
+        "overlay-read-lower" => overlay_ops::test_overlay_read_lower(test_args),
+        "overlay-copy-up" => overlay_ops::test_overlay_copy_up(test_args),
+        "overlay-whiteout" => overlay_ops::test_overlay_whiteout(test_args),
+        "overlay-readdir-merge" => overlay_ops::test_overlay_readdir_merge(test_args),
+        "overlay-recreate" => overlay_ops::test_overlay_recreate(test_args),
+        "overlay-comprehensive" => overlay_ops::test_overlay_comprehensive(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");

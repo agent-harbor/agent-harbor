@@ -33,6 +33,8 @@ pub mod file_ops;
 #[cfg(unix)]
 pub mod gap_ops;
 #[cfg(unix)]
+pub mod overlay_ops;
+#[cfg(unix)]
 pub mod special;
 
 #[cfg(not(unix))]

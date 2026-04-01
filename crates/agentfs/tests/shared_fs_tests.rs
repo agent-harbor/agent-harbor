@@ -736,3 +736,120 @@ fs_test!(test_mkfifo_umask_ops, "mkfifo-umask-ops");
 fs_test!(test_chown_noop_ctime_ops, "chown-noop-ctime-ops");
 fs_test!(test_ftruncate_rdonly_ops, "ftruncate-rdonly-ops");
 fs_test!(test_sticky_bit_nondir_ops, "sticky-bit-nondir-ops");
+
+// =============================================================================
+// Overlay filesystem tests
+// =============================================================================
+//
+// These tests exercise copy-on-write overlay semantics: reading from the lower
+// layer, copy-up on write, whiteouts on delete, readdir merging, and re-creation.
+//
+// Overlay tests require a populated lower layer (base_dir), which is only possible
+// with fresh mounts. Pre-existing FUSE/FSKit mounts have no overlay configured,
+// so these tests are limited to transports that create fresh mounts (interpose).
+
+/// Set up a fresh mount with a populated lower layer for overlay testing.
+///
+/// Creates known files in the base_dir before mounting, so the overlay layer
+/// can see them as lower-layer content.
+async fn setup_overlay_test(
+    mode: &dyn AgentFsMode,
+    backstore: BackstoreConfig,
+) -> Result<PathBuf, AgentFsError> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix("agentfs-overlay-test-")
+        .tempdir()
+        .map_err(AgentFsError::Io)?;
+
+    let base_dir = temp_dir.path().to_path_buf();
+
+    // Populate the lower layer with known files matching overlay_ops expectations
+    std::fs::write(base_dir.join("lower_file.txt"), b"LOWER_CONTENT").map_err(AgentFsError::Io)?;
+    std::fs::write(base_dir.join("lower_only.txt"), b"DELETE_ME").map_err(AgentFsError::Io)?;
+    std::fs::create_dir(base_dir.join("lower_dir")).map_err(AgentFsError::Io)?;
+    std::fs::write(base_dir.join("lower_dir/nested.txt"), b"NESTED_LOWER")
+        .map_err(AgentFsError::Io)?;
+    std::fs::create_dir(base_dir.join("lower_dir_only")).map_err(AgentFsError::Io)?;
+
+    let config = match backstore {
+        BackstoreConfig::InMemory => ModeConfig {
+            backstore: BackstoreSpec::InMemory,
+            base_dir: Some(base_dir),
+            timeout: Duration::from_secs(30),
+            label: Some("overlay-test".to_string()),
+            fuse_standalone: true,
+            ..Default::default()
+        },
+        BackstoreConfig::BumpAllocator => ModeConfig {
+            backstore: BackstoreSpec::InMemory,
+            base_dir: Some(base_dir),
+            timeout: Duration::from_secs(30),
+            label: Some("overlay-test-bump".to_string()),
+            fuse_standalone: true,
+            use_bump_allocator: true,
+            sparse_device_size_mb: 50,
+            ..Default::default()
+        },
+    };
+
+    let result = mode.setup(&config).await?;
+    std::mem::forget(temp_dir);
+    Ok(result.working_dir)
+}
+
+/// Generate an overlay filesystem test that runs against fresh-mount transports only.
+///
+/// Overlay tests need a populated lower layer, so they can't use pre-existing mounts.
+/// Currently only interpose creates fresh mounts; FUSE/FSKit require pre-existing mounts.
+macro_rules! overlay_fs_test {
+    ($test_fn:ident, $cmd:expr) => {
+        #[rstest]
+        #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+        #[tokio::test]
+        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+            if !transport_available(transport) {
+                skip_void!(&format!(
+                    "{} for {} transport ({:?} backstore): infrastructure not available",
+                    stringify!($test_fn),
+                    transport,
+                    backstore
+                ));
+            }
+            require_test_helper!();
+            let mode = create_mode(transport);
+            let working_dir = match setup_overlay_test(mode.as_ref(), backstore).await {
+                Ok(dir) => dir,
+                Err(e) => {
+                    skip_void!(&format!(
+                        "{} for {} transport ({:?} backstore): overlay setup failed: {}",
+                        stringify!($test_fn),
+                        transport,
+                        backstore,
+                        e
+                    ));
+                }
+            };
+            let result = run_test_command(
+                mode.as_ref(),
+                &working_dir,
+                $cmd,
+                &[working_dir.to_str().unwrap()],
+            )
+            .await;
+            let _ = mode.teardown().await;
+            result.unwrap_or_else(|e| {
+                panic!(
+                    "{} failed for {} transport ({:?} backstore): {}",
+                    $cmd, transport, backstore, e
+                )
+            });
+        }
+    };
+}
+
+overlay_fs_test!(test_overlay_read_lower, "overlay-read-lower");
+overlay_fs_test!(test_overlay_copy_up, "overlay-copy-up");
+overlay_fs_test!(test_overlay_whiteout, "overlay-whiteout");
+overlay_fs_test!(test_overlay_readdir_merge, "overlay-readdir-merge");
+overlay_fs_test!(test_overlay_recreate, "overlay-recreate");
+overlay_fs_test!(test_overlay_comprehensive, "overlay-comprehensive");
