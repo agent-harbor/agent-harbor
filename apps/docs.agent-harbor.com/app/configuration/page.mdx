@@ -50,11 +50,14 @@ Values are read in this order (highest to lowest priority):
 ```toml
 # ~/.config/agent-harbor/config.toml
 
-# Default agent for new tasks
-default-agent = "claude"
+# Default agents for new tasks (structured array)
+# Each entry specifies an agent and optionally a model
+[[default-agents]]
+agent = "claude"
+model = "sonnet"
 
-# Preferred multiplexer
-multiplexer = "tmux"
+# Preferred terminal multiplexer
+terminal-multiplexer = "tmux"
 
 # TUI appearance
 tui-font-style = "nerdfont"
@@ -82,12 +85,12 @@ Create `.agents/config.toml` in your repository:
 ```toml
 # .agents/config.toml (commit this)
 
-# Project uses specific agent
-default-agent = "claude"
+# Project default agents
+[[default-agents]]
+agent = "claude"
 
 # Use Git worktrees for this project
 fs-snapshots = "git"
-working-copy = "worktree"
 
 # Sandbox settings for this project
 [sandbox]
@@ -122,11 +125,10 @@ claude-model = "sonnet"
 All configuration keys map to `AH_` prefixed environment variables. Replace hyphens with underscores and use uppercase:
 
 ```bash
-export AH_DEFAULT_AGENT="claude"
 export AH_LOG_LEVEL="debug"
 export AH_TUI_FONT_STYLE="nerdfont"
 export AH_FS_SNAPSHOTS="zfs"
-export AH_MULTIPLEXER="tmux"
+export AH_TERMINAL_MULTIPLEXER="tmux"
 export AH_SANDBOX_TYPE="local"
 export AH_SANDBOX_ALLOW_NETWORK="true"
 ```
@@ -135,19 +137,18 @@ export AH_SANDBOX_ALLOW_NETWORK="true"
 
 ### General
 
-| Key             | Description            | Default |
-| --------------- | ---------------------- | ------- |
-| `default-agent` | Default agent type     | —       |
-| `multiplexer`   | Terminal multiplexer   | auto    |
-| `ui`            | Default UI (tui/webui) | tui     |
-| `log-level`     | Log verbosity          | info    |
+| Key                    | Description                              | Default |
+| ---------------------- | ---------------------------------------- | ------- |
+| `default-agents`       | Default agent choices (structured array) | —       |
+| `terminal-multiplexer` | Terminal multiplexer                     | auto    |
+| `ui`                   | Default UI (tui/webui)                   | tui     |
+| `log-level`            | Log verbosity                            | info    |
 
 ### Filesystem
 
 | Key                       | Description       | Default |
 | ------------------------- | ----------------- | ------- |
 | `fs-snapshots`            | Snapshot provider | auto    |
-| `working-copy`            | Workspace mode    | auto    |
 | `overlay-materialization` | AgentFS mode      | lazy    |
 
 ### Sandbox

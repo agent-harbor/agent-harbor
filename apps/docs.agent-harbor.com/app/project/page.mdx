@@ -48,24 +48,46 @@ Every session is captured for replay and analysis:
 
 ## Supported agents
 
-| Agent          | Mode       |
-| -------------- | ---------- |
-| Claude Code    | CLI        |
-| OpenAI Codex   | CLI, Cloud |
-| GitHub Copilot | CLI        |
-| Google Gemini  | CLI        |
-| Cursor         | CLI, IDE   |
+| Agent          | Mode       | Maturity     |
+| -------------- | ---------- | ------------ |
+| Claude Code    | CLI        | Production   |
+| OpenAI Codex   | CLI, Cloud | Production   |
+| GitHub Copilot | CLI        | Production   |
+| Google Gemini  | CLI        | Production   |
+| Cursor         | CLI, IDE   | Production   |
+| OpenCode       | CLI        | Experimental |
+| Amp            | CLI        | Experimental |
 
 ## Supported terminal environments
 
-| Environment | Platform     |
-| ----------- | ------------ |
-| tmux        | Linux, macOS |
-| zellij      | Linux, macOS |
-| iTerm2      | macOS        |
-| kitty       | Linux, macOS |
-| WezTerm     | Linux, macOS |
-| Tilix       | Linux        |
+### Multiplexers
+
+| Multiplexer | Platform     | Stability |
+| ----------- | ------------ | --------- |
+| tmux        | Linux, macOS | Stable    |
+| zellij      | Linux, macOS | Beta      |
+| GNU Screen  | Linux, macOS | Beta      |
+
+tmux is the recommended multiplexer. Zellij and GNU Screen may have UI rendering issues.
+
+### Terminal emulators
+
+| Emulator         | Platform     |
+| ---------------- | ------------ |
+| kitty            | Linux, macOS |
+| iTerm2           | macOS        |
+| WezTerm          | Linux, macOS |
+| Tilix            | Linux        |
+| Ghostty          | macOS        |
+| Windows Terminal | Windows      |
+
+### Editor terminals
+
+| Editor | Platform     |
+| ------ | ------------ |
+| Neovim | Linux, macOS |
+| Vim    | Linux, macOS |
+| Emacs  | Linux, macOS |
 
 ## Quick start
 
