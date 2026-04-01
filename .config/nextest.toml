@@ -33,7 +33,13 @@ store-failure-output = true
 #
 # Filter syntax: https://nexte.st/book/filter-expressions
 [test-groups]
-agentfs = { max-threads = 1 }
+# Serialize tests that contend on the AgentFS daemon (interpose mode creates fresh
+# mounts through the daemon).
+agentfs-daemon = { max-threads = 1 }
+# Cap parallelism for FUSE/FSKit tests sharing a pre-existing mount.
+# Each test gets its own subdirectory so there's no data conflict, but excessive
+# concurrent I/O can expose stale-page bugs in macFUSE's writeback cache.
+agentfs-shared-mount = { max-threads = 8 }
 # Serialize tests that spawn access-point daemons to prevent resource contention
 # under high parallel test load. These tests create UDS sockets and spawn child
 # processes that can conflict when running concurrently.
@@ -54,16 +60,18 @@ command-trace-e2e-serial = { max-threads = 1 }
 vm-tests = { max-threads = 1 }
 
 [[profile.default.overrides]]
-# Match all tests that use AgentFS daemon infrastructure:
-# - All tests in the agentfs package (shared_fs_tests binary has case_3/case_4 FSKit tests
-#   whose names don't contain "agentfs", e.g. test_basic_open::case_3_fskit_inmemory)
-# - Tests with "agentfs" in the name (covers smoke tests in other packages, etc.)
-# - Tests with "interpose" in the name (covers interpose end-to-end and case_1_interpose variants)
-# - Provider core behavior tests for AgentFS
-# - Snapshot tests that use auto-detection (may detect AgentFS)
-# - External YAML tests for AgentFS sandbox integration (ext::agentfs_*)
-filter = 'package(agentfs) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
-test-group = 'agentfs'
+# FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
+# subdirectories. Cap parallelism to avoid stale-page issues under heavy I/O.
+filter = 'package(agentfs) & test(/case_[2345]_/)'
+test-group = 'agentfs-shared-mount'
+
+[[profile.default.overrides]]
+# Serialize tests that contend on the AgentFS daemon. This covers:
+# - Interpose tests (case_1_interpose) which create fresh mounts through the daemon
+# - Tests with "agentfs" in the name in other packages (smoke tests, etc.)
+# - Provider core behavior tests, snapshot tests, external YAML tests
+filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+test-group = 'agentfs-daemon'
 
 [[profile.default.overrides]]
 # Match tests that spawn access-point daemons and ACP proxies.
@@ -207,8 +215,12 @@ store-failure-output = true
 
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
-filter = 'package(agentfs) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
-test-group = 'agentfs'
+filter = 'package(agentfs) & test(/case_[2345]_/)'
+test-group = 'agentfs-shared-mount'
+
+[[profile.single.overrides]]
+filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+test-group = 'agentfs-daemon'
 
 [[profile.single.overrides]]
 filter = '''

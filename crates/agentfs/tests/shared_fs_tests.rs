@@ -28,7 +28,6 @@ use agentfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 use agentfs::{AgentFsError, AgentFsMode};
 use ci_skip_tracker::skip_void;
 use rstest::rstest;
-use serial_test::serial;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -384,10 +383,12 @@ async fn setup_mode_with_backstore(
 // =============================================================================
 //
 // Each test is parametrized over Transport::{Interpose, Fuse, FSKit, WinFsp} using rstest.
-// Tests are serialized to avoid concurrent FUSE mount conflicts.
 //
-// FSKit tests automatically reuse the pre-existing mount from `just create-test-filesystems`
-// when available, reducing per-test setup time from ~5-10s to near-instant.
+// FUSE and FSKit tests reuse the pre-existing mount from `just create-test-filesystems`,
+// with each test getting its own subdirectory. These run in parallel via nextest.
+//
+// Interpose tests are serialized via nextest test-groups because they create fresh
+// mounts through the daemon and could contend on daemon resources.
 
 /// Generate a standard filesystem test that runs a named test-helper command against
 /// all transport/backstore combinations. The command name is derived from the function
@@ -401,7 +402,6 @@ macro_rules! fs_test {
         #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
         #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
         #[tokio::test]
-        #[serial(agentfs_shared)]
         async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
             if !transport_available(transport) {
                 skip_void!(&format!(
@@ -454,7 +454,6 @@ macro_rules! fs_test_known_fskit_bug {
         #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
         #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
         #[tokio::test]
-        #[serial(agentfs_shared)]
         async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
             if !transport_available(transport) {
                 skip_void!(&format!(
@@ -506,7 +505,6 @@ macro_rules! fs_test_known_fskit_bug {
 #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
 #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
-#[serial(agentfs_shared)]
 async fn test_basic_open(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
         skip_void!(&format!(
