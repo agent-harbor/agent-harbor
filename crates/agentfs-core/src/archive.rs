@@ -402,6 +402,7 @@ pub fn import_branch_archive<R: Read>(
                 name: None,
                 materialization_mode: crate::config::MaterializationMode::default(),
                 sealed_from_lower: false,
+                whiteouts: std::collections::HashSet::new(),
             };
             core.branches.lock().unwrap().insert(branch_id, branch);
             branch_id

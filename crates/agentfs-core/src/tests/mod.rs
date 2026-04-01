@@ -1575,13 +1575,15 @@ fn test_u11_copy_up_on_first_write() {
     // Initially no upper entry
     assert!(!core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
 
-    // Write to create upper entry
-    let h = core.create(&pid, "/file.txt".as_ref(), &rw_create()).unwrap();
+    // Open the lower file for writing — triggers copy-up to upper layer
+    let h = core.open(&pid, "/file.txt".as_ref(), &rw()).unwrap();
+
+    // After open, the file should have been copied up to the upper layer
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+
+    // Write new content — this modifies the upper copy, not the lower original
     core.write(&pid, h, 0, b"UPPER").unwrap();
     core.close(&pid, h).unwrap();
-
-    // Now upper entry should exist
-    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
 
     // Read should return upper content
     let h = core.open(&pid, "/file.txt".as_ref(), &ro()).unwrap();
@@ -1645,17 +1647,29 @@ fn test_u13_whiteout_on_unlink() {
     let core = test_core_with_overlay(&temp_dir);
     let pid = core.register_process(1000, 1000, 0, 0);
 
-    // Initially the file should be visible
+    // Initially the file should be visible via lower fallback
     let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
     assert_eq!(attrs.len, 5);
 
-    // Unlink should fail since we don't have proper upper layer management yet
-    assert!(core.unlink(&pid, "/file.txt".as_ref()).is_err());
+    // Unlink records a whiteout — the file disappears from the overlay view
+    core.unlink(&pid, "/file.txt".as_ref()).unwrap();
 
-    // Lower file should still exist
+    // getattr should now return NotFound (whiteout hides the lower file)
+    assert!(core.getattr(&pid, "/file.txt".as_ref()).is_err());
+
+    // Lower file should still exist on disk (overlay doesn't touch lower)
     assert!(lower_file.exists());
     let lower_content = std::fs::read_to_string(&lower_file).unwrap();
     assert_eq!(lower_content, "LOWER");
+
+    // Re-creating the file at the same path should succeed (clears the whiteout)
+    let h = core.create(&pid, "/file.txt".as_ref(), &rw_create()).unwrap();
+    core.write(&pid, h, 0, b"NEW").unwrap();
+    core.close(&pid, h).unwrap();
+
+    // The new file should be visible with new content
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 3);
 }
 
 /// U14. Merged Directory Listing
