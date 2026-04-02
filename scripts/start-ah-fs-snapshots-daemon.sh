@@ -3,12 +3,38 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Start the AgentFS snapshots daemon. Requires sudo for the daemon process and mount.
+#
+# Usage:
+#   ./scripts/start-ah-fs-snapshots-daemon.sh [OPTIONS]
+#
+# Options:
+#   --debug       Build and use debug binaries (default: release)
+#   --no-build    Skip the build step (use existing binaries)
+#   --skip-mount  Start the daemon but skip auto-mounting
 
 set -euo pipefail
 
 OS_NAME="$(uname -s)"
 
-# Runtime directories (avoid /tmp to prevent sandbox clashes)
+# ── Parse flags ──────────────────────────────────────────────────────────────
+BUILD_MODE="release"
+DO_BUILD=1
+DO_MOUNT=1
+
+for arg in "$@"; do
+  case "$arg" in
+  --debug) BUILD_MODE="debug" ;;
+  --no-build) DO_BUILD=0 ;;
+  --skip-mount) DO_MOUNT=0 ;;
+  *)
+    echo "Unknown option: $arg"
+    echo "Usage: $0 [--debug] [--no-build] [--skip-mount]"
+    exit 1
+    ;;
+  esac
+done
+
+# ── Runtime directories ─────────────────────────────────────────────────────
 if [ "$OS_NAME" = "Darwin" ]; then
   RUNTIME_BASE="${XDG_RUNTIME_DIR:-$HOME/Library/Caches/agent-harbor/run}"
 else
@@ -47,20 +73,20 @@ prepare_mount_point_for_mount() {
   return 0
 }
 
+# ── Paths ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Restore terminal settings in case a previous daemon corrupted them.
-# Background daemons can leave the terminal in a bad state (e.g., onlcr disabled)
-# which causes newlines to not return the cursor to column 0.
 stty sane 2>/dev/null || true
-DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
-CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
-HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/release/agentfs-fuse-host}"
-INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/release/agentfs-daemon}"
+
+DAEMON_BIN="$REPO_ROOT/target/$BUILD_MODE/ah-fs-snapshots-daemon"
+CLI_BIN="$REPO_ROOT/target/$BUILD_MODE/ah-fs-snapshots-daemonctl"
+HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/$BUILD_MODE/agentfs-fuse-host}"
+INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/$BUILD_MODE/agentfs-daemon}"
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
-# Ensure sudo available; prompt if needed (interactive)
+# ── Sudo ─────────────────────────────────────────────────────────────────────
 if ! sudo -n true >/dev/null 2>&1; then
   echo "sudo authentication required to start the AgentFS snapshots daemon..."
   if ! sudo -v; then
@@ -69,33 +95,36 @@ if ! sudo -n true >/dev/null 2>&1; then
   fi
 fi
 
-# Build before anything else (need the binaries)
-echo "Building ah-fs-snapshots-daemon (daemon + ctl), agentfs-daemon, and agentfs-fuse-host (release)..."
-cargo build --release --package ah-fs-snapshots-daemon --bins
-cargo build --release --package agentfs-daemon
-cargo build --release --package agentfs-fuse-host --features fuse
+# ── Build ────────────────────────────────────────────────────────────────────
+if [ "$DO_BUILD" = "1" ]; then
+  CARGO_FLAGS=()
+  [ "$BUILD_MODE" = "release" ] && CARGO_FLAGS+=(--release)
 
-# Worktree isolation: compute the socket path BEFORE running sudo.
-# The daemon runs as root and can't detect the git worktree properly,
-# so we use daemonctl (running as the user) to compute the correct path.
-#
-# When AH_FS_SNAPSHOTS_DAEMON_SOCKET is set, use that override instead.
+  echo "Building daemon binaries ($BUILD_MODE)..."
+  cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
+  cargo build "${CARGO_FLAGS[@]}" --package agentfs-daemon
+  cargo build "${CARGO_FLAGS[@]}" --package agentfs-fuse-host --features fuse
+fi
+
+if [ ! -x "$DAEMON_BIN" ]; then
+  echo "ERROR: Daemon binary not found at $DAEMON_BIN"
+  echo "Run without --no-build, or build manually first."
+  exit 1
+fi
+
+# ── Worktree-isolated paths (computed BEFORE sudo) ───────────────────────────
 if [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
   SOCKET_PATH="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
 else
   SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
 fi
 
-# Worktree-isolated FUSE runtime directory: compute BEFORE running sudo.
-# The FUSE runtime directory stores daemon state (config, logs, pid, status)
-# and must be worktree-specific to prevent conflicts between parallel dev worktrees.
 if [ -n "${AGENTFS_FUSE_RUNTIME_DIR:-}" ]; then
   FUSE_RUNTIME_DIR="$AGENTFS_FUSE_RUNTIME_DIR"
 else
   FUSE_RUNTIME_DIR="$("$CLI_BIN" print-fuse-runtime-dir)"
 fi
 
-# Worktree-isolated log directory: compute BEFORE running sudo.
 if [ -n "${AH_FS_SNAPSHOTS_LOG_DIR:-}" ]; then
   LOG_DIR="$AH_FS_SNAPSHOTS_LOG_DIR"
 else
@@ -105,8 +134,6 @@ fi
 mkdir -p "$LOG_DIR"
 
 # Clear previous daemon/interpose logs (they may be root-owned).
-# Remove ALL *.log files in the log directory, and the agentfs-fuse-host
-# log in the FUSE runtime dir, so each restart starts with a clean slate.
 echo "Clearing previous AgentFS daemon logs in $LOG_DIR ..."
 sudo rm -f "$LOG_DIR"/*.log 2>/dev/null || true
 sudo rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
@@ -119,7 +146,7 @@ chmod 700 "$SOCKET_DIR" || true
 # Ensure FUSE runtime directory exists
 mkdir -p "$FUSE_RUNTIME_DIR"
 
-# Check if daemon is already running
+# ── Pre-flight checks ────────────────────────────────────────────────────────
 if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
   echo "AH filesystem snapshots daemon is already running (socket: $SOCKET_PATH)"
   exit 1
@@ -131,7 +158,8 @@ if [ -e "$SOCKET_PATH" ]; then
   sudo rm -f "$SOCKET_PATH"
 fi
 
-echo "Launching AH filesystem snapshots daemon with sudo (debug logging to file)..."
+# ── Start daemon ─────────────────────────────────────────────────────────────
+echo "Launching AH filesystem snapshots daemon ($BUILD_MODE) with sudo..."
 echo "Socket: $SOCKET_PATH"
 echo "FUSE runtime: $FUSE_RUNTIME_DIR"
 echo "Log dir: $LOG_DIR"
@@ -140,8 +168,7 @@ echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 # On NixOS, the fusermount3 binary in /nix/store lacks the suid bit required for
 # non-root users to mount FUSE filesystems. The suid wrapper lives at
 # /run/wrappers/bin/fusermount3. Prepend it to PATH so that the fuser crate's
-# detect_fusermount_bin() finds the suid wrapper first — this is critical when the
-# daemon drops privileges and spawns agentfs-fuse-host as a non-root user.
+# detect_fusermount_bin() finds the suid wrapper first.
 DAEMON_PATH="/run/wrappers/bin:$PATH"
 
 sudo -b \
@@ -171,15 +198,17 @@ if ! "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
   exit 1
 fi
 
-# Platform detection - choose mount mode (FUSE on Linux, interpose on macOS)
-if [ "$OS_NAME" = "Linux" ]; then
-  AUTOMOUNT="${AGENTFS_FUSE_AUTOMOUNT:-1}"
-else
-  AUTOMOUNT="${AGENTFS_FUSE_AUTOMOUNT:-1}"
+# ── Auto-mount ───────────────────────────────────────────────────────────────
+if [ "$DO_MOUNT" = "0" ]; then
+  echo "Skipping auto-mount (--skip-mount)."
+  echo "AH filesystem snapshots daemon is running."
+  exit 0
 fi
 
-# Worktree-isolated mount point: compute BEFORE running sudo (similar to socket path).
-# When AGENTFS_FUSE_MOUNT_POINT is set, use that override instead.
+# Platform detection - choose mount mode (FUSE on Linux, interpose on macOS)
+AUTOMOUNT="${AGENTFS_FUSE_AUTOMOUNT:-1}"
+
+# Worktree-isolated mount point: compute BEFORE running sudo.
 if [ -n "${AGENTFS_FUSE_MOUNT_POINT:-}" ]; then
   MOUNT_POINT="$AGENTFS_FUSE_MOUNT_POINT"
 else
@@ -192,14 +221,12 @@ mkdir -p "$(dirname "$MOUNT_POINT")" "$RUNTIME_INTERPOSE_DIR"
 # `allow_other` is required for sandbox tests because the sandbox creates a user
 # namespace with UID remapping. Without `allow_other`, the FUSE kernel module rejects
 # access from the remapped UID. Requires `user_allow_other` in `/etc/fuse.conf`.
-# Default to enabled on Linux (needed for sandboxing), can be overridden to 0 if needed.
 if [ "$OS_NAME" = "Linux" ]; then
   ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-1}"
 else
   ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-0}"
 fi
 ALLOW_ROOT="${AGENTFS_FUSE_ALLOW_ROOT:-0}"
-# Auto-unmount can also be restricted when mounting without `allow_other`/`allow_root`.
 AUTO_UNMOUNT="${AGENTFS_FUSE_AUTO_UNMOUNT:-0}"
 WRITEBACK="${AGENTFS_FUSE_WRITEBACK_CACHE:-0}"
 BACKSTORE="${AGENTFS_FUSE_BACKSTORE:-in-memory}"
@@ -230,7 +257,6 @@ if [ "$AUTOMOUNT" = "1" ]; then
     fi
 
     # Only chown the mount point itself, not contents.
-    # FUSE virtual directories (branches, .agentfs) don't support chown.
     echo "Ensuring $MOUNT_POINT is owned by $USER for test runs..."
     sudo chown "$USER":"$(id -gn)" "$MOUNT_POINT" 2>/dev/null || true
   else

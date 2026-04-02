@@ -1379,11 +1379,9 @@ clean-restart-ah-fs-snapshots-daemon:
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
 
-# ===== Development Workflow Commands (macOS only) =====
-# These commands use passwordless sudo for rapid daemon iteration during development.
-# Run 'just setup-daemon-dev-sudo' once to configure passwordless sudo.
+# ===== Development Workflow Commands =====
 
-# Setup passwordless sudo for daemon development (ONE-TIME, requires your password)
+# Setup passwordless sudo for daemon development (ONE-TIME, macOS only, requires your password)
 setup-daemon-dev-sudo:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1393,39 +1391,15 @@ setup-daemon-dev-sudo:
     fi
     ./scripts/dev/setup-daemon-dev-sudo.sh
 
-# Restart daemon for development (stop, rebuild, start) - no password needed after setup
+# Restart daemon with debug build (stop, rebuild, start + mount)
 restart-daemon-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: Daemon dev commands are macOS-only"
-        exit 1
-    fi
-    ./scripts/dev/restart-daemon-sudo.sh
+    just stop-ah-fs-snapshots-daemon
+    scripts/start-ah-fs-snapshots-daemon.sh --debug
 
-# Restart daemon in release mode (for performance testing)
-restart-daemon-dev-release:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: Daemon dev commands are macOS-only"
-        exit 1
-    fi
-    ./scripts/dev/restart-daemon-sudo.sh --release
-
-# Stop daemon (development workflow)
-stop-daemon-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: Daemon dev commands are macOS-only"
-        exit 1
-    fi
-    # Stop via launchctl if managed
-    sudo -n launchctl stop com.agent-harbor.fs-snapshots-daemon 2>/dev/null || true
-    # Kill any remaining processes
-    sudo -n pkill -f ah-fs-snapshots-daemon || true
-    echo "Daemon stopped"
+# Restart daemon with debug build, skip mount (useful for quick iteration)
+restart-daemon-dev-no-mount:
+    just stop-ah-fs-snapshots-daemon
+    scripts/start-ah-fs-snapshots-daemon.sh --debug --skip-mount
 
 # View daemon logs (development workflow)
 logs-daemon-dev:
