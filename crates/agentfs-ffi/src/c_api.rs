@@ -99,6 +99,31 @@ pub unsafe extern "C" fn af_register_process(
     AfResult::AfOk
 }
 
+/// Identity-only process registration (no branch inheritance).
+/// For use by adapters that resolve branches from path prefixes (FSKit, WinFsp).
+#[no_mangle]
+pub unsafe extern "C" fn af_register_process_identity(
+    fs: AfFs,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    out_pid: *mut u32,
+) -> AfResult {
+    if out_pid.is_null() {
+        return AfResult::AfErrInval;
+    }
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    let registered_pid = core.register_process_identity_simple(pid, uid, gid);
+    unsafe { *out_pid = registered_pid.as_u32() };
+    AfResult::AfOk
+}
+
 /// Lifecycle functions
 #[no_mangle]
 pub unsafe extern "C" fn af_fs_create(config_json: *const c_char, out_fs: *mut AfFs) -> AfResult {
@@ -521,7 +546,7 @@ pub unsafe extern "C" fn af_resolve_id(
             unsafe {
                 *out_node_id = 0xAF_B0A0_0000u64;
                 if !out_parent_id.is_null() {
-                    *out_parent_id = 1; // root
+                    *out_parent_id = 2; // FSKit rootDirectory ID
                 }
             }
             AfResult::AfOk

@@ -357,7 +357,7 @@ impl AgentFsFuse {
             .unwrap_or(false);
         let core = Arc::new(FsCore::new(config.clone())?);
         let host_pid = std::process::id();
-        let internal_pid = core.register_process_with_groups(host_pid, host_pid, 0, 0, &[0]);
+        let internal_pid = core.register_process_identity(host_pid, 0, 0, &[0]);
         if let Err(err) = core.set_owner(
             &internal_pid,
             Path::new("/"),
@@ -712,8 +712,7 @@ impl AgentFsFuse {
             "registering client process"
         );
 
-        self.core.register_process_with_groups(
-            effective_pid,
+        self.core.register_process_identity(
             effective_pid,
             client_uid,
             client_gid,

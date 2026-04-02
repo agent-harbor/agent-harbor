@@ -341,6 +341,16 @@ impl AgentFsDaemon {
         }
     }
 
+    /// Get the uid/gid of the owner of a filesystem path.
+    /// When the daemon runs as root, the VFS root should be owned by the
+    /// workspace owner (not root) so that the user can write to the overlay.
+    #[cfg(unix)]
+    fn path_owner(path: &Path) -> Option<(u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.uid(), meta.gid()))
+    }
+
     /// Create a new daemon instance
     pub fn new() -> FsResult<Self> {
         Self::new_with_overlay(None, None, None)
@@ -360,6 +370,16 @@ impl AgentFsDaemon {
                 lower_dir = %lower.display(),
                 "configuring AgentFS overlay"
             );
+
+            // Use the workspace directory's owner for VFS root ownership.
+            // This is critical when the daemon runs as root: the VFS root
+            // must be owned by the workspace owner so they can write to it.
+            #[cfg(unix)]
+            let (owner_uid, owner_gid) =
+                Self::path_owner(&lower).unwrap_or((Self::effective_uid(), Self::effective_gid()));
+            #[cfg(not(unix))]
+            let (owner_uid, owner_gid) = (Self::effective_uid(), Self::effective_gid());
+
             FsConfig {
                 interpose: InterposeConfig {
                     enabled: true,
@@ -369,8 +389,8 @@ impl AgentFsDaemon {
                 },
                 security: SecurityPolicy {
                     enforce_posix_permissions: true,
-                    default_uid: Self::effective_uid(),
-                    default_gid: Self::effective_gid(),
+                    default_uid: owner_uid,
+                    default_gid: owner_gid,
                     ..Default::default()
                 },
                 overlay: agentfs_core::config::OverlayConfig {

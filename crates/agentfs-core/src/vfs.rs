@@ -346,7 +346,7 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(1),
+            next_node_id: Mutex::new(3),
             next_handle_id: Mutex::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
@@ -429,7 +429,7 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(1),
+            next_node_id: Mutex::new(3),
             next_handle_id: Mutex::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
@@ -791,21 +791,54 @@ impl FsCore {
     /// Copy a file from the lower layer to the upper layer (VFS + storage).
     /// This is the overlay copy-on-write operation: the file is read from the lower
     /// filesystem and created as a full upper entry so subsequent operations work normally.
+    /// Copies a lower-layer entry into the upper (VFS) layer.
+    ///
+    /// This is an **internal** operation that materialises already-existing
+    /// content, so it bypasses POSIX permission checks.  Parent directories
+    /// are recursively copied up first.
     fn copy_up_from_lower(&self, pid: &PID, path: &Path) -> FsResult<()> {
         let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
 
         // Read attributes and content from lower
         let attrs = lower_fs.stat(path)?;
+
+        // Ensure parent directories exist in upper (applies to both files and directories)
+        if let Some(parent) = path.parent() {
+            if parent != Path::new("/") && self.resolve_path(pid, parent).is_err() {
+                self.copy_up_from_lower(pid, parent)?;
+            }
+        }
+
+        // Resolve parent so we can link the new node into the tree
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let entry_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+
+        // When the calling process doesn't own the lower-layer entry, re-own
+        // the copied-up node to the process user.  This ensures the overlay
+        // workspace is writable even when the lower layer has root-owned (or
+        // otherwise foreign-owned) directories, which is the common case when
+        // the daemon runs as root but serves a non-root user's workspace.
+        let process_user = self.user_for_process(pid);
+        let (effective_uid, effective_gid) = match &process_user {
+            Some(user) if user.uid != attrs.uid => (user.uid, user.gid),
+            _ => (attrs.uid, attrs.gid),
+        };
+
         if attrs.is_dir {
-            // Temporarily whiteout so mkdir doesn't see lower dir as AlreadyExists
-            self.record_whiteout(pid, path);
-            match self.mkdir(pid, path, attrs.mode_bits & 0o7777) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    self.clear_whiteout(pid, path);
-                    return Err(e);
+            let dir_id = self.create_directory_node()?;
+            {
+                let mut nodes = self.nodes.lock().unwrap();
+                if let Some(node) = nodes.get_mut(&dir_id) {
+                    node.mode = attrs.mode_bits & 0o7777;
+                    node.uid = effective_uid;
+                    node.gid = effective_gid;
+                    node.times = attrs.times;
                 }
             }
+            self.link_child_into_parent(parent_id, entry_name, dir_id)?;
+            self.clear_whiteout(pid, path);
+            return Ok(());
         }
 
         // Read file content from lower
@@ -813,49 +846,27 @@ impl FsCore {
         let mut content = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut content)?;
 
-        // Ensure parent directories exist in upper
-        if let Some(parent) = path.parent() {
-            if parent != Path::new("/") && self.resolve_path(pid, parent).is_err() {
-                // Recursively copy-up parent directories
-                self.copy_up_from_lower(pid, parent)?;
+        // Create the file node directly (bypassing permission-checked create())
+        let file_len = content.len() as u64;
+        let content_id = self.storage.allocate(&content)?;
+        let file_id = self.create_file_node(content_id)?;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&file_id) {
+                node.mode = attrs.mode_bits & 0o7777;
+                node.uid = effective_uid;
+                node.gid = effective_gid;
+                node.times = attrs.times;
+                // Set the stream size to match actual content length
+                if let NodeKind::File { streams } = &mut node.kind {
+                    if let Some(stream) = streams.get_mut("") {
+                        stream.size = file_len;
+                    }
+                }
             }
         }
-
-        // Temporarily whiteout the path so that create() doesn't see the lower file
-        // as AlreadyExists via path_exists()
-        self.record_whiteout(pid, path);
-
-        // Create the file in upper with the lower content
-        let opts = OpenOptions {
-            read: true,
-            write: true,
-            create: true,
-            ..OpenOptions::default()
-        };
-        let handle = match self.create(pid, path, &opts) {
-            Ok(h) => h,
-            Err(e) => {
-                // Undo the whiteout on failure
-                self.clear_whiteout(pid, path);
-                return Err(e);
-            }
-        };
-
-        // Write content
-        if !content.is_empty() {
-            self.write(pid, handle, 0, &content)?;
-        }
-
-        // Close the handle
-        self.close(pid, handle)?;
-
-        // Restore original attributes (mode, uid, gid, times)
-        let mode = attrs.mode_bits & 0o7777;
-        if mode != 0 {
-            self.set_mode(pid, path, mode)?;
-        }
-        self.set_owner(pid, path, attrs.uid, attrs.gid)?;
-        self.set_times(pid, path, attrs.times)?;
+        self.link_child_into_parent(parent_id, entry_name, file_id)?;
+        self.clear_whiteout(pid, path);
 
         Ok(())
     }
@@ -869,8 +880,13 @@ impl FsCore {
     /// and lets the caller's own resolve produce the appropriate error.
     fn ensure_overlay_copy_up(&self, pid: &PID, path: &Path) -> FsResult<()> {
         // Already materialised in the VFS — nothing to do.
-        if self.resolve_path(pid, path).is_ok() {
-            return Ok(());
+        match self.resolve_path(pid, path) {
+            Ok(_) => return Ok(()),
+            // Permission errors must propagate — the entry exists in the upper
+            // layer but is inaccessible; copy-up from lower would be wrong.
+            Err(FsError::AccessDenied) => return Err(FsError::AccessDenied),
+            Err(FsError::OperationNotPermitted) => return Err(FsError::OperationNotPermitted),
+            Err(_) => {} // NotFound, etc. — may need copy-up
         }
         if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
             if let Some(lower_fs) = &self.lower_fs {
@@ -984,6 +1000,11 @@ impl FsCore {
     }
 
     /// Registers a process while supplying the full supplementary group list.
+    ///
+    /// This is the full registration path used by **interpose mode**: it records
+    /// the POSIX identity *and* establishes parent-child relationships plus
+    /// branch inheritance.  FUSE / FSKit / WinFsp adapters should prefer the
+    /// lighter [`register_process_identity`] which only stores identity.
     pub fn register_process_with_groups(
         &self,
         pid: u32,
@@ -992,31 +1013,13 @@ impl FsCore {
         gid: u32,
         groups: &[u32],
     ) -> PID {
-        let normalized_groups = Self::normalize_groups(gid, groups);
-        let user = User {
-            uid,
-            gid,
-            groups: normalized_groups.clone(),
-        };
-
-        // Check if already registered - if so, refresh identity and return
-        {
-            let mut identities = self.process_identities.lock().unwrap();
-            if let Some(existing) = identities.get_mut(&pid) {
-                if existing.uid != uid
-                    || existing.gid != gid
-                    || existing.groups != normalized_groups
-                {
-                    existing.uid = uid;
-                    existing.gid = gid;
-                    existing.groups = normalized_groups;
-                }
-                return PID(pid);
-            }
-            identities.insert(pid, user);
+        // Step 1 – identity (shared with register_process_identity)
+        let already_known = self.upsert_process_identity(pid, uid, gid, groups);
+        if already_known {
+            return PID(pid);
         }
 
-        // Establish parent-child relationship
+        // Step 2 – parent-child hierarchy (interpose-only)
         {
             let mut children = self.process_children.lock().unwrap();
             children.entry(parent_pid).or_default().push(pid);
@@ -1027,7 +1030,7 @@ impl FsCore {
             parents.insert(pid, parent_pid);
         }
 
-        // Inherit branch binding from parent (walking up the hierarchy if needed)
+        // Step 3 – branch inheritance from parent (interpose-only)
         let inherited_branch = self.find_inherited_branch(parent_pid);
         if let Some(branch_id) = inherited_branch {
             let mut branches = self.process_branches.lock().unwrap();
@@ -1035,6 +1038,45 @@ impl FsCore {
         }
 
         PID(pid)
+    }
+
+    /// Registers only the POSIX identity (uid / gid / groups) of a process.
+    ///
+    /// Use this from adapters that resolve branches via path prefixes
+    /// (FUSE, FSKit, WinFsp).  It does **not** establish parent-child
+    /// relationships or inherit branch bindings — those are only meaningful
+    /// for the interpose shim.
+    pub fn register_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> PID {
+        self.upsert_process_identity(pid, uid, gid, groups);
+        PID(pid)
+    }
+
+    /// Convenience wrapper that passes `&[gid]` as the supplementary group list.
+    pub fn register_process_identity_simple(&self, pid: u32, uid: u32, gid: u32) -> PID {
+        self.register_process_identity(pid, uid, gid, &[gid])
+    }
+
+    /// Insert or update the POSIX identity for `pid`.
+    /// Returns `true` if the pid was already registered.
+    fn upsert_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> bool {
+        let normalized_groups = Self::normalize_groups(gid, groups);
+        let user = User {
+            uid,
+            gid,
+            groups: normalized_groups.clone(),
+        };
+
+        let mut identities = self.process_identities.lock().unwrap();
+        if let Some(existing) = identities.get_mut(&pid) {
+            if existing.uid != uid || existing.gid != gid || existing.groups != normalized_groups {
+                existing.uid = uid;
+                existing.gid = gid;
+                existing.groups = normalized_groups;
+            }
+            return true;
+        }
+        identities.insert(pid, user);
+        false
     }
 
     pub fn node_special_kind(&self, node_id_u64: u64) -> Option<SpecialNodeKind> {
@@ -3688,6 +3730,9 @@ impl FsCore {
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
         // Permission check for parent directory w+x access
@@ -5295,6 +5340,9 @@ impl FsCore {
         if self.path_exists(pid, path)? {
             return Err(FsError::AlreadyExists);
         }
+
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
@@ -7862,13 +7910,17 @@ impl FsCore {
             return Ok(());
         }
 
+        // Copy-up source and destination parents from lower layer if needed
+        self.ensure_overlay_copy_up(pid, old)?;
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        self.ensure_overlay_copy_up(pid, new_parent_path)?;
+
         let (src_id, src_parent_info) = self.resolve_path(pid, old)?;
         let Some((src_parent_id, src_name)) = src_parent_info else {
             return Err(FsError::InvalidArgument);
         };
         let src_node = self.get_node_clone(src_id)?;
 
-        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         let new_name = new
             .file_name()
             .and_then(|n| n.to_str())
@@ -8026,6 +8078,9 @@ impl FsCore {
             .to_string_lossy()
             .to_string();
 
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
         let nodes = self.nodes.lock().unwrap();
 
@@ -8090,6 +8145,9 @@ impl FsCore {
             .and_then(|n| n.to_str())
             .ok_or(FsError::InvalidName)?
             .to_string();
+
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
 
         let (parent_id, _) = match self.resolve_path(pid, parent_path) {
             Ok(r) => r,

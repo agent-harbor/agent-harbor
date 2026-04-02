@@ -3322,10 +3322,21 @@ mod runtime {
                 })
             };
 
+            // Use the workspace directory's owner uid/gid, not the daemon's euid.
+            // When the daemon runs as root, geteuid() returns 0, but the
+            // workspace should be owned by the actual user for correct
+            // permission checks in the overlay VFS.
+            let (owner_uid, owner_gid) = {
+                use std::os::unix::fs::MetadataExt;
+                match std::fs::metadata(repo) {
+                    Ok(meta) => (meta.uid(), meta.gid()),
+                    Err(_) => unsafe { (geteuid(), getegid()) },
+                }
+            };
             let request = AgentfsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
-                uid: unsafe { geteuid() },
-                gid: unsafe { getegid() },
+                uid: owner_uid,
+                gid: owner_gid,
                 mount_timeout_ms: 5_000,
             };
 

@@ -763,9 +763,6 @@ extension AgentFsVolume: FSVolume.Operations {
         named name: FSFileName,
         inDirectory directory: FSItem
     ) async throws -> (FSItem, FSFileName) {
-        // Debug: uncomment for lookup tracing
-        // dbg("lookupItem ENTER: name=\(String(describing: name.string))")
-
         guard let dirItem = directory as? AgentFsItem else {
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }

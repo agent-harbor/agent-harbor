@@ -204,7 +204,7 @@ impl AgentFsWinFsp {
 
     fn get_client_pid(&self) -> PID {
         let pid = std::process::id();
-        self.core.register_process(pid, pid, 0, 0)
+        self.core.register_process_identity_simple(pid, 0, 0)
     }
 
     fn convert_open_options(

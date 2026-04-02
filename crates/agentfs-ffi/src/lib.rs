@@ -441,4 +441,150 @@ mod tests {
         let rc = unsafe { af_rename(fs, 0, fname.as_ptr(), newname.as_ptr()) } as i32;
         assert_eq!(rc, 0);
     }
+
+    /// Verifies that af_readdir("/") includes synthetic "branches" entry, and that
+    /// af_resolve_id and af_getattr work for synthetic branch paths.
+    #[test]
+    fn test_readdir_root_includes_branches_and_branch_resolution() {
+        let fs = create_fs();
+
+        // readdir("/") should include "branches"
+        let root = CString::new("/").unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            af_readdir(
+                fs,
+                0,
+                root.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut out_len,
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_readdir on root should succeed");
+
+        // Parse NUL-terminated entries
+        let mut entries = Vec::new();
+        let mut offset = 0;
+        while offset < out_len {
+            let start = offset;
+            while offset < out_len && buf[offset] != 0 {
+                offset += 1;
+            }
+            if offset > start {
+                entries.push(String::from_utf8_lossy(&buf[start..offset]).to_string());
+            }
+            offset += 1; // skip NUL
+        }
+        assert!(
+            entries.iter().any(|e| e == "branches"),
+            "readdir root should include 'branches', got: {:?}",
+            entries
+        );
+
+        // af_resolve_id("/branches") should return a valid synthetic ID
+        let branches_path = CString::new("/branches").unwrap();
+        let mut node_id: u64 = 0;
+        let mut parent_id: u64 = 0;
+        let rc =
+            unsafe { af_resolve_id(fs, 0, branches_path.as_ptr(), &mut node_id, &mut parent_id) }
+                as i32;
+        assert_eq!(rc, 0, "af_resolve_id for /branches should succeed");
+        assert_eq!(node_id, 0xAF_B0A0_0000, "branches container node ID");
+        assert_eq!(
+            parent_id, 2,
+            "branches parent should be FSKit rootDirectory (2)"
+        );
+
+        // af_getattr("/branches") should return synthetic directory attributes
+        let mut attr_buf = vec![0u8; 64];
+        let rc = unsafe {
+            af_getattr(
+                fs,
+                0,
+                branches_path.as_ptr(),
+                attr_buf.as_mut_ptr(),
+                attr_buf.len(),
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_getattr for /branches should succeed");
+        // file_type at offset 8 should be 1 (directory)
+        assert_eq!(attr_buf[8], 1, "branches should be a directory");
+
+        // Create a branch and verify /branches/<id> resolves
+        let snap_path = CString::new("initial").unwrap();
+        let mut snap_id = AfSnapshotId { bytes: [0u8; 16] };
+        let rc = unsafe { af_snapshot_create(fs, snap_path.as_ptr(), &mut snap_id) } as i32;
+        assert_eq!(rc, 0, "snapshot create should succeed");
+
+        let branch_name = CString::new("test-branch").unwrap();
+        let mut branch_id = AfBranchId { id: 0 };
+        let rc = unsafe {
+            af_branch_create_from_snapshot(fs, snap_id, branch_name.as_ptr(), &mut branch_id)
+        } as i32;
+        assert_eq!(rc, 0, "branch create should succeed");
+
+        // Format the branch path
+        let branch_hex = format!("{:016x}", branch_id.id);
+        let branch_path = CString::new(format!("/branches/{}", branch_hex)).unwrap();
+
+        // af_resolve_id for branch root
+        let mut bnode_id: u64 = 0;
+        let mut bparent_id: u64 = 0;
+        let rc =
+            unsafe { af_resolve_id(fs, 0, branch_path.as_ptr(), &mut bnode_id, &mut bparent_id) }
+                as i32;
+        assert_eq!(rc, 0, "af_resolve_id for branch root should succeed");
+        assert_ne!(bnode_id, 0, "branch node ID should be non-zero");
+
+        // af_getattr for branch root
+        let mut battr_buf = vec![0u8; 64];
+        let rc = unsafe {
+            af_getattr(
+                fs,
+                0,
+                branch_path.as_ptr(),
+                battr_buf.as_mut_ptr(),
+                battr_buf.len(),
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_getattr for branch root should succeed");
+        assert_eq!(battr_buf[8], 1, "branch root should be a directory");
+
+        // readdir("/branches") should include the branch ID
+        let branches_cstr = CString::new("/branches").unwrap();
+        let mut bbuf = vec![0u8; 4096];
+        let mut bout_len: usize = 0;
+        let rc = unsafe {
+            af_readdir(
+                fs,
+                0,
+                branches_cstr.as_ptr(),
+                bbuf.as_mut_ptr(),
+                bbuf.len(),
+                &mut bout_len,
+            )
+        } as i32;
+        assert_eq!(rc, 0, "af_readdir on /branches should succeed");
+
+        let mut branch_entries = Vec::new();
+        let mut boff = 0;
+        while boff < bout_len {
+            let start = boff;
+            while boff < bout_len && bbuf[boff] != 0 {
+                boff += 1;
+            }
+            if boff > start {
+                branch_entries.push(String::from_utf8_lossy(&bbuf[start..boff]).to_string());
+            }
+            boff += 1;
+        }
+        assert!(
+            branch_entries.iter().any(|e| e == &branch_hex),
+            "readdir /branches should include branch ID '{}', got: {:?}",
+            branch_hex,
+            branch_entries
+        );
+    }
 }
