@@ -18,9 +18,9 @@ const features: FeatureBubbleItem[] = [
     title: 'Parallel orchestration without infrastructure drag',
     description: (
       <>
-        Coordinate many local agents at once with <strong>10x faster</strong> setup than git
-        worktrees. Keep disk usage low while you <strong>fork agents</strong>, compare outcomes side
-        by side, and converge on the best path.
+        Coordinate many local agents at once with <strong>10x faster</strong> startup than git
+        worktrees and <strong>100x lower</strong> disk usage, ideal for work involving parallel
+        running gents.
       </>
     ),
     href: '/features/sandboxing',
@@ -31,7 +31,7 @@ const features: FeatureBubbleItem[] = [
       <>
         When one branch fails, supervisors detect it, rollback automatically, and keep the broader
         workflow progressing. <strong>Self-healing</strong> agents with{' '}
-        <strong>targeted web research</strong> recover without manual babysitting.
+        <strong>targeted web research</strong> attempt hard problems without manual intervention.
       </>
     ),
   },
@@ -41,22 +41,9 @@ const features: FeatureBubbleItem[] = [
       <>
         Run leader-follower pipelines where agents execute test suites and validate patches on{' '}
         <strong>every operating system</strong> in parallel.{' '}
-        <strong>Every task, command, and transcript</strong> is recorded for later review,
-        debugging, and compliance.
       </>
     ),
     href: '/guides/workflows/multi-os-testing',
-  },
-  {
-    title: 'Time travel & forking',
-    description: (
-      <>
-        Rewind to any point in an agent&apos;s session and branch off. Filesystem snapshots at
-        logical boundaries, visual replay of terminal output, and compare different execution paths.
-        Works with ZFS, Btrfs, or cross-platform AgentFS.
-      </>
-    ),
-    href: '/features/time-travel',
   },
   {
     title: 'Recording & replay',
