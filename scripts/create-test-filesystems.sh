@@ -368,8 +368,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 
     # Create bump allocator backing image if it doesn't exist
     if [ ! -f "$FSKIT_BUMP_FILE" ]; then
-      echo "Creating 200MB FSKit BumpAllocator backing image..."
-      mkfile -n 200m "$FSKIT_BUMP_FILE"
+      echo "Creating 20GB FSKit BumpAllocator backing image (sparse)..."
+      mkfile -n 20g "$FSKIT_BUMP_FILE"
     else
       echo "FSKit BumpAllocator backing image already exists."
     fi
@@ -415,8 +415,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
           # Configure BumpAllocator backstore via xattr.
           # Uses "capacity" mode: Rust creates a temp-file-backed bump allocator
           # internally (sandbox-safe — the extension can't open raw devices by path).
-          # 2GB = 2147483648 bytes (sparse file, actual disk usage is much less)
-          BUMP_CAPACITY=2147483648
+          # 20GB = 21474836480 bytes (sparse file, actual disk usage is much less)
+          BUMP_CAPACITY=21474836480
 
           # Wait a moment for the filesystem to be fully ready
           echo "Waiting for filesystem to stabilize before configuring backstore..."
