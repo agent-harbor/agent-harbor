@@ -1,10 +1,12 @@
 # Agent Harbor
 
-**Sandboxed execution environment and orchestration layer for AI coding agents.**
+If there's a **long-running, code-heavy** task in your organization, you can run it with Agent Harbor.
 
-Agent Harbor lets you run AI coding agents (Claude, Gemini, Codex, Copilot, Cursor) safely in isolated environments. Without it, agents can access sensitive files, make unintended changes, or conflict when run in parallel. Agent Harbor gives you a purpose-built execution layer: copy-on-write filesystem, time-travel debugging, and full session recording so you can let agents run for hours on real tasks.
+- QA agents testing new releases on every operating system and posting bug fixes in company channels.
+- Coding agents implementing a well defined spec for an entire feature or business line over days.
+- Agents constantly refreshing docs with up-to-date context on your codebase.
 
-You get a **TUI** for interactive task and session management, a **CLI** for automation and CI, and support for **AgentFS**, **ZFS**, and **Btrfs** snapshot providers. For supported agents, terminals, quick start, and filesystem options, see [Under the hood](/project).
+All running in isolated workspaces locally, in the cloud or on your cluster in Agent Harbor's copy-on-write filesystem, 100x more disk-efficient than git worktrees.
 
 ## TUI at a glance
 
@@ -25,6 +27,6 @@ The interactive TUI is the main way to manage tasks and sessions. Launch it with
 
 ## Core features
 
-Five pillars of Agent Harbor: sandboxing, anti-halting, multi-OS workflows, time travel, and recording. Pick a card to dive deeper.
+Four pillars of Agent Harbor: sandboxing, anti-halting, multi-OS workflows, and recording. Pick a card to dive deeper.
 
 <FeatureBubbles />
