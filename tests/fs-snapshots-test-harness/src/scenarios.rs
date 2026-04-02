@@ -309,11 +309,18 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                                 Some(WorkingCopyMode::CowOverlay),
                             )?;
 
+                            // FSKit transport involves disk image creation + kernel mount,
+                            // which is inherently slower than interpose (IPC to existing daemon).
+                            let creation_budget = if transport == "fskit" {
+                                Duration::from_secs(10)
+                            } else {
+                                Duration::from_secs(5)
+                            };
                             verify_performance(
                                 "AgentFS",
                                 &outcome,
-                                Duration::from_secs_f32(5.0),
-                                Duration::from_secs_f32(5.0),
+                                creation_budget,
+                                Duration::from_secs(5),
                             )?;
 
                             // Run additional tests
