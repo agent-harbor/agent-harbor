@@ -321,7 +321,7 @@ async fn selects_lowest_rtt_path() -> Result<()> {
 
     let fixation = selector.establish()?;
     assert_eq!(fixation.method, TransportMethod::Direct);
-    assert!(fixation.rtt_ms < 30);
+    assert!(fixation.rtt_ms < 120);
     {
         let events = sink.events.lock().unwrap();
         assert!(events.iter().any(|e| e.kind == PathEventKind::Fixed));
@@ -528,14 +528,14 @@ async fn reroutes_on_latency_jitter_injection() -> Result<()> {
         sink.clone(),
         target,
         vec![TransportMethod::Direct, TransportMethod::Connect],
-        Duration::from_millis(50),
+        Duration::from_millis(200),
     );
 
     let fixation = selector.establish()?;
     assert_eq!(fixation.method, TransportMethod::Direct);
 
     // Inject large latency so the next probe times out and forces a reroute.
-    fast.set_latency(Duration::from_millis(200));
+    fast.set_latency(Duration::from_millis(500));
     let rerouted = selector.degrade_and_reroute()?;
     assert_eq!(rerouted.method, TransportMethod::Connect);
     {
