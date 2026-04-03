@@ -11,7 +11,7 @@
 unsafe fn get_errno() -> i32 {
     #[cfg(target_os = "macos")]
     {
-        get_errno()
+        *libc::__error()
     }
     #[cfg(target_os = "linux")]
     {
