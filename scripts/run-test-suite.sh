@@ -62,7 +62,7 @@ if command -v systemd-run &>/dev/null && [[ -d /sys/fs/cgroup/user.slice ]]; the
   mem_limit="${AH_TEST_MEMORY_LIMIT:-16G}"
   mem_limit_num="${mem_limit%[gGmM]}"
   mem_limit_unit="${mem_limit##*[0-9]}"
-  mem_high=$(( mem_limit_num * 3 / 4 ))${mem_limit_unit}
+  mem_high=$((mem_limit_num * 3 / 4))${mem_limit_unit}
   echo "Applying cgroup memory limits: MemoryHigh=$mem_high, MemoryMax=$mem_limit"
   exec systemd-run --user --scope \
     -p MemoryMax="$mem_limit" \

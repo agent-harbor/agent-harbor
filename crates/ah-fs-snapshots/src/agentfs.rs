@@ -138,9 +138,11 @@ pub struct AgentFsProvider {
     mode: AgentFsMode,
     _state: Arc<Mutex<AgentFsState>>,
     /// Whether to use kernel-assisted I/O (BumpAllocator backend) in FSKit mode.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     use_bump_allocator: bool,
     /// Size of the sparse backing disk image in megabytes (FSKit mode).
     /// Default: 50 MB. Set from `BackingStorageConfig.sparse_device_size`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sparse_device_size_mb: u32,
 }
 
