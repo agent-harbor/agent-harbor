@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Wrapper around cargo that blocks `cargo test` in the dev shell.
+#
+# `cargo test` bypasses the resource-isolation setup provided by
+# scripts/run-test-suite.sh (cgroup memory limits, worktree-specific
+# tmux sockets).  Use `just test-rust` or `scripts/run-test-suite.sh`
+# instead.
+#
+# `cargo nextest run` is also guarded (via a nextest setup script in
+# .config/nextest.toml), but `cargo test` has no equivalent hook, so
+# we intercept it here.
+
+# Find the real cargo by searching PATH with ourselves removed.
+real_cargo() {
+  local self_dir
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local IFS=':'
+  for dir in $PATH; do
+    if [[ "$dir" != "$self_dir" ]] && [[ -x "$dir/cargo" ]]; then
+      echo "$dir/cargo"
+      return
+    fi
+  done
+  echo "ERROR: could not find real cargo binary in PATH" >&2
+  exit 127
+}
+
+REAL_CARGO="$(real_cargo)"
+
+# Intercept `cargo test` (and `cargo t` shorthand).
+# Allow if AH_TEST_RESOURCE_GUARD=1 is set (i.e. run-test-suite.sh is active).
+case "${1:-}" in
+  test|t)
+    if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
+      exec "$REAL_CARGO" "$@"
+    fi
+    echo ""
+    echo "=========================================================================="
+    echo "ERROR: \`cargo test\` is disabled in this dev shell"
+    echo ""
+    echo "  Use \`cargo nextest run\` through the resource-isolation wrapper:"
+    echo ""
+    echo "    just test-rust                    # full test suite"
+    echo "    just test-rust-package <pkg>      # single package"
+    echo "    just test-rust-single <filter>    # single test"
+    echo ""
+    echo "  Or directly:"
+    echo "    scripts/run-test-suite.sh cargo nextest run -p <pkg>"
+    echo ""
+    echo "  To bypass (at your own risk):"
+    echo "    AH_TEST_RESOURCE_GUARD=1 cargo test ..."
+    echo "=========================================================================="
+    echo ""
+    exit 1
+    ;;
+  *)
+    exec "$REAL_CARGO" "$@"
+    ;;
+esac

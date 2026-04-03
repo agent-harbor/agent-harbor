@@ -355,7 +355,7 @@
       # environment") for the startup message. All devShells share the same
       # environment configuration — only the package set differs.
       mkDevShellHook = variant: ''
-        export PATH="$PATH:$PWD/target/debug"
+        export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
 
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.

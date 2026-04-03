@@ -1,6 +1,19 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+experimental = ["setup-scripts"]
+
+# ── Resource guard ────────────────────────────────────────────────────────
+# Fail early if tests are launched without the run-test-suite.sh wrapper,
+# which sets up cgroup memory limits and worktree-specific tmux sockets.
+# To bypass (e.g. quick single-package iteration), set AH_TEST_RESOURCE_GUARD=1.
+[scripts.setup.resource-guard]
+command = 'scripts/check-test-resource-guard.sh'
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'resource-guard'
+
 [profile.default]
 fail-fast = false
 
@@ -190,6 +203,13 @@ package(mock-agent) & test(run_smoke_via_just)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.single.scripts]]
+filter = 'all()'
+setup = 'resource-guard'
+
+# NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
+# is shared across all profiles.
 
 [profile.single]
 status-level = "fail"
