@@ -1377,11 +1377,20 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
    */
   async setDeepResearch(frame: Frame, enabled: boolean): Promise<void> {
-    if (!enabled) return;
+    // Check current state - if already in desired state, no-op
+    const currentState = await this.isDeepResearchEnabled(frame);
+    if (currentState === enabled) return;
 
     const page = frame.page();
 
-    // Strategy 1 (current UI, 2026-03): Click the composer-btn button
+    // Strategy 1: Direct research toggle button (aria-pressed toggle)
+    const researchToggle = await frame.$(chatGptFeatureSelectors.researchToggle);
+    if (researchToggle && (await researchToggle.isVisible())) {
+      await researchToggle.click();
+      return;
+    }
+
+    // Strategy 2 (current UI, 2026-03): Click the composer-btn button
     // (aria-label="Add files and more") in the prompt area, then select
     // "Deep research" from the popup menu.
     const composerBtn = await frame.$(
@@ -1417,7 +1426,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       await page.keyboard.press('Escape');
     }
 
-    // Strategy 2 (older UI): Open model selector dropdown and look for
+    // Strategy 3 (older UI): Open model selector dropdown and look for
     // a "Pro" option with "research" in its context.
     const modelButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
     if (modelButton) {
@@ -1450,8 +1459,8 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     }
 
     throw ChatError.elementNotFound(
-      'Deep Research mode',
-      'Could not find Deep Research in composer menu or model selector',
+      'Research toggle button',
+      'Could not find Deep Research in toggle, composer menu, or model selector',
     );
   }
 

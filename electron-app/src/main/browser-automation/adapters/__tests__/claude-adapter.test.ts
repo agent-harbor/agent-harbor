@@ -967,6 +967,7 @@ function createMockFrame(elementMap: Map<string, ElementHandle | null> = new Map
     goto: async () => null,
     waitForLoadState: async () => {},
     waitForSelector: async () => null,
+    url: () => 'about:blank',
   } as unknown as Frame;
 }
 
