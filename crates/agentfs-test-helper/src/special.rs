@@ -7,6 +7,18 @@
 //! - Namespace mutations (link, symlink, mkdir, rename, unlink, remove)
 //! - Platform-specific tests (macOS kqueue, fsevents, etc.)
 
+/// Read the current thread-local errno value (cross-platform).
+unsafe fn get_errno() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        get_errno()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        *libc::__errno_location()
+    }
+}
+
 /// Test namespace mutation operations.
 ///
 /// Creates files and directories, then tests various namespace operations:
@@ -12919,7 +12931,7 @@ pub fn test_enotempty_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 1: SKIPPED (rmdir succeeded on non-empty dir - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTEMPTY || errno == libc::EEXIST {
                 println!(
                     "Test 1: rmdir non-empty dir (has file) returns ENOTEMPTY/EEXIST - PASSED"
@@ -12945,7 +12957,7 @@ pub fn test_enotempty_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 2: SKIPPED (rmdir succeeded on non-empty dir - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTEMPTY || errno == libc::EEXIST {
                 println!(
                     "Test 2: rmdir non-empty dir (has subdir) returns ENOTEMPTY/EEXIST - PASSED"
@@ -12976,7 +12988,7 @@ pub fn test_enotempty_ops(args: &[String]) {
                     "Test 3: SKIPPED (rmdir succeeded on non-empty dir - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::ENOTEMPTY || errno == libc::EEXIST {
                     println!(
                         "Test 3: rmdir non-empty dir (has symlink) returns ENOTEMPTY/EEXIST - PASSED"
@@ -13032,7 +13044,7 @@ pub fn test_open_creat_ops(args: &[String]) {
                 "Test 1: SKIPPED (O_CREAT|O_EXCL on existing did not fail - transport limitation)"
             );
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 1: O_CREAT|O_EXCL on existing file returns EEXIST - PASSED");
             } else {
@@ -13118,7 +13130,7 @@ pub fn test_open_creat_ops(args: &[String]) {
             libc::close(fd);
             println!("Test 4: SKIPPED (open on nonexistent succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: open nonexistent without O_CREAT returns ENOENT - PASSED");
             } else {
@@ -13226,7 +13238,7 @@ pub fn test_rename_overwrite_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 3: SKIPPED (rename file to dir succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EISDIR {
                 println!("Test 3: Rename file to directory returns EISDIR - PASSED");
             } else {
@@ -13255,7 +13267,7 @@ pub fn test_rename_overwrite_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: SKIPPED (rename dir to file succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTDIR {
                 println!("Test 4: Rename directory to file returns ENOTDIR - PASSED");
             } else {
@@ -13283,7 +13295,7 @@ pub fn test_ftruncate_error_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 1: SKIPPED (ftruncate on invalid fd succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 1: ftruncate on invalid fd returns EBADF - PASSED");
             } else if errno == libc::EINVAL {
@@ -13311,7 +13323,7 @@ pub fn test_ftruncate_error_ops(args: &[String]) {
                 "Test 2: SKIPPED (ftruncate with negative length succeeded - transport limitation)"
             );
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EINVAL {
                 println!("Test 2: ftruncate with negative length returns EINVAL - PASSED");
             } else {
@@ -13342,7 +13354,7 @@ pub fn test_ftruncate_error_ops(args: &[String]) {
                     "Test 3: SKIPPED (ftruncate on read-only fd succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EINVAL || errno == libc::EBADF {
                     println!("Test 3: ftruncate on read-only fd returns EINVAL/EBADF - PASSED");
                 } else {
@@ -13412,7 +13424,7 @@ pub fn test_chown_suid_clear_ops(args: &[String]) {
         let gid = libc::getgid();
         let ret = libc::chown(c_file1.as_ptr(), uid, gid);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EPERM || errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (chown not supported - transport limitation)");
                 libc::unlink(c_file1.as_ptr());
@@ -13506,7 +13518,7 @@ pub fn test_chown_suid_clear_ops(args: &[String]) {
         libc::close(fd);
         libc::unlink(c_file4.as_ptr());
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EPERM || errno == libc::ENOSYS {
                 println!("Test 4: SKIPPED (fchown not supported - transport limitation)");
             } else {
@@ -13545,7 +13557,7 @@ pub fn test_mkdir_error_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 1: SKIPPED (mkdir on existing dir succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 1: mkdir on existing dir returns EEXIST - PASSED");
             } else {
@@ -13569,7 +13581,7 @@ pub fn test_mkdir_error_ops(args: &[String]) {
             println!("Test 2: SKIPPED (mkdir on existing file succeeded - transport limitation)");
             libc::rmdir(c_file2.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 2: mkdir where file exists returns EEXIST - PASSED");
             } else {
@@ -13597,7 +13609,7 @@ pub fn test_mkdir_error_ops(args: &[String]) {
             );
             libc::rmdir(c_child3.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             // ENOTDIR is the POSIX-correct answer; ENOENT and EEXIST are transport variants
             if errno == libc::ENOTDIR || errno == libc::ENOENT || errno == libc::EEXIST {
                 println!(
@@ -13625,7 +13637,7 @@ pub fn test_mkdir_error_ops(args: &[String]) {
             );
             libc::rmdir(c_noparent4.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: mkdir with nonexistent parent returns ENOENT - PASSED");
             } else {
@@ -13667,7 +13679,7 @@ pub fn test_symlink_error_ops(args: &[String]) {
                 "Test 1: SKIPPED (symlink over existing file succeeded - transport limitation)"
             );
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 1: symlink where path exists returns EEXIST - PASSED");
             } else {
@@ -13688,7 +13700,7 @@ pub fn test_symlink_error_ops(args: &[String]) {
             println!("Test 2: SKIPPED (symlink with empty target succeeded - OS allows it)");
             libc::unlink(c_link2.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             // ENOENT or EINVAL are both acceptable
             if errno == libc::ENOENT || errno == libc::EINVAL {
                 println!(
@@ -13715,7 +13727,7 @@ pub fn test_symlink_error_ops(args: &[String]) {
             );
             libc::unlink(c_noparent3.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 3: symlink in nonexistent parent returns ENOENT - PASSED");
             } else {
@@ -13896,7 +13908,7 @@ pub fn test_open_dir_error_ops(args: &[String]) {
             libc::close(fd);
             println!("Test 1: SKIPPED (open(dir, O_WRONLY) succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EISDIR || errno == libc::EACCES {
                 println!(
                     "Test 1: open(dir, O_WRONLY) returns error (errno={}) - PASSED",
@@ -13915,7 +13927,7 @@ pub fn test_open_dir_error_ops(args: &[String]) {
             libc::close(fd);
             println!("Test 2: SKIPPED (open(dir, O_RDWR) succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EISDIR || errno == libc::EACCES {
                 println!(
                     "Test 2: open(dir, O_RDWR) returns error (errno={}) - PASSED",
@@ -13934,7 +13946,7 @@ pub fn test_open_dir_error_ops(args: &[String]) {
             println!("Test 3: open(dir, O_RDONLY) succeeds - PASSED");
             libc::close(fd);
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EACCES || errno == libc::ENOSYS || errno == libc::ENOENT {
                 println!(
                     "Test 3: SKIPPED (open(dir, O_RDONLY) failed with errno={} - transport limitation)",
@@ -13962,7 +13974,7 @@ pub fn test_open_dir_error_ops(args: &[String]) {
                 "Test 4: SKIPPED (open(dir, O_CREAT|O_EXCL) succeeded - transport limitation)"
             );
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST || errno == libc::EISDIR {
                 println!(
                     "Test 4: open(dir, O_CREAT|O_EXCL) returns error (errno={}) - PASSED",
@@ -14164,7 +14176,7 @@ pub fn test_fchmod_fd_ops(args: &[String]) {
         }
         let ret = libc::fchmod(fd, 0o755);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (fchmod not supported)");
             } else {
@@ -14197,7 +14209,7 @@ pub fn test_fchmod_fd_ops(args: &[String]) {
         }
         let ret = libc::fchmod(fd, 0o600);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 2: SKIPPED (fchmod not supported)");
             } else {
@@ -14214,7 +14226,7 @@ pub fn test_fchmod_fd_ops(args: &[String]) {
         // Test 3: fchmod on invalid fd (EBADF)
         let ret = libc::fchmod(9999, 0o644);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 3: fchmod on invalid fd returns EBADF - PASSED");
             } else {
@@ -14242,7 +14254,7 @@ pub fn test_fchmod_fd_ops(args: &[String]) {
         }
         let ret = libc::fchmod(fd, 0o751);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 4: SKIPPED (fchmod not supported)");
             } else {
@@ -14329,7 +14341,7 @@ pub fn test_dup2_replace_ops(args: &[String]) {
                 println!("Test 1: SKIPPED (dup2 returned correct fd but data mismatch)");
             }
         } else if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 1: SKIPPED (dup2 failed with errno {} - transport limitation)",
                 errno
@@ -14362,7 +14374,7 @@ pub fn test_dup2_replace_ops(args: &[String]) {
         if ret == fd {
             println!("Test 2: dup2 same fd is no-op, returns fd - PASSED");
         } else if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 2: SKIPPED (dup2 same fd failed with errno {} - transport limitation)",
                 errno
@@ -14376,7 +14388,7 @@ pub fn test_dup2_replace_ops(args: &[String]) {
         // Test 3: dup2 with invalid source fd (EBADF)
         let ret = libc::dup2(9999, 100);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 3: dup2 invalid source fd returns EBADF - PASSED");
             } else {
@@ -14465,7 +14477,7 @@ pub fn test_pread_error_ops(args: &[String]) {
         let mut buf = [0u8; 5];
         let ret = libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, 5, -1);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EINVAL {
                 println!("Test 1: pread with negative offset returns EINVAL - PASSED");
             } else {
@@ -14498,7 +14510,7 @@ pub fn test_pread_error_ops(args: &[String]) {
         let data = b"world";
         let ret = libc::pwrite(fd, data.as_ptr() as *const libc::c_void, 5, -1);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EINVAL {
                 println!("Test 2: pwrite with negative offset returns EINVAL - PASSED");
             } else {
@@ -14533,7 +14545,7 @@ pub fn test_pread_error_ops(args: &[String]) {
         let mut buf = [0u8; 5];
         let ret = libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, 5, 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 3: pread on O_WRONLY fd returns EBADF - PASSED");
             } else {
@@ -14570,7 +14582,7 @@ pub fn test_pread_error_ops(args: &[String]) {
         let data = b"overw";
         let ret = libc::pwrite(fd, data.as_ptr() as *const libc::c_void, 5, 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 4: pwrite on O_RDONLY fd returns EBADF - PASSED");
             } else {
@@ -14615,7 +14627,7 @@ pub fn test_o_directory_ops(args: &[String]) {
             println!("Test 1: open dir with O_DIRECTORY succeeds - PASSED");
             libc::close(fd);
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 1: SKIPPED (open dir with O_DIRECTORY failed errno {} - transport limitation)",
                 errno
@@ -14636,7 +14648,7 @@ pub fn test_o_directory_ops(args: &[String]) {
         }
         let fd = libc::open(c_file2.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY, 0);
         if fd < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTDIR {
                 println!("Test 2: open file with O_DIRECTORY returns ENOTDIR - PASSED");
             } else {
@@ -14662,7 +14674,7 @@ pub fn test_o_directory_ops(args: &[String]) {
             0o755,
         );
         if fd < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 3: open nonexistent with O_DIRECTORY|O_CREAT fails (errno {}) - PASSED",
                 errno
@@ -14691,7 +14703,7 @@ pub fn test_o_directory_ops(args: &[String]) {
                 println!("Test 4: open symlink-to-dir with O_DIRECTORY succeeds - PASSED");
                 libc::close(fd);
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 println!(
                     "Test 4: SKIPPED (open symlink-to-dir with O_DIRECTORY failed errno {} - transport limitation)",
                     errno
@@ -14790,7 +14802,7 @@ pub fn test_close_reuse_ops(args: &[String]) {
         // Test 3: close invalid fd (EBADF)
         let ret = libc::close(9999);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 3: close invalid fd returns EBADF - PASSED");
             } else {
@@ -14819,7 +14831,7 @@ pub fn test_close_reuse_ops(args: &[String]) {
         libc::close(fd);
         let ret = libc::close(fd);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 4: double close returns EBADF - PASSED");
             } else {
@@ -14875,7 +14887,7 @@ pub fn test_rename_notempty_ops(args: &[String]) {
             libc::unlink(c_child.as_ptr());
             libc::rmdir(c_nonempty.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTEMPTY || errno == libc::EEXIST || errno == libc::EBUSY {
                 println!(
                     "Test 1: rename empty dir over non-empty dir returns error (errno={}) - PASSED",
@@ -14921,7 +14933,7 @@ pub fn test_rename_notempty_ops(args: &[String]) {
             libc::unlink(c_moved.as_ptr());
             libc::rmdir(c_e.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTEMPTY || errno == libc::EEXIST || errno == libc::EINVAL {
                 println!(
                     "Test 2: rename non-empty dir over empty dir returns error (errno={}) - PASSED",
@@ -14945,7 +14957,7 @@ pub fn test_rename_notempty_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 3: rename dir over itself is a no-op - PASSED");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 3: SKIPPED (rename self returned errno {} - transport limitation)",
                 errno
@@ -14967,7 +14979,7 @@ pub fn test_rename_notempty_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: SKIPPED (rename to missing parent succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: rename where dest parent missing returns ENOENT - PASSED");
             } else {
@@ -15023,7 +15035,7 @@ pub fn test_link_nofollow_ops(args: &[String]) {
             let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
             let ret = libc::link(c_sym.as_ptr(), c_link.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP || errno == libc::EPERM {
                     println!(
                         "Test 1: SKIPPED (link on symlink not supported - errno {})",
@@ -15052,7 +15064,7 @@ pub fn test_link_nofollow_ops(args: &[String]) {
                 let c_dlink = std::ffi::CString::new(dlink.as_str()).unwrap();
                 let ret = libc::link(c_dangling.as_ptr(), c_dlink.as_ptr());
                 if ret < 0 {
-                    let errno = *libc::__error();
+                    let errno = get_errno();
                     // ENOENT (follows symlink, target missing) or ENOTSUP/EPERM are expected
                     if errno == libc::ENOENT
                         || errno == libc::ENOTSUP
@@ -15089,7 +15101,7 @@ pub fn test_link_nofollow_ops(args: &[String]) {
 
             let ret = libc::link(c_target.as_ptr(), c_link2.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 println!("Test 3: SKIPPED (link failed with errno {})", errno);
             } else {
                 let mut st_after: libc::stat = std::mem::zeroed();
@@ -15140,7 +15152,7 @@ pub fn test_link_nofollow_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: SKIPPED (link to existing path succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 4: link where new path exists returns EEXIST - PASSED");
             } else {
@@ -15184,7 +15196,7 @@ pub fn test_unlink_eisdir_ops(args: &[String]) {
                 std::process::exit(1);
             }
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EISDIR || errno == libc::EPERM {
                 println!(
                     "Test 1: unlink on directory returns EISDIR/EPERM (errno={}) - PASSED",
@@ -15228,7 +15240,7 @@ pub fn test_unlink_eisdir_ops(args: &[String]) {
                     println!("Test 2: SKIPPED (stat on target dir failed after unlink symlink)");
                 }
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 eprintln!(
                     "Test 2: unlink on symlink-to-dir failed with errno {}",
                     errno
@@ -15249,7 +15261,7 @@ pub fn test_unlink_eisdir_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 3: SKIPPED (unlink on '.' succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             // EINVAL, EBUSY, ENOENT, EISDIR, EPERM are all acceptable
             if errno == libc::EINVAL
                 || errno == libc::EBUSY
@@ -15275,7 +15287,7 @@ pub fn test_unlink_eisdir_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: SKIPPED (unlink on nonexistent succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: unlink on nonexistent file returns ENOENT - PASSED");
             } else {
@@ -15317,7 +15329,7 @@ pub fn test_write_boundary_ops(args: &[String]) {
         if n == 0 {
             println!("Test 1: write 0 bytes returns 0 - PASSED");
         } else if n < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 1: SKIPPED (write 0 bytes returned error errno={})",
                 errno
@@ -15348,7 +15360,7 @@ pub fn test_write_boundary_ops(args: &[String]) {
         let data = b"test";
         let n = libc::write(fd_ro, data.as_ptr() as *const libc::c_void, data.len());
         if n < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 2: write to read-only fd returns EBADF - PASSED");
             } else {
@@ -15571,7 +15583,7 @@ pub fn test_fstat_types_ops(args: &[String]) {
         let mut st: libc::stat = std::mem::zeroed();
         let ret = libc::fstat(fd, &mut st);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             libc::close(fd);
             libc::unlink(c_file1.as_ptr());
             if errno == libc::ENOSYS {
@@ -15612,7 +15624,7 @@ pub fn test_fstat_types_ops(args: &[String]) {
         let ret = libc::stat(c_dir2.as_ptr(), &mut st2);
         if ret < 0 {
             libc::rmdir(c_dir2.as_ptr());
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 2: SKIPPED (stat not supported)");
             } else {
@@ -15650,7 +15662,7 @@ pub fn test_fstat_types_ops(args: &[String]) {
         libc::close(fd3);
         let sym_ret = libc::symlink(c_file3.as_ptr(), c_link3.as_ptr());
         if sym_ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             libc::unlink(c_file3.as_ptr());
             if errno == libc::ENOSYS || errno == libc::EPERM || errno == libc::EACCES {
                 println!("Test 3: SKIPPED (symlink creation not supported - interpose limitation)");
@@ -15697,7 +15709,7 @@ pub fn test_fstat_types_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: fstat after unlink succeeds (fd still valid) - PASSED");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF || errno == libc::ENOENT || errno == libc::EIO {
                 println!(
                     "Test 4: SKIPPED (fstat after unlink not supported - transport limitation)"
@@ -15734,7 +15746,7 @@ pub fn test_cross_dev_ops(args: &[String]) {
         libc::close(fd);
         let ret = libc::link(c_file1.as_ptr(), c_link1.as_ptr());
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS || errno == libc::EPERM || errno == libc::EOPNOTSUPP {
                 println!("Test 1: SKIPPED (link not supported - transport limitation)");
             } else {
@@ -15839,7 +15851,7 @@ pub fn test_truncate_perm_ops(args: &[String]) {
 
         let ret = libc::truncate(c_file1.as_ptr(), 5);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (truncate not supported - transport limitation)");
             } else {
@@ -15880,7 +15892,7 @@ pub fn test_truncate_perm_ops(args: &[String]) {
 
         let ret = libc::truncate(c_file2.as_ptr(), 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 2: SKIPPED (truncate not supported)");
             } else {
@@ -15913,7 +15925,7 @@ pub fn test_truncate_perm_ops(args: &[String]) {
         }
         let ret = libc::ftruncate(fd3, 5);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EINVAL || errno == libc::EBADF {
                 println!(
                     "Test 3: ftruncate on O_RDONLY fd fails with expected error ({}) - PASSED",
@@ -15940,7 +15952,7 @@ pub fn test_truncate_perm_ops(args: &[String]) {
         let c_file4 = std::ffi::CString::new(file4.as_str()).unwrap();
         let ret = libc::truncate(c_file4.as_ptr(), 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: truncate on nonexistent file returns ENOENT - PASSED");
             } else if errno == libc::ENOSYS {
@@ -16110,7 +16122,7 @@ pub fn test_mtime_update_ops(args: &[String]) {
         let mut st_create: libc::stat = std::mem::zeroed();
         let ret = libc::fstat(fd, &mut st_create);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             libc::close(fd);
             libc::unlink(c_file1.as_ptr());
             if errno == libc::ENOSYS || errno == libc::EBADF {
@@ -16218,7 +16230,7 @@ pub fn test_chmod_error_ops(args: &[String]) {
             // In interpose mode, chmod may succeed on nonexistent files
             println!("Test 1: SKIPPED (chmod on nonexistent succeeded, likely interpose mode)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 1: chmod on nonexistent file returned ENOENT as expected");
             } else {
@@ -16236,7 +16248,7 @@ pub fn test_chmod_error_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 2: SKIPPED (fchmod on invalid fd succeeded, likely interpose mode)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 2: fchmod on invalid fd returned EBADF as expected");
             } else {
@@ -16265,7 +16277,7 @@ pub fn test_chmod_error_ops(args: &[String]) {
 
         let ret = libc::chmod(c_test_file.as_ptr(), 0o644);
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             eprintln!(
                 "Test 3 FAILED: chmod on existing file failed with errno {}",
                 errno
@@ -16284,7 +16296,7 @@ pub fn test_chmod_error_ops(args: &[String]) {
         }
         let ret = libc::fchmod(fd, 0o755);
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             // In interpose mode, fchmod may not be supported
             println!(
                 "Test 4: SKIPPED (fchmod on valid fd failed with errno {}, likely interpose mode)",
@@ -16341,7 +16353,7 @@ pub fn test_truncate_follow_ops(args: &[String]) {
         // Test 2: Create symlink to target
         let ret = libc::symlink(c_symlink_dest.as_ptr(), c_symlink.as_ptr());
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 2: SKIPPED (symlink creation failed with errno {}, likely interpose mode)",
                 errno
@@ -16355,7 +16367,7 @@ pub fn test_truncate_follow_ops(args: &[String]) {
         // Test 3: Truncate via symlink path
         let ret = libc::truncate(c_symlink.as_ptr(), 5);
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 3: SKIPPED (truncate via symlink failed with errno {}, likely interpose mode)",
                 errno
@@ -16395,7 +16407,7 @@ pub fn test_truncate_follow_ops(args: &[String]) {
         let mut lstat_buf: libc::stat = std::mem::zeroed();
         let ret = libc::lstat(c_symlink.as_ptr(), &mut lstat_buf);
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 5: SKIPPED (lstat on symlink failed with errno {})",
                 errno
@@ -16448,7 +16460,7 @@ pub fn test_lchown_ops(args: &[String]) {
         // Test 2: Create symlink
         let ret = libc::symlink(c_symlink_dest.as_ptr(), c_symlink.as_ptr());
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 2: SKIPPED (symlink creation failed with errno {}, likely interpose mode)",
                 errno
@@ -16464,7 +16476,7 @@ pub fn test_lchown_ops(args: &[String]) {
         let gid = libc::getgid();
         let ret = libc::lchown(c_symlink.as_ptr(), uid, gid);
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EPERM {
                 println!("Test 3: SKIPPED (lchown returned EPERM, chown may not be supported)");
             } else {
@@ -16490,7 +16502,7 @@ pub fn test_lchown_ops(args: &[String]) {
         // Test 4: chown on symlink path (follows symlink, changes target)
         let ret = libc::chown(c_symlink.as_ptr(), uid, gid);
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EPERM {
                 println!("Test 4: SKIPPED (chown returned EPERM, may not be supported)");
             } else {
@@ -16642,7 +16654,7 @@ pub fn test_hardlink_unlink_ops(args: &[String]) {
         // Test 4: Final unlink removes data
         let ret = libc::unlink(c_orig.as_ptr());
         if ret != 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             eprintln!("Test 4 FAILED: final unlink failed with errno {}", errno);
             std::process::exit(1);
         }
@@ -16788,7 +16800,7 @@ pub fn test_mkfifo_ops(args: &[String]) {
         let c_fifo1 = std::ffi::CString::new(fifo1.as_str()).unwrap();
         let ret = libc::mkfifo(c_fifo1.as_ptr(), 0o644);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS || errno == libc::EPERM || errno == libc::EACCES {
                 println!("Test 1: SKIPPED (mkfifo not supported - transport limitation)");
                 println!("All mkfifo operations tests completed successfully!");
@@ -16824,7 +16836,7 @@ pub fn test_mkfifo_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 2: SKIPPED (mkfifo on existing path succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 2: mkfifo on existing path returns EEXIST - PASSED");
             } else {
@@ -16846,7 +16858,7 @@ pub fn test_mkfifo_ops(args: &[String]) {
             );
             libc::unlink(c_fifo3.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 3: mkfifo with missing parent returns ENOENT - PASSED");
             } else {
@@ -16870,7 +16882,7 @@ pub fn test_mkfifo_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: SKIPPED (mkfifo through file succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTDIR || errno == libc::ENOENT || errno == libc::EEXIST {
                 println!(
                     "Test 4: mkfifo with file path component returns error (errno={}) - PASSED",
@@ -16903,7 +16915,7 @@ pub fn test_flock_ops(args: &[String]) {
         }
         let ret = libc::flock(fd, libc::LOCK_EX);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS || errno == libc::EOPNOTSUPP {
                 println!("Test 1: SKIPPED (flock not supported - transport limitation)");
                 libc::close(fd);
@@ -16953,7 +16965,7 @@ pub fn test_flock_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 3: SKIPPED (flock on invalid fd succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 3: flock on invalid fd returns EBADF - PASSED");
             } else {
@@ -17010,7 +17022,7 @@ pub fn test_fsync_ops(args: &[String]) {
         libc::write(fd, b"fsync test data".as_ptr() as *const _, 15);
         let ret = libc::fsync(fd);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS || errno == libc::EINVAL {
                 println!("Test 1: SKIPPED (fsync not supported - transport limitation)");
                 libc::close(fd);
@@ -17046,7 +17058,7 @@ pub fn test_fsync_ops(args: &[String]) {
         let ret = libc::fdatasync(fd);
 
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS || errno == libc::EINVAL || errno == libc::ENOTTY {
                 println!(
                     "Test 2: SKIPPED (fdatasync/F_FULLFSYNC not supported - transport limitation)"
@@ -17068,7 +17080,7 @@ pub fn test_fsync_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 3: SKIPPED (fsync on invalid fd succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 3: fsync on invalid fd returns EBADF - PASSED");
             } else {
@@ -17095,7 +17107,7 @@ pub fn test_fsync_ops(args: &[String]) {
             if ret == 0 {
                 println!("Test 4: fsync on read-only fd succeeds - PASSED");
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 println!(
                     "Test 4: SKIPPED (fsync on read-only fd returned errno {} - transport limitation)",
                     errno
@@ -17131,7 +17143,7 @@ pub fn test_open_path_edge_ops(args: &[String]) {
                 "Test 1: SKIPPED (open file with trailing slash succeeded - transport limitation)"
             );
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTDIR {
                 println!("Test 1: open file with trailing slash returns ENOTDIR - PASSED");
             } else if errno == libc::ENOENT {
@@ -17167,7 +17179,7 @@ pub fn test_open_path_edge_ops(args: &[String]) {
             libc::close(fd);
             println!("Test 3: SKIPPED (open empty string succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 3: open empty string returns ENOENT - PASSED");
             } else {
@@ -17244,7 +17256,7 @@ pub fn test_dir_perm_enforce_ops(args: &[String]) {
             libc::unlink(c_child2.as_ptr());
             println!("Test 2: SKIPPED (create in read-only dir succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EACCES {
                 println!("Test 2: create file in read-only dir returns EACCES - PASSED");
             } else {
@@ -17275,7 +17287,7 @@ pub fn test_dir_perm_enforce_ops(args: &[String]) {
                 "Test 3: SKIPPED (access through non-exec dir succeeded - transport limitation)"
             );
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EACCES {
                 println!("Test 3: access through non-exec dir returns EACCES - PASSED");
             } else {
@@ -17304,7 +17316,7 @@ pub fn test_dir_perm_enforce_ops(args: &[String]) {
         if ret == 0 {
             println!("Test 4: SKIPPED (unlink in read-only dir succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EACCES {
                 println!("Test 4: unlink in read-only dir returns EACCES - PASSED");
             } else {
@@ -17345,7 +17357,7 @@ pub fn test_pwrite_pread_ops(args: &[String]) {
             100,
         );
         if n < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (pwrite not supported)");
                 libc::close(fd);
@@ -17355,7 +17367,7 @@ pub fn test_pwrite_pread_ops(args: &[String]) {
             }
             eprintln!(
                 "Test 1: FAILED - pwrite returned error errno={}",
-                *libc::__error()
+                get_errno()
             );
             std::process::exit(1);
         }
@@ -17453,7 +17465,7 @@ pub fn test_open_excl_ops(args: &[String]) {
         if fd < 0 {
             eprintln!(
                 "Test 1: FAILED - O_CREAT|O_EXCL on new file failed errno={}",
-                *libc::__error()
+                get_errno()
             );
             std::process::exit(1);
         }
@@ -17470,7 +17482,7 @@ pub fn test_open_excl_ops(args: &[String]) {
             libc::close(fd2);
             println!("Test 2: SKIPPED (O_EXCL on existing file succeeded - transport limitation)");
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EEXIST {
                 println!("Test 2: O_CREAT|O_EXCL on existing file returns EEXIST - PASSED");
             } else {
@@ -17501,7 +17513,7 @@ pub fn test_open_excl_ops(args: &[String]) {
                 libc::unlink(c_link3.as_ptr());
                 println!("Test 3: SKIPPED (O_EXCL on symlink succeeded - transport limitation)");
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EEXIST {
                     println!("Test 3: O_CREAT|O_EXCL on symlink returns EEXIST - PASSED");
                 } else {
@@ -17728,7 +17740,7 @@ pub fn test_rename_open_fd_ops(args: &[String]) {
         let mut st_old: libc::stat = std::mem::zeroed();
         let ret = libc::stat(c_file1a.as_ptr(), &mut st_old);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: stat on old path returns ENOENT - PASSED");
             } else {
@@ -17921,7 +17933,7 @@ pub fn test_writev_readv_ops(args: &[String]) {
         ];
         let nw = libc::writev(fd, iov_w.as_ptr(), 3);
         if nw < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (writev not supported)");
                 libc::close(fd);
@@ -18070,7 +18082,7 @@ pub fn test_rename_dir_ops(args: &[String]) {
         } else {
             println!(
                 "Test 1: SKIPPED (rename dir failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
             libc::rmdir(c_dir1a.as_ptr());
         }
@@ -18104,7 +18116,7 @@ pub fn test_rename_dir_ops(args: &[String]) {
         } else {
             println!(
                 "Test 2: SKIPPED (rename non-empty dir failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
             libc::unlink(c_file2.as_ptr());
             libc::rmdir(c_dir2a.as_ptr());
@@ -18122,7 +18134,7 @@ pub fn test_rename_dir_ops(args: &[String]) {
             println!("Test 3: rename dir over existing empty dir succeeds - PASSED");
             libc::rmdir(c_dir3b.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 3: SKIPPED (rename dir over empty dir failed errno {} - transport limitation)",
                 errno
@@ -18146,7 +18158,7 @@ pub fn test_rename_dir_ops(args: &[String]) {
             println!("Test 4: SKIPPED (rename dir over file succeeded - transport limitation)");
             libc::rmdir(c_file4.as_ptr());
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTDIR {
                 println!("Test 4: rename dir over file returns ENOTDIR - PASSED");
             } else {
@@ -18216,7 +18228,7 @@ pub fn test_chmod_symlink_ops(args: &[String]) {
                 libc::AT_SYMLINK_NOFOLLOW,
             );
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::ENOSYS || errno == libc::EOPNOTSUPP || errno == libc::ENOTSUP {
                     println!("Test 2: SKIPPED (fchmodat AT_SYMLINK_NOFOLLOW not supported)");
                 } else {
@@ -18252,7 +18264,7 @@ pub fn test_chmod_symlink_ops(args: &[String]) {
         libc::symlink(c_nonexistent.as_ptr(), c_link3.as_ptr());
         let ret = libc::chmod(c_link3.as_ptr(), 0o755);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 3: chmod on dangling symlink returns ENOENT - PASSED");
             } else {
@@ -18547,7 +18559,7 @@ pub fn test_rename_file_over_file_ops(args: &[String]) {
         // Test 2: source no longer exists after rename
         let mut st: libc::stat = std::mem::zeroed();
         if libc::stat(c_src.as_ptr(), &mut st) < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 2: source gone after rename - PASSED");
             } else {
@@ -18663,7 +18675,7 @@ pub fn test_unlink_nlink_zero_ops(args: &[String]) {
         // Test 4: stat on path returns ENOENT
         let mut st2: libc::stat = std::mem::zeroed();
         if libc::stat(c_file1.as_ptr(), &mut st2) < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOENT {
                 println!("Test 4: stat on unlinked path returns ENOENT - PASSED");
             } else {
@@ -18785,7 +18797,7 @@ pub fn test_open_rdonly_write_ops(args: &[String]) {
         let wbuf = b"x";
         let n = libc::write(fd_ro, wbuf.as_ptr() as *const libc::c_void, wbuf.len());
         if n < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 1: write to O_RDONLY fd returns EBADF - PASSED");
             } else {
@@ -18808,7 +18820,7 @@ pub fn test_open_rdonly_write_ops(args: &[String]) {
         let mut rbuf = [0u8; 5];
         let n2 = libc::read(fd_wo, rbuf.as_mut_ptr() as *mut libc::c_void, rbuf.len());
         if n2 < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 2: read from O_WRONLY fd returns EBADF - PASSED");
             } else {
@@ -18973,7 +18985,7 @@ pub fn test_openat_ops(args: &[String]) {
             0o644,
         );
         if fd < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (openat not supported)");
                 println!("All openat operations tests completed successfully!");
@@ -19008,7 +19020,7 @@ pub fn test_openat_ops(args: &[String]) {
             if fd2 < 0 {
                 println!(
                     "Test 2: SKIPPED (openat with dir fd failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             } else {
                 let data = b"relative";
@@ -19055,7 +19067,7 @@ pub fn test_openat_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 3: SKIPPED (openat in subdir failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
             libc::close(sub_fd);
@@ -19066,7 +19078,7 @@ pub fn test_openat_ops(args: &[String]) {
         let rel4 = std::ffi::CString::new("should_fail").unwrap();
         let fd4 = libc::openat(99999, rel4.as_ptr(), libc::O_RDONLY, 0);
         if fd4 < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EBADF {
                 println!("Test 4: openat with invalid dir fd returns EBADF - PASSED");
             } else {
@@ -19108,7 +19120,7 @@ pub fn test_unlinkat_ops(args: &[String]) {
         }
         let ret = libc::unlinkat(dir_fd, rel1.as_ptr(), 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (unlinkat not supported)");
                 libc::close(dir_fd);
@@ -19146,7 +19158,7 @@ pub fn test_unlinkat_ops(args: &[String]) {
                 println!("Test 2: SKIPPED (dir still exists - transport limitation)");
             }
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             println!(
                 "Test 2: SKIPPED (unlinkat AT_REMOVEDIR errno {} - transport limitation)",
                 errno
@@ -19161,7 +19173,7 @@ pub fn test_unlinkat_ops(args: &[String]) {
         libc::mkdir(c_abs3.as_ptr(), 0o755);
         let ret = libc::unlinkat(dir_fd, rel3.as_ptr(), 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::EPERM || errno == libc::EISDIR {
                 println!(
                     "Test 3: unlinkat on directory without AT_REMOVEDIR returns EPERM/EISDIR - PASSED"
@@ -19192,7 +19204,7 @@ pub fn test_unlinkat_ops(args: &[String]) {
         }
         let ret = libc::unlinkat(dir_fd, rel4.as_ptr(), libc::AT_REMOVEDIR);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOTEMPTY {
                 println!(
                     "Test 4: unlinkat AT_REMOVEDIR on non-empty dir returns ENOTEMPTY - PASSED"
@@ -19244,7 +19256,7 @@ pub fn test_at_family_ops(args: &[String]) {
                 println!("Test 1: SKIPPED (dir not visible via abs path - transport limitation)");
             }
         } else {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (mkdirat not supported)");
                 libc::close(dir_fd);
@@ -19284,7 +19296,7 @@ pub fn test_at_family_ops(args: &[String]) {
         } else {
             println!(
                 "Test 2: SKIPPED (symlinkat failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
 
@@ -19317,7 +19329,7 @@ pub fn test_at_family_ops(args: &[String]) {
         } else {
             println!(
                 "Test 3: SKIPPED (linkat failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
 
@@ -19340,7 +19352,7 @@ pub fn test_at_family_ops(args: &[String]) {
         } else {
             println!(
                 "Test 4: SKIPPED (renameat failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
             libc::unlink(c_abs_src3.as_ptr());
         }
@@ -19377,7 +19389,7 @@ pub fn test_fcntl_flags_ops(args: &[String]) {
         }
         let flags = libc::fcntl(fd_ro, libc::F_GETFL);
         if flags < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (fcntl F_GETFL not supported)");
                 libc::close(fd_ro);
@@ -19508,7 +19520,7 @@ pub fn test_fcntl_dupfd_ops(args: &[String]) {
         let min_fd = 100;
         let dup_fd = libc::fcntl(fd, libc::F_DUPFD, min_fd);
         if dup_fd < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (F_DUPFD not supported)");
                 libc::close(fd);
@@ -19626,7 +19638,7 @@ pub fn test_fstatat_ops(args: &[String]) {
         let mut st1: libc::stat = std::mem::zeroed();
         let ret = libc::fstatat(dir_fd, file_rel.as_ptr(), &mut st1, 0);
         if ret < 0 {
-            let errno = *libc::__error();
+            let errno = get_errno();
             if errno == libc::ENOSYS {
                 println!("Test 1: SKIPPED (fstatat not supported)");
                 libc::close(dir_fd);
@@ -19671,7 +19683,7 @@ pub fn test_fstatat_ops(args: &[String]) {
             } else if ret < 0 {
                 println!(
                     "Test 2: SKIPPED (fstatat with NOFOLLOW failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             } else {
                 println!("Test 2: SKIPPED (unexpected type - transport limitation)");
@@ -19685,7 +19697,7 @@ pub fn test_fstatat_ops(args: &[String]) {
             } else if ret < 0 {
                 println!(
                     "Test 3: SKIPPED (fstatat follow failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             } else {
                 println!("Test 3: SKIPPED (unexpected type - transport limitation)");
@@ -19702,7 +19714,7 @@ pub fn test_fstatat_ops(args: &[String]) {
         } else if ret < 0 {
             println!(
                 "Test 4: SKIPPED (fstatat AT_FDCWD failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 4: SKIPPED (unexpected result - transport limitation)");
@@ -19727,7 +19739,7 @@ pub fn test_fchown_fd_ops(args: &[String]) {
         if fd < 0 {
             println!(
                 "Test 1: SKIPPED (open failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             let ret = libc::fchown(fd, u32::MAX, u32::MAX); // -1 as uid_t/gid_t
@@ -19736,7 +19748,7 @@ pub fn test_fchown_fd_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 1: SKIPPED (fchown no-op failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
 
@@ -19749,7 +19761,7 @@ pub fn test_fchown_fd_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 2: SKIPPED (fchown own uid/gid failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
 
@@ -19761,7 +19773,7 @@ pub fn test_fchown_fd_ops(args: &[String]) {
             } else if ret < 0 {
                 println!(
                     "Test 3: SKIPPED (fstat failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             } else {
                 println!("Test 3: SKIPPED (uid/gid mismatch - transport limitation)");
@@ -19773,12 +19785,12 @@ pub fn test_fchown_fd_ops(args: &[String]) {
 
         // Test 4: fchown on invalid fd returns EBADF
         let ret = libc::fchown(9999, 0, 0);
-        if ret < 0 && *libc::__error() == libc::EBADF {
+        if ret < 0 && get_errno() == libc::EBADF {
             println!("Test 4: fchown on bad fd returns EBADF - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 4: SKIPPED (got errno {} instead of EBADF - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 4: SKIPPED (fchown on bad fd succeeded - transport limitation)");
@@ -19805,12 +19817,12 @@ pub fn test_rename_file_over_dir_ops(args: &[String]) {
         libc::mkdir(c_dir.as_ptr(), 0o755);
 
         let ret = libc::rename(c_file.as_ptr(), c_dir.as_ptr());
-        if ret < 0 && *libc::__error() == libc::EISDIR {
+        if ret < 0 && get_errno() == libc::EISDIR {
             println!("Test 1: rename file over dir returns EISDIR - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 1: SKIPPED (got errno {} instead of EISDIR - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 1: SKIPPED (rename file over dir succeeded - transport limitation)");
@@ -19835,12 +19847,12 @@ pub fn test_rename_file_over_dir_ops(args: &[String]) {
         }
 
         let ret = libc::rename(c_a.as_ptr(), c_b.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOTEMPTY {
+        if ret < 0 && get_errno() == libc::ENOTEMPTY {
             println!("Test 2: rename dir over non-empty dir returns ENOTEMPTY - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 2: SKIPPED (got errno {} instead of ENOTEMPTY - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!(
@@ -19872,7 +19884,7 @@ pub fn test_rename_file_over_dir_ops(args: &[String]) {
         } else {
             println!(
                 "Test 3: SKIPPED (rename self failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
 
@@ -19894,7 +19906,7 @@ pub fn test_multi_fd_seek_ops(args: &[String]) {
         if fd < 0 {
             println!(
                 "Test 1: SKIPPED (open failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
             println!("All multi-fd seek operations tests completed successfully!");
             return;
@@ -19986,7 +19998,7 @@ pub fn test_truncate_extend_ops(args: &[String]) {
         if fd < 0 {
             println!(
                 "Test 1: SKIPPED (open failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
             println!("All truncate extend operations tests completed successfully!");
             return;
@@ -20024,7 +20036,7 @@ pub fn test_truncate_extend_ops(args: &[String]) {
         } else {
             println!(
                 "Test 1: SKIPPED (truncate failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
         libc::unlink(c_path.as_ptr());
@@ -20052,7 +20064,7 @@ pub fn test_truncate_extend_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 2: SKIPPED (ftruncate extend failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
             libc::close(fd);
@@ -20087,7 +20099,7 @@ pub fn test_truncate_extend_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 3: SKIPPED (truncate extend failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
             libc::unlink(c_path3.as_ptr());
@@ -20106,12 +20118,12 @@ pub fn test_rmdir_error_ops(args: &[String]) {
         let noent = format!("{}/rmde_noent", test_dir);
         let c_noent = std::ffi::CString::new(noent.as_str()).unwrap();
         let ret = libc::rmdir(c_noent.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOENT {
+        if ret < 0 && get_errno() == libc::ENOENT {
             println!("Test 1: rmdir nonexistent returns ENOENT - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 1: SKIPPED (got errno {} instead of ENOENT - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 1: SKIPPED (rmdir on nonexistent succeeded)");
@@ -20124,12 +20136,12 @@ pub fn test_rmdir_error_ops(args: &[String]) {
         if fd >= 0 {
             libc::close(fd);
             let ret = libc::rmdir(c_file.as_ptr());
-            if ret < 0 && *libc::__error() == libc::ENOTDIR {
+            if ret < 0 && get_errno() == libc::ENOTDIR {
                 println!("Test 2: rmdir on file returns ENOTDIR - PASSED");
             } else if ret < 0 {
                 println!(
                     "Test 2: SKIPPED (got errno {} instead of ENOTDIR - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             } else {
                 println!("Test 2: SKIPPED (rmdir on file succeeded)");
@@ -20150,12 +20162,12 @@ pub fn test_rmdir_error_ops(args: &[String]) {
             libc::close(fd);
         }
         let ret = libc::rmdir(c_dir.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOTEMPTY {
+        if ret < 0 && get_errno() == libc::ENOTEMPTY {
             println!("Test 3: rmdir on non-empty dir returns ENOTEMPTY - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 3: SKIPPED (got errno {} instead of ENOTEMPTY - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 3: SKIPPED (rmdir on non-empty dir succeeded)");
@@ -20173,12 +20185,12 @@ pub fn test_rmdir_error_ops(args: &[String]) {
         let through_file = format!("{}/rmde_file2/subdir", test_dir);
         let c_through = std::ffi::CString::new(through_file.as_str()).unwrap();
         let ret = libc::rmdir(c_through.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOTDIR {
+        if ret < 0 && get_errno() == libc::ENOTDIR {
             println!("Test 4: rmdir through file path returns ENOTDIR - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 4: SKIPPED (got errno {} instead of ENOTDIR - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 4: SKIPPED (rmdir through file succeeded)");
@@ -20201,7 +20213,7 @@ pub fn test_mmap_rw_ops(args: &[String]) {
         if fd < 0 {
             println!(
                 "Test 1: SKIPPED (open failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
             println!("All mmap read/write operations tests completed successfully!");
             return;
@@ -20221,7 +20233,7 @@ pub fn test_mmap_rw_ops(args: &[String]) {
         if ptr == libc::MAP_FAILED {
             println!(
                 "Test 1: SKIPPED (mmap failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             let slice = std::slice::from_raw_parts(ptr as *const u8, data.len());
@@ -20247,7 +20259,7 @@ pub fn test_mmap_rw_ops(args: &[String]) {
         if ptr == libc::MAP_FAILED {
             println!(
                 "Test 2: SKIPPED (mmap rw failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             let write_data = b"MMAP_WRITE";
@@ -20281,7 +20293,7 @@ pub fn test_mmap_rw_ops(args: &[String]) {
         if ptr == libc::MAP_FAILED {
             println!(
                 "Test 3: SKIPPED (mmap read failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             let write_data = b"WRITE_CALL";
@@ -20329,12 +20341,12 @@ pub fn test_link_perm_error_ops(args: &[String]) {
         }
 
         let ret = libc::link(c_src.as_ptr(), c_dst.as_ptr());
-        if ret < 0 && *libc::__error() == libc::EEXIST {
+        if ret < 0 && get_errno() == libc::EEXIST {
             println!("Test 1: link to existing dst returns EEXIST - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 1: SKIPPED (got errno {} instead of EEXIST - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 1: SKIPPED (link to existing dst succeeded)");
@@ -20350,12 +20362,12 @@ pub fn test_link_perm_error_ops(args: &[String]) {
         libc::mkdir(c_dir.as_ptr(), 0o755);
 
         let ret = libc::link(c_dir.as_ptr(), c_link.as_ptr());
-        if ret < 0 && (*libc::__error() == libc::EPERM || *libc::__error() == libc::EISDIR) {
+        if ret < 0 && (get_errno() == libc::EPERM || get_errno() == libc::EISDIR) {
             println!("Test 2: link on directory returns EPERM/EISDIR - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 2: SKIPPED (got errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 2: SKIPPED (link on directory succeeded)");
@@ -20370,12 +20382,12 @@ pub fn test_link_perm_error_ops(args: &[String]) {
         let c_noent_dst = std::ffi::CString::new(noent_dst.as_str()).unwrap();
 
         let ret = libc::link(c_noent.as_ptr(), c_noent_dst.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOENT {
+        if ret < 0 && get_errno() == libc::ENOENT {
             println!("Test 3: link with nonexistent source returns ENOENT - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 3: SKIPPED (got errno {} instead of ENOENT - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 3: SKIPPED (link with nonexistent src succeeded)");
@@ -20395,12 +20407,12 @@ pub fn test_link_perm_error_ops(args: &[String]) {
         let c_through_dst = std::ffi::CString::new(through_dst.as_str()).unwrap();
 
         let ret = libc::link(c_through.as_ptr(), c_through_dst.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOTDIR {
+        if ret < 0 && get_errno() == libc::ENOTDIR {
             println!("Test 4: link through file path returns ENOTDIR - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 4: SKIPPED (got errno {} instead of ENOTDIR - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 4: SKIPPED (link through file succeeded)");
@@ -20446,13 +20458,13 @@ pub fn test_symlink_target_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 1: SKIPPED (readlink failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
         } else {
             println!(
                 "Test 1: SKIPPED (symlink failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
         libc::unlink(c_link.as_ptr());
@@ -20487,7 +20499,7 @@ pub fn test_symlink_target_ops(args: &[String]) {
         } else {
             println!(
                 "Test 2: SKIPPED (symlink failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
         libc::unlink(c_rel_link.as_ptr());
@@ -20526,7 +20538,7 @@ pub fn test_symlink_target_ops(args: &[String]) {
         } else {
             println!(
                 "Test 3: SKIPPED (symlink failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
         libc::unlink(c_link3.as_ptr());
@@ -20573,13 +20585,13 @@ pub fn test_chdir_getcwd_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 1: SKIPPED (getcwd failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
         } else {
             println!(
                 "Test 1: SKIPPED (chdir failed errno {} - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         }
 
@@ -20611,7 +20623,7 @@ pub fn test_chdir_getcwd_ops(args: &[String]) {
             } else {
                 println!(
                     "Test 2: SKIPPED (fchdir failed errno {} - transport limitation)",
-                    *libc::__error()
+                    get_errno()
                 );
             }
             libc::close(dir_fd);
@@ -20624,12 +20636,12 @@ pub fn test_chdir_getcwd_ops(args: &[String]) {
         let noent = format!("{}/chdir_noent_xyz", test_dir);
         let c_noent = std::ffi::CString::new(noent.as_str()).unwrap();
         let ret = libc::chdir(c_noent.as_ptr());
-        if ret < 0 && *libc::__error() == libc::ENOENT {
+        if ret < 0 && get_errno() == libc::ENOENT {
             println!("Test 3: chdir nonexistent returns ENOENT - PASSED");
         } else if ret < 0 {
             println!(
                 "Test 3: SKIPPED (got errno {} instead of ENOENT - transport limitation)",
-                *libc::__error()
+                get_errno()
             );
         } else {
             println!("Test 3: SKIPPED (chdir to nonexistent succeeded)");
@@ -21527,7 +21539,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 1: SKIPPED (open through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 1: open through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21547,7 +21559,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 2: SKIPPED (stat through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 2: stat through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21567,7 +21579,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 3: SKIPPED (mkdir through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 3: mkdir through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21586,7 +21598,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 4: SKIPPED (rmdir through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 4: rmdir through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21605,7 +21617,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 5: SKIPPED (unlink through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 5: unlink through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21625,7 +21637,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 6a: SKIPPED (link src through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 6a: link src through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21644,7 +21656,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 6b: SKIPPED (link dst through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 6b: link dst through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21664,7 +21676,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 7: SKIPPED (symlink through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 7: symlink through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21683,7 +21695,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 8a: SKIPPED (rename src through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 8a: rename src through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21702,7 +21714,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 8b: SKIPPED (rename dst through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 8b: rename dst through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21721,7 +21733,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 9: SKIPPED (chmod through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 9: chmod through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21740,7 +21752,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 10: SKIPPED (truncate through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 10: truncate through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21764,7 +21776,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 11: SKIPPED (readlink through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 11: readlink through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21793,7 +21805,7 @@ pub fn test_eacces_search_prefix_ops(args: &[String]) {
                     "Test 12: SKIPPED (utimensat through no-exec dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 12: utimensat through no-exec dir returns EACCES - PASSED");
                 } else {
@@ -21921,7 +21933,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
                     "Test 1: SKIPPED (open O_CREAT in no-write dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 1: open O_CREAT in no-write dir returns EACCES - PASSED");
                 } else {
@@ -21941,7 +21953,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
                     "Test 2: SKIPPED (mkdir in no-write dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 2: mkdir in no-write dir returns EACCES - PASSED");
                 } else {
@@ -21960,7 +21972,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
                     "Test 3: SKIPPED (unlink in no-write dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 3: unlink in no-write dir returns EACCES - PASSED");
                 } else {
@@ -21977,7 +21989,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
             if ret == 0 {
                 println!("Test 4: SKIPPED (link in no-write dir succeeded - transport limitation)");
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 4: link in no-write dir returns EACCES - PASSED");
                 } else {
@@ -21997,7 +22009,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
                     "Test 5: SKIPPED (symlink in no-write dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 5: symlink in no-write dir returns EACCES - PASSED");
                 } else {
@@ -22016,7 +22028,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
                     "Test 6: SKIPPED (rename into no-write dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 6: rename into no-write dir returns EACCES - PASSED");
                 } else {
@@ -22035,7 +22047,7 @@ pub fn test_eacces_write_parent_ops(args: &[String]) {
                     "Test 7: SKIPPED (rmdir in no-write dir succeeded - transport limitation)"
                 );
             } else {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EACCES {
                     println!("Test 7: rmdir in no-write dir returns EACCES - PASSED");
                 } else {
@@ -22090,7 +22102,7 @@ pub fn test_rename_einval_parent_ops(args: &[String]) {
 
             let ret = libc::rename(c_dir_a.as_ptr(), c_moved.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EINVAL {
                     println!("Test 1: rename dir into own subtree returns EINVAL - PASSED");
                 } else {
@@ -22124,7 +22136,7 @@ pub fn test_rename_einval_parent_ops(args: &[String]) {
 
             let ret = libc::rename(c_dot.as_ptr(), c_dest.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EINVAL || errno == libc::EBUSY {
                     println!(
                         "Test 2: rename dot path returns EINVAL/EBUSY (errno {}) - PASSED",
@@ -22163,7 +22175,7 @@ pub fn test_rename_einval_parent_ops(args: &[String]) {
 
             let ret = libc::rename(c_dotdot.as_ptr(), c_dest2.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EINVAL || errno == libc::EBUSY {
                     println!(
                         "Test 3: rename dotdot path returns EINVAL/EBUSY (errno {}) - PASSED",
@@ -22576,7 +22588,7 @@ pub fn test_rename_eisdir_ops(args: &[String]) {
 
             let ret = libc::rename(c_file.as_ptr(), c_dir.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::EISDIR || errno == libc::ENOTDIR {
                     println!(
                         "Test 1: rename file over dir returns EISDIR/ENOTDIR (errno {}) - PASSED",
@@ -22631,7 +22643,7 @@ pub fn test_rename_eisdir_ops(args: &[String]) {
 
             let ret = libc::rename(c_dir.as_ptr(), c_file.as_ptr());
             if ret < 0 {
-                let errno = *libc::__error();
+                let errno = get_errno();
                 if errno == libc::ENOTDIR || errno == libc::EISDIR {
                     println!(
                         "Test 2: rename dir over file returns ENOTDIR/EISDIR (errno {}) - PASSED",

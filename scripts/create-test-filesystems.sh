@@ -167,8 +167,10 @@ fi
 # Set up persistent FUSE/AgentFS mount
 echo "Setting up FUSE/AgentFS test filesystem..."
 
-# Find agentfs-fuse-host binary
+# Build agentfs-fuse-host binary (always rebuild to avoid stale binaries)
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+echo "Building agentfs-fuse-host..."
+cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
 FUSE_HOST=""
 for profile in debug release; do
   candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
@@ -177,18 +179,6 @@ for profile in debug release; do
     break
   fi
 done
-
-if [ -z "$FUSE_HOST" ]; then
-  echo "agentfs-fuse-host not found, building..."
-  cargo build -p agentfs-fuse-host --features fuse --manifest-path "$WORKSPACE_ROOT/Cargo.toml"
-  for profile in debug release; do
-    candidate="$WORKSPACE_ROOT/target/$profile/agentfs-fuse-host"
-    if [ -x "$candidate" ]; then
-      FUSE_HOST="$candidate"
-      break
-    fi
-  done
-fi
 
 if [ -z "$FUSE_HOST" ]; then
   echo "❌ Failed to build agentfs-fuse-host"

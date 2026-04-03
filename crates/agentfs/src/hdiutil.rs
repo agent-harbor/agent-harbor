@@ -7,6 +7,7 @@
 //! sparse backing images, attaching/detaching block devices, and creating RAM
 //! disks. They are used by both `FSKitMode::setup()` and the resource pool.
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
 /// Create a sparse backing image file using `mkfile -n`.
@@ -213,6 +214,7 @@ pub async fn create_ram_disk(size_bytes: u64) -> Result<String, String> {
 /// /dev/disk8              Apple_partition_scheme
 /// ```
 /// We extract the first whitespace-delimited token that starts with `/dev/disk`.
+#[cfg(any(target_os = "macos", test))]
 fn parse_device_path(output: &str) -> Option<String> {
     for line in output.lines() {
         let token = line.split_whitespace().next().unwrap_or("");
