@@ -924,6 +924,19 @@ test-results-failures *args:
 test-results-output name *args:
     python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} test-output "{{name}}"
 
+# Rerun only the tests that failed in the last nextest run.
+# Reads the JUnit XML (auto-detected) to build a nextest filter expression,
+# then runs those tests with the single profile.
+# Pass extra nextest args after the target name (e.g. --no-capture).
+test-rust-rerun-failed *args: build-rust-test-binaries
+    #!/usr/bin/env bash
+    set -euo pipefail
+    filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter)
+    echo "Rerunning failed tests with filter:"
+    echo "  $filter"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        bash -c "AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
+
 # Run Rust tests
 # AH_ENABLE_AGENTFS_PROVIDER enables the experimental AgentFS provider for tests that need it
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries

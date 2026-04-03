@@ -301,6 +301,24 @@ def cmd_failure_output(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
         print("No failed tests.")
 
 
+def cmd_rerun_filter(tree: ET.ElementTree, _args: argparse.Namespace) -> None:
+    """Print a nextest -E filter expression that selects all failed/errored tests."""
+    clauses: List[str] = []
+    for tc in _iter_testcases(tree):
+        if _is_failure(tc) or _is_error(tc):
+            classname = tc.get("classname", "")
+            name = tc.get("name", "")
+            # classname is "package::binary" in nextest JUnit; we need just the package.
+            pkg = classname.split("::")[0] if classname else ""
+            if pkg and name:
+                clauses.append(f"package(={pkg}) & test(={name})")
+            elif name:
+                clauses.append(f"test(={name})")
+    if not clauses:
+        _die("No failed tests found — nothing to rerun.")
+    print(" | ".join(clauses))
+
+
 def cmd_test_output(tree: ET.ElementTree, args: argparse.Namespace) -> None:
     """Print captured stdout/stderr for a specific test (substring match)."""
     needle = args.name.lower()
@@ -355,6 +373,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("passed", help="List passed tests with execution time.")
     sub.add_parser("skipped", help="List skipped tests.")
     sub.add_parser("failure-output", help="Print captured output for all failed tests.")
+    sub.add_parser("rerun-filter", help="Print nextest -E filter for failed tests.")
 
     p_test = sub.add_parser(
         "test-output",
@@ -371,6 +390,7 @@ _DISPATCH = {
     "passed": cmd_passed,
     "skipped": cmd_skipped,
     "failure-output": cmd_failure_output,
+    "rerun-filter": cmd_rerun_filter,
     "test-output": cmd_test_output,
 }
 
