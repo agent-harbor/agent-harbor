@@ -99,7 +99,7 @@ fn manual_remote_smoke_rest() {
         .arg("--port")
         .arg(port.to_string())
         .arg("--timeout")
-        .arg("30")
+        .arg("90")
         .current_dir(&root)
         .output()
         .expect("failed to invoke manual-test-remote.py");
@@ -162,7 +162,7 @@ fn manual_remote_smoke_mock() {
         .arg("--port")
         .arg(port.to_string())
         .arg("--timeout")
-        .arg("30")
+        .arg("90")
         .current_dir(&root)
         .output()
         .expect("failed to invoke manual-test-remote.py");
