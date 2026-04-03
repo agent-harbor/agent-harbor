@@ -59,7 +59,7 @@ export AH_TEST_RESOURCE_GUARD=1
 # falls back to running without limits when systemd-run is not available
 # (macOS, containers without systemd, etc.).
 if command -v systemd-run &>/dev/null && [[ -d /sys/fs/cgroup/user.slice ]]; then
-  mem_limit="${AH_TEST_MEMORY_LIMIT:-16G}"
+  mem_limit="${AH_TEST_MEMORY_LIMIT:-48G}"
   mem_limit_num="${mem_limit%[gGmM]}"
   mem_limit_unit="${mem_limit##*[0-9]}"
   mem_high=$((mem_limit_num * 3 / 4))${mem_limit_unit}
