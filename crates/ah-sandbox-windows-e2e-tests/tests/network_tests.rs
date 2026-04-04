@@ -62,10 +62,10 @@ mod port_window_unit_tests {
     fn window_boundary_inclusive_exclusive() {
         let base = 10000u16;
         let count = 100u16;
-        assert!(port_in_window(10000, base, count));  // inclusive lower
-        assert!(port_in_window(10099, base, count));  // last in window
+        assert!(port_in_window(10000, base, count)); // inclusive lower
+        assert!(port_in_window(10099, base, count)); // last in window
         assert!(!port_in_window(10100, base, count)); // exclusive upper
-        assert!(!port_in_window(9999, base, count));  // below window
+        assert!(!port_in_window(9999, base, count)); // below window
     }
 
     #[test]
@@ -77,7 +77,10 @@ mod port_window_unit_tests {
             assert!(
                 port_in_window(rewritten, base, count),
                 "rewrite({}) = {} should be in [{}, {})",
-                port, rewritten, base, base + count
+                port,
+                rewritten,
+                base,
+                base + count
             );
         }
     }
@@ -118,10 +121,7 @@ mod windows_network_e2e_tests {
     }
 
     /// Run the test helper with DLL injection and the given env vars.
-    fn run_helper_with_dll(
-        args: &[&str],
-        env_vars: &[(String, String)],
-    ) -> std::process::Output {
+    fn run_helper_with_dll(args: &[&str], env_vars: &[(String, String)]) -> std::process::Output {
         let dll_path = find_shim_dll_path();
         let helper_path = find_helper_path();
         inject::launch_with_dll(&helper_path, args, &dll_path, env_vars, None, 30_000)
@@ -161,21 +161,12 @@ mod windows_network_e2e_tests {
                 "AH_SANDBOX_NET_POLICY".to_string(),
                 "loopback_only".to_string(),
             ),
-            (
-                "AH_SANDBOX_PORT_BASE".to_string(),
-                port_base.to_string(),
-            ),
-            (
-                "AH_SANDBOX_PORT_COUNT".to_string(),
-                port_count.to_string(),
-            ),
+            ("AH_SANDBOX_PORT_BASE".to_string(), port_base.to_string()),
+            ("AH_SANDBOX_PORT_COUNT".to_string(), port_count.to_string()),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
-        let output = run_helper_with_dll(
-            &["bind-port", &target_port.to_string()],
-            &env_vars,
-        );
+        let output = run_helper_with_dll(&["bind-port", &target_port.to_string()], &env_vars);
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 
@@ -233,21 +224,12 @@ mod windows_network_e2e_tests {
                 "AH_SANDBOX_NET_POLICY".to_string(),
                 "loopback_only".to_string(),
             ),
-            (
-                "AH_SANDBOX_PORT_BASE".to_string(),
-                port_base.to_string(),
-            ),
-            (
-                "AH_SANDBOX_PORT_COUNT".to_string(),
-                port_count.to_string(),
-            ),
+            ("AH_SANDBOX_PORT_BASE".to_string(), port_base.to_string()),
+            ("AH_SANDBOX_PORT_COUNT".to_string(), port_count.to_string()),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
-        let output = run_helper_with_dll(
-            &["bind-port", &requested_port.to_string()],
-            &env_vars,
-        );
+        let output = run_helper_with_dll(&["bind-port", &requested_port.to_string()], &env_vars);
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 
@@ -327,10 +309,7 @@ mod windows_network_e2e_tests {
         );
 
         // The OS-assigned port should be non-zero
-        let bind_line = stdout
-            .lines()
-            .find(|l| l.starts_with("BIND:OK:"))
-            .unwrap_or("");
+        let bind_line = stdout.lines().find(|l| l.starts_with("BIND:OK:")).unwrap_or("");
         let actual_port_str = bind_line.strip_prefix("BIND:OK:").unwrap_or("0");
         let actual_port: u16 = actual_port_str.trim().parse().unwrap_or(0);
         assert!(
@@ -365,10 +344,7 @@ mod windows_network_e2e_tests {
 
         // Use a high ephemeral port unlikely to be in use
         let test_port: u16 = 19400;
-        let output = run_helper_with_dll(
-            &["bind-port", &test_port.to_string()],
-            &env_vars,
-        );
+        let output = run_helper_with_dll(&["bind-port", &test_port.to_string()], &env_vars);
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 

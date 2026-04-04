@@ -101,9 +101,7 @@ impl PolicyStore {
     /// Load persisted user-scope policies from a JSON file.
     ///
     /// The file format is a JSON object mapping path patterns to decisions.
-    pub fn load_user_policies(
-        path: &Path,
-    ) -> Result<HashMap<String, Decision>, PolicyStoreError> {
+    pub fn load_user_policies(path: &Path) -> Result<HashMap<String, Decision>, PolicyStoreError> {
         let content = std::fs::read_to_string(path).map_err(PolicyStoreError::Io)?;
         let policies: HashMap<String, Decision> =
             serde_json::from_str(&content).map_err(PolicyStoreError::Json)?;
@@ -115,17 +113,13 @@ impl PolicyStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(PolicyStoreError::Io)?;
         }
-        let json =
-            serde_json::to_string_pretty(&self.user).map_err(PolicyStoreError::Json)?;
+        let json = serde_json::to_string_pretty(&self.user).map_err(PolicyStoreError::Json)?;
         std::fs::write(path, json).map_err(PolicyStoreError::Io)?;
         Ok(())
     }
 
     /// Load user policies from a file and merge them into this store.
-    pub fn load_and_merge_user_policies(
-        &mut self,
-        path: &Path,
-    ) -> Result<(), PolicyStoreError> {
+    pub fn load_and_merge_user_policies(&mut self, path: &Path) -> Result<(), PolicyStoreError> {
         let policies = Self::load_user_policies(path)?;
         for (p, d) in policies {
             self.user.insert(p, d);
@@ -235,7 +229,7 @@ mod tests {
 
         let result = store.evaluate(r"C:\Users\test\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 
     #[test]
@@ -249,7 +243,7 @@ mod tests {
 
         let result = store.evaluate(r"c:\users\test\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 
     #[test]
@@ -260,7 +254,7 @@ mod tests {
         // Files under the directory should match
         let result = store.evaluate(r"C:\Users\test\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
 
         // Paths that merely start with the same prefix but aren't children should NOT match
         let result = store.evaluate(r"C:\UsersExtra\file.txt");
@@ -274,7 +268,7 @@ mod tests {
 
         let result = store.evaluate(r"C:\test\data.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 
     #[test]
@@ -289,34 +283,26 @@ mod tests {
         let mut store = PolicyStore::new();
 
         // Org layer allows
-        store.add(
-            r"C:\project",
-            Decision::Allow,
-            PolicyScope::Organization,
-        );
+        store.add(r"C:\project", Decision::Allow, PolicyScope::Organization);
 
         // Session layer denies (higher priority)
         store.add(r"C:\project", Decision::Deny, PolicyScope::Session);
 
         let result = store.evaluate(r"C:\project\src\main.rs");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_deny()));
+        assert!(result.is_some_and(|d| d.is_deny()));
     }
 
     #[test]
     fn test_user_layer_overrides_org() {
         let mut store = PolicyStore::new();
 
-        store.add(
-            r"C:\data",
-            Decision::Deny,
-            PolicyScope::Organization,
-        );
+        store.add(r"C:\data", Decision::Deny, PolicyScope::Organization);
         store.add(r"C:\data", Decision::Allow, PolicyScope::User);
 
         let result = store.evaluate(r"C:\data\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 
     #[test]
@@ -331,12 +317,12 @@ mod tests {
         // File under the more specific prefix should be denied
         let result = store.evaluate(r"C:\Users\secret\data.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_deny()));
+        assert!(result.is_some_and(|d| d.is_deny()));
 
         // File under the broader prefix should be allowed
         let result = store.evaluate(r"C:\Users\public\data.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 
     #[test]
@@ -352,21 +338,13 @@ mod tests {
 
     #[test]
     fn test_persist_and_load_user_policies() {
-        let dir = tempfile::TempDir::new()
-            .unwrap_or_else(|e| panic!("failed to create temp dir: {e}"));
+        let dir =
+            tempfile::TempDir::new().unwrap_or_else(|e| panic!("failed to create temp dir: {e}"));
         let policy_file = dir.path().join("user_policies.json");
 
         let mut store = PolicyStore::new();
-        store.add(
-            r"C:\approved\path",
-            Decision::Allow,
-            PolicyScope::User,
-        );
-        store.add(
-            r"C:\denied\path",
-            Decision::Deny,
-            PolicyScope::User,
-        );
+        store.add(r"C:\approved\path", Decision::Allow, PolicyScope::User);
+        store.add(r"C:\denied\path", Decision::Deny, PolicyScope::User);
 
         store
             .save_user_policies(&policy_file)
@@ -380,11 +358,11 @@ mod tests {
 
         let result = new_store.evaluate(r"C:\approved\path\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
 
         let result = new_store.evaluate(r"C:\denied\path\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_deny()));
+        assert!(result.is_some_and(|d| d.is_deny()));
     }
 
     #[test]

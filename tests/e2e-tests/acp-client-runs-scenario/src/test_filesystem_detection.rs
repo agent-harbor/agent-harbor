@@ -461,9 +461,7 @@ impl TestFilesystemCapabilities {
             }
 
             // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
-            if let Ok(content) =
-                std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
-            {
+            if let Ok(content) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
                 if let Ok(max) = content.trim().parse::<u64>() {
                     if max == 0 {
                         debug!("User namespaces disabled (max_user_namespaces=0)");

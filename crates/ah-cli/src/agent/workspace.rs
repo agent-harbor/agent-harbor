@@ -194,10 +194,7 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::Agentfs => {
-                #[cfg(all(
-                    any(target_os = "linux", target_os = "windows"),
-                    feature = "agentfs"
-                ))]
+                #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "agentfs"))]
                 {
                     tracing::debug!("Selected AgentFS provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())
@@ -217,10 +214,7 @@ impl WorkspacePrepareArgs {
                 }
             }
             FsSnapshotsType::AgentfsFuse => {
-                #[cfg(all(
-                    any(target_os = "linux", target_os = "windows"),
-                    feature = "agentfs"
-                ))]
+                #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "agentfs"))]
                 {
                     tracing::debug!("Selected AgentFS FUSE provider");
                     Box::new(ah_fs_snapshots::AgentFsProvider::new())

@@ -70,11 +70,7 @@ impl SandboxConfig {
             .unwrap_or(NetPolicy::LoopbackOnly);
 
         let initial_cohort_pids = std::env::var("AH_SANDBOX_COHORT_PIDS")
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|s| s.trim().parse::<u32>().ok())
-                    .collect()
-            })
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse::<u32>().ok()).collect())
             .unwrap_or_default();
 
         // Dynamic approval: enabled when IPC pipe is set
@@ -88,22 +84,12 @@ impl SandboxConfig {
 
         // Pre-approved paths (semicolon-separated)
         let pre_approved_paths = std::env::var("AH_SANDBOX_PRE_APPROVED")
-            .map(|v| {
-                v.split(';')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
+            .map(|v| v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
 
         // Blacklisted paths (semicolon-separated)
         let blacklisted_paths = std::env::var("AH_SANDBOX_BLACKLIST")
-            .map(|v| {
-                v.split(';')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
+            .map(|v| v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
 
         // Port window configuration (0 = disabled)

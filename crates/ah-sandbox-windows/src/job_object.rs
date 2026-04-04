@@ -17,17 +17,16 @@
 
 #[cfg(windows)]
 mod windows_impl {
-    use ah_proc_contain::{ContainError, ContainerId, ContainedProcess};
+    use ah_proc_contain::{ContainError, ContainedProcess, ContainerId};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject,
-        SetInformationJobObject, TerminateJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     };
 
     /// CPU rate control information class for `SetInformationJobObject`.
@@ -330,8 +329,7 @@ mod windows_impl {
             }
 
             // Query extended limit information for peak memory stats
-            let mut ext_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
-                unsafe { std::mem::zeroed() };
+            let mut ext_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             let mut returned2: u32 = 0;
 
             let result2 = unsafe {
@@ -404,10 +402,8 @@ mod windows_impl {
             }
 
             let count = list.number_of_process_ids_in_list as usize;
-            let pids: Vec<u32> = list.process_id_list[..count]
-                .iter()
-                .map(|&pid| pid as u32)
-                .collect();
+            let pids: Vec<u32> =
+                list.process_id_list[..count].iter().map(|&pid| pid as u32).collect();
 
             Ok(pids)
         }
@@ -520,6 +516,46 @@ impl JobObjectContainer {
     }
 
     pub fn query_metrics(&self) -> Result<JobMetrics, ah_proc_contain::ContainError> {
+        Err(ah_proc_contain::ContainError::not_supported(
+            "Job Objects are only available on Windows",
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+impl ah_proc_contain::ContainedProcess for JobObjectContainer {
+    fn id(&self) -> ah_proc_contain::ContainerId {
+        ah_proc_contain::ContainerId::new("stub")
+    }
+
+    fn list_pids(&self) -> Result<Vec<u32>, ah_proc_contain::ContainError> {
+        Err(ah_proc_contain::ContainError::not_supported(
+            "Job Objects are only available on Windows",
+        ))
+    }
+
+    fn freeze(&self) -> Result<(), ah_proc_contain::ContainError> {
+        Err(ah_proc_contain::ContainError::not_supported(
+            "Job Objects are only available on Windows",
+        ))
+    }
+
+    fn thaw(&self) -> Result<(), ah_proc_contain::ContainError> {
+        Err(ah_proc_contain::ContainError::not_supported(
+            "Job Objects are only available on Windows",
+        ))
+    }
+
+    fn kill(&self) -> Result<(), ah_proc_contain::ContainError> {
+        Err(ah_proc_contain::ContainError::not_supported(
+            "Job Objects are only available on Windows",
+        ))
+    }
+
+    fn wait_empty(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<bool, ah_proc_contain::ContainError> {
         Err(ah_proc_contain::ContainError::not_supported(
             "Job Objects are only available on Windows",
         ))

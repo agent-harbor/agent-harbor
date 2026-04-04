@@ -699,9 +699,8 @@ impl AgentStartArgs {
                 config
             };
 
-            let result = self
-                .run_acp_with_socket_forwarding(config, prepared_workspace.as_ref())
-                .await;
+            let result =
+                self.run_acp_with_socket_forwarding(config, prepared_workspace.as_ref()).await;
             if let Err(ref e) = result {
                 tracing::error!("ACP socket forwarding failed: {:?}", e);
             }

@@ -63,11 +63,7 @@ impl PathRewriter {
     ///
     /// `overlay_drive` should be like `S:` (with colon, no trailing backslash).
     pub fn new(overlay_drive: &str) -> Self {
-        let overlay_letter = overlay_drive
-            .chars()
-            .next()
-            .unwrap_or('S')
-            .to_ascii_uppercase();
+        let overlay_letter = overlay_drive.chars().next().unwrap_or('S').to_ascii_uppercase();
         Self {
             overlay_drive: overlay_drive.to_string(),
             overlay_letter,
@@ -90,16 +86,12 @@ impl PathRewriter {
 
         // Handle \\?\ extended-length prefix
         if let Some(rest) = path.strip_prefix(r"\\?\") {
-            return self
-                .rewrite_drive_path(rest)
-                .map(|rewritten| format!(r"\\?\{rewritten}"));
+            return self.rewrite_drive_path(rest).map(|rewritten| format!(r"\\?\{rewritten}"));
         }
 
         // Handle \??\ NT native prefix
         if let Some(rest) = path.strip_prefix(r"\??\") {
-            return self
-                .rewrite_drive_path(rest)
-                .map(|rewritten| format!(r"\??\{rewritten}"));
+            return self.rewrite_drive_path(rest).map(|rewritten| format!(r"\??\{rewritten}"));
         }
 
         // Handle UNC paths (\\server\share) — don't rewrite
@@ -162,16 +154,12 @@ impl PathRewriter {
 
         // Handle \\?\ extended-length prefix
         if let Some(rest) = path.strip_prefix(r"\\?\") {
-            return self
-                .reverse_drive_path(rest)
-                .map(|reversed| format!(r"\\?\{reversed}"));
+            return self.reverse_drive_path(rest).map(|reversed| format!(r"\\?\{reversed}"));
         }
 
         // Handle \??\ NT native prefix
         if let Some(rest) = path.strip_prefix(r"\??\") {
-            return self
-                .reverse_drive_path(rest)
-                .map(|reversed| format!(r"\??\{reversed}"));
+            return self.reverse_drive_path(rest).map(|reversed| format!(r"\??\{reversed}"));
         }
 
         self.reverse_drive_path(path)
@@ -221,6 +209,7 @@ impl PathRewriter {
 ///
 /// Returns `Some(Vec<u16>)` with the rewritten path (null-terminated) if rewriting
 /// occurred, or `None` if the path should not be rewritten.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // Null-checked before dereference
 pub fn rewrite_wide_path(rewriter: &PathRewriter, wide_path: *const u16) -> Option<Vec<u16>> {
     if wide_path.is_null() {
         return None;
@@ -236,6 +225,7 @@ pub fn rewrite_wide_path(rewriter: &PathRewriter, wide_path: *const u16) -> Opti
 }
 
 /// Reverse-translate a wide string path from overlay to host.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // Null-checked before dereference
 pub fn reverse_wide_path(rewriter: &PathRewriter, wide_path: *const u16) -> Option<Vec<u16>> {
     if wide_path.is_null() {
         return None;
@@ -346,19 +336,13 @@ mod tests {
     #[test]
     fn test_drive_root() {
         let r = rewriter();
-        assert_eq!(
-            r.rewrite_path(r"C:\"),
-            Some(r"S:\C\".to_string())
-        );
+        assert_eq!(r.rewrite_path(r"C:\"), Some(r"S:\C\".to_string()));
     }
 
     #[test]
     fn test_drive_only() {
         let r = rewriter();
-        assert_eq!(
-            r.rewrite_path("C:"),
-            Some(r"S:\C".to_string())
-        );
+        assert_eq!(r.rewrite_path("C:"), Some(r"S:\C".to_string()));
     }
 
     #[test]
@@ -485,10 +469,7 @@ mod tests {
     #[test]
     fn test_trailing_backslash_rewrite() {
         let r = rewriter();
-        assert_eq!(
-            r.rewrite_path(r"C:\path\"),
-            Some(r"S:\C\path\".to_string())
-        );
+        assert_eq!(r.rewrite_path(r"C:\path\"), Some(r"S:\C\path\".to_string()));
     }
 
     /// Double backslash in mid-path: `C:\path\\file` must still be rewritten.
@@ -541,10 +522,7 @@ mod tests {
     #[test]
     fn test_drive_relative_path_rewrite() {
         let r = rewriter();
-        assert_eq!(
-            r.rewrite_path("C:foo"),
-            Some(r"S:\Cfoo".to_string())
-        );
+        assert_eq!(r.rewrite_path("C:foo"), Some(r"S:\Cfoo".to_string()));
     }
 
     /// Reverse roundtrip with dot-dot: rewrite then reverse yields original.

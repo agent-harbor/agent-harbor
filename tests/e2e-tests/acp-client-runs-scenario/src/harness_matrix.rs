@@ -229,9 +229,7 @@ impl HarnessMatrixResults {
             .map(|(_, events)| {
                 events
                     .iter()
-                    .filter(|e| {
-                        !matches!(e, TestEvent::Status { .. } | TestEvent::Text { .. })
-                    })
+                    .filter(|e| !matches!(e, TestEvent::Status { .. } | TestEvent::Text { .. }))
                     .count()
             })
             .collect();

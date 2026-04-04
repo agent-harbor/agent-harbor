@@ -21,7 +21,9 @@ fn ensure_shim_built() {
         let status = Command::new(cargo)
             .args(["build", "-p", "ah-sandbox-interpose-shim"])
             .status()
-            .expect("failed to invoke cargo build for ah-sandbox-interpose-shim");
+            .unwrap_or_else(|e| {
+                panic!("failed to invoke cargo build for ah-sandbox-interpose-shim: {e}")
+            });
         if !status.success() {
             panic!("failed to build ah-sandbox-interpose-shim");
         }
@@ -42,7 +44,9 @@ fn ensure_helper_built() {
                 "sandbox_test_helper",
             ])
             .status()
-            .expect("failed to invoke cargo build for sandbox_test_helper");
+            .unwrap_or_else(|e| {
+                panic!("failed to invoke cargo build for sandbox_test_helper: {e}")
+            });
         if !status.success() {
             panic!("failed to build sandbox_test_helper");
         }
@@ -56,12 +60,7 @@ fn target_search_roots() -> Vec<PathBuf> {
         roots.push(PathBuf::from(target_dir));
     }
 
-    roots.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("target"),
-    );
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target"));
 
     roots.sort();
     roots.dedup();
@@ -82,9 +81,7 @@ fn find_dll_in_root(root: &Path, profile: &str) -> Option<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(OsStr::to_str)
-                .map(|name| {
-                    name.starts_with("ah_sandbox_interpose_shim") && name.ends_with(".dll")
-                })
+                .map(|name| name.starts_with("ah_sandbox_interpose_shim") && name.ends_with(".dll"))
                 .unwrap_or(false)
         })
         .collect();
@@ -174,11 +171,13 @@ pub fn find_helper_path() -> PathBuf {
 ///
 /// Returns the temporary directory (caller must keep it alive).
 pub fn create_overlay_dir() -> tempfile::TempDir {
-    let dir =
-        tempfile::TempDir::new().expect("failed to create temporary overlay directory");
+    let dir = tempfile::TempDir::new()
+        .unwrap_or_else(|e| panic!("failed to create temporary overlay directory: {e}"));
     // Create subdirectories for common drive letters
-    std::fs::create_dir_all(dir.path().join("C")).expect("failed to create C overlay dir");
-    std::fs::create_dir_all(dir.path().join("D")).expect("failed to create D overlay dir");
+    std::fs::create_dir_all(dir.path().join("C"))
+        .unwrap_or_else(|e| panic!("failed to create C overlay dir: {e}"));
+    std::fs::create_dir_all(dir.path().join("D"))
+        .unwrap_or_else(|e| panic!("failed to create D overlay dir: {e}"));
     dir
 }
 
@@ -194,9 +193,11 @@ pub fn place_overlay_file(
 ) {
     let file_path = overlay_dir.join(drive_letter).join(relative_path);
     if let Some(parent) = file_path.parent() {
-        std::fs::create_dir_all(parent).expect("failed to create parent dirs in overlay");
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("failed to create parent dirs in overlay: {e}"));
     }
-    std::fs::write(&file_path, content).expect("failed to write overlay test file");
+    std::fs::write(&file_path, content)
+        .unwrap_or_else(|e| panic!("failed to write overlay test file: {e}"));
 }
 
 // Re-export for use in tests
@@ -232,8 +233,8 @@ pub mod inject {
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, GetExitCodeProcess,
-        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
-        TerminateProcess, WaitForSingleObject,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+        WaitForSingleObject,
     };
 
     #[link(name = "detours", kind = "static")]
@@ -280,10 +281,7 @@ pub mod inject {
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
     fn read_all_pipe(handle: HANDLE) -> std::io::Result<Vec<u8>> {
@@ -446,10 +444,7 @@ pub mod inject {
         // Assign to job object if provided
         if let Some(job) = job_handle {
             let assign_result = unsafe {
-                windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
-                    job,
-                    process.raw(),
-                )
+                windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job, process.raw())
             };
             if assign_result == 0 {
                 let win_err = unsafe { GetLastError() };
@@ -466,10 +461,7 @@ pub mod inject {
             let resume_result = unsafe { ResumeThread(thread.raw()) };
             if resume_result == u32::MAX {
                 let win_err = unsafe { GetLastError() };
-                return Err(format!(
-                    "ResumeThread failed (GetLastError={})",
-                    win_err
-                ));
+                return Err(format!("ResumeThread failed (GetLastError={})", win_err));
             }
         }
 
@@ -480,10 +472,8 @@ pub mod inject {
         // Read stdout and stderr in separate threads
         let stdout_read_handle = stdout_read.raw() as usize;
         let stderr_read_handle = stderr_read.raw() as usize;
-        let stdout_reader =
-            std::thread::spawn(move || read_all_pipe(stdout_read_handle as HANDLE));
-        let stderr_reader =
-            std::thread::spawn(move || read_all_pipe(stderr_read_handle as HANDLE));
+        let stdout_reader = std::thread::spawn(move || read_all_pipe(stdout_read_handle as HANDLE));
+        let stderr_reader = std::thread::spawn(move || read_all_pipe(stderr_read_handle as HANDLE));
 
         // Wait for process with timeout
         let wait_result = unsafe { WaitForSingleObject(process.raw(), timeout_ms) };
@@ -492,10 +482,7 @@ pub mod inject {
                 TerminateProcess(process.raw(), 0xDEAD);
                 WaitForSingleObject(process.raw(), 5000);
             }
-            return Err(format!(
-                "helper process timed out after {}ms",
-                timeout_ms
-            ));
+            return Err(format!("helper process timed out after {}ms", timeout_ms));
         }
         if wait_result != WAIT_OBJECT_0 {
             let win_err = unsafe { GetLastError() };
@@ -573,10 +560,7 @@ pub mod inject {
 
         if result == 0 {
             let err = unsafe { GetLastError() };
-            return Err(format!(
-                "CreateProcessW failed (GetLastError={})",
-                err
-            ));
+            return Err(format!("CreateProcessW failed (GetLastError={})", err));
         }
 
         let process = HandleGuard::new(pi.hProcess);
@@ -610,10 +594,7 @@ pub mod inject {
         let result = unsafe { ResumeThread(thread_handle) };
         if result == u32::MAX {
             let err = unsafe { GetLastError() };
-            return Err(format!(
-                "ResumeThread failed (GetLastError={})",
-                err
-            ));
+            return Err(format!("ResumeThread failed (GetLastError={})", err));
         }
         Ok(())
     }

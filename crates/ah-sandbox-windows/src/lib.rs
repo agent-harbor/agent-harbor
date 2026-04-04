@@ -48,6 +48,7 @@ use ah_sandbox::{SandboxConfig, SandboxProvider, SandboxResult};
 use async_trait::async_trait;
 
 /// Windows sandbox provider using Job Objects, drive substitution, and DLL injection.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct WindowsSandboxProvider {
     /// Path to the interpose DLL.
     interpose_dll_path: Option<std::path::PathBuf>,
@@ -69,6 +70,7 @@ impl WindowsSandboxProvider {
     }
 
     /// Find the interpose DLL next to the current executable.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn find_interpose_dll(&self) -> Option<std::path::PathBuf> {
         if let Some(ref path) = self.interpose_dll_path {
             if path.exists() {
@@ -128,9 +130,9 @@ pub fn run_in_job_object(
             GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
         };
         use windows_sys::Win32::System::Threading::{
-            CreateProcessW, GetExitCodeProcess, ResumeThread, STARTF_USESTDHANDLES,
-            TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
-            CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess,
+            PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
         };
 
         // Note: DLL injection is NOT used here. This function spawns the
@@ -163,11 +165,8 @@ pub fn run_in_job_object(
         }
         let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
 
-        let cwd_wide: Vec<u16> = working_dir
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let cwd_wide: Vec<u16> =
+            working_dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
         // Build environment block from provided env_vars
         let mut sorted_env: Vec<(String, String)> = env_vars.to_vec();
@@ -289,16 +288,18 @@ impl SandboxProvider for WindowsSandboxProvider {
                 GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             };
             use windows_sys::Win32::System::Threading::{
-                CreateProcessW, GetExitCodeProcess, ResumeThread, STARTF_USESTDHANDLES,
-                WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-                PROCESS_INFORMATION, STARTUPINFOW,
+                CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess,
+                PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+                WaitForSingleObject,
             };
 
             let interpose_dll = self.find_interpose_dll();
 
             let job_config = job_object::JobObjectConfig::default();
-            let job = job_object::JobObjectContainer::create(&job_name, &job_config)
-                .map_err(|e| ah_sandbox::Error::setup(format!("Failed to create Job Object: {e}")))?;
+            let job =
+                job_object::JobObjectContainer::create(&job_name, &job_config).map_err(|e| {
+                    ah_sandbox::Error::setup(format!("Failed to create Job Object: {e}"))
+                })?;
 
             // Build command line string
             let mut cmd_line = String::new();
@@ -315,17 +316,12 @@ impl SandboxProvider for WindowsSandboxProvider {
                 }
             }
 
-            let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut cmd_wide: Vec<u16> =
+                cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
 
-            let cwd = config
-                .working_dir
-                .as_deref()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let cwd_wide: Vec<u16> = cwd
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let cwd = config.working_dir.as_deref().unwrap_or_else(|| std::path::Path::new("."));
+            let cwd_wide: Vec<u16> =
+                cwd.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
             // Build environment block
             let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
@@ -337,19 +333,14 @@ impl SandboxProvider for WindowsSandboxProvider {
                 env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case("AH_SANDBOX_SESSION_ID"));
                 env_vars.push(("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()));
 
-                if !env_vars
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_NET_POLICY"))
-                {
+                if !env_vars.iter().any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_NET_POLICY")) {
                     env_vars.push((
                         "AH_SANDBOX_NET_POLICY".to_string(),
                         "loopback_only".to_string(),
                     ));
                 }
 
-                if !env_vars
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_OVERLAY_DRIVE"))
+                if !env_vars.iter().any(|(k, _)| k.eq_ignore_ascii_case("AH_SANDBOX_OVERLAY_DRIVE"))
                 {
                     env_vars.push(("AH_SANDBOX_OVERLAY_DRIVE".to_string(), String::new()));
                 }
@@ -408,9 +399,8 @@ impl SandboxProvider for WindowsSandboxProvider {
                 }
 
                 let dll_path_str = dll_path.to_string_lossy();
-                let dll_cstring = CString::new(dll_path_str.as_bytes()).map_err(|e| {
-                    ah_sandbox::Error::execution(format!("Invalid DLL path: {e}"))
-                })?;
+                let dll_cstring = CString::new(dll_path_str.as_bytes())
+                    .map_err(|e| ah_sandbox::Error::execution(format!("Invalid DLL path: {e}")))?;
                 let mut dll_ptrs: Vec<*const i8> = vec![dll_cstring.as_ptr()];
 
                 unsafe {

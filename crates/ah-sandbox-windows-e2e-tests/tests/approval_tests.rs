@@ -15,6 +15,7 @@
 #[cfg(target_os = "windows")]
 mod windows_approval_tests {
     use ah_sandbox_supervisor_proto::{Decision, PolicyScope};
+    use ah_sandbox_windows::drive_subst;
     use ah_sandbox_windows::policy::PolicyStore;
     use ah_sandbox_windows::supervisor::Supervisor;
     use ah_sandbox_windows_e2e_tests::inject;
@@ -22,7 +23,6 @@ mod windows_approval_tests {
         create_overlay_dir, find_helper_path, find_shim_dll_path, place_overlay_file,
     };
     use serial_test::serial;
-    use ah_sandbox_windows::drive_subst;
 
     /// Generate a unique session ID for each test to avoid pipe name collisions.
     fn unique_session(test_name: &str) -> String {
@@ -40,10 +40,7 @@ mod windows_approval_tests {
     }
 
     /// Run the test helper with DLL injection and the given env vars.
-    fn run_helper_with_dll(
-        args: &[&str],
-        env_vars: &[(String, String)],
-    ) -> std::process::Output {
+    fn run_helper_with_dll(args: &[&str], env_vars: &[(String, String)]) -> std::process::Output {
         let dll_path = find_shim_dll_path();
         let helper_path = find_helper_path();
         inject::launch_with_dll(&helper_path, args, &dll_path, env_vars, None, 30_000)
@@ -87,7 +84,10 @@ mod windows_approval_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -145,7 +145,10 @@ mod windows_approval_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -159,7 +162,8 @@ mod windows_approval_tests {
 
         // The helper should fail because the supervisor denied access
         assert!(
-            !output.status.success() || stderr.contains("Access is denied")
+            !output.status.success()
+                || stderr.contains("Access is denied")
                 || stderr.contains("ERROR"),
             "helper should fail with access denied. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
@@ -203,7 +207,10 @@ mod windows_approval_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -277,9 +284,7 @@ mod windows_approval_tests {
             PolicyScope::User,
         );
 
-        store
-            .save_user_policies(&policy_file)
-            .expect("failed to save user policies");
+        store.save_user_policies(&policy_file).expect("failed to save user policies");
 
         // Verify the file exists and is valid JSON
         assert!(policy_file.exists(), "policy file should exist");
@@ -295,10 +300,7 @@ mod windows_approval_tests {
 
         // Check that the approved path is allowed
         let result = new_store.evaluate(r"C:\approved\project\src\main.rs");
-        assert!(
-            result.is_some(),
-            "should find policy for approved path"
-        );
+        assert!(result.is_some(), "should find policy for approved path");
         assert!(
             result.map_or(false, |d| d.is_allow()),
             "approved path should be allowed"
@@ -306,10 +308,7 @@ mod windows_approval_tests {
 
         // Check that the denied path is denied
         let result = new_store.evaluate(r"C:\denied\secrets\key.pem");
-        assert!(
-            result.is_some(),
-            "should find policy for denied path"
-        );
+        assert!(result.is_some(), "should find policy for denied path");
         assert!(
             result.map_or(false, |d| d.is_deny()),
             "denied path should be denied"
@@ -317,10 +316,7 @@ mod windows_approval_tests {
 
         // Check that an unknown path has no policy
         let result = new_store.evaluate(r"C:\unknown\path.txt");
-        assert!(
-            result.is_none(),
-            "unknown path should have no policy"
-        );
+        assert!(result.is_none(), "unknown path should have no policy");
     }
 
     // ── Test e: Non-interactive defaults to deny ─────────────────────────
@@ -351,7 +347,10 @@ mod windows_approval_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -365,7 +364,8 @@ mod windows_approval_tests {
 
         // The helper should fail because the supervisor denies all unknown paths
         assert!(
-            !output.status.success() || stderr.contains("Access is denied")
+            !output.status.success()
+                || stderr.contains("Access is denied")
                 || stderr.contains("ERROR"),
             "helper should fail (deny-by-default). exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
@@ -412,7 +412,10 @@ mod windows_approval_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -428,7 +431,8 @@ mod windows_approval_tests {
         // The shim should have returned INVALID_HANDLE_VALUE with ERROR_ACCESS_DENIED
         // without ever calling the real CreateFileW.
         assert!(
-            !output.status.success() || stderr.contains("Access is denied")
+            !output.status.success()
+                || stderr.contains("Access is denied")
                 || stderr.contains("ERROR"),
             "file should be denied even though it exists. exit={:?}, stdout={stdout}, stderr={stderr}",
             output.status.code()
@@ -450,12 +454,7 @@ mod windows_approval_tests {
     #[serial]
     fn e2e_windows_getfinalpathname_overlay_translation() {
         let overlay_dir = create_overlay_dir();
-        place_overlay_file(
-            overlay_dir.path(),
-            "C",
-            "reversefile.txt",
-            b"reverse-test",
-        );
+        place_overlay_file(overlay_dir.path(), "C", "reversefile.txt", b"reverse-test");
 
         let drive = setup_overlay_drive(overlay_dir.path());
 
@@ -469,8 +468,7 @@ mod windows_approval_tests {
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
-        let output =
-            run_helper_with_dll(&["getfinalpath", r"C:\reversefile.txt"], &env_vars);
+        let output = run_helper_with_dll(&["getfinalpath", r"C:\reversefile.txt"], &env_vars);
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 
@@ -488,13 +486,8 @@ mod windows_approval_tests {
 
         // The overlay drive letter should not appear in the final path output
         let overlay_letter = drive.chars().next().unwrap_or('S');
-        let final_path_line = stdout
-            .lines()
-            .find(|l| l.starts_with("FINALPATH:"))
-            .unwrap_or("");
-        let final_path = final_path_line
-            .strip_prefix("FINALPATH:")
-            .unwrap_or("");
+        let final_path_line = stdout.lines().find(|l| l.starts_with("FINALPATH:")).unwrap_or("");
+        let final_path = final_path_line.strip_prefix("FINALPATH:").unwrap_or("");
 
         let stripped = final_path.strip_prefix(r"\\?\").unwrap_or(final_path);
         assert!(
@@ -520,21 +513,17 @@ mod policy_unit_tests {
         store.add(r"C:\org", Decision::Allow, PolicyScope::Organization);
 
         // Session layer: deny C:\org\restricted
-        store.add(
-            r"C:\org\restricted",
-            Decision::Deny,
-            PolicyScope::Session,
-        );
+        store.add(r"C:\org\restricted", Decision::Deny, PolicyScope::Session);
 
         // C:\org\public should be allowed (org layer)
         let result = store.evaluate(r"C:\org\public\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
 
         // C:\org\restricted should be denied (session layer overrides)
         let result = store.evaluate(r"C:\org\restricted\secret.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_deny()));
+        assert!(result.is_some_and(|d| d.is_deny()));
     }
 
     #[test]
@@ -544,7 +533,7 @@ mod policy_unit_tests {
 
         let result = store.evaluate(r"c:\users\test\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 
     #[test]
@@ -557,13 +546,11 @@ mod policy_unit_tests {
         store.save_user_policies(&file).expect("save failed");
 
         let mut loaded = PolicyStore::new();
-        loaded
-            .load_and_merge_user_policies(&file)
-            .expect("load failed");
+        loaded.load_and_merge_user_policies(&file).expect("load failed");
 
         let result = loaded.evaluate(r"C:\data\file.txt");
         assert!(result.is_some());
-        assert!(result.map_or(false, |d| d.is_allow()));
+        assert!(result.is_some_and(|d| d.is_allow()));
     }
 }
 
@@ -587,8 +574,7 @@ mod protocol_unit_tests {
         let json = serialize_message(&req).expect("serialize request");
         assert!(json.ends_with('\n'));
 
-        let deserialized: AccessRequest =
-            deserialize_message(&json).expect("deserialize request");
+        let deserialized: AccessRequest = deserialize_message(&json).expect("deserialize request");
         assert_eq!(req, deserialized);
 
         let resp = AccessResponse {

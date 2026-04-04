@@ -991,10 +991,7 @@ where
                             break;
                         }
                         if Instant::now() >= deadline {
-                            bail!(
-                                "timed out waiting for access point at {}",
-                                path.display()
-                            );
+                            bail!("timed out waiting for access point at {}", path.display());
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
@@ -1029,8 +1026,7 @@ where
                 {
                     let _ = tokio::fs::remove_file(path).await;
                     if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
-                        spawn_access_point_daemon(path.to_path_buf(), upstream, wait_secs)
-                            .await?;
+                        spawn_access_point_daemon(path.to_path_buf(), upstream, wait_secs).await?;
                     } else {
                         spawn_local_access_point_daemon(path.to_path_buf()).await?;
                     }
@@ -1042,10 +1038,7 @@ where
                         }
                         if Instant::now() >= deadline {
                             return Err(err).with_context(|| {
-                                format!(
-                                    "timed out waiting for access point at {}",
-                                    path.display()
-                                )
+                                format!("timed out waiting for access point at {}", path.display())
                             });
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;

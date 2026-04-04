@@ -12,6 +12,7 @@
 //! - Have timeout handling (default-deny if supervisor is unresponsive)
 //! - NEVER panic (all errors result in deny / fail-closed)
 
+#[cfg_attr(not(windows), allow(unused_imports))]
 use ah_sandbox_supervisor_proto::{
     AccessRequest, AccessResponse, Decision, FsOperation, deserialize_message, serialize_message,
 };
@@ -35,6 +36,7 @@ pub struct CachedDecision {
 ///
 /// The connection is lazily established on first use. The client maintains a
 /// local policy cache to avoid repeated IPC for already-approved paths.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct SupervisorClient {
     /// Named pipe path (e.g., `\\.\pipe\ah-sandbox-<session>`).
     pipe_path: String,
@@ -273,11 +275,8 @@ impl SupervisorClient {
             Some(ph) => ph.0,
             None => {
                 // Connect to the named pipe with FILE_FLAG_OVERLAPPED
-                let wide_path: Vec<u16> = self
-                    .pipe_path
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
+                let wide_path: Vec<u16> =
+                    self.pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
 
                 let h = unsafe {
                     CreateFileW(
@@ -422,8 +421,7 @@ impl SupervisorClient {
             }
 
             // Get actual bytes read
-            let ok =
-                unsafe { GetOverlappedResult(handle, &read_overlapped, &mut bytes_read, 0) };
+            let ok = unsafe { GetOverlappedResult(handle, &read_overlapped, &mut bytes_read, 0) };
             if ok == 0 || bytes_read == 0 {
                 cleanup(&mut guard, true);
                 return Err(format!(
@@ -530,12 +528,12 @@ mod tests {
         // Exact match
         let cached = client.lookup_cache(&normalize_for_cache(r"C:\cached\dir"));
         assert!(cached.is_some());
-        assert!(cached.map_or(false, |c| c.decision.is_allow()));
+        assert!(cached.is_some_and(|c| c.decision.is_allow()));
 
         // Prefix match
         let cached = client.lookup_cache(&normalize_for_cache(r"C:\cached\dir\file.txt"));
         assert!(cached.is_some());
-        assert!(cached.map_or(false, |c| c.decision.is_allow()));
+        assert!(cached.is_some_and(|c| c.decision.is_allow()));
     }
 
     #[test]

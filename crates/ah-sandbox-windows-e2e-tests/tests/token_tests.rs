@@ -22,11 +22,10 @@ mod windows_tests {
     fn test_windows_restricted_token_no_dangerous_privs() {
         use ah_sandbox_windows::token;
 
-        let restricted = token::create_restricted_token()
-            .expect("failed to create restricted token");
+        let restricted =
+            token::create_restricted_token().expect("failed to create restricted token");
 
-        let privs = token::query_privileges(restricted.raw())
-            .expect("failed to query privileges");
+        let privs = token::query_privileges(restricted.raw()).expect("failed to query privileges");
 
         let dangerous = token::dangerous_privilege_names();
 
@@ -55,11 +54,10 @@ mod windows_tests {
     fn test_windows_low_integrity_label() {
         use ah_sandbox_windows::token;
 
-        let restricted = token::create_restricted_token()
-            .expect("failed to create restricted token");
+        let restricted =
+            token::create_restricted_token().expect("failed to create restricted token");
 
-        token::set_low_integrity(restricted.raw())
-            .expect("failed to set low integrity");
+        token::set_low_integrity(restricted.raw()).expect("failed to set low integrity");
 
         let level = token::query_integrity_level(restricted.raw())
             .expect("failed to query integrity level");
@@ -104,8 +102,8 @@ mod windows_tests {
         );
 
         // Verify the SID matches what DeriveAppContainerSidFromAppContainerName returns
-        let derived_sid = appcontainer::derive_appcontainer_sid(&profile.name)
-            .expect("failed to derive SID");
+        let derived_sid =
+            appcontainer::derive_appcontainer_sid(&profile.name).expect("failed to derive SID");
         assert_eq!(
             profile.sid, derived_sid,
             "created SID should match derived SID"
@@ -133,9 +131,7 @@ mod windows_tests {
         let profile = match appcontainer::create_appcontainer_profile(&session_id) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!(
-                    "SKIP: Cannot create AppContainer profile: {e}"
-                );
+                eprintln!("SKIP: Cannot create AppContainer profile: {e}");
                 return;
             }
         };
@@ -149,10 +145,7 @@ mod windows_tests {
         // Step 2: Derive SID still works (it's algorithmic)
         let derived_sid = appcontainer::derive_appcontainer_sid(&profile_name)
             .expect("derive SID should work even after profile deletion");
-        assert!(
-            !derived_sid.is_empty(),
-            "derived SID should be non-empty"
-        );
+        assert!(!derived_sid.is_empty(), "derived SID should be non-empty");
 
         // Step 3: Second delete should succeed (no-op)
         appcontainer::delete_appcontainer_profile(&profile_name)
@@ -178,17 +171,16 @@ mod windows_tests {
 
         // Launch a long-lived process (sleep 60s) in suspended state
         let helper_path = find_helper_path();
-        let (process, thread, pid) =
-            inject::launch_plain(
-                &helper_path.to_string_lossy(),
-                &["sleep", "60"],
-                CREATE_SUSPENDED,
-            )
-            .expect("failed to launch helper process");
+        let (process, thread, pid) = inject::launch_plain(
+            &helper_path.to_string_lossy(),
+            &["sleep", "60"],
+            CREATE_SUSPENDED,
+        )
+        .expect("failed to launch helper process");
 
         // Get the current user's SID
-        let user_sid = process_security::get_current_user_sid()
-            .expect("failed to get current user SID");
+        let user_sid =
+            process_security::get_current_user_sid().expect("failed to get current user SID");
 
         // Set restrictive DACL on the process
         // Grant only limited access to the current user
@@ -220,8 +212,7 @@ mod windows_tests {
 
         // Verify that limited access still works
         const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        let limited_handle =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let limited_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         assert!(
             !limited_handle.is_null(),
             "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) should succeed. \

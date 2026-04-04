@@ -39,7 +39,7 @@ mod cache_unit_tests {
     fn test_known_caches_contains_cargo() {
         let cargo = KNOWN_CACHES.iter().find(|c| c.name == "Cargo");
         assert!(cargo.is_some(), "should contain Cargo cache entry");
-        let cargo = cargo.map(|c| c.clone()).unwrap_or_else(|| CachePathEntry {
+        let cargo = cargo.cloned().unwrap_or(CachePathEntry {
             name: "",
             env_var: None,
             default_path: "",
@@ -130,11 +130,8 @@ mod cache_unit_tests {
 
     #[test]
     fn test_path_classifier_persistent() {
-        let classifier = PathClassifier::with_config(
-            vec![],
-            vec![],
-            vec![r"D:\persistent\output".to_string()],
-        );
+        let classifier =
+            PathClassifier::with_config(vec![], vec![], vec![r"D:\persistent\output".to_string()]);
         assert_eq!(
             classifier.classify(r"D:\persistent\output\result.txt"),
             PathCategory::PersistentCarveOut
@@ -264,10 +261,7 @@ mod windows_cache_tests {
     }
 
     /// Run the test helper with DLL injection and the given env vars.
-    fn run_helper_with_dll(
-        args: &[&str],
-        env_vars: &[(String, String)],
-    ) -> std::process::Output {
+    fn run_helper_with_dll(args: &[&str], env_vars: &[(String, String)]) -> std::process::Output {
         let dll_path = find_shim_dll_path();
         let helper_path = find_helper_path();
         inject::launch_with_dll(&helper_path, args, &dll_path, env_vars, None, 30_000)
@@ -326,7 +320,10 @@ mod windows_cache_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             (
                 "AH_SANDBOX_PRE_APPROVED".to_string(),
                 pre_approved.to_string(),
@@ -398,16 +395,16 @@ mod windows_cache_tests {
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
             ("AH_SANDBOX_SESSION_ID".to_string(), session_id.clone()),
             ("AH_SANDBOX_IPC_PIPE".to_string(), pipe_path),
-            ("AH_SANDBOX_APPROVAL_TIMEOUT".to_string(), "5000".to_string()),
+            (
+                "AH_SANDBOX_APPROVAL_TIMEOUT".to_string(),
+                "5000".to_string(),
+            ),
             ("AH_SANDBOX_BLACKLIST".to_string(), blacklist.to_string()),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
         let output = run_helper_with_dll(
-            &[
-                "createfile",
-                r"C:\ProgramData\chocolatey\bin\tool.exe",
-            ],
+            &["createfile", r"C:\ProgramData\chocolatey\bin\tool.exe"],
             &env_vars,
         );
 

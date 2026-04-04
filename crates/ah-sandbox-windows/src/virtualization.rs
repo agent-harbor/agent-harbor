@@ -183,6 +183,9 @@ mod tests {
             vm_mode: VmMode::HyperV,
         };
         let paths = config.blacklisted_paths();
-        assert!(paths.is_empty(), "should have no blacklisted paths when containers enabled");
+        assert!(
+            paths.is_empty(),
+            "should have no blacklisted paths when containers enabled"
+        );
     }
 }

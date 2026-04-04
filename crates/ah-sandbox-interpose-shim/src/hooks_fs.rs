@@ -13,9 +13,9 @@
 
 #[cfg(windows)]
 mod windows_hooks {
+    use crate::REWRITER;
     use crate::handle_map::{self, PathInfo};
     use crate::path_rewrite::{self, PathRewriter, RewriteBypass};
-    use crate::REWRITER;
     use ah_sandbox_supervisor_proto::FsOperation;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;

@@ -38,11 +38,11 @@ pub struct AppContainerProfile {
 mod windows_impl {
     use super::*;
     use windows_sys::Win32::Foundation::S_OK;
-    use windows_sys::Win32::Security::{FreeSid, GetLengthSid, PSID};
     use windows_sys::Win32::Security::Isolation::{
         CreateAppContainerProfile, DeleteAppContainerProfile,
         DeriveAppContainerSidFromAppContainerName,
     };
+    use windows_sys::Win32::Security::{FreeSid, GetLengthSid, PSID};
 
     /// HRESULT indicating the AppContainer profile already exists.
     /// HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) = 0x800700B7
@@ -67,18 +67,10 @@ mod windows_impl {
         let display_name = format!("Agent Harbor Sandbox ({session_id})");
         let description = "Agent Harbor sandboxed process container";
 
-        let name_wide: Vec<u16> = profile_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let display_wide: Vec<u16> = display_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let desc_wide: Vec<u16> = description
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let name_wide: Vec<u16> = profile_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let display_wide: Vec<u16> =
+            display_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let desc_wide: Vec<u16> = description.encode_utf16().chain(std::iter::once(0)).collect();
 
         let mut sid: PSID = std::ptr::null_mut();
 
@@ -139,13 +131,8 @@ mod windows_impl {
     /// Removes the profile and all associated state. This should be called
     /// during session teardown. If the profile does not exist, this is a no-op
     /// (returns `Ok`).
-    pub fn delete_appcontainer_profile(
-        profile_name: &str,
-    ) -> Result<(), AppContainerError> {
-        let name_wide: Vec<u16> = profile_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+    pub fn delete_appcontainer_profile(profile_name: &str) -> Result<(), AppContainerError> {
+        let name_wide: Vec<u16> = profile_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         let hr = unsafe { DeleteAppContainerProfile(name_wide.as_ptr()) };
 
@@ -173,19 +160,12 @@ mod windows_impl {
     ///
     /// # Returns
     /// The SID as raw bytes.
-    pub fn derive_appcontainer_sid(
-        profile_name: &str,
-    ) -> Result<Vec<u8>, AppContainerError> {
-        let name_wide: Vec<u16> = profile_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+    pub fn derive_appcontainer_sid(profile_name: &str) -> Result<Vec<u8>, AppContainerError> {
+        let name_wide: Vec<u16> = profile_name.encode_utf16().chain(std::iter::once(0)).collect();
 
         let mut sid: PSID = std::ptr::null_mut();
 
-        let hr = unsafe {
-            DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid)
-        };
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid) };
 
         if hr != S_OK {
             return Err(AppContainerError::DeriveSid(format!(
@@ -227,15 +207,11 @@ pub fn create_appcontainer_profile(
 }
 
 #[cfg(not(windows))]
-pub fn delete_appcontainer_profile(
-    _profile_name: &str,
-) -> Result<(), AppContainerError> {
+pub fn delete_appcontainer_profile(_profile_name: &str) -> Result<(), AppContainerError> {
     Err(AppContainerError::NotSupported)
 }
 
 #[cfg(not(windows))]
-pub fn derive_appcontainer_sid(
-    _profile_name: &str,
-) -> Result<Vec<u8>, AppContainerError> {
+pub fn derive_appcontainer_sid(_profile_name: &str) -> Result<Vec<u8>, AppContainerError> {
     Err(AppContainerError::NotSupported)
 }

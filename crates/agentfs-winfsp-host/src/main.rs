@@ -660,10 +660,8 @@ impl FileSystemContext for AgentFsWinFsp {
             }),
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
-                let attrs = self
-                    .core
-                    .getattr(&pid, &ws_path)
-                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
                 Ok(FileSecurity {
                     reparse: false,
                     sz_security_descriptor: 0,
@@ -749,21 +747,15 @@ impl FileSystemContext for AgentFsWinFsp {
             }
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
-                let attrs = self
-                    .core
-                    .getattr(&pid, &ws_path)
-                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
                 *file_info.as_mut() = self.convert_file_info(&attrs);
 
                 let handle_id = if attrs.is_dir {
-                    self.core
-                        .opendir(&pid, &ws_path)
-                        .map_err(AgentFsWinFsp::map_fs_error)?
+                    self.core.opendir(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?
                 } else {
                     let opts = self.convert_open_options(create_options, granted_access);
-                    self.core
-                        .open(&pid, &ws_path, &opts)
-                        .map_err(AgentFsWinFsp::map_fs_error)?
+                    self.core.open(&pid, &ws_path, &opts).map_err(AgentFsWinFsp::map_fs_error)?
                 };
 
                 Ok(FileContext {
@@ -827,24 +819,16 @@ impl FileSystemContext for AgentFsWinFsp {
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
                 let handle_id = if is_dir_create {
-                    self.core
-                        .mkdir(&pid, &ws_path, 0o755)
-                        .map_err(AgentFsWinFsp::map_fs_error)?;
-                    self.core
-                        .opendir(&pid, &ws_path)
-                        .map_err(AgentFsWinFsp::map_fs_error)?
+                    self.core.mkdir(&pid, &ws_path, 0o755).map_err(AgentFsWinFsp::map_fs_error)?;
+                    self.core.opendir(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?
                 } else {
                     let mut opts = self.convert_open_options(create_options, granted_access);
                     opts.create = true;
-                    self.core
-                        .create(&pid, &ws_path, &opts)
-                        .map_err(AgentFsWinFsp::map_fs_error)?
+                    self.core.create(&pid, &ws_path, &opts).map_err(AgentFsWinFsp::map_fs_error)?
                 };
 
-                let attrs = self
-                    .core
-                    .getattr(&pid, &ws_path)
-                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
                 *file_info.as_mut() = self.convert_file_info(&attrs);
 
                 Ok(FileContext {
@@ -966,10 +950,8 @@ impl FileSystemContext for AgentFsWinFsp {
             }
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
-                let attrs = self
-                    .core
-                    .getattr(&pid, &ws_path)
-                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
                 *file_info = self.convert_file_info(&attrs);
                 Ok(())
             }
@@ -1096,9 +1078,7 @@ impl FileSystemContext for AgentFsWinFsp {
             }
             (ResolvedPath::WorkspacePath(old_ws), ResolvedPath::WorkspacePath(new_ws)) => {
                 let pid = self.get_client_pid();
-                self.core
-                    .rename(&pid, &old_ws, &new_ws)
-                    .map_err(AgentFsWinFsp::map_fs_error)
+                self.core.rename(&pid, &old_ws, &new_ws).map_err(AgentFsWinFsp::map_fs_error)
             }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
@@ -1134,10 +1114,8 @@ impl FileSystemContext for AgentFsWinFsp {
             }
             ResolvedPath::WorkspacePath(ws_path) => {
                 let pid = self.get_client_pid();
-                let attrs = self
-                    .core
-                    .getattr(&pid, &ws_path)
-                    .map_err(AgentFsWinFsp::map_fs_error)?;
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
                 *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
                 Ok(())
             }

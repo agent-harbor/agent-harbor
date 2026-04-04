@@ -30,12 +30,10 @@ mod windows_impl {
     use super::*;
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
     use windows_sys::Win32::Security::{
-        ACL, AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
-        ACL_REVISION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        SE_KERNEL_OBJECT, SetSecurityInfo,
+        ACL, ACL_REVISION, AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
+        PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::OpenProcessToken;
 
@@ -76,10 +74,7 @@ mod windows_impl {
     /// * `process` - Handle to the process whose DACL should be set.
     /// * `allowed_sids` - SIDs that should receive limited access. These are
     ///   typically the session identity SID and the launching user's SID.
-    pub fn set_process_dacl(
-        process: HANDLE,
-        allowed_sids: &[&[u8]],
-    ) -> Result<(), SecurityError> {
+    pub fn set_process_dacl(process: HANDLE, allowed_sids: &[&[u8]]) -> Result<(), SecurityError> {
         // Calculate ACL size:
         // Base ACL header: size_of::<ACL>()
         // For each ACE: sizeof(ACCESS_ALLOWED_ACE) - sizeof(u32) + GetLengthSid(sid)
@@ -118,9 +113,7 @@ mod windows_impl {
         }
 
         // Add SYSTEM ACE with full access
-        let result = unsafe {
-            AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, system_sid)
-        };
+        let result = unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, system_sid) };
         if result == 0 {
             return Err(SecurityError::AddAce(format!(
                 "AddAccessAllowedAce (SYSTEM) failed: {}",
@@ -129,8 +122,7 @@ mod windows_impl {
         }
 
         // Add ACEs for each allowed SID with limited access
-        let limited_access =
-            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE;
+        let limited_access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE;
 
         for sid_bytes in allowed_sids {
             let result = unsafe {
@@ -197,15 +189,8 @@ mod windows_impl {
 
         // Query TOKEN_USER
         let mut needed: u32 = 0;
-        let _ = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            )
-        };
+        let _ =
+            unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
 
         if needed == 0 {
             return Err(SecurityError::GetUserSid(
@@ -250,10 +235,7 @@ pub use windows_impl::*;
 // ── Non-Windows stubs ───────────────────────────────────────────────────────
 
 #[cfg(not(windows))]
-pub fn set_process_dacl(
-    _process: u64,
-    _allowed_sids: &[&[u8]],
-) -> Result<(), SecurityError> {
+pub fn set_process_dacl(_process: u64, _allowed_sids: &[&[u8]]) -> Result<(), SecurityError> {
     Err(SecurityError::NotSupported)
 }
 

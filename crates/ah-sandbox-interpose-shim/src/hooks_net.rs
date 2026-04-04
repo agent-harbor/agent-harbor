@@ -11,8 +11,8 @@
 
 #[cfg(windows)]
 mod windows_hooks {
-    use crate::config::NetPolicy;
     use crate::NET_POLICY;
+    use crate::config::NetPolicy;
     use std::ffi::c_void;
 
     // Winsock error codes
@@ -24,10 +24,7 @@ mod windows_hooks {
     const AF_INET6: i32 = 23;
 
     fn get_policy() -> NetPolicy {
-        NET_POLICY
-            .get()
-            .copied()
-            .unwrap_or(NetPolicy::LoopbackOnly)
+        NET_POLICY.get().copied().unwrap_or(NetPolicy::LoopbackOnly)
     }
 
     /// Set the last Winsock error code.

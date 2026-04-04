@@ -41,6 +41,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DistinguishedName, Error as RustlsError};
 
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
+use ah_ipc::{BoxedIpcStream, IpcListener};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -50,7 +51,6 @@ use std::{
     sync::Arc,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use ah_ipc::{BoxedIpcStream, IpcListener};
 use tokio::net::TcpListener;
 use tokio::{
     io::{ReadHalf, WriteHalf},

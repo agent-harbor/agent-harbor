@@ -12,9 +12,9 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use ah_proc_contain::ContainedProcess;
 use crate::drive_subst::{self, DriveSubstError};
 use crate::job_object::{JobObjectConfig, JobObjectContainer};
+use ah_proc_contain::ContainedProcess;
 
 /// Errors from sandbox launcher operations.
 #[derive(Debug, thiserror::Error)]
@@ -81,12 +81,7 @@ impl SandboxSession {
     /// 3. Create Job Object with resource limits
     pub fn setup(config: &LauncherConfig) -> Result<Self, LauncherError> {
         // Find available drive letter, excluding the WinFSP drive
-        let winfsp_letter = config
-            .winfsp_drive
-            .chars()
-            .next()
-            .unwrap_or('Z')
-            .to_ascii_uppercase();
+        let winfsp_letter = config.winfsp_drive.chars().next().unwrap_or('Z').to_ascii_uppercase();
         let sandbox_drive = drive_subst::find_available_subst_drive(&[winfsp_letter])?;
 
         // Create drive substitution
@@ -125,10 +120,7 @@ impl SandboxSession {
                 "AH_SANDBOX_OVERLAY_DRIVE".to_string(),
                 self.sandbox_drive.clone(),
             ),
-            (
-                "AH_SANDBOX_SESSION_ID".to_string(),
-                self.session_id.clone(),
-            ),
+            ("AH_SANDBOX_SESSION_ID".to_string(), self.session_id.clone()),
             (
                 "AH_SANDBOX_IPC_PIPE".to_string(),
                 format!(r"\\.\pipe\ah-sandbox-{}", self.session_id),
@@ -167,10 +159,7 @@ impl SandboxSession {
         }
 
         if !cache_paths.is_empty() {
-            vars.push((
-                "AH_SANDBOX_PRE_APPROVED".to_string(),
-                cache_paths.join(";"),
-            ));
+            vars.push(("AH_SANDBOX_PRE_APPROVED".to_string(), cache_paths.join(";")));
         }
         if !blacklist.is_empty() {
             vars.push(("AH_SANDBOX_BLACKLIST".to_string(), blacklist.join(";")));
@@ -187,9 +176,7 @@ impl SandboxSession {
     ) -> Result<(), LauncherError> {
         #[cfg(windows)]
         {
-            self.job
-                .assign_process(process_handle)
-                .map_err(LauncherError::JobObject)
+            self.job.assign_process(process_handle).map_err(LauncherError::JobObject)
         }
         #[cfg(not(windows))]
         {
@@ -223,9 +210,7 @@ impl SandboxSession {
         }
 
         // Step 2: Wait briefly for processes to exit
-        let _ = self
-            .job
-            .wait_empty(std::time::Duration::from_secs(5));
+        let _ = self.job.wait_empty(std::time::Duration::from_secs(5));
 
         // Step 3: Remove drive substitution
         if let Err(e) = drive_subst::remove_drive_substitution(&self.sandbox_drive) {
@@ -304,20 +289,16 @@ impl SandboxSession {
         }
 
         let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
-        let cwd_wide: Vec<u16> = working_dir
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let cwd_wide: Vec<u16> =
+            working_dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
         // Build environment block
         let env_block = build_env_block(env_vars);
 
         // Prepare DLL path
         let dll_path = interpose_dll.to_string_lossy();
-        let dll_cstring = CString::new(dll_path.as_bytes()).map_err(|e| {
-            LauncherError::Launch(format!("invalid DLL path: {e}"))
-        })?;
+        let dll_cstring = CString::new(dll_path.as_bytes())
+            .map_err(|e| LauncherError::Launch(format!("invalid DLL path: {e}")))?;
         let mut dll_ptrs: Vec<*const i8> = vec![dll_cstring.as_ptr()];
 
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
@@ -331,7 +312,7 @@ impl SandboxSession {
                 cmd_wide.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                0,              // don't inherit handles
+                0, // don't inherit handles
                 CREATE_SUSPENDED,
                 env_block.as_ptr() as *const c_void,
                 cwd_wide.as_ptr(),
@@ -364,10 +345,7 @@ impl SandboxSession {
         // Step 3: Resume the process
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
-            tracing::warn!(
-                "ResumeThread failed: {}",
-                std::io::Error::last_os_error()
-            );
+            tracing::warn!("ResumeThread failed: {}", std::io::Error::last_os_error());
         }
 
         // Close the thread handle — we only need the process handle
@@ -415,13 +393,9 @@ impl SandboxSession {
 
         // Step 3: Build command line
         let cmd_line = build_command_line(command, args);
-        let mut cmd_wide: Vec<u16> =
-            cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
-        let cwd_wide: Vec<u16> = working_dir
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd_wide: Vec<u16> =
+            working_dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
         // Build environment block
         let env_block = build_env_block(env_vars);
@@ -467,10 +441,7 @@ impl SandboxSession {
         // Step 6: Resume the process
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
-            tracing::warn!(
-                "ResumeThread failed: {}",
-                std::io::Error::last_os_error()
-            );
+            tracing::warn!("ResumeThread failed: {}", std::io::Error::last_os_error());
         }
 
         unsafe {
@@ -512,10 +483,10 @@ impl SandboxSession {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
         use windows_sys::Win32::System::Threading::{
-            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-            DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            ResumeThread, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+            STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
         };
 
         #[link(name = "detours", kind = "static")]
@@ -557,9 +528,8 @@ impl SandboxSession {
         let mut attr_list_buf: Vec<u8> = vec![0u8; attr_list_size];
         let attr_list = attr_list_buf.as_mut_ptr() as *mut c_void;
 
-        let result = unsafe {
-            InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_list_size)
-        };
+        let result =
+            unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_list_size) };
 
         if result == 0 {
             return Err(LauncherError::Launch(format!(
@@ -605,21 +575,16 @@ impl SandboxSession {
 
         // Step 4: Build command line and environment
         let cmd_line = build_command_line(command, args);
-        let mut cmd_wide: Vec<u16> =
-            cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
-        let cwd_wide: Vec<u16> = working_dir
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let mut cmd_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd_wide: Vec<u16> =
+            working_dir.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
 
         let env_block = build_env_block(env_vars);
 
         // Prepare DLL path for Detours injection
         let dll_path = interpose_dll.to_string_lossy();
-        let dll_cstring = CString::new(dll_path.as_bytes()).map_err(|e| {
-            LauncherError::Launch(format!("invalid DLL path: {e}"))
-        })?;
+        let dll_cstring = CString::new(dll_path.as_bytes())
+            .map_err(|e| LauncherError::Launch(format!("invalid DLL path: {e}")))?;
         let mut dll_ptrs: Vec<*const i8> = vec![dll_cstring.as_ptr()];
 
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -673,10 +638,7 @@ impl SandboxSession {
         // Step 7: Resume the process
         let resume_result = unsafe { ResumeThread(pi.hThread) };
         if resume_result == u32::MAX {
-            tracing::warn!(
-                "ResumeThread failed: {}",
-                std::io::Error::last_os_error()
-            );
+            tracing::warn!("ResumeThread failed: {}", std::io::Error::last_os_error());
         }
 
         unsafe {
@@ -706,9 +668,7 @@ impl LaunchedProcess {
     /// Wait for the process to exit and return its exit code.
     pub fn wait(&self) -> Result<u32, LauncherError> {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, WaitForSingleObject,
-        };
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
         let wait_result = unsafe { WaitForSingleObject(self.process_handle, u32::MAX) };
         if wait_result != WAIT_OBJECT_0 {

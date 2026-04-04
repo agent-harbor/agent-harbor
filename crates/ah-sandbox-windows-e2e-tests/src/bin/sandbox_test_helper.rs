@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Test helper binary uses println!/eprintln! to communicate with the test harness.
+#![allow(clippy::disallowed_methods)]
+
 //! Test helper binary for Windows sandbox e2e tests.
 //!
 //! This binary is launched inside the sandbox (with or without DLL injection)
@@ -159,7 +162,9 @@ fn main() {
         }
         "concurrent-io" => {
             if args.len() < 5 {
-                eprintln!("usage: sandbox_test_helper concurrent-io <directory> <threads> <iterations>");
+                eprintln!(
+                    "usage: sandbox_test_helper concurrent-io <directory> <threads> <iterations>"
+                );
                 std::process::exit(1);
             }
             let threads: usize = match args[3].parse() {
@@ -364,11 +369,11 @@ fn cmd_ntcreatefile(path: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn cmd_enum_processes() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -386,11 +391,8 @@ fn cmd_enum_processes() -> Result<(), String> {
     }
 
     loop {
-        let name_len = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
+        let name_len =
+            entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
         let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
         println!("PID:{}:{}", entry.th32ProcessID, name);
 
@@ -425,8 +427,8 @@ fn cmd_openprocess(pid: u32) -> Result<(), String> {
 #[cfg(windows)]
 fn cmd_connect(ip: &str, port: u16) -> Result<(), String> {
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR_IN, SOCK_STREAM, SOCKET_ERROR,
-        WSACleanup, WSAGetLastError, WSAStartup, WSADATA, closesocket, connect, socket,
+        AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, SOCKADDR_IN, SOCKET_ERROR, WSACleanup,
+        WSADATA, WSAGetLastError, WSAStartup, closesocket, connect, socket,
     };
 
     // Winsock error codes used below.
@@ -521,9 +523,8 @@ fn cmd_connect(ip: &str, port: u16) -> Result<(), String> {
 #[cfg(windows)]
 fn cmd_bind_port(port: u16) -> Result<(), String> {
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR_IN, SOCK_STREAM, SOCKET_ERROR,
-        WSACleanup, WSAGetLastError, WSAStartup, WSADATA, bind, closesocket, getsockname,
-        socket,
+        AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, SOCKADDR_IN, SOCKET_ERROR, WSACleanup,
+        WSADATA, WSAGetLastError, WSAStartup, bind, closesocket, getsockname, socket,
     };
 
     // Initialize Winsock
@@ -610,9 +611,8 @@ fn cmd_token_info() -> Result<(), String> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
-        GetTokenInformation, LookupPrivilegeNameW, LUID_AND_ATTRIBUTES,
-        SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_ENABLED_BY_DEFAULT,
-        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, SE_PRIVILEGE_ENABLED,
+        SE_PRIVILEGE_ENABLED_BY_DEFAULT, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
         TokenIntegrityLevel, TokenPrivileges,
     };
     use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -709,9 +709,8 @@ fn cmd_token_info() -> Result<(), String> {
             let sid = label.Label.Sid;
             let sub_auth_count = unsafe { *(sid as *const u8).add(1) } as usize;
             if sub_auth_count > 0 {
-                let sub_auth_ptr = unsafe {
-                    (sid as *const u8).add(8 + (sub_auth_count - 1) * 4) as *const u32
-                };
+                let sub_auth_ptr =
+                    unsafe { (sid as *const u8).add(8 + (sub_auth_count - 1) * 4) as *const u32 };
                 let level = unsafe { *sub_auth_ptr };
                 println!("INTEGRITY:{level}");
             }
@@ -904,8 +903,7 @@ fn cmd_concurrent_io(directory: &str, threads: usize, iterations: usize) -> Resu
     println!("CONCURRENT_IO:START:threads={threads},iterations={iterations}");
 
     // Create the base directory
-    std::fs::create_dir_all(directory)
-        .map_err(|e| format!("failed to create directory: {e}"))?;
+    std::fs::create_dir_all(directory).map_err(|e| format!("failed to create directory: {e}"))?;
 
     let dir = directory.to_string();
     let handles: Vec<_> = (0..threads)

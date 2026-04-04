@@ -675,10 +675,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         );
 
         if !status.success() {
-            anyhow::bail!(
-                "Process exited with non-zero status: {:?}",
-                status.code()
-            );
+            anyhow::bail!("Process exited with non-zero status: {:?}", status.code());
         }
 
         return Ok(());

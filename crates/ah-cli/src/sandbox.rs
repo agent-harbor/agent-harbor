@@ -1253,12 +1253,9 @@ impl SandboxRunArgs {
                 "Running command inside Windows Job Object sandbox"
             );
 
-            let exit_code = ah_sandbox_windows::run_in_job_object(
-                &command,
-                &sandbox_working_dir,
-                &env_vars,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let exit_code =
+                ah_sandbox_windows::run_in_job_object(&command, &sandbox_working_dir, &env_vars)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
 

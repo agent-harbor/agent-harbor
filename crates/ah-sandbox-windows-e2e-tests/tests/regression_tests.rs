@@ -13,10 +13,10 @@
 #[cfg(target_os = "windows")]
 mod windows_regression_tests {
     use ah_sandbox_windows::drive_subst;
+    use ah_sandbox_windows_e2e_tests::inject;
     use ah_sandbox_windows_e2e_tests::{
         create_overlay_dir, find_helper_path, find_shim_dll_path, place_overlay_file,
     };
-    use ah_sandbox_windows_e2e_tests::inject;
     use serial_test::serial;
 
     // ── Helpers ─────────────────────────────────────────────────────────
@@ -32,10 +32,7 @@ mod windows_regression_tests {
     }
 
     /// Run the test helper with DLL injection and the given env vars.
-    fn run_helper_with_dll(
-        args: &[&str],
-        env_vars: &[(String, String)],
-    ) -> std::process::Output {
+    fn run_helper_with_dll(args: &[&str], env_vars: &[(String, String)]) -> std::process::Output {
         let dll_path = find_shim_dll_path();
         let helper_path = find_helper_path();
         inject::launch_with_dll(&helper_path, args, &dll_path, env_vars, None, 30_000)
@@ -96,7 +93,12 @@ mod windows_regression_tests {
     fn e2e_windows_overlay_read_confirms_hooks() {
         let overlay_dir = create_overlay_dir();
         let test_content = b"regression-overlay-test-data";
-        place_overlay_file(overlay_dir.path(), "C", "regression_check.txt", test_content);
+        place_overlay_file(
+            overlay_dir.path(),
+            "C",
+            "regression_check.txt",
+            test_content,
+        );
 
         let drive = setup_overlay_drive(overlay_dir.path());
 
@@ -109,8 +111,7 @@ mod windows_regression_tests {
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
-        let output =
-            run_helper_with_dll(&["createfile", r"C:\regression_check.txt"], &env_vars);
+        let output = run_helper_with_dll(&["createfile", r"C:\regression_check.txt"], &env_vars);
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 
@@ -150,8 +151,7 @@ mod windows_regression_tests {
         ];
 
         // Use ntcreatefile which prepends \\?\ prefix
-        let output =
-            run_helper_with_dll(&["ntcreatefile", r"C:\extpath.txt"], &env_vars);
+        let output = run_helper_with_dll(&["ntcreatefile", r"C:\extpath.txt"], &env_vars);
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 
@@ -189,7 +189,12 @@ mod windows_regression_tests {
         long_rel.push_str("\\longfile.txt");
 
         let test_content = b"long-path-test-data";
-        place_overlay_file(overlay_dir.path(), "C", &long_rel.replace('\\', "/"), test_content);
+        place_overlay_file(
+            overlay_dir.path(),
+            "C",
+            &long_rel.replace('\\', "/"),
+            test_content,
+        );
 
         let drive = setup_overlay_drive(overlay_dir.path());
 
@@ -241,12 +246,7 @@ mod windows_regression_tests {
         for i in 0..4 {
             let content = format!("concurrent-test-{i}");
             let name = format!("concurrent_{i}.txt");
-            place_overlay_file(
-                overlay_dir.path(),
-                "C",
-                &name,
-                content.as_bytes(),
-            );
+            place_overlay_file(overlay_dir.path(), "C", &name, content.as_bytes());
         }
 
         let drive = setup_overlay_drive(overlay_dir.path());
@@ -283,18 +283,14 @@ mod windows_regression_tests {
             })
             .collect();
 
-        let results: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().expect("thread panicked"))
-            .collect();
+        let results: Vec<_> =
+            handles.into_iter().map(|h| h.join().expect("thread panicked")).collect();
 
         let _ = drive_subst::remove_drive_substitution(&drive);
 
         // All processes should have succeeded
         for (i, result) in results.iter().enumerate() {
-            let output = result
-                .as_ref()
-                .unwrap_or_else(|e| panic!("helper {i} failed: {e}"));
+            let output = result.as_ref().unwrap_or_else(|e| panic!("helper {i} failed: {e}"));
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -330,7 +326,11 @@ mod windows_regression_tests {
 
         // Write a file at C:\regression_write.txt — should end up in overlay
         let output = run_helper_with_dll(
-            &["write-file", r"C:\regression_write.txt", "written-inside-sandbox"],
+            &[
+                "write-file",
+                r"C:\regression_write.txt",
+                "written-inside-sandbox",
+            ],
             &env_vars,
         );
 
@@ -349,8 +349,8 @@ mod windows_regression_tests {
             overlay_file.display()
         );
 
-        let content = std::fs::read_to_string(&overlay_file)
-            .expect("should be able to read overlay file");
+        let content =
+            std::fs::read_to_string(&overlay_file).expect("should be able to read overlay file");
         assert_eq!(
             content, "written-inside-sandbox",
             "overlay file content should match what was written"

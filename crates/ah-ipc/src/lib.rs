@@ -47,13 +47,8 @@ impl IpcListener {
         #[cfg(windows)]
         {
             let pipe_name = to_pipe_name(path);
-            let pending = ServerOptions::new()
-                .first_pipe_instance(true)
-                .create(&pipe_name)?;
-            Ok(Self {
-                pipe_name,
-                pending,
-            })
+            let pending = ServerOptions::new().first_pipe_instance(true).create(&pipe_name)?;
+            Ok(Self { pipe_name, pending })
         }
     }
 

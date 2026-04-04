@@ -77,23 +77,15 @@ mod resource_unit_tests {
             launcher_pid: 9999,
         };
 
-        registry
-            .register(record.clone())
-            .unwrap_or_else(|_| panic!("register failed"));
+        registry.register(record.clone()).unwrap_or_else(|_| panic!("register failed"));
 
-        let sessions = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed"));
+        let sessions = registry.list().unwrap_or_else(|_| panic!("list failed"));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0], record);
 
-        registry
-            .deregister("rt-1")
-            .unwrap_or_else(|_| panic!("deregister failed"));
+        registry.deregister("rt-1").unwrap_or_else(|_| panic!("deregister failed"));
 
-        let sessions = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed"));
+        let sessions = registry.list().unwrap_or_else(|_| panic!("list failed"));
         assert!(sessions.is_empty());
     }
 
@@ -120,18 +112,14 @@ mod resource_unit_tests {
             launcher_pid: u32::MAX, // extremely unlikely to be a real PID
         };
 
-        registry
-            .register(record)
-            .unwrap_or_else(|_| panic!("register failed"));
+        registry.register(record).unwrap_or_else(|_| panic!("register failed"));
 
         let result = cleanup_orphaned_sessions_with_registry(&registry)
             .unwrap_or_else(|_| panic!("cleanup failed"));
 
         assert_eq!(result.sessions_cleaned, 1);
 
-        let remaining = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed"));
+        let remaining = registry.list().unwrap_or_else(|_| panic!("list failed"));
         assert!(remaining.is_empty());
     }
 
@@ -150,8 +138,8 @@ mod resource_unit_tests {
 mod windows_resource_tests {
     use ah_sandbox_windows::job_object::{CpuRateLimit, JobObjectConfig, JobObjectContainer};
     use ah_sandbox_windows::session_registry::{SessionRecord, SessionRegistry};
-    use ah_sandbox_windows_e2e_tests::inject;
     use ah_sandbox_windows_e2e_tests::find_helper_path;
+    use ah_sandbox_windows_e2e_tests::inject;
     use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
     /// Test that CPU rate control with hard cap can be applied to a Job Object.
@@ -173,15 +161,17 @@ mod windows_resource_tests {
             inject::launch_plain(&helper_str, &["echo", "cpu-test"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
-        job.assign_process(process.raw())
-            .expect("failed to assign process to job");
+        job.assign_process(process.raw()).expect("failed to assign process to job");
 
         inject::resume_thread(thread.raw()).expect("failed to resume thread");
 
         let exit_code =
             inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
 
-        assert_eq!(exit_code, 0, "process should exit successfully with CPU rate limit applied");
+        assert_eq!(
+            exit_code, 0,
+            "process should exit successfully with CPU rate limit applied"
+        );
     }
 
     /// Test that CPU rate control with weight can be applied.
@@ -202,15 +192,17 @@ mod windows_resource_tests {
             inject::launch_plain(&helper_str, &["echo", "weight-test"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
-        job.assign_process(process.raw())
-            .expect("failed to assign process to job");
+        job.assign_process(process.raw()).expect("failed to assign process to job");
 
         inject::resume_thread(thread.raw()).expect("failed to resume thread");
 
         let exit_code =
             inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
 
-        assert_eq!(exit_code, 0, "process should exit successfully with CPU weight applied");
+        assert_eq!(
+            exit_code, 0,
+            "process should exit successfully with CPU weight applied"
+        );
     }
 
     /// Test that Job Object metrics report non-zero values after running a process.
@@ -228,8 +220,7 @@ mod windows_resource_tests {
             inject::launch_plain(&helper_str, &["cpu-spin", "1"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
-        job.assign_process(process.raw())
-            .expect("failed to assign process to job");
+        job.assign_process(process.raw()).expect("failed to assign process to job");
 
         inject::resume_thread(thread.raw()).expect("failed to resume thread");
 
@@ -277,8 +268,7 @@ mod windows_resource_tests {
         )
         .expect("failed to launch process");
 
-        job.assign_process(process.raw())
-            .expect("failed to assign process to job");
+        job.assign_process(process.raw()).expect("failed to assign process to job");
 
         inject::resume_thread(thread.raw()).expect("failed to resume thread");
 
@@ -318,8 +308,7 @@ mod windows_resource_tests {
 
         registry.register(record).expect("register failed");
 
-        let result = cleanup_orphaned_sessions_with_registry(&registry)
-            .expect("cleanup failed");
+        let result = cleanup_orphaned_sessions_with_registry(&registry).expect("cleanup failed");
 
         assert_eq!(
             result.sessions_cleaned, 1,
@@ -327,7 +316,10 @@ mod windows_resource_tests {
         );
 
         let remaining = registry.list().expect("list failed");
-        assert!(remaining.is_empty(), "registry should be empty after cleanup");
+        assert!(
+            remaining.is_empty(),
+            "registry should be empty after cleanup"
+        );
     }
 
     /// Test that the session registry persists across open/close cycles.

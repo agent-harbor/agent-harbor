@@ -34,11 +34,6 @@ mod hooks_net;
 #[cfg(all(windows, not(test)))]
 mod hooks_proc;
 
-use config::NetPolicy;
-use once_cell::sync::OnceCell;
-use path_rewrite::PathRewriter;
-use supervisor_client::SupervisorClient;
-
 /// Port window configuration for session port isolation.
 #[derive(Debug, Clone, Copy)]
 pub struct PortWindow {
@@ -48,10 +43,22 @@ pub struct PortWindow {
     pub count: u16,
 }
 
+// Global state used by hook modules and public query functions.
+// On non-Windows these are unused but must exist for the public API to compile.
+#[cfg_attr(not(windows), allow(unused_imports))]
+use config::NetPolicy;
+use once_cell::sync::OnceCell;
+#[cfg_attr(not(windows), allow(unused_imports))]
+use path_rewrite::PathRewriter;
+#[cfg_attr(not(windows), allow(unused_imports))]
+use supervisor_client::SupervisorClient;
+
 /// Global path rewriter, initialized from env vars during DLL attach.
+#[cfg_attr(not(windows), allow(dead_code))]
 static REWRITER: OnceCell<PathRewriter> = OnceCell::new();
 
 /// Global network policy, initialized from env vars during DLL attach.
+#[cfg_attr(not(windows), allow(dead_code))]
 static NET_POLICY: OnceCell<NetPolicy> = OnceCell::new();
 
 /// Global port window configuration for session port isolation (M4).
@@ -62,6 +69,8 @@ static PORT_WINDOW: OnceCell<Option<PortWindow>> = OnceCell::new();
 /// `None` when dynamic approval is disabled (backward compatible with M0/M1/M2).
 static SUPERVISOR_CLIENT: OnceCell<Option<SupervisorClient>> = OnceCell::new();
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::disallowed_methods)] // DLL shim uses eprintln for debug output
 fn debug(msg: &str) {
     let enabled = std::env::var("AH_SANDBOX_LOG")
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
@@ -77,9 +86,7 @@ fn debug(msg: &str) {
 /// port falls within the configured window `[base, base + count)`.
 pub fn check_port_allowed(port: u16) -> bool {
     match PORT_WINDOW.get() {
-        Some(Some(pw)) => {
-            port >= pw.base && port < pw.base.saturating_add(pw.count)
-        }
+        Some(Some(pw)) => port >= pw.base && port < pw.base.saturating_add(pw.count),
         // Port window disabled or not yet initialized — allow all
         _ => true,
     }
@@ -91,9 +98,7 @@ pub fn check_port_allowed(port: u16) -> bool {
 /// If the port window is disabled, returns the original port unchanged.
 pub fn rewrite_port(original_port: u16) -> u16 {
     match PORT_WINDOW.get() {
-        Some(Some(pw)) if pw.count > 0 => {
-            pw.base.wrapping_add(original_port % pw.count)
-        }
+        Some(Some(pw)) if pw.count > 0 => pw.base.wrapping_add(original_port % pw.count),
         _ => original_port,
     }
 }
@@ -302,7 +307,7 @@ mod port_window_tests {
     #[test]
     fn test_port_allowed_at_boundary() {
         // base=10000, count=100: window is [10000, 10100)
-        assert!(compute_port_allowed(10000, 10000, 100));  // lower bound inclusive
+        assert!(compute_port_allowed(10000, 10000, 100)); // lower bound inclusive
         assert!(!compute_port_allowed(10100, 10000, 100)); // upper bound exclusive
     }
 

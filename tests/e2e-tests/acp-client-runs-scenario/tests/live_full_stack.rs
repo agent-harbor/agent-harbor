@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 use ci_skip_tracker::{skip, skip_if_path_missing};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{debug, info};
 
 /// Initialize test tracing
@@ -52,7 +52,10 @@ fn scenarios_dir() -> PathBuf {
 }
 
 /// Helper to send a JSON-RPC message
-async fn send_json_rpc(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: Value) -> Result<()> {
+async fn send_json_rpc(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    msg: Value,
+) -> Result<()> {
     let line = serde_json::to_string(&msg)?;
     writer.write_all(line.as_bytes()).await?;
     writer.write_all(b"\n").await?;
@@ -60,7 +63,9 @@ async fn send_json_rpc(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: Value
 }
 
 /// Helper to receive a JSON-RPC message
-async fn recv_json_rpc(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Result<Value> {
+async fn recv_json_rpc(
+    reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>,
+) -> Result<Value> {
     let mut line = String::new();
     reader.read_line(&mut line).await?;
     if line.is_empty() {
@@ -72,7 +77,7 @@ async fn recv_json_rpc(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) 
 
 /// Helper to drain session updates until prompt response
 async fn drain_until_prompt_response(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>,
     timeout_secs: u64,
 ) -> Result<Vec<Value>> {
     let mut updates = Vec::new();
@@ -151,7 +156,7 @@ async fn e2e_full_stack_simple_response() -> Result<()> {
 
     // Connect to access-point
     let stream = orchestrator.connect().await?;
-    let (read, write) = stream.into_split();
+    let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
 
@@ -318,7 +323,7 @@ async fn e2e_full_stack_tool_calls() -> Result<()> {
 
     // Connect to access-point
     let stream = orchestrator.connect().await?;
-    let (read, write) = stream.into_split();
+    let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
 
@@ -480,7 +485,7 @@ async fn e2e_full_stack_cross_style() -> Result<()> {
 
     // Connect to access-point
     let stream = orchestrator.connect().await?;
-    let (read, write) = stream.into_split();
+    let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
 
@@ -620,7 +625,7 @@ async fn e2e_full_stack_error_propagation() -> Result<()> {
 
     // Connect to access-point
     let stream = orchestrator.connect().await?;
-    let (read, write) = stream.into_split();
+    let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
 

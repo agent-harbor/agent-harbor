@@ -335,9 +335,7 @@ pub mod special {
             }
             Err(e) if e.raw_os_error() == Some(50) => {
                 // ERROR_NOT_SUPPORTED — expected on WinFSP
-                println!(
-                    "link not supported on this filesystem (expected on WinFSP), continuing"
-                );
+                println!("link not supported on this filesystem (expected on WinFSP), continuing");
                 false
             }
             Err(e) => {

@@ -83,9 +83,7 @@ impl SessionRegistry {
     pub fn register(&self, record: SessionRecord) -> Result<(), RegistryError> {
         self.with_exclusive_lock(|registry| {
             // Remove any existing entry with the same session_id
-            registry
-                .sessions
-                .retain(|s| s.session_id != record.session_id);
+            registry.sessions.retain(|s| s.session_id != record.session_id);
             registry.sessions.push(record);
             Ok(())
         })
@@ -202,7 +200,7 @@ impl SessionRegistry {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
-            LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
+            LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, UnlockFileEx,
         };
         use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -274,8 +272,7 @@ impl SessionRegistry {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
 
         // Acquire shared lock (flags = 0 for shared)
-        let result =
-            unsafe { LockFileEx(handle, 0, 0, u32::MAX, u32::MAX, &mut overlapped) };
+        let result = unsafe { LockFileEx(handle, 0, 0, u32::MAX, u32::MAX, &mut overlapped) };
 
         if result == 0 {
             return Err(RegistryError::LockFailed(format!(
@@ -316,7 +313,7 @@ mod tests {
         assert!(json.is_ok());
 
         let deserialized: Result<SessionRecord, _> =
-            serde_json::from_str(&json.as_deref().unwrap_or(""));
+            serde_json::from_str(json.as_deref().unwrap_or(""));
         assert!(deserialized.is_ok());
         assert_eq!(deserialized.unwrap_or_else(|_| record.clone()), record);
     }
@@ -360,19 +357,13 @@ mod tests {
             .unwrap_or_else(|_| panic!("register s2 failed"));
 
         // List should return both
-        let sessions = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed"));
+        let sessions = registry.list().unwrap_or_else(|_| panic!("list failed"));
         assert_eq!(sessions.len(), 2);
 
         // Deregister one
-        registry
-            .deregister("s1")
-            .unwrap_or_else(|_| panic!("deregister s1 failed"));
+        registry.deregister("s1").unwrap_or_else(|_| panic!("deregister s1 failed"));
 
-        let sessions = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed after deregister"));
+        let sessions = registry.list().unwrap_or_else(|_| panic!("list failed after deregister"));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, "s2");
     }
@@ -422,16 +413,12 @@ mod tests {
             launcher_pid: 200,
         };
 
-        registry
-            .register(record1)
-            .unwrap_or_else(|_| panic!("register 1 failed"));
+        registry.register(record1).unwrap_or_else(|_| panic!("register 1 failed"));
         registry
             .register(record2.clone())
             .unwrap_or_else(|_| panic!("register 2 failed"));
 
-        let sessions = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed"));
+        let sessions = registry.list().unwrap_or_else(|_| panic!("list failed"));
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].sandbox_drive, "R:");
         assert_eq!(sessions[0].launcher_pid, 200);

@@ -38,9 +38,7 @@ pub enum ConPtyError {
 mod windows_impl {
     use super::*;
     use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_OK,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_OK};
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
     // ConPTY APIs are not in windows-sys 0.60, so we declare them manually.
@@ -175,13 +173,7 @@ mod windows_impl {
             let mut hpc: HPCON = std::ptr::null_mut();
 
             let hr = unsafe {
-                CreatePseudoConsole(
-                    size,
-                    child_input.raw(),
-                    child_output.raw(),
-                    0,
-                    &mut hpc,
-                )
+                CreatePseudoConsole(size, child_input.raw(), child_output.raw(), 0, &mut hpc)
             };
 
             if hr != S_OK {

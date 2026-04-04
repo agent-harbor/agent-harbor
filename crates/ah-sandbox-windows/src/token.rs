@@ -76,13 +76,11 @@ mod windows_impl {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{HANDLE, LUID};
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, GetTokenInformation,
-        LookupPrivilegeNameW, LookupPrivilegeValueW, SetTokenInformation,
-        DISABLE_MAX_PRIVILEGE, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
-        SE_PRIVILEGE_ENABLED_BY_DEFAULT, SID_AND_ATTRIBUTES,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
-        TokenIntegrityLevel, TokenPrivileges,
+        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation, LUID_AND_ATTRIBUTES,
+        LookupPrivilegeNameW, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        SE_PRIVILEGE_ENABLED_BY_DEFAULT, SID_AND_ATTRIBUTES, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenIntegrityLevel, TokenPrivileges,
     };
     use windows_sys::Win32::System::Threading::OpenProcessToken;
 
@@ -104,8 +102,10 @@ mod windows_impl {
     const LOW_INTEGRITY_SID: [u8; 12] = [
         0x01, // Revision
         0x01, // SubAuthorityCount
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, // IdentifierAuthority (SECURITY_MANDATORY_LABEL_AUTHORITY = {0,0,0,0,0,16})
-        0x00, 0x10, 0x00, 0x00, // SubAuthority[0] = 4096 (SECURITY_MANDATORY_LOW_RID) in little-endian
+        0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, // IdentifierAuthority (SECURITY_MANDATORY_LABEL_AUTHORITY = {0,0,0,0,0,16})
+        0x00, 0x10, 0x00,
+        0x00, // SubAuthority[0] = 4096 (SECURITY_MANDATORY_LOW_RID) in little-endian
     ];
 
     /// SECURITY_MANDATORY_LOW_RID value.
@@ -154,12 +154,12 @@ mod windows_impl {
             CreateRestrictedToken(
                 process_token.raw(),
                 DISABLE_MAX_PRIVILEGE,
-                0,                  // number of SIDs to disable
-                std::ptr::null(),   // SIDs to disable
-                0,                  // number of privileges to delete
-                std::ptr::null(),   // privileges to delete
-                0,                  // number of restricting SIDs
-                std::ptr::null(),   // restricting SIDs
+                0,                // number of SIDs to disable
+                std::ptr::null(), // SIDs to disable
+                0,                // number of privileges to delete
+                std::ptr::null(), // privileges to delete
+                0,                // number of restricting SIDs
+                std::ptr::null(), // restricting SIDs
                 &mut restricted_token,
             )
         };
@@ -215,13 +215,7 @@ mod windows_impl {
         // First call to determine required buffer size
         let mut needed: u32 = 0;
         let _ = unsafe {
-            GetTokenInformation(
-                token,
-                TokenPrivileges,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            )
+            GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut needed)
         };
 
         if needed == 0 {
@@ -327,9 +321,8 @@ mod windows_impl {
         }
 
         // Sub-authorities start at offset 8 (after revision + count + authority)
-        let sub_auth_ptr = unsafe {
-            (sid as *const u8).add(8 + (sub_authority_count - 1) * 4) as *const u32
-        };
+        let sub_auth_ptr =
+            unsafe { (sid as *const u8).add(8 + (sub_authority_count - 1) * 4) as *const u32 };
         let integrity_level = unsafe { *sub_auth_ptr };
 
         Ok(integrity_level)
@@ -350,12 +343,7 @@ mod windows_impl {
         let mut name_len = name_buf.len() as u32;
 
         let result = unsafe {
-            LookupPrivilegeNameW(
-                std::ptr::null(),
-                luid,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-            )
+            LookupPrivilegeNameW(std::ptr::null(), luid, name_buf.as_mut_ptr(), &mut name_len)
         };
 
         if result == 0 {
@@ -370,10 +358,7 @@ mod windows_impl {
 
     /// Look up a privilege LUID from a name.
     pub fn lookup_privilege_value(privilege_name: &str) -> Result<LUID, TokenError> {
-        let wide_name: Vec<u16> = privilege_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide_name: Vec<u16> = privilege_name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut luid: LUID = LUID {
             LowPart: 0,
             HighPart: 0,

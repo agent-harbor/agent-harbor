@@ -145,9 +145,18 @@ pub fn resolve_path(pattern: &str) -> Option<String> {
                 // Malformed pattern or empty var name
                 return None;
             }
-            // Look up the environment variable
-            match std::env::var(&var_name) {
-                Ok(value) => result.push_str(&value),
+            // Look up the environment variable, with cross-platform fallbacks
+            // so tests can run on Linux where Windows env vars aren't set.
+            let value = std::env::var(&var_name).or_else(|_| match var_name.as_str() {
+                "USERPROFILE" => std::env::var("HOME"),
+                "LOCALAPPDATA" => std::env::var("XDG_CACHE_HOME")
+                    .or_else(|_| std::env::var("HOME").map(|h| format!("{}/.local/share", h))),
+                "APPDATA" => std::env::var("XDG_CONFIG_HOME")
+                    .or_else(|_| std::env::var("HOME").map(|h| format!("{}/.config", h))),
+                _ => Err(std::env::VarError::NotPresent),
+            });
+            match value {
+                Ok(v) => result.push_str(&v),
                 Err(_) => return None,
             }
         } else {

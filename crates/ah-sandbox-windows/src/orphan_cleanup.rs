@@ -67,9 +67,12 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_process_alive(_pid: u32) -> bool {
-    // On non-Windows, we can't check. Assume alive.
-    true
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // Check if /proc/<pid> exists to determine if the process is running.
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Clean up resources for a single orphaned session.
@@ -167,15 +170,11 @@ mod tests {
         // Register a session with a PID that definitely doesn't exist
         // (PID 4294967295 is u32::MAX, extremely unlikely to be running)
         let dead_record = make_record("dead-session", u32::MAX);
-        registry
-            .register(dead_record)
-            .unwrap_or_else(|_| panic!("register failed"));
+        registry.register(dead_record).unwrap_or_else(|_| panic!("register failed"));
 
         // Register a session with the current process PID (alive)
         let alive_record = make_record("alive-session", std::process::id());
-        registry
-            .register(alive_record)
-            .unwrap_or_else(|_| panic!("register failed"));
+        registry.register(alive_record).unwrap_or_else(|_| panic!("register failed"));
 
         let result = cleanup_orphaned_sessions_with_registry(&registry)
             .unwrap_or_else(|_| panic!("cleanup failed"));
@@ -184,9 +183,7 @@ mod tests {
         assert_eq!(result.sessions_cleaned, 1);
 
         // Only the alive session should remain
-        let remaining = registry
-            .list()
-            .unwrap_or_else(|_| panic!("list failed"));
+        let remaining = registry.list().unwrap_or_else(|_| panic!("list failed"));
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].session_id, "alive-session");
     }

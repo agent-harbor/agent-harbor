@@ -34,8 +34,7 @@ mod windows_tests {
                 .expect("failed to launch process");
 
         // Assign to job before resuming
-        job.assign_process(process.raw())
-            .expect("failed to assign process to job");
+        job.assign_process(process.raw()).expect("failed to assign process to job");
 
         // Verify the process is in the job
         assert!(
@@ -49,7 +48,10 @@ mod windows_tests {
         let exit_code =
             inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
 
-        assert_eq!(exit_code, 0, "cmd.exe /C echo hello should exit with code 0");
+        assert_eq!(
+            exit_code, 0,
+            "cmd.exe /C echo hello should exit with code 0"
+        );
     }
 
     // ── Test 2: Job Object kill on close ────────────────────────────────
@@ -67,12 +69,10 @@ mod windows_tests {
         .expect("failed to launch long-running process");
 
         {
-            let job =
-                JobObjectContainer::create("test-job-kill", &JobObjectConfig::default())
-                    .expect("failed to create job object");
+            let job = JobObjectContainer::create("test-job-kill", &JobObjectConfig::default())
+                .expect("failed to create job object");
 
-            job.assign_process(process.raw())
-                .expect("failed to assign process to job");
+            job.assign_process(process.raw()).expect("failed to assign process to job");
 
             inject::resume_thread(thread.raw()).expect("failed to resume thread");
 
@@ -105,8 +105,8 @@ mod windows_tests {
         let overlay_dir = create_overlay_dir();
 
         // Find an available drive letter
-        let drive = drive_subst::find_available_subst_drive(&[])
-            .expect("no available drive letter");
+        let drive =
+            drive_subst::find_available_subst_drive(&[]).expect("no available drive letter");
 
         let target = overlay_dir.path().to_string_lossy().to_string();
 
@@ -139,9 +139,7 @@ mod windows_tests {
     /// Set up a drive substitution pointing at the overlay directory.
     /// Returns (drive_letter_with_colon, overlay_dir).
     /// Caller must call `remove_drive_substitution` to clean up.
-    fn setup_overlay_drive(
-        overlay_dir: &std::path::Path,
-    ) -> String {
+    fn setup_overlay_drive(overlay_dir: &std::path::Path) -> String {
         let drive = drive_subst::find_available_subst_drive(&[])
             .expect("no available drive letter for test");
 
@@ -153,10 +151,7 @@ mod windows_tests {
     }
 
     /// Run the test helper with DLL injection and the given env vars.
-    fn run_helper_with_dll(
-        args: &[&str],
-        env_vars: &[(String, String)],
-    ) -> std::process::Output {
+    fn run_helper_with_dll(args: &[&str], env_vars: &[(String, String)]) -> std::process::Output {
         let dll_path = find_shim_dll_path();
         let helper_path = find_helper_path();
 
@@ -190,7 +185,10 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-createfile".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-createfile".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -226,12 +224,14 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-getfinalpath".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-getfinalpath".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
-        let output =
-            run_helper_with_dll(&["getfinalpath", r"C:\reversefile.txt"], &env_vars);
+        let output = run_helper_with_dll(&["getfinalpath", r"C:\reversefile.txt"], &env_vars);
 
         // Clean up drive substitution
         let _ = drive_subst::remove_drive_substitution(&drive);
@@ -256,17 +256,12 @@ mod windows_tests {
         // GetFinalPathNameByHandleW with the hook should reverse-translate
         // S:\C\reversefile.txt back to the host path. The exact form depends
         // on whether the reverse hook fires. At minimum, verify we got a path.
-        let final_path_line = stdout
-            .lines()
-            .find(|l| l.starts_with("FINALPATH:"))
-            .unwrap_or("");
+        let final_path_line = stdout.lines().find(|l| l.starts_with("FINALPATH:")).unwrap_or("");
         let final_path = final_path_line.strip_prefix("FINALPATH:").unwrap_or("");
 
         // The path should not start with the overlay drive letter (after \\?\)
         // e.g., it should NOT be \\?\S:\C\reversefile.txt
-        let stripped = final_path
-            .strip_prefix(r"\\?\")
-            .unwrap_or(final_path);
+        let stripped = final_path.strip_prefix(r"\\?\").unwrap_or(final_path);
         assert!(
             !stripped.starts_with(&format!("{}\\", overlay_letter)),
             "final path should not show overlay drive. got={final_path}, stderr={stderr}"
@@ -288,7 +283,10 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-ntcreatefile".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-ntcreatefile".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
@@ -323,10 +321,8 @@ mod windows_tests {
         let baseline_stdout = String::from_utf8_lossy(&baseline.stdout);
 
         // Count PIDs in baseline — should have many processes
-        let baseline_pids: Vec<&str> = baseline_stdout
-            .lines()
-            .filter(|l| l.starts_with("PID:"))
-            .collect();
+        let baseline_pids: Vec<&str> =
+            baseline_stdout.lines().filter(|l| l.starts_with("PID:")).collect();
         assert!(
             baseline_pids.len() > 5,
             "baseline should show many host processes, got {}",
@@ -342,7 +338,10 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-enum-proc".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-enum-proc".to_string(),
+            ),
             ("AH_SANDBOX_COHORT_PIDS".to_string(), String::new()),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
@@ -360,10 +359,7 @@ mod windows_tests {
         );
 
         // The sandboxed process should see far fewer processes
-        let sandboxed_pids: Vec<&str> = stdout
-            .lines()
-            .filter(|l| l.starts_with("PID:"))
-            .collect();
+        let sandboxed_pids: Vec<&str> = stdout.lines().filter(|l| l.starts_with("PID:")).collect();
 
         assert!(
             sandboxed_pids.len() < baseline_pids.len(),
@@ -399,7 +395,10 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-openprocess".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-openprocess".to_string(),
+            ),
             ("AH_SANDBOX_COHORT_PIDS".to_string(), String::new()),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
@@ -449,14 +448,19 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-net-loopback".to_string()),
-            ("AH_SANDBOX_NET_POLICY".to_string(), "loopback_only".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-net-loopback".to_string(),
+            ),
+            (
+                "AH_SANDBOX_NET_POLICY".to_string(),
+                "loopback_only".to_string(),
+            ),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];
 
         // Test 1: External connection should be blocked
-        let output_external =
-            run_helper_with_dll(&["connect", "8.8.8.8", "53"], &env_vars);
+        let output_external = run_helper_with_dll(&["connect", "8.8.8.8", "53"], &env_vars);
 
         let stdout_ext = String::from_utf8_lossy(&output_external.stdout);
         let stderr_ext = String::from_utf8_lossy(&output_external.stderr);
@@ -513,7 +517,10 @@ mod windows_tests {
 
         let env_vars = vec![
             ("AH_SANDBOX_OVERLAY_DRIVE".to_string(), drive.clone()),
-            ("AH_SANDBOX_SESSION_ID".to_string(), "test-net-block-all".to_string()),
+            (
+                "AH_SANDBOX_SESSION_ID".to_string(),
+                "test-net-block-all".to_string(),
+            ),
             ("AH_SANDBOX_NET_POLICY".to_string(), "block_all".to_string()),
             ("AH_SANDBOX_LOG".to_string(), "1".to_string()),
         ];

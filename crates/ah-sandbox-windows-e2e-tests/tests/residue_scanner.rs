@@ -34,9 +34,8 @@ mod residue_tests {
             let drive_wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
 
             let mut buf = [0u16; 1024];
-            let len = unsafe {
-                QueryDosDeviceW(drive_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
-            };
+            let len =
+                unsafe { QueryDosDeviceW(drive_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
 
             if len == 0 {
                 // Drive letter not defined — expected for most letters
@@ -45,10 +44,7 @@ mod residue_tests {
 
             // QueryDosDeviceW returns multi-sz (double-null terminated)
             // Parse the first string
-            let target_len = buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(len as usize);
+            let target_len = buf.iter().position(|&c| c == 0).unwrap_or(len as usize);
             let target = String::from_utf16_lossy(&buf[..target_len]);
 
             // Check if this looks like a sandbox overlay target.
@@ -218,7 +214,7 @@ mod residue_tests {
     fn verify_no_sandbox_appcontainer_profiles() {
         use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
         use windows_sys::Win32::System::Registry::{
-            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ,
+            HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
         };
 
         let subkey = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
@@ -293,13 +289,9 @@ mod residue_tests {
 
     fn session_registry_path() -> PathBuf {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            PathBuf::from(local_app_data)
-                .join("AgentHarbor")
-                .join("sandbox-sessions.json")
+            PathBuf::from(local_app_data).join("AgentHarbor").join("sandbox-sessions.json")
         } else {
-            std::env::temp_dir()
-                .join("AgentHarbor")
-                .join("sandbox-sessions.json")
+            std::env::temp_dir().join("AgentHarbor").join("sandbox-sessions.json")
         }
     }
 }

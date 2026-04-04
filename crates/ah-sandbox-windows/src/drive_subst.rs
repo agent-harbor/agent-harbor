@@ -47,9 +47,7 @@ pub fn create_drive_substitution(drive: &str, target: &str) -> Result<(), DriveS
 /// Remove a drive substitution mapping.
 #[cfg(windows)]
 pub fn remove_drive_substitution(drive: &str) -> Result<(), DriveSubstError> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        DDD_REMOVE_DEFINITION, DefineDosDeviceW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{DDD_REMOVE_DEFINITION, DefineDosDeviceW};
 
     let drive_wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
 

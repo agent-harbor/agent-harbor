@@ -16,9 +16,7 @@
 #![allow(clippy::unnecessary_wraps)]
 
 use crate::policy::PolicyStore;
-use ah_sandbox_supervisor_proto::{
-    AccessRequest, AccessResponse, Decision, PIPE_PREFIX, deserialize_message, serialize_message,
-};
+use ah_sandbox_supervisor_proto::{AccessRequest, AccessResponse, Decision, PIPE_PREFIX};
 use std::sync::{Arc, Mutex};
 
 /// Errors that can occur during supervisor operation.
@@ -146,9 +144,7 @@ impl Supervisor {
             // Process requests on this connection
             match self.process_connection(pipe) {
                 Ok(()) => {}
-                Err(SupervisorError::Io(ref e))
-                    if e.kind() == std::io::ErrorKind::BrokenPipe =>
-                {
+                Err(SupervisorError::Io(ref e)) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                     // Client disconnected, wait for next connection
                 }
                 Err(e) => {
@@ -188,9 +184,7 @@ impl Supervisor {
             // Read data from the pipe with a 10-second timeout
             let data = match read_pipe_data_overlapped(pipe, 10_000) {
                 Ok(d) => d,
-                Err(SupervisorError::Io(ref e))
-                    if e.kind() == std::io::ErrorKind::TimedOut =>
-                {
+                Err(SupervisorError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
                     break; // Timeout -- no more data coming
                 }
                 Err(e) => return Err(e),
@@ -530,11 +524,9 @@ fn connect_named_pipe_overlapped(handle: HANDLE, timeout_ms: u32) -> Result<(), 
                 }
             }
             // ERROR_PIPE_CONNECTED (535): client already connected
-            535 => {
-                unsafe {
-                    CloseHandle(event);
-                }
-            }
+            535 => unsafe {
+                CloseHandle(event);
+            },
             _ => {
                 unsafe {
                     CloseHandle(event);
@@ -615,8 +607,7 @@ fn read_pipe_data_overlapped(handle: HANDLE, timeout_ms: u32) -> Result<String, 
                 }
 
                 // Get actual bytes read
-                let ok =
-                    unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes_read, 0) };
+                let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes_read, 0) };
                 unsafe {
                     CloseHandle(event);
                 }

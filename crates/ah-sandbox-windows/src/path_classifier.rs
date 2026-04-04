@@ -322,10 +322,7 @@ mod tests {
     #[test]
     fn test_empty_classifier() {
         let classifier = PathClassifier::new();
-        assert_eq!(
-            classifier.classify(r"C:\anything"),
-            PathCategory::Unknown
-        );
+        assert_eq!(classifier.classify(r"C:\anything"), PathCategory::Unknown);
     }
 
     #[test]

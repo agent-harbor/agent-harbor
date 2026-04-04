@@ -203,8 +203,8 @@ mod tests {
         for op in &ops {
             let json =
                 serde_json::to_string(op).unwrap_or_else(|e| panic!("serialize failed: {e}"));
-            let deserialized: FsOperation = serde_json::from_str(&json)
-                .unwrap_or_else(|e| panic!("deserialize failed: {e}"));
+            let deserialized: FsOperation =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("deserialize failed: {e}"));
             assert_eq!(*op, deserialized);
         }
     }
@@ -220,8 +220,8 @@ mod tests {
         for scope in &scopes {
             let json =
                 serde_json::to_string(scope).unwrap_or_else(|e| panic!("serialize failed: {e}"));
-            let deserialized: PolicyScope = serde_json::from_str(&json)
-                .unwrap_or_else(|e| panic!("deserialize failed: {e}"));
+            let deserialized: PolicyScope =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("deserialize failed: {e}"));
             assert_eq!(*scope, deserialized);
         }
     }
