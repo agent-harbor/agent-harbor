@@ -27,6 +27,8 @@ export default defineConfig({
       name: 'electron',
       testMatch: 'tests/**/*.spec.ts',
       // Default: uses mock server (WEBUI_URL override)
+      // Electron tests need extra time for app launch + mock server startup
+      timeout: 60000,
     },
     {
       name: 'electron-mock',

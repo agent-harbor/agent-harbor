@@ -109,7 +109,7 @@ export const test = base.extend<ElectronFixture>({
       // Kill any leftover mock server from a previous test to avoid EADDRINUSE
       if (process.platform === 'linux') {
         try {
-          execSync('fuser -k 3001/tcp', { stdio: 'ignore' });
+          execSync('fuser -k 3001/tcp 2>/dev/null; sleep 0.5', { stdio: 'ignore' });
         } catch {
           // No process on the port — expected
         }
