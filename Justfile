@@ -2498,7 +2498,7 @@ electron-test: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests..."
-    yarn workspace agent-harbor-gui run test
+    yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
 
 # Test Electron GUI with Playwright (headed mode for debugging)
 electron-test-headed: electron-build-webui electron-build-mock-server
@@ -2564,7 +2564,7 @@ electron-test-xvfb *args: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests in Xvfb..."
-    ./scripts/xvfb-run-test.sh {{args}} yarn workspace agent-harbor-gui run test
+    ./scripts/xvfb-run-test.sh {{args}} yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
 
 # Run Electron integration tests in CI (assumes builds are already done)
 # This is called from within xvfb-run-test.sh in the CI workflow

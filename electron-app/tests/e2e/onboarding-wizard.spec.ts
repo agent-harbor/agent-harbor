@@ -20,7 +20,7 @@ import fs from 'fs';
 import os from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'url';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, execSync, ChildProcess } from 'child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -122,7 +122,20 @@ async function getWizardWindow(app: ElectronApplication): Promise<Page> {
 }
 
 test.describe('Onboarding Wizard', () => {
+  // Wizard tests launch Electron multiple times (launch → interact → close → relaunch)
+  // which needs more time than the default 30s timeout.
+  test.setTimeout(60000);
+
   test.beforeAll(async () => {
+    // Kill any leftover mock server from a previous test to avoid EADDRINUSE
+    if (process.platform === 'linux') {
+      try {
+        execSync('fuser -k 3001/tcp', { stdio: 'ignore' });
+      } catch {
+        // No process on the port — expected
+      }
+    }
+
     console.log('Starting mock server for onboarding wizard tests...');
     // Start mock server
     const mockServerPath = path.join(__dirname, '../../../webui/mock-server');

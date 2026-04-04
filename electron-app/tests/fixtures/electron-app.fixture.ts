@@ -16,7 +16,7 @@ import type { ElectronApplication, Page } from 'playwright';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'node:module';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, execSync, ChildProcess } from 'child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -105,6 +105,16 @@ export const test = base.extend<ElectronFixture>({
     if (mode === 'mock') {
       // Mock mode: Start mock server and use WEBUI_URL override
       console.log('[fixture] Starting in mock mode...');
+
+      // Kill any leftover mock server from a previous test to avoid EADDRINUSE
+      if (process.platform === 'linux') {
+        try {
+          execSync('fuser -k 3001/tcp', { stdio: 'ignore' });
+        } catch {
+          // No process on the port — expected
+        }
+      }
+
       const mockServerPath = join(__dirname, '../../../webui/mock-server');
       const mockServerScript = join(mockServerPath, 'dist/index.js');
 

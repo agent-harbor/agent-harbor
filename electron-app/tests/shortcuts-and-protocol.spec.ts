@@ -30,7 +30,7 @@ import { ElectronApplication, Page } from 'playwright';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'node:module';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, execSync, ChildProcess } from 'child_process';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -70,6 +70,15 @@ let page: Page;
 // ============================================================================
 
 test.beforeAll(async () => {
+  // Kill any leftover mock server from a previous test to avoid EADDRINUSE
+  if (process.platform === 'linux') {
+    try {
+      execSync('fuser -k 3001/tcp', { stdio: 'ignore' });
+    } catch {
+      // No process on the port — expected
+    }
+  }
+
   console.log('Starting mock server for shortcuts and protocol tests...');
   // Start mock server using node directly (avoids yarn workspace issues)
   const mockServerPath = join(__dirname, '../../webui/mock-server');

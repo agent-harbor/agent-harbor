@@ -54,7 +54,16 @@ test.describe('Static WebUI Integration', () => {
   let mockServer: any;
 
   test.beforeAll(async () => {
-    const { spawn } = await import('child_process');
+    const { spawn, execSync } = await import('child_process');
+
+    // Kill any leftover mock server from a previous test to avoid EADDRINUSE
+    if (process.platform === 'linux') {
+      try {
+        execSync('fuser -k 3001/tcp', { stdio: 'ignore' });
+      } catch {
+        // No process on the port — expected
+      }
+    }
 
     // Start mock server
     console.log('Starting mock server...');
