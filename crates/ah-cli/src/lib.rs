@@ -24,6 +24,7 @@ pub mod executor;
 pub mod gc;
 pub mod health;
 pub mod lint;
+pub mod manager;
 pub mod milestone;
 pub mod onboard;
 pub(crate) mod parallel_query;
@@ -144,6 +145,8 @@ pub enum Commands {
     Gc(gc::GcArgs),
     /// Lint AH-specific files (.milestones.org, .status.org, .plan.org)
     Lint(lint::LintArgs),
+    /// Manager Agent communication channel commands
+    Manager(manager::ManagerArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
     /// Platform-level system configuration
@@ -281,6 +284,7 @@ impl Cli {
             Commands::Executor(_) => {}
             Commands::Gc(_) => {}
             Commands::Lint(_) => {}
+            Commands::Manager(_) => {}
             Commands::Milestone(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::System { .. } => {}

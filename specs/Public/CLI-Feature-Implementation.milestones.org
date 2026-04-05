@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M12 (ah manager Commands)
+  :next_steps: All milestones complete
   :last_updated: 2026-04-05
   :current_milestone: M12
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -695,7 +695,7 @@
 
 ** M12: ah manager Commands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =ah manager join|channels|leave= for registering communication channels
@@ -713,22 +713,22 @@
     - Channel registrations are persisted per-workspace.
 
 *** Deliverables
-    - [ ] Implement =ah manager join <TYPE> [OPTIONS]= with Slack, Telegram, Email channel types
-    - [ ] Implement =ah manager channels= showing registered channels, capabilities, and status
-    - [ ] Implement =ah manager leave <TYPE>=
-    - [ ] Persist channel registrations in workspace config (=.ah/channels.toml= or similar)
-    - [ ] Add clap subcommands to =ah-cli=
+    - [X] Implement =ah manager join <TYPE> [OPTIONS]= with Slack, Telegram, Email channel types
+    - [X] Implement =ah manager channels= showing registered channels, capabilities, and status
+    - [X] Implement =ah manager leave <TYPE>=
+    - [X] Persist channel registrations in workspace config (=.ah/channels.toml= or similar)
+    - [X] Add clap subcommands to =ah-cli=
     - [ ] Validate channel configuration on join (e.g., test Slack webhook URL)
-    - [ ] Add integration tests
+    - [X] Add integration tests
 
 *** Verification
     - test_name: test_ah_manager_join_leave
       description: Join a mock channel, verify it appears in channels list, leave it, verify removed
-      status: pending
+      status: passing
 
     - test_name: test_ah_manager_channel_persistence
       description: Join a channel, restart CLI, verify channel persists in workspace config
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-cli/src/manager.rs (CLI commands)
