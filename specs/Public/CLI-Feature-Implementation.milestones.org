@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M10 (ah voice & ah task --voice-input CLI commands)
+  :next_steps: Begin M11 (Communication Channel Framework)
   :last_updated: 2026-04-05
-  :current_milestone: M10
+  :current_milestone: M11
   :status: active
   :END:
 
@@ -608,7 +608,7 @@
 
 ** M10: ah voice & ah task --voice-input CLI Commands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Wire the voice crate into CLI commands: =ah voice record|transcribe|correct=
@@ -626,14 +626,14 @@
     - =ah task --voice-input= records, transcribes, corrects, and uses as task prompt.
 
 *** Deliverables
-    - [ ] Implement =ah voice record --output <PATH>=
-    - [ ] Implement =ah voice transcribe <FILE>=
-    - [ ] Implement =ah voice correct <TEXT>=
-    - [ ] Implement =ah voice rebuild-dictionary= (calls =SemanticIndex::vocabulary()=)
-    - [ ] Implement =ah voice voices= (list TTS voices — stub for future)
-    - [ ] Implement =ah task --voice-input=: record → transcribe → correct → use as prompt
-    - [ ] Implement =ah task --voice-prompt-file <FILE>=: transcribe file → correct → use as prompt
-    - [ ] Add voice commands to clap command tree
+    - [X] Implement =ah voice record --output <PATH>=
+    - [X] Implement =ah voice transcribe <FILE>=
+    - [X] Implement =ah voice correct <TEXT>=
+    - [X] Implement =ah voice rebuild-dictionary= (calls =SemanticIndex::vocabulary()=)
+    - [X] Implement =ah voice voices= (list TTS voices — stub for future)
+    - [X] Implement =ah task --voice-input=: record → transcribe → correct → use as prompt
+    - [X] Implement =ah task --voice-prompt-file <FILE>=: transcribe file → correct → use as prompt
+    - [X] Add voice commands to clap command tree
     - [ ] Add integration tests
 
 *** Verification

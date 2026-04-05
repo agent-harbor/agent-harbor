@@ -42,6 +42,7 @@ pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
 pub mod vm;
+pub mod voice;
 pub mod webui;
 pub mod workspace_cmd;
 
@@ -152,6 +153,8 @@ pub enum Commands {
     },
     /// VM management commands
     Vm(vm::VmArgs),
+    /// Voice pipeline debugging commands
+    Voice(voice::VoiceArgs),
     /// Workspace management commands (list, show, create)
     Workspace(workspace_cmd::WorkspaceArgs),
 }
@@ -282,6 +285,7 @@ impl Cli {
             Commands::StartingPoints(_) => {}
             Commands::System { .. } => {}
             Commands::Vm(_) => {}
+            Commands::Voice(_) => {}
             Commands::Workspace(_) => {}
         }
     }

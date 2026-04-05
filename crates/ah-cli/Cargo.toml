@@ -22,6 +22,7 @@ path = "src/main.rs"
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
 default = ["git", "agentfs", "zfs", "btrfs"]
+local-whisper = ["ah-voice/local-whisper"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 git = ["ah-fs-snapshots/git"]
@@ -57,6 +58,7 @@ ah-logging = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
 ah-vm = { workspace = true }
+ah-voice = { workspace = true, default-features = false }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }

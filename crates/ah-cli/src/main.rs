@@ -236,6 +236,13 @@ async fn main() -> Result<()> {
         Commands::StartingPoints(args) => args.run().await,
         Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),
+        Commands::Voice(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::voice::run(args, &repo_root).await
+        }
         Commands::Workspace(ref args) => {
             let cwd = std::env::current_dir()?;
             ah_cli::workspace_cmd::run(args, &cwd).await
