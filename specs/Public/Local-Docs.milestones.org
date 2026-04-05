@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add nixpkgs docset tools (dasht, cargo-docset, dashing, zeal) to devShell
-  :last_updated: 2026-01-28
-  :current_milestone: M0
+  :next_steps: Package doc2dash for Nix (M1: custom derivation from PyPI)
+  :last_updated: 2026-04-05
+  :current_milestone: M1
   :END:
 
 * Introduction
@@ -422,7 +422,7 @@
 
 ** M0: Add Nixpkgs Docset Tools to DevShell
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add docset generation and querying tools that are already available in nixpkgs
@@ -443,16 +443,16 @@
     | doc2dash | ❌ Not in nixpkgs | 3.1.0 (PyPI) | Separate milestone (M1) |
 
 *** Deliverables
-    - [ ] Add ~pkgs.dasht~ to devShell commonPackages
-    - [ ] Add ~pkgs.cargo-docset~ to devShell commonPackages
-    - [ ] Add ~pkgs.dashing~ to devShell commonPackages
-    - [ ] Add ~pkgs.zeal~ to devShell linuxPackages (Linux; Zeal also runs on Windows but we target Linux)
-    - [ ] Add ~pkgs.w3m~ to devShell commonPackages (for dasht HTML rendering)
-    - [ ] Add ~pkgs.pandoc~ to devShell commonPackages (for man page conversion)
-    - [ ] Add ~pkgs.man-pages~ to devShell linuxPackages (Linux syscall docs)
-    - [ ] Set DASHT_DOCSETS_DIR environment variable in devShell
-    - [ ] Create ~scripts/local-docs/~ directory for docset generation scripts
-    - [ ] Create ~local-docs/docsets/~ directory for generated docsets
+    - [x] Add ~pkgs.dasht~ to devShell commonPackages
+    - [x] Add ~pkgs.cargo-docset~ to devShell commonPackages
+    - [x] Add ~pkgs.dashing~ to devShell commonPackages
+    - [x] Add ~pkgs.zeal~ to devShell linuxPackages (Linux; Zeal also runs on Windows but we target Linux)
+    - [x] Add ~pkgs.w3m~ to devShell commonPackages (for dasht HTML rendering)
+    - [x] Add ~pkgs.pandoc~ to devShell commonPackages (for man page conversion)
+    - [x] Add ~pkgs.man-pages~ to devShell linuxPackages (Linux syscall docs)
+    - [x] Set DASHT_DOCSETS_DIR environment variable in devShell
+    - [x] Create ~scripts/local-docs/~ directory for docset generation scripts
+    - [x] Create ~local-docs/docsets/~ directory for generated docsets
 
 *** Verification
     - test_name: verify_cargo_docset_available
