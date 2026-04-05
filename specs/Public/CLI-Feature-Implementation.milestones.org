@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete
+  :next_steps: Implement Slack communication channel (M13)
   :last_updated: 2026-04-05
-  :current_milestone: M12
-  :status: completed
+  :current_milestone: M13
+  :status: active
   :END:
 
 * Introduction
@@ -734,6 +734,297 @@
     - crates/ah-cli/src/manager.rs (CLI commands)
     - crates/ah-core/src/channel_registry.rs (persistence)
 
+** M13: Slack Channel Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =SlackChannel= that sends messages via Slack Incoming Webhooks.
+   Uses =reqwest= (already a workspace dependency) — no Slack-specific crate needed.
+   The webhook URL is stored in the channel registry from M12.
+
+*** Current Reality
+    - =CommunicationChannel= trait exists (M11).
+    - =ChannelRegistry= persists webhook URLs from =ah manager join slack= (M12).
+    - No code actually sends messages to Slack.
+
+*** Goal
+    - =SlackChannel= implements =CommunicationChannel=, reads webhook URL from registry.
+    - Messages are sent via HTTP POST to the Slack webhook endpoint.
+    - Rich formatting: urgency mapped to Slack message colors, code blocks preserved.
+    - =ChannelRouter= can route messages to Slack based on urgency preferences.
+
+*** Deliverables
+    - [ ] Implement =SlackChannel= struct in =ah-core/src/slack_channel.rs=
+    - [ ] Read webhook URL from =ChannelRegistry= config
+    - [ ] Format messages using Slack Block Kit (=text= + optional =attachments= with color)
+    - [ ] Map =Urgency= levels to Slack colors (Critical=danger, High=warning, Normal=good)
+    - [ ] Integration with =ChannelRouter=: auto-construct from registry on router init
+    - [ ] Add unit tests with mock HTTP server (or test payload formatting without network)
+    - [ ] Add integration test: register Slack channel, route a message, verify payload format
+
+*** Verification
+    - test_name: test_slack_message_formatting
+      description: Verify SlackChannel produces correct JSON payload with Block Kit format
+      status: pending
+
+    - test_name: test_slack_urgency_colors
+      description: Verify urgency levels map to correct Slack attachment colors
+      status: pending
+
+*** Implementation Details
+
+    The Slack Incoming Webhook API is a simple HTTP POST:
+
+    #+begin_src text
+    POST https://hooks.slack.com/services/T.../B.../xxx
+    Content-Type: application/json
+
+    {
+      "text": "Task completed: Implement auth module",
+      "attachments": [{
+        "color": "good",
+        "fields": [
+          {"title": "Urgency", "value": "Normal", "short": true},
+          {"title": "Category", "value": "task_complete", "short": true}
+        ]
+      }]
+    }
+    #+end_src
+
+    The =reqwest::Client= should be reused (connection pooling). Create it once
+    in =SlackChannel::new()= and store it in the struct.
+
+    *Dependencies*: =reqwest= (workspace), =serde_json= (workspace). No new deps.
+
+*** Key Source Files
+    - crates/ah-core/src/slack_channel.rs
+    - crates/ah-core/src/communication.rs (ChannelRouter integration)
+
+** M14: Telegram Channel Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =TelegramChannel= that sends messages via the Telegram Bot API.
+   Same approach as Slack — raw =reqwest= POST, no Telegram-specific crate needed
+   for send-only operation.
+
+*** Current Reality
+    - =ah manager join telegram --bot-token <TOKEN>= stores config.
+    - No code sends messages to Telegram.
+
+*** Goal
+    - =TelegramChannel= implements =CommunicationChannel=, sends via Bot API.
+    - Supports HTML formatting (=parse_mode: "HTML"=).
+    - Needs both =bot_token= and =chat_id= from config.
+
+*** Deliverables
+    - [ ] Implement =TelegramChannel= struct in =ah-core/src/telegram_channel.rs=
+    - [ ] Read =bot_token= and =chat_id= from =ChannelRegistry= config
+    - [ ] Send messages via =POST https://api.telegram.org/bot<TOKEN>/sendMessage=
+    - [ ] Format with =parse_mode: "HTML"=; map urgency to emoji prefixes
+    - [ ] Add =--chat-id= flag to =ah manager join telegram= in CLI
+    - [ ] Add unit tests for payload formatting
+    - [ ] Add integration with =ChannelRouter=
+
+*** Verification
+    - test_name: test_telegram_message_formatting
+      description: Verify TelegramChannel produces correct JSON payload with HTML format
+      status: pending
+
+    - test_name: test_telegram_requires_chat_id
+      description: Verify error when chat_id is missing from config
+      status: pending
+
+*** Implementation Details
+
+    Telegram Bot API for sending messages:
+
+    #+begin_src text
+    POST https://api.telegram.org/bot<TOKEN>/sendMessage
+    Content-Type: application/json
+
+    {
+      "chat_id": "123456789",
+      "text": "<b>⚠️ High Urgency</b>\nTask failed: auth module tests",
+      "parse_mode": "HTML"
+    }
+    #+end_src
+
+    Urgency emoji mapping: Critical=🔴, High=⚠️, Normal=ℹ️, Low=(none).
+
+    *Dependencies*: =reqwest= (workspace), =serde_json= (workspace). No new deps.
+
+*** Key Source Files
+    - crates/ah-core/src/telegram_channel.rs
+
+** M15: Email Channel Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =EmailChannel= that sends messages via SMTP using the =lettre= crate.
+   This is the only channel requiring a new dependency.
+
+*** Current Reality
+    - =ah manager join email --smtp-host <HOST> --from <ADDR> --to <ADDR>= stores config.
+    - No SMTP sending code exists.
+
+*** Goal
+    - =EmailChannel= implements =CommunicationChannel=, sends via SMTP.
+    - Supports plain-text and HTML email bodies.
+    - Subject line includes urgency level and category.
+
+*** Deliverables
+    - [ ] Add =lettre = { version = "0.11", features = ["tokio1", "rustls-tls", "smtp-transport"] }= to workspace
+    - [ ] Implement =EmailChannel= struct in =ah-core/src/email_channel.rs=
+    - [ ] Read =smtp_host=, =from=, =to= from =ChannelRegistry= config
+    - [ ] Optional SMTP auth via =smtp_username= and =smtp_password= config keys
+    - [ ] Format subject as =[AH: <Urgency>] <title or category>=
+    - [ ] Add unit tests for email message construction (no actual SMTP in tests)
+    - [ ] Add integration with =ChannelRouter=
+
+*** Verification
+    - test_name: test_email_message_construction
+      description: Verify EmailChannel produces correct lettre Message with subject and body
+      status: pending
+
+    - test_name: test_email_requires_smtp_config
+      description: Verify error when smtp_host/from/to are missing
+      status: pending
+
+*** Implementation Details
+
+    #+begin_src rust
+    use lettre::{Message, SmtpTransport, Transport};
+    use lettre::transport::smtp::authentication::Credentials;
+
+    let email = Message::builder()
+        .from(from_addr.parse()?)
+        .to(to_addr.parse()?)
+        .subject(format!("[AH: {:?}] {}", urgency, title))
+        .body(content)?;
+
+    let creds = Credentials::new(username, password);
+    let mailer = SmtpTransport::relay(&smtp_host)?
+        .credentials(creds)
+        .build();
+
+    mailer.send(&email)?;
+    #+end_src
+
+    *Dependencies*: =lettre= 0.11 (new). Add to workspace deps with =tokio1= + =rustls-tls=.
+
+*** Key Source Files
+    - crates/ah-core/src/email_channel.rs
+
+** M16: WebUI Channel Implementation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =WebUiChannel= that pushes notifications to connected browser clients
+   via the existing REST server's SSE infrastructure.
+
+*** Current Reality
+    - =ah-rest-server= already uses =tokio::sync::broadcast= for session events.
+    - SSE endpoints exist for task/session streaming.
+    - No dedicated notification channel for Manager Agent messages.
+
+*** Goal
+    - =WebUiChannel= implements =CommunicationChannel=, writes to a broadcast sender.
+    - Browser clients subscribe to a new =/notifications= SSE endpoint.
+    - Messages include urgency, title, content, and timestamp.
+
+*** Deliverables
+    - [ ] Implement =WebUiChannel= struct in =ah-core/src/webui_channel.rs=
+    - [ ] Add =tokio::sync::broadcast::Sender= for notification dispatch
+    - [ ] Define =Notification= SSE event type (JSON: urgency, title, content, timestamp)
+    - [ ] Add =/api/notifications/stream= SSE endpoint to =ah-rest-server=
+    - [ ] Connect =WebUiChannel= to the broadcast sender in server startup
+    - [ ] Add unit tests for notification serialization and broadcast
+    - [ ] Add integration test: send notification, verify SSE client receives it
+
+*** Verification
+    - test_name: test_webui_notification_broadcast
+      description: Send a message through WebUiChannel, verify broadcast receiver gets it
+      status: pending
+
+    - test_name: test_webui_notification_json_format
+      description: Verify notification SSE event has correct JSON structure
+      status: pending
+
+*** Implementation Details
+
+    The WebUI channel writes to a =broadcast::Sender<Notification>= that is shared
+    with the SSE endpoint handler. No network I/O in the channel itself — it just
+    pushes to the in-process broadcast.
+
+    #+begin_src rust
+    pub struct WebUiChannel {
+        sender: broadcast::Sender<Notification>,
+    }
+
+    impl CommunicationChannel for WebUiChannel {
+        fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+            let notification = Notification::from(message);
+            self.sender.send(notification).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+    #+end_src
+
+    *Dependencies*: =tokio= (workspace). No new deps.
+
+*** Key Source Files
+    - crates/ah-core/src/webui_channel.rs
+    - crates/ah-rest-server/src/handlers/notifications.rs (SSE endpoint)
+
+** M17: Voice Channel as CommunicationChannel
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Wrap the existing =ah-voice= crate as a =CommunicationChannel= implementation.
+   This bridges the voice pipeline (M8-M10) into the channel routing framework (M11).
+
+*** Current Reality
+    - =ah-voice= crate has recording, transcription, and domain correction.
+    - No =CommunicationChannel= implementation wraps it.
+    - Voice is accessible only via =ah voice= CLI commands.
+
+*** Goal
+    - =VoiceChannel= implements =CommunicationChannel= for incoming voice messages.
+    - Incoming: record → transcribe → correct → route to Manager Agent.
+    - Outgoing: TTS synthesis (stub for now, future implementation).
+    - Integrates with =ChannelRouter= as a bidirectional channel.
+
+*** Deliverables
+    - [ ] Implement =VoiceChannel= struct in =ah-voice/src/channel.rs=
+    - [ ] Implement =receive()= path: record, transcribe, correct, return as =ChannelMessage=
+    - [ ] Stub =send()= for TTS output (log to stderr, mark as future work)
+    - [ ] Wire into =ChannelRouter= construction
+    - [ ] Add unit tests
+
+*** Verification
+    - test_name: test_voice_channel_capabilities
+      description: Verify VoiceChannel declares real_time=true, rich_content=false
+      status: pending
+
+*** Implementation Details
+
+    The =VoiceChannel= is unique in that it's primarily an *input* channel (user speaks,
+    system transcribes) rather than output (system sends notifications). The =send()=
+    method is stubbed for TTS. The real value is in =receive()= which isn't part of the
+    =CommunicationChannel= trait yet — this milestone adds a =receive_voice()= method
+    specific to =VoiceChannel=.
+
+    *Dependencies*: =ah-voice= crate. No new deps.
+
+*** Key Source Files
+    - crates/ah-voice/src/channel.rs
+
 * References
   - [[file:CLI.md][CLI.md]] — Target command surface
   - [[file:Semantic-Index.md][Semantic-Index.md]] — Search backend specification
@@ -749,3 +1040,6 @@
   - [[https://github.com/tazz4843/whisper-rs][whisper-rs]] — Whisper.cpp Rust bindings
   - [[https://crates.io/crates/cpal][cpal]] — Cross-platform audio I/O
   - [[https://crates.io/crates/strsim][strsim]] — String similarity metrics
+  - [[https://api.slack.com/messaging/webhooks][Slack Incoming Webhooks]] — Slack webhook API
+  - [[https://core.telegram.org/bots/api#sendmessage][Telegram Bot API sendMessage]] — Telegram send API
+  - [[https://crates.io/crates/lettre][lettre]] — Rust SMTP email library
