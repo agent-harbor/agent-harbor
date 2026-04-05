@@ -29,6 +29,7 @@ pub(crate) mod provider_discovery;
 pub mod repo;
 pub mod research_cmd;
 pub mod sandbox;
+pub mod search;
 pub mod show_execution;
 pub mod starting_points;
 pub mod system;
@@ -122,6 +123,8 @@ pub enum Commands {
     Completions(completions::CompletionsArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
+    /// Search project documentation
+    Search(search::SearchArgs),
     /// Starting-point management commands
     #[command(name = "starting-points")]
     StartingPoints(starting_points::StartingPointsArgs),
@@ -255,6 +258,7 @@ impl Cli {
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
+            Commands::Search(_) => {}
             Commands::Executor(_) => {}
             Commands::Gc(_) => {}
             Commands::StartingPoints(_) => {}

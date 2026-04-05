@@ -750,6 +750,7 @@ dependencies = [
  "ah-sandbox-macos",
  "ah-sandbox-windows",
  "ah-scenario-format",
+ "ah-semantic-index",
  "ah-snapshot-service",
  "ah-ssh-bridge",
  "ah-starting-point",

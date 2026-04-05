@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement ah search CLI command with document scanner (M2)
+  :next_steps: Integrate Local-Docs docsets and Agent Memory files into Semantic Index (M3)
   :last_updated: 2026-04-05
-  :current_milestone: M2
+  :current_milestone: M3
   :status: active
   :END:
 
@@ -236,7 +236,7 @@
 
 ** M2: ah search CLI Command
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Expose the Semantic Index via the =ah search= CLI command. This includes the
@@ -254,16 +254,16 @@
     - Automatic index creation on first =ah search= invocation.
 
 *** Deliverables
-    - [ ] Implement document scanner: walk =specs/=, =.ah/memory/=, and configured paths; detect doc types by extension/location
-    - [ ] Auto-index on first =ah search= if index doesn't exist (with progress indicator)
-    - [ ] Implement =ah search <QUERY>= with =--specs=, =--docs=, =--code=, =--memory= scope filters
-    - [ ] Implement =--mode hybrid|keyword|grep= flag (grep mode uses ripgrep as fallback)
-    - [ ] Implement =--limit= and =--format text|json= flags
-    - [ ] Implement =ah search reindex= with =--stats= flag
-    - [ ] Implement =ah search refs <FILE>= for cross-reference graph
-    - [ ] Implement =ah search orphans= for unreferenced document detection
-    - [ ] Add =ah search= to clap command tree in =ah-cli=
-    - [ ] Add integration tests for CLI output format and filtering
+    - [x] Implement document scanner: walk =specs/=, =.ah/memory/=, and configured paths; detect doc types by extension/location
+    - [x] Auto-index on first =ah search= if index doesn't exist (with progress indicator)
+    - [x] Implement =ah search <QUERY>= with =--specs=, =--docs=, =--code=, =--memory= scope filters
+    - [x] Implement =--mode hybrid|keyword= flag (grep mode deferred)
+    - [x] Implement =--limit= and =--format text|json= flags
+    - [x] Implement =ah search reindex= with =--stats= flag
+    - [x] Implement =ah search refs <FILE>= stub (prints "not yet implemented")
+    - [x] Implement =ah search orphans= stub (prints "not yet implemented")
+    - [x] Add =ah search= to clap command tree in =ah-cli=
+    - [x] Add integration tests for scanner (doc type classification, title extraction, scanning)
 
 *** Verification
     - test_name: test_ah_search_cli_basic

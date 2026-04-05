@@ -7,6 +7,7 @@
 //! backend. See `specs/Public/Semantic-Index.md` for the full specification.
 
 pub mod embedding;
+pub mod scanner;
 mod sqlite_backend;
 
 pub use embedding::{EmbeddingProvider, FastEmbedProvider};

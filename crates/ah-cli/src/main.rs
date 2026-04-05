@@ -208,6 +208,13 @@ async fn main() -> Result<()> {
         // for exhaustiveness.
         Commands::Completions(_) => unreachable!("completions handled before config loading"),
         Commands::Repo(args) => args.run(cli.config.as_deref()).await,
+        Commands::Search(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::search::run(args, &repo_root).await
+        }
         Commands::Executor(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
         Commands::StartingPoints(args) => args.run().await,
