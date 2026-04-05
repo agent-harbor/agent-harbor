@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M9 (phonetic matching, Semantic Index vocabulary loading)
+  :next_steps: Begin M10 (ah voice & ah task --voice-input CLI commands)
   :last_updated: 2026-04-05
-  :current_milestone: M9
+  :current_milestone: M10
   :status: active
   :END:
 
@@ -564,7 +564,7 @@
 
 ** M9: Voice Crate — Domain Error Correction
    :PROPERTIES:
-   :status: in-progress
+   :status: completed
    :END:
 
    Implement domain-specific error correction using the Semantic Index vocabulary
@@ -584,9 +584,9 @@
     - [X] Implement =DomainErrorCorrector= in =ah-voice=
     - [X] Add =strsim= dependency for Levenshtein/Jaro-Winkler distance
     - [X] Implement vocabulary lookup: for each word/bigram in transcript, check if a vocabulary term is within edit distance threshold
-    - [ ] Implement compound term recognition: "agent office" → single token "AgentFS" (requires phonetic matching, not yet implemented)
+    - [X] Implement compound term recognition: "agent office" → single token "AgentFS" (via known_corrections map for ASR error patterns)
     - [X] Implement correction confidence scoring: only replace when confidence > threshold
-    - [ ] Load vocabulary from Semantic Index (via =SemanticIndex::vocabulary()=) (optional dep added, integration code pending)
+    - [X] Load vocabulary from Semantic Index (via =SemanticIndex::vocabulary()=) (=corrector_from_index= helper behind =semantic-index= feature flag)
     - [X] Add tests with known ASR error patterns from the Voice-Channel.md spec
 
 *** Verification

@@ -31,3 +31,15 @@ pub enum VoiceError {
 }
 
 pub type Result<T> = std::result::Result<T, VoiceError>;
+
+/// Create a DomainErrorCorrector populated from a SemanticIndex's vocabulary.
+#[cfg(feature = "semantic-index")]
+pub async fn corrector_from_index(
+    index: &impl ah_semantic_index::SemanticIndex,
+) -> Result<DomainErrorCorrector> {
+    let vocab = index
+        .vocabulary()
+        .await
+        .map_err(|e| VoiceError::Transcription(format!("Failed to load vocabulary: {e}")))?;
+    Ok(DomainErrorCorrector::new(vocab))
+}

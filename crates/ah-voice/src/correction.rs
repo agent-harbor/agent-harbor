@@ -6,6 +6,8 @@
 //! Uses project vocabulary from the Semantic Index to fix common ASR mistakes
 //! on domain-specific terms. See `specs/Public/Voice-Channel.md`.
 
+use std::collections::HashMap;
+
 use tracing::debug;
 
 /// Domain error corrector using vocabulary-based fuzzy matching.
@@ -16,6 +18,9 @@ pub struct DomainErrorCorrector {
     max_edit_distance: usize,
     /// Minimum similarity threshold (0.0-1.0) for correction.
     min_similarity: f64,
+    /// Explicit ASR error pattern → correct form mappings.
+    /// Keys are lowercased for case-insensitive lookup.
+    known_corrections: HashMap<String, String>,
 }
 
 impl DomainErrorCorrector {
@@ -25,6 +30,7 @@ impl DomainErrorCorrector {
             vocabulary,
             max_edit_distance: 2,
             min_similarity: 0.6,
+            known_corrections: HashMap::new(),
         }
     }
 
@@ -40,6 +46,19 @@ impl DomainErrorCorrector {
         self
     }
 
+    /// Set the known corrections map (ASR error pattern → correct form).
+    ///
+    /// Keys are stored lowercased so lookups are case-insensitive.
+    pub fn with_known_corrections(mut self, map: HashMap<String, String>) -> Self {
+        self.known_corrections = map.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect();
+        self
+    }
+
+    /// Add a single known correction (ASR error pattern → correct form).
+    pub fn add_correction(&mut self, from: impl Into<String>, to: impl Into<String>) {
+        self.known_corrections.insert(from.into().to_lowercase(), to.into());
+    }
+
     /// Correct domain-specific errors in a transcript.
     pub fn correct(&self, transcript: &str) -> String {
         let words: Vec<&str> = transcript.split_whitespace().collect();
@@ -47,9 +66,27 @@ impl DomainErrorCorrector {
         let mut i = 0;
 
         while i < words.len() {
-            // Try bigram correction first (e.g., "agent office" → "AgentFS")
+            // Try trigram known corrections first (e.g., "a seep bridge" → "ACP bridge")
+            if i + 2 < words.len() {
+                let trigram = format!("{} {} {}", words[i], words[i + 1], words[i + 2]);
+                if let Some(correction) = self.lookup_known_correction(&trigram) {
+                    debug!(original = %trigram, correction = %correction, "Trigram known correction");
+                    result.push(correction);
+                    i += 3;
+                    continue;
+                }
+            }
+
+            // Try bigram known corrections first (e.g., "agent office" → "AgentFS")
             if i + 1 < words.len() {
                 let bigram = format!("{} {}", words[i], words[i + 1]);
+                if let Some(correction) = self.lookup_known_correction(&bigram) {
+                    debug!(original = %bigram, correction = %correction, "Bigram known correction");
+                    result.push(correction);
+                    i += 2;
+                    continue;
+                }
+                // Then try bigram fuzzy match
                 if let Some(correction) = self.find_best_match(&bigram) {
                     debug!(original = %bigram, correction = %correction, "Bigram correction");
                     result.push(correction);
@@ -58,8 +95,12 @@ impl DomainErrorCorrector {
                 }
             }
 
-            // Try single word correction
-            if let Some(correction) = self.find_best_match(words[i]) {
+            // Try single word known correction
+            if let Some(correction) = self.lookup_known_correction(words[i]) {
+                debug!(original = %words[i], correction = %correction, "Known correction");
+                result.push(correction);
+            } else if let Some(correction) = self.find_best_match(words[i]) {
+                // Then try single word fuzzy match
                 if correction != words[i] {
                     debug!(original = %words[i], correction = %correction, "Word correction");
                 }
@@ -72,6 +113,11 @@ impl DomainErrorCorrector {
         }
 
         result.join(" ")
+    }
+
+    /// Look up an exact known correction (case-insensitive).
+    fn lookup_known_correction(&self, input: &str) -> Option<String> {
+        self.known_corrections.get(&input.to_lowercase()).cloned()
     }
 
     /// Find the best matching vocabulary term for a word or phrase.
@@ -201,5 +247,77 @@ mod tests {
         let corrector = test_corrector();
         let result = corrector.correct("");
         assert_eq!(result, "");
+    }
+
+    fn test_corrector_with_known_corrections() -> DomainErrorCorrector {
+        let mut corrections = HashMap::new();
+        corrections.insert("agent office".to_string(), "AgentFS".to_string());
+        corrections.insert("a seep".to_string(), "ACP".to_string());
+        corrections.insert("a seep bridge".to_string(), "ACP bridge".to_string());
+        corrections.insert("sequel light vec".to_string(), "sqlite-vec".to_string());
+
+        test_corrector().with_known_corrections(corrections)
+    }
+
+    #[test]
+    fn test_known_corrections_override_fuzzy() {
+        let corrector = test_corrector_with_known_corrections();
+        // "agent office" is too distant for fuzzy matching but known corrections handle it
+        let result = corrector.correct("agent office is great");
+        assert!(
+            result.starts_with("AgentFS"),
+            "Known correction should map 'agent office' to 'AgentFS': {result}"
+        );
+    }
+
+    #[test]
+    fn test_known_correction_agent_office() {
+        let corrector = test_corrector_with_known_corrections();
+        let result = corrector.correct("check the agent office status");
+        assert!(
+            result.contains("AgentFS"),
+            "Should correct 'agent office' → 'AgentFS' via known corrections: {result}"
+        );
+    }
+
+    #[test]
+    fn test_known_correction_a_seep() {
+        let corrector = test_corrector_with_known_corrections();
+        let result = corrector.correct("the a seep protocol works");
+        assert!(
+            result.contains("ACP"),
+            "Should correct 'a seep' → 'ACP' via known corrections: {result}"
+        );
+    }
+
+    #[test]
+    fn test_known_correction_trigram() {
+        let corrector = test_corrector_with_known_corrections();
+        let result = corrector.correct("configure the a seep bridge now");
+        assert!(
+            result.contains("ACP bridge"),
+            "Should correct 'a seep bridge' → 'ACP bridge' via trigram known correction: {result}"
+        );
+    }
+
+    #[test]
+    fn test_known_correction_case_insensitive() {
+        let corrector = test_corrector_with_known_corrections();
+        let result = corrector.correct("Agent Office is running");
+        assert!(
+            result.starts_with("AgentFS"),
+            "Known correction lookup should be case-insensitive: {result}"
+        );
+    }
+
+    #[test]
+    fn test_add_correction() {
+        let mut corrector = test_corrector();
+        corrector.add_correction("russ queue light", "rusqlite");
+        let result = corrector.correct("using russ queue light for storage");
+        assert!(
+            result.contains("rusqlite"),
+            "add_correction should register new patterns: {result}"
+        );
     }
 }
