@@ -1,0 +1,754 @@
+#+TITLE: CLI Feature Implementation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement ah-semantic-index crate with SQLite FTS5 backend (M0)
+  :last_updated: 2026-04-05
+  :current_milestone: M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement all new CLI features documented in CLI.md: ah search, ah lint, ah milestone, ah workspace, ah voice, ah manager, ah task --voice-input, plus the ah server/ah executor enroll renames in code
+  :related_specs: [[file:CLI.md][CLI.md]], [[file:Semantic-Index.md][Semantic-Index.md]], [[file:Workspaces.md][Workspaces.md]], [[file:Voice-Channel.md][Voice-Channel.md]], [[file:Manager-Agent.md][Manager-Agent.md]], [[file:Communication-Channels.md][Communication-Channels.md]], [[file:Agent-Memory.md][Agent-Memory.md]], [[file:Milestone-Files.md][Milestone-Files.md]], [[file:Glossary.md][Glossary.md]]
+  :END:
+
+  The CLI-And-Architecture-Refactoring milestones updated all *specification documents*
+  to describe the goal state. This milestone file plans the *implementation* of those
+  features in Rust code. The features fall into five pillars:
+
+  1. *Semantic Index* (M0-M3): The foundational search layer used by most other features.
+  2. *Workspace Model* (M4-M5): Multi-repo workspace detection and registration.
+  3. *CLI Command Renames & Scaffolding* (M6-M7): Rename existing commands, add new subcommand groups.
+  4. *Voice Pipeline* (M8-M10): Audio recording, transcription, domain correction.
+  5. *Manager Agent Integration* (M11-M12): Communication channels and manager CLI.
+
+  *Dependency graph*: Semantic Index is the foundation — workspace, voice, and manager
+  all depend on it. Workspace detection is a prerequisite for manager (scoped per workspace).
+  Voice depends on Semantic Index (for domain vocabulary) but is otherwise independent.
+
+  #+begin_example
+  M0 ─── M1 ─── M2 ─── M3    Semantic Index
+                  │      │
+  M4 ─── M5 ─────┤      │    Workspace Model
+                  │      │
+  M6 ─── M7 ─────┘      │    CLI Renames & Scaffold
+                         │
+  M8 ─── M9 ─── M10 ────┘    Voice Pipeline
+                  │
+  M11 ── M12 ────┘            Manager Agent Integration
+  #+end_example
+
+** Technology Choices
+
+   Research conducted April 2026. All libraries verified on crates.io.
+
+*** Semantic Index Stack
+
+    | Component | Library | Version | Purpose | Rationale |
+    |-----------|---------|---------|---------|-----------|
+    | Keyword search | rusqlite FTS5 | 0.39+ (bundled-full) | BM25 full-text search | Already ship SQLite; FTS5 included with bundled-full feature |
+    | Vector search | sqlite-vec | 0.1.10-alpha | Cosine similarity over embeddings | Single-file DB alongside FTS5; sufficient for <10K docs |
+    | Vector search fallback | brute-force cosine | — | Flat scan fallback | For <10K docs, brute-force over a Vec<f32> column is sub-ms |
+    | Embeddings | fastembed | 5.13+ | Local ONNX Runtime sentence embeddings | Wraps ort; all-MiniLM-L6-v2 model (22MB, 384-dim, ~5ms/doc) |
+    | Rank fusion | hand-rolled RRF | — | Reciprocal Rank Fusion (k=60) | ~30 lines; no library needed |
+    | Reference | cairn-search | 0.1+ | Pattern reference for SQLite+FTS5+vec+RRF | Small crate demonstrating exact pattern |
+
+    *Alternative evaluated and deferred*: Tantivy (v0.26) — full Lucene-class engine, overkill
+    for ~10K docs. Revisit if document scale grows 100x.
+
+    *sqlite-vec risk mitigation*: The crate is alpha. If it proves unstable, fall back to
+    storing embeddings as BLOB columns and computing cosine similarity in Rust (brute-force).
+    For 10K x 384-dim vectors, a flat scan takes <1ms.
+
+*** Voice Stack
+
+    | Component | Library | Version | Purpose | Rationale |
+    |-----------|---------|---------|---------|-----------|
+    | Audio capture | cpal | 0.15+ | Cross-platform mic recording | Standard Rust audio I/O; Linux ALSA/Pulse + macOS CoreAudio |
+    | WAV encoding | hound | 3.5+ | In-memory WAV encoding | Pairs with cpal; write to Cursor<Vec<u8>> |
+    | Local ASR | whisper-rs | 0.13+ | Whisper.cpp FFI bindings | Local CPU inference; tiny model (75MB) ~1-2s for 30s audio |
+    | Cloud ASR fallback | reqwest (multipart) | — | OpenAI Whisper API | ~$0.006/min; trivial HTTP call; optional |
+    | Fuzzy matching | strsim | 0.11+ | Levenshtein/Jaro-Winkler distance | For domain error correction against vocabulary |
+    | Phonetic matching | rphonetic | — | Soundex/Metaphone | Secondary signal for ASR correction; optional |
+
+    *Model choice*: Default to Whisper =tiny= (75MB, ~1-2s for 30s audio) for interactive
+    CLI use. Offer =base= (142MB, ~2-4s) via config for higher accuracy. =small= and larger
+    models are too slow for CLI latency expectations.
+
+    *First-run UX*: The Whisper model downloads on first use (~75MB). Provide progress bar
+    and cache in =~/.cache/ah/whisper-models/=.
+
+*** Workspace Stack
+
+    No new external dependencies. Uses existing =ah-repo= crate for VCS detection,
+    extended with =.ah-workspace= file parsing (TOML via existing =toml= dependency).
+
+* Milestones
+
+** M0: Semantic Index Crate — Schema & Indexing
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create the =ah-semantic-index= crate with the SQLite schema, document ingestion,
+   and FTS5-based keyword search. No embeddings yet — pure BM25 search.
+
+*** Current Reality
+    - No semantic search infrastructure exists in the codebase.
+    - SQLite is used via sqlx + rusqlite for operational data (tasks, sessions).
+    - No FTS5 virtual tables exist anywhere.
+    - No embedding or vector search libraries in Cargo.toml.
+
+*** Goal
+    - New =ah-semantic-index= crate with =SemanticIndex= trait and SQLite+FTS5 backend.
+    - Documents can be indexed and searched via BM25.
+    - Schema matches [[file:Semantic-Index.md][Semantic-Index.md]]: =documents=, =docs_fts=, =vocabulary= tables.
+
+*** Deliverables
+    - [ ] Create =crates/ah-semantic-index/= with Cargo.toml depending on =rusqlite= (=bundled-full= feature for FTS5)
+    - [ ] Define =SemanticIndex= trait: =index_document=, =query=, =remove=, =update=, =vocabulary=
+    - [ ] Define types: =DocumentMeta=, =RankedResult=, =QueryOptions=, =DocType= enum
+    - [ ] Implement SQLite schema: =documents= table, =docs_fts= FTS5 virtual table, =vocabulary= table
+    - [ ] Implement =index_document=: insert into =documents= + sync to =docs_fts=
+    - [ ] Implement =query= (BM25 only): FTS5 =MATCH= with =bm25()= scoring
+    - [ ] Implement =remove= and =update= (content-hash based change detection)
+    - [ ] Implement =vocabulary= extraction: tokenize indexed content, populate =vocabulary= table
+    - [ ] Add integration tests: index 10 sample docs, verify BM25 search returns correct results
+    - [ ] Add to workspace members in root Cargo.toml
+
+*** Verification
+    - test_name: test_semantic_index_bm25_search
+      description: Index 10 sample markdown documents, query "sandbox isolation", verify relevant results returned
+      status: pending
+
+    - test_name: test_semantic_index_incremental_update
+      description: Index a document, modify content, call update(), verify re-indexed only if hash changed
+      status: pending
+
+    - test_name: test_semantic_index_vocabulary
+      description: Index documents containing "AgentFS", "ACP", "sqlite-vec", verify vocabulary() returns them
+      status: pending
+
+*** Implementation Details
+
+    Start with =rusqlite= directly (not sqlx) because FTS5 virtual tables have known
+    issues with sqlx. The crate's public API is async (=tokio=) but the SQLite backend
+    uses =spawn_blocking= to run rusqlite calls on a blocking thread.
+
+    #+begin_src toml
+    # crates/ah-semantic-index/Cargo.toml
+    [dependencies]
+    rusqlite = { version = "0.31", features = ["bundled-full"] }
+    tokio = { version = "1", features = ["rt"] }
+    serde = { version = "1", features = ["derive"] }
+    serde_json = "1"
+    sha2 = "0.10"
+    thiserror = "2"
+    #+end_src
+
+    Note: Use the workspace's existing =rusqlite = "0.31"= version, not the latest 0.39,
+    to avoid version conflicts. The =bundled-full= feature (not just =bundled=) is required
+    to enable FTS5 in the compiled SQLite.
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/lib.rs (trait + types)
+    - crates/ah-semantic-index/src/sqlite_backend.rs (FTS5 implementation)
+    - crates/ah-semantic-index/src/schema.sql (DDL)
+
+** M1: Semantic Index — Vector Search & Hybrid Fusion
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add embedding generation via fastembed and vector search. Implement Reciprocal
+   Rank Fusion to combine BM25 and vector results.
+
+*** Current Reality
+    - M0 provides BM25-only search via FTS5.
+    - No embedding model or vector storage exists.
+
+*** Goal
+    - =fastembed= integrated for local embeddings (all-MiniLM-L6-v2, 384-dim).
+    - Vector storage in SQLite (BLOB column or sqlite-vec if stable).
+    - Hybrid query: BM25 + vector + RRF produces fused ranked results.
+
+*** Deliverables
+    - [ ] Add =fastembed= dependency to =ah-semantic-index=
+    - [ ] Implement =EmbeddingProvider= trait with =LocalEmbeddingProvider= (fastembed, MiniLM-L6-v2)
+    - [ ] Extend =index_document= to compute and store embeddings alongside text
+    - [ ] Implement vector search: embed query, compute cosine similarity, return top-K
+    - [ ] Implement RRF: merge BM25 and vector result lists with k=60
+    - [ ] Update =query= to use hybrid mode by default, with =mode= option for keyword-only or vector-only
+    - [ ] Handle first-run model download: progress bar, cache to =~/.cache/ah/models/=
+    - [ ] Add integration tests: verify hybrid search outperforms BM25-only on semantic queries
+    - [ ] Test graceful fallback: if embedding fails, fall back to BM25-only
+
+*** Verification
+    - test_name: test_hybrid_search_beats_keyword
+      description: Query "how to isolate agent filesystem" against docs about AgentFS and unrelated docs; verify hybrid ranks AgentFS doc higher than keyword-only
+      status: pending
+
+    - test_name: test_vector_only_search
+      description: Query with mode=vector, verify results based on semantic similarity
+      status: pending
+
+    - test_name: test_embedding_model_download
+      description: Clear model cache, run query, verify model downloads and caches correctly
+      status: pending
+
+*** Implementation Details
+
+    *Vector storage strategy*: Start with BLOB column in the =documents= table storing
+    =f32= arrays. Brute-force cosine similarity in Rust. This avoids the sqlite-vec alpha
+    risk. If performance becomes an issue at scale (>50K docs), add sqlite-vec as an
+    optimization.
+
+    #+begin_src rust
+    // Cosine similarity for two f32 slices
+    fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm_a == 0.0 || norm_b == 0.0 { 0.0 } else { dot / (norm_a * norm_b) }
+    }
+    #+end_src
+
+    *RRF implementation*:
+    #+begin_src rust
+    fn reciprocal_rank_fusion(lists: &[Vec<(DocId, f32)>], k: u32) -> Vec<(DocId, f32)> {
+        let mut scores: HashMap<DocId, f32> = HashMap::new();
+        for list in lists {
+            for (rank, (doc_id, _)) in list.iter().enumerate() {
+                *scores.entry(*doc_id).or_default() += 1.0 / (k as f32 + rank as f32 + 1.0);
+            }
+        }
+        let mut results: Vec<_> = scores.into_iter().collect();
+        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        results
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/embedding.rs (EmbeddingProvider trait + fastembed impl)
+    - crates/ah-semantic-index/src/sqlite_backend.rs (extended with vector storage + RRF)
+
+** M2: ah search CLI Command
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Expose the Semantic Index via the =ah search= CLI command. This includes the
+   document scanner that discovers and indexes project content on first run.
+
+*** Current Reality
+    - =ah-semantic-index= crate provides the search backend (M0-M1).
+    - No CLI command for search exists.
+    - No document scanner discovers project files for indexing.
+
+*** Goal
+    - =ah search <QUERY>= returns ranked results from the Semantic Index.
+    - =ah search reindex= rebuilds the index from project files.
+    - =ah search refs= and =ah search orphans= provide cross-reference analysis.
+    - Automatic index creation on first =ah search= invocation.
+
+*** Deliverables
+    - [ ] Implement document scanner: walk =specs/=, =.ah/memory/=, and configured paths; detect doc types by extension/location
+    - [ ] Auto-index on first =ah search= if index doesn't exist (with progress indicator)
+    - [ ] Implement =ah search <QUERY>= with =--specs=, =--docs=, =--code=, =--memory= scope filters
+    - [ ] Implement =--mode hybrid|keyword|grep= flag (grep mode uses ripgrep as fallback)
+    - [ ] Implement =--limit= and =--format text|json= flags
+    - [ ] Implement =ah search reindex= with =--stats= flag
+    - [ ] Implement =ah search refs <FILE>= for cross-reference graph
+    - [ ] Implement =ah search orphans= for unreferenced document detection
+    - [ ] Add =ah search= to clap command tree in =ah-cli=
+    - [ ] Add integration tests for CLI output format and filtering
+
+*** Verification
+    - test_name: test_ah_search_cli_basic
+      description: Run ah search on a test fixture with sample specs, verify results contain expected documents
+      status: pending
+
+    - test_name: test_ah_search_scope_filter
+      description: Run ah search --specs and --memory, verify results limited to correct doc_types
+      status: pending
+
+    - test_name: test_ah_search_json_output
+      description: Run ah search --format json, verify valid JSON output with score, snippet, metadata
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/search.rs (CLI command)
+    - crates/ah-semantic-index/src/scanner.rs (document discovery)
+    - crates/ah-semantic-index/src/refs.rs (cross-reference analysis)
+
+** M3: ah search — Docset & Memory Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Integrate Local-Docs docsets and Agent Memory files into the Semantic Index.
+
+*** Current Reality
+    - =ah search= indexes specs and code docs (M2).
+    - Local-Docs docsets exist as Dash/Zeal SQLite databases (from Local-Docs milestones).
+    - Agent Memory files are markdown in =.ah/memory/= (from Agent-Memory.md spec).
+    - Neither are indexed in the Semantic Index.
+
+*** Goal
+    - =ah search --docs= searches across Local-Docs docset entries.
+    - =ah search --memory= searches across =.ah/memory/= files.
+    - Docset entries ingested as =dependency_doc= type documents.
+
+*** Deliverables
+    - [ ] Implement docset ingester: read =docSet.dsidx= SQLite databases, extract =searchIndex= entries, index as =dependency_doc=
+    - [ ] Implement memory file scanner: discover =.ah/memory/*.md= and =.ah/memory/episodes/*.md=, index as =memory= doc type
+    - [ ] Add =dependency_doc= and =memory= to =DocType= enum
+    - [ ] Extend =ah search reindex= to include docsets and memory
+    - [ ] Configure docset discovery: read =DASHT_DOCSETS_DIR= for docset paths
+    - [ ] Add integration tests: index a sample docset, verify search returns docset entries
+
+*** Verification
+    - test_name: test_docset_ingestion
+      description: Create a minimal .docset with 5 entries, ingest, verify ah search --docs returns them
+      status: pending
+
+    - test_name: test_memory_search
+      description: Create sample .ah/memory/ files, verify ah search --memory returns them with correct snippets
+      status: pending
+
+*** Key Source Files
+    - crates/ah-semantic-index/src/docset_ingester.rs (Dash docset reader)
+    - crates/ah-semantic-index/src/scanner.rs (extended with memory + docset paths)
+
+** M4: Workspace Detection & Configuration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement the workspace auto-detection algorithm from [[file:Workspaces.md][Workspaces.md]]
+   and =.ah-workspace= configuration file parsing.
+
+*** Current Reality
+    - =ah-repo= crate detects individual Git repositories.
+    - No concept of multi-repo workspaces exists in code.
+    - No =.ah-workspace= file parsing.
+
+*** Goal
+    - =detect_workspace(cwd)= returns the workspace root following the algorithm in Workspaces.md.
+    - =.ah-workspace= TOML files are parsed for explicit configuration.
+    - Workspace ID is stable (derived from canonical path).
+
+*** Deliverables
+    - [ ] Implement workspace detection in =ah-repo= (or new =ah-workspace= module in =ah-core=):
+          explicit marker (.ah-workspace) → implicit AH state (.ah/) → top-most VCS parent → single-repo fallback → CWD fallback
+    - [ ] Parse =.ah-workspace= TOML: =name=, =repos=, =server= fields
+    - [ ] Generate stable workspace ID from canonical path (SHA-256 of resolved path)
+    - [ ] Enumerate constituent repositories within a detected workspace
+    - [ ] Add unit tests: single-repo, multi-repo, explicit marker, edge cases (symlinks, nested repos)
+    - [ ] Integrate into =ah-cli=: replace bare =repo_root()= calls with =workspace_root()= where appropriate
+
+*** Verification
+    - test_name: test_workspace_auto_detect_single_repo
+      description: CWD inside a single Git repo → workspace = repo root
+      status: pending
+
+    - test_name: test_workspace_auto_detect_multi_repo
+      description: CWD in parent of two Git repos → workspace = parent directory
+      status: pending
+
+    - test_name: test_workspace_explicit_marker
+      description: .ah-workspace file in ancestor → workspace = that ancestor regardless of repo layout
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/workspace.rs (detection algorithm)
+    - crates/ah-core/src/workspace_config.rs (.ah-workspace TOML parsing)
+
+** M5: ah workspace CLI Commands
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =ah workspace list|show|create= commands and server registration.
+
+*** Current Reality
+    - Workspace detection exists (M4).
+    - No CLI commands for workspace management.
+    - No server-side workspace registration.
+
+*** Goal
+    - =ah workspace list= shows all registered workspaces.
+    - =ah workspace show= displays workspace details (repos, memory, manager status).
+    - =ah workspace create= explicitly creates a workspace with =.ah-workspace= file.
+    - Workspaces auto-register with the active server on detection.
+
+*** Deliverables
+    - [ ] Implement =ah workspace list= with =--format text|json=
+    - [ ] Implement =ah workspace show [NAME]= displaying repos, memory file count, task count
+    - [ ] Implement =ah workspace create <PATH>= writing =.ah-workspace= TOML
+    - [ ] Implement server registration: POST workspace to REST API on first detection
+    - [ ] Add =WorkspaceRecord= to =ah-local-db= schema
+    - [ ] Add clap subcommands to =ah-cli=
+    - [ ] Add integration tests
+
+*** Verification
+    - test_name: test_ah_workspace_list
+      description: Create two workspaces, run ah workspace list, verify both appear
+      status: pending
+
+    - test_name: test_ah_workspace_create
+      description: Run ah workspace create, verify .ah-workspace file created with correct TOML
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/workspace.rs (CLI commands)
+    - crates/ah-local-db/src/models.rs (WorkspaceRecord)
+
+** M6: CLI Command Renames in Code
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Rename =ah agent access-point= to =ah server= and =ah agent enroll= to
+   =ah executor enroll= in the actual Rust code. The spec documents were already
+   updated; this milestone changes the implementation.
+
+*** Current Reality
+    - CLI code uses =ah agent access-point= and =ah agent enroll= as command names.
+    - Specs already say =ah server= and =ah executor enroll=.
+    - The =agent/access_point.rs= and =agent/enroll.rs= files contain the implementation.
+
+*** Goal
+    - =ah server= is the live command (=ah agent access-point= becomes a hidden alias).
+    - =ah executor enroll= is the live command (=ah agent enroll= becomes a hidden alias).
+    - No behavioral changes — just command names and help text.
+
+*** Deliverables
+    - [ ] Add =ah server= as top-level clap subcommand, delegating to existing access-point logic
+    - [ ] Add =ah executor enroll= as top-level subcommand under =ah executor=, delegating to existing enroll logic
+    - [ ] Add hidden aliases for old names (=ah agent access-point=, =ah agent enroll=) for backwards compatibility
+    - [ ] Update help text and error messages to use new names
+    - [ ] Update Justfile targets that reference old command names
+    - [ ] Add test: verify both old and new command names work
+
+*** Verification
+    - test_name: test_ah_server_command
+      description: Run ah server --help, verify it shows server documentation
+      status: pending
+
+    - test_name: test_ah_executor_enroll_command
+      description: Run ah executor enroll --help, verify it shows enrollment documentation
+      status: pending
+
+    - test_name: test_backwards_compat_aliases
+      description: Run ah agent access-point --help and ah agent enroll --help, verify they still work
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/lib.rs (command tree)
+    - crates/ah-cli/src/server.rs (new, delegates to agent/access_point.rs)
+    - crates/ah-cli/src/executor.rs (new, delegates to agent/enroll.rs)
+
+** M7: ah lint & ah milestone Commands
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =ah lint= (unified linting) and =ah milestone create= (file scaffolding).
+
+*** Current Reality
+    - =ah-status-lint= (to be renamed =ah-milestone-lint=) exists as a standalone binary.
+    - No unified =ah lint= dispatcher exists.
+    - No =ah milestone create= scaffolding command.
+
+*** Goal
+    - =ah lint [FILE...]= dispatches to the appropriate linter by extension.
+    - =ah lint= without args discovers and lints all AH files in the project.
+    - =ah milestone create <NAME>= scaffolds a new =.milestones.org= file.
+
+*** Deliverables
+    - [ ] Implement =ah lint= in =ah-cli=: route =.milestones.org= and =.plan.org= files to milestone linter
+    - [ ] Implement file discovery: when no args, find all =.milestones.org= and =.plan.org= files under =specs/=
+    - [ ] Implement =--fix= flag passthrough to sub-linters
+    - [ ] Implement =--format text|json= output
+    - [ ] Implement =ah milestone create <NAME>= with =--dir= and =--milestones= flags
+    - [ ] Generate valid milestone file skeleton per [[file:Milestone-Files.md][Milestone-Files.md]] spec
+    - [ ] Add integration tests
+
+*** Verification
+    - test_name: test_ah_lint_milestone_file
+      description: Run ah lint on a valid .milestones.org file, verify exit code 0
+      status: pending
+
+    - test_name: test_ah_lint_invalid_file
+      description: Run ah lint on a malformed .milestones.org file, verify non-zero exit and error message
+      status: pending
+
+    - test_name: test_ah_milestone_create
+      description: Run ah milestone create Test-Feature, verify .milestones.org created with correct structure
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/lint.rs (dispatcher)
+    - crates/ah-cli/src/milestone.rs (scaffolding)
+
+** M8: Voice Crate — Audio Recording & Whisper Transcription
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create the =ah-voice= crate with audio capture (cpal), WAV encoding (hound),
+   and local transcription (whisper-rs).
+
+*** Current Reality
+    - No audio/voice infrastructure in the codebase.
+    - No cpal, hound, or whisper-rs dependencies.
+
+*** Goal
+    - Record audio from microphone to in-memory WAV buffer.
+    - Transcribe audio via Whisper (local, CPU, tiny model by default).
+    - Optional cloud fallback via OpenAI Whisper API.
+
+*** Deliverables
+    - [ ] Create =crates/ah-voice/= with Cargo.toml
+    - [ ] Add dependencies: =cpal= (~0.15), =hound= (~3.5), =whisper-rs= (~0.13)
+    - [ ] Implement =AudioRecorder=: record from default mic to PCM buffer, encode as WAV
+    - [ ] Implement =TranscriptionProvider= trait with =WhisperLocalProvider= (whisper-rs, tiny model)
+    - [ ] Implement =OpenAIWhisperProvider= (reqwest multipart, optional — behind feature flag)
+    - [ ] Handle model download on first use: download tiny model to =~/.cache/ah/whisper-models/=, show progress
+    - [ ] Add unit tests: WAV encoding roundtrip, mock transcription provider
+    - [ ] Add integration test: record silence (1s), transcribe, verify empty/short result
+
+*** Verification
+    - test_name: test_wav_encoding_roundtrip
+      description: Generate PCM samples, encode to WAV, decode, verify samples match
+      status: pending
+
+    - test_name: test_whisper_transcription
+      description: Transcribe a pre-recorded WAV fixture, verify transcript is non-empty
+      status: pending
+
+*** Implementation Details
+
+    *cpal* provides raw PCM capture. We record at 16kHz mono (Whisper's native format) to
+    avoid resampling. *hound* encodes the PCM buffer as WAV in memory (using
+    =Cursor<Vec<u8>>= as the writer — no temp files).
+
+    *whisper-rs* links against whisper.cpp. The =tiny= model (75MB GGML) is downloaded from
+    Hugging Face on first use. We use =WhisperContext::new_with_params()= with
+    =WhisperContextParameters::default()= for CPU inference.
+
+    #+begin_src toml
+    # crates/ah-voice/Cargo.toml
+    [dependencies]
+    cpal = "0.15"
+    hound = "3.5"
+    whisper-rs = "0.13"
+    reqwest = { version = "0.12", features = ["multipart"], optional = true }
+    tokio = { version = "1", features = ["rt"] }
+    thiserror = "2"
+
+    [features]
+    default = ["local-whisper"]
+    local-whisper = ["whisper-rs"]
+    cloud-whisper = ["reqwest"]
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-voice/src/recorder.rs (cpal + hound audio capture)
+    - crates/ah-voice/src/transcription.rs (TranscriptionProvider trait)
+    - crates/ah-voice/src/whisper_local.rs (whisper-rs backend)
+    - crates/ah-voice/src/whisper_cloud.rs (OpenAI API backend, optional)
+    - crates/ah-voice/src/model_manager.rs (download + cache Whisper models)
+
+** M9: Voice Crate — Domain Error Correction
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement domain-specific error correction using the Semantic Index vocabulary
+   to fix ASR mistakes on project terms.
+
+*** Current Reality
+    - Whisper transcription produces raw text (M8).
+    - The Semantic Index has a =vocabulary= table with project-specific terms (M0).
+    - No correction pipeline exists.
+
+*** Goal
+    - =DomainErrorCorrector= takes raw transcript + vocabulary, returns corrected text.
+    - Correction strategies: edit distance, phonetic similarity, compound term recognition.
+    - Examples: "agent office" → "AgentFS", "a seep" → "ACP", "sequel light vec" → "sqlite-vec".
+
+*** Deliverables
+    - [ ] Implement =DomainErrorCorrector= in =ah-voice=
+    - [ ] Add =strsim= dependency for Levenshtein/Jaro-Winkler distance
+    - [ ] Implement vocabulary lookup: for each word/bigram in transcript, check if a vocabulary term is within edit distance threshold
+    - [ ] Implement compound term recognition: "agent office" → single token "AgentFS"
+    - [ ] Implement correction confidence scoring: only replace when confidence > threshold
+    - [ ] Load vocabulary from Semantic Index (via =SemanticIndex::vocabulary()=)
+    - [ ] Add tests with known ASR error patterns from the Voice-Channel.md spec
+
+*** Verification
+    - test_name: test_domain_correction_agent_office
+      description: Input "agent office", vocabulary contains "AgentFS", verify correction to "AgentFS"
+      status: pending
+
+    - test_name: test_domain_correction_preserves_correct_words
+      description: Input "the sandbox is working", verify no spurious corrections
+      status: pending
+
+    - test_name: test_domain_correction_compound_terms
+      description: Input "sequel light vec", vocabulary contains "sqlite-vec", verify correction
+      status: pending
+
+*** Key Source Files
+    - crates/ah-voice/src/correction.rs (DomainErrorCorrector)
+    - crates/ah-voice/src/correction_tests.rs (comprehensive ASR error test cases)
+
+** M10: ah voice & ah task --voice-input CLI Commands
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Wire the voice crate into CLI commands: =ah voice record|transcribe|correct=
+   for debugging and =ah task --voice-input= for task submission.
+
+*** Current Reality
+    - =ah-voice= crate provides recording, transcription, and correction (M8-M9).
+    - No CLI commands expose these capabilities.
+
+*** Goal
+    - =ah voice record= records from mic and saves WAV.
+    - =ah voice transcribe <FILE>= transcribes an audio file.
+    - =ah voice correct <TEXT>= tests domain correction.
+    - =ah voice rebuild-dictionary= regenerates vocabulary from Semantic Index.
+    - =ah task --voice-input= records, transcribes, corrects, and uses as task prompt.
+
+*** Deliverables
+    - [ ] Implement =ah voice record --output <PATH>=
+    - [ ] Implement =ah voice transcribe <FILE>=
+    - [ ] Implement =ah voice correct <TEXT>=
+    - [ ] Implement =ah voice rebuild-dictionary= (calls =SemanticIndex::vocabulary()=)
+    - [ ] Implement =ah voice voices= (list TTS voices — stub for future)
+    - [ ] Implement =ah task --voice-input=: record → transcribe → correct → use as prompt
+    - [ ] Implement =ah task --voice-prompt-file <FILE>=: transcribe file → correct → use as prompt
+    - [ ] Add voice commands to clap command tree
+    - [ ] Add integration tests
+
+*** Verification
+    - test_name: test_ah_voice_transcribe
+      description: Run ah voice transcribe on a WAV fixture, verify text output
+      status: pending
+
+    - test_name: test_ah_voice_correct
+      description: Run ah voice correct "agent office", verify output contains "AgentFS" (with vocabulary loaded)
+      status: pending
+
+    - test_name: test_ah_task_voice_prompt_file
+      description: Run ah task --voice-prompt-file <fixture>, verify task created with corrected transcript as prompt
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/voice.rs (CLI commands)
+    - crates/ah-cli/src/task.rs (extended with --voice-input/--voice-prompt-file)
+
+** M11: Communication Channel Framework
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement the =CommunicationChannel= trait and the CLI channel in =ah-core=.
+   The CLI channel is the built-in default; Slack/email/voice are future channels.
+
+*** Current Reality
+    - No communication channel abstraction exists.
+    - The CLI interacts directly via stdin/stdout.
+    - No channel router or message dispatching.
+
+*** Goal
+    - =CommunicationChannel= trait defined in =ah-core=.
+    - =CliChannel= implementation (wraps stdin/stdout/stderr).
+    - =ChannelRouter= dispatches messages by urgency and user preference.
+    - =ah manager channels= lists registered channels.
+
+*** Deliverables
+    - [ ] Define =CommunicationChannel= trait in =ah-core=: =send()=, =receive()=, =subscribe()=, =capabilities()=
+    - [ ] Define =ChannelCapabilities=: rich_content, real_time, threading, file_attachments
+    - [ ] Implement =CliChannel= (built-in, always available)
+    - [ ] Implement =ChannelRouter=: route messages based on urgency level and channel capabilities
+    - [ ] Add channel configuration to =.ah/config.toml= (notification preferences)
+    - [ ] Implement =ah manager channels= CLI command
+    - [ ] Add unit tests for routing logic
+
+*** Verification
+    - test_name: test_channel_router_urgency
+      description: Send messages with different urgency levels, verify routing to appropriate channels
+      status: pending
+
+    - test_name: test_cli_channel_send_receive
+      description: Send a message through CliChannel, verify it appears on stdout
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/communication.rs (CommunicationChannel trait)
+    - crates/ah-core/src/channel_router.rs (ChannelRouter)
+    - crates/ah-core/src/cli_channel.rs (CliChannel implementation)
+
+** M12: ah manager Commands
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement =ah manager join|channels|leave= for registering communication channels
+   with the workspace's Manager Agent.
+
+*** Current Reality
+    - Communication channel framework exists (M11).
+    - No CLI commands for channel management.
+    - No Manager Agent integration in CLI.
+
+*** Goal
+    - =ah manager join slack --webhook-url <URL>= registers a Slack channel.
+    - =ah manager channels= lists all registered channels with status.
+    - =ah manager leave slack= unregisters a channel.
+    - Channel registrations are persisted per-workspace.
+
+*** Deliverables
+    - [ ] Implement =ah manager join <TYPE> [OPTIONS]= with Slack, Telegram, Email channel types
+    - [ ] Implement =ah manager channels= showing registered channels, capabilities, and status
+    - [ ] Implement =ah manager leave <TYPE>=
+    - [ ] Persist channel registrations in workspace config (=.ah/channels.toml= or similar)
+    - [ ] Add clap subcommands to =ah-cli=
+    - [ ] Validate channel configuration on join (e.g., test Slack webhook URL)
+    - [ ] Add integration tests
+
+*** Verification
+    - test_name: test_ah_manager_join_leave
+      description: Join a mock channel, verify it appears in channels list, leave it, verify removed
+      status: pending
+
+    - test_name: test_ah_manager_channel_persistence
+      description: Join a channel, restart CLI, verify channel persists in workspace config
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/manager.rs (CLI commands)
+    - crates/ah-core/src/channel_registry.rs (persistence)
+
+* References
+  - [[file:CLI.md][CLI.md]] — Target command surface
+  - [[file:Semantic-Index.md][Semantic-Index.md]] — Search backend specification
+  - [[file:Workspaces.md][Workspaces.md]] — Workspace detection algorithm
+  - [[file:Voice-Channel.md][Voice-Channel.md]] — Voice pipeline specification
+  - [[file:Manager-Agent.md][Manager-Agent.md]] — Manager Agent specification
+  - [[file:Communication-Channels.md][Communication-Channels.md]] — Channel framework specification
+  - [[file:Agent-Memory.md][Agent-Memory.md]] — Memory file specification
+  - [[file:Milestone-Files.md][Milestone-Files.md]] — Milestone file format
+  - [[https://crates.io/crates/fastembed][fastembed on crates.io]] — Embedding model library
+  - [[https://github.com/asg017/sqlite-vec][sqlite-vec]] — SQLite vector search extension
+  - [[https://github.com/nickel-lang/rsdocs2docset][cairn-search reference]] — SQLite+FTS5+vec+RRF pattern
+  - [[https://github.com/tazz4843/whisper-rs][whisper-rs]] — Whisper.cpp Rust bindings
+  - [[https://crates.io/crates/cpal][cpal]] — Cross-platform audio I/O
+  - [[https://crates.io/crates/strsim][strsim]] — String similarity metrics
