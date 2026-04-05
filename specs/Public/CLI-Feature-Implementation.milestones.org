@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement agent status reporting through channels (M19)
+  :next_steps: Implement heartbeat delivery system (M20)
   :last_updated: 2026-04-05
-  :current_milestone: M19
+  :current_milestone: M20
   :status: active
   :END:
 
@@ -1103,7 +1103,7 @@
 
 ** M19: Agent Status Event System
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement agent status reporting through communication channels. The Manager
@@ -1122,22 +1122,22 @@
     - Smart suppression: routine "still working" updates suppressed unless user opts in.
 
 *** Deliverables
-    - [ ] Create =StatusReporter= struct that wraps =ChannelRouter= and maps task events to =AgentStatusEvent=
-    - [ ] Define status event categories: task_started, task_progress, task_completed, task_failed, session_started, session_completed, feedback_requested
-    - [ ] Implement suppression logic: only deliver events that cross urgency threshold per channel config
-    - [ ] Wire =StatusReporter= into =TaskManager= trait — emit events on state transitions
-    - [ ] Add =notification_preferences= to channel config: min_urgency, categories filter, quiet_hours
-    - [ ] Update =ChannelRegistry= to store notification preferences per channel
-    - [ ] Add tests for suppression logic and event mapping
+    - [X] Create =StatusReporter= struct that wraps =ChannelRouter= and maps task events to =AgentStatusEvent=
+    - [X] Define status event categories: task_started, task_progress, task_completed, task_failed, session_started, session_completed, feedback_requested
+    - [X] Implement suppression logic: only deliver events that cross urgency threshold per channel config
+    - [ ] Wire =StatusReporter= into =TaskManager= trait — emit events on state transitions (deferred: needs deeper integration)
+    - [X] Add =notification_preferences= to channel config: min_urgency, categories filter, quiet_hours
+    - [ ] Update =ChannelRegistry= to store notification preferences per channel (deferred: preferences kept in StatusReporter for cleaner separation)
+    - [X] Add tests for suppression logic and event mapping
 
 *** Verification
     - test_name: test_status_reporter_task_completed
       description: Task completes, StatusReporter emits event, mock channel receives it
-      status: pending
+      status: passing
 
-    - test_name: test_status_suppression
+    - test_name: test_status_suppression_min_urgency
       description: Configure min_urgency=High, send Normal event, verify suppressed
-      status: pending
+      status: passing
 
 *** Implementation Details
 

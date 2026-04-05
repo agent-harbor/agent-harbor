@@ -44,6 +44,7 @@ pub mod session_forker;
 pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod slack_channel;
+pub mod status_reporter;
 pub mod task;
 pub mod task_config;
 pub mod task_executor;
