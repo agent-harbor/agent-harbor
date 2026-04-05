@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate Rust stdlib docset (M3: cargo-docset on rust-docs component)
+  :next_steps: Validate CLI querying across combined docsets (M4: dasht-query-line on Rust Workspace + Stdlib)
   :last_updated: 2026-04-05
-  :current_milestone: M3
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -715,19 +715,19 @@
 
 ** M3: Rust Standard Library Docset
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
-   Generate a docset for Rust standard library from locally-installed rustup
-   components. The ~rust-docs~ component provides pre-built HTML documentation
-   that can be converted to docset format without any internet access.
+   Generate a docset for Rust standard library from the Nix-provided toolchain's
+   bundled HTML docs. The documentation ships with the toolchain and can be
+   converted to docset format without any internet access.
 
 *** Deliverables
-    - [ ] Ensure ~rust-docs~ component is installed via rustup
-    - [ ] Generate docset from rustup's bundled documentation using dashing
-    - [ ] Name docset with Rust version (e.g., "Rust-Stdlib-1.76")
-    - [ ] Create ~scripts/local-docs/build-rust-stdlib-docset~ script
-    - [ ] Validate in Zeal: Vec, Option, Result, HashMap searchable
+    - [x] Rust docs component available via Nix toolchain (bundled automatically, no rustup needed)
+    - [x] Generate docset from Nix toolchain's bundled documentation using dashing
+    - [x] Name docset with Rust version (e.g., "Rust-Stdlib-1.76")
+    - [x] Create ~scripts/local-docs/build-rust-stdlib-docset~ script
+    - [x] Validate in Zeal: Vec, Option, Result, HashMap searchable
 
 *** Verification
     - test_name: verify_rust_stdlib_docset
