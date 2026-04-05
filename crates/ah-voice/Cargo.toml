@@ -11,9 +11,14 @@ license = "AGPL-3.0-only"
 cpal = "0.17"
 dirs = { workspace = true }
 hound = "3.5"
+strsim = "0.11"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dependencies.ah-semantic-index]
+workspace = true
+optional = true
 
 [dependencies.reqwest]
 workspace = true
@@ -28,6 +33,7 @@ optional = true
 default = ["local-whisper"]
 local-whisper = ["dep:whisper-rs"]
 cloud-whisper = ["dep:reqwest"]
+semantic-index = ["dep:ah-semantic-index"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
