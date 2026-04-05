@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build a Dash/Zeal-compatible docset from the Rust standard library documentation.
+#
+# Uses the Nix-provided Rust toolchain's bundled HTML docs (no internet required).
+# The docs are at $(rustc --print sysroot)/share/doc/rust/html/
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+
+# Get Rust version for naming
+RUST_VERSION=$(rustc --version | cut -d' ' -f2)
+DOCSET_NAME="Rust-Stdlib-${RUST_VERSION}"
+
+# Locate documentation
+RUST_DOC_PATH="$(rustc --print sysroot)/share/doc/rust/html"
+if [[ ! -d "$RUST_DOC_PATH/std" ]]; then
+    echo "Error: Rust stdlib docs not found at $RUST_DOC_PATH/std" >&2
+    echo "Ensure rust-docs component is available in the toolchain." >&2
+    exit 1
+fi
+
+echo "Building Rust stdlib docset from: $RUST_DOC_PATH"
+echo "Rust version: $RUST_VERSION"
+
+# Create working directory (don't modify the Nix store)
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+cp -r "$RUST_DOC_PATH"/* "$WORK_DIR/"
+cd "$WORK_DIR"
+
+# Create dashing.json configuration for rustdoc HTML structure
+cat > dashing.json << 'DASHING_EOF'
+{
+  "name": "Rust-Stdlib",
+  "package": "rust-stdlib",
+  "index": "std/index.html",
+  "selectors": {
+    "a.struct": "Struct",
+    "a.enum": "Enum",
+    "a.trait": "Trait",
+    "a.fn": "Function",
+    "a.type": "Type",
+    "a.macro": "Macro",
+    "a.mod": "Module",
+    "a.constant": "Constant"
+  },
+  "ignore": ["HIERARCHICAL_SELECTOR"]
+}
+DASHING_EOF
+
+# Build docset
+dashing build "$DOCSET_NAME"
+
+# Install to docsets directory
+mkdir -p "$DOCSET_DIR"
+rm -rf "${DOCSET_DIR:?}/${DOCSET_NAME}.docset"
+mv "${DOCSET_NAME}.docset" "$DOCSET_DIR/"
+
+# Report results
+ENTRY_COUNT=$(sqlite3 "$DOCSET_DIR/$DOCSET_NAME.docset/Contents/Resources/docSet.dsidx" \
+    "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+
+echo ""
+echo "Docset installed to: $DOCSET_DIR/$DOCSET_NAME.docset"
+echo "Indexed entries: $ENTRY_COUNT"
+echo ""
+echo "Sample entries:"
+sqlite3 "$DOCSET_DIR/$DOCSET_NAME.docset/Contents/Resources/docSet.dsidx" \
+    "SELECT name, type FROM searchIndex WHERE name IN ('Vec', 'Option', 'Result', 'HashMap', 'String') ORDER BY name;" 2>/dev/null || true
