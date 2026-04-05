@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Community docset registry client stub (M14)
+  :next_steps: Phase 1 complete; Phase 2 (Semantic Index Layer) is future work
   :last_updated: 2026-04-05
-  :current_milestone: M14
+  :current_milestone: M14 (Phase 1 complete)
   :END:
 
 * Introduction
@@ -2276,7 +2276,7 @@
 
 ** M14: Community Docset Registry Client (Stub)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement a stub client for the community docset registry. This establishes
@@ -2290,12 +2290,12 @@
    client implementation needs to change - not the integration code.
 
 *** Deliverables
-    - [ ] Define registry client interface/trait
-    - [ ] Implement stub client that always returns "not found"
-    - [ ] Add configuration flag ~LOCALDOCS_REGISTRY_ENABLED~ (default: false)
-    - [ ] Integrate client calls into docset generation scripts as optional fallback
-    - [ ] Create ~scripts/local-docs/registry-client~ CLI wrapper
-    - [ ] Document the registry protocol for future implementers
+    - [X] Define registry client interface/trait
+    - [X] Implement stub client that always returns "not found"
+    - [X] Add configuration flag ~LOCALDOCS_REGISTRY_ENABLED~ (default: false)
+    - [X] Integrate client calls into docset generation scripts as optional fallback
+    - [X] Create ~scripts/local-docs/registry-client~ CLI wrapper
+    - [X] Document the registry protocol for future implementers
 
 *** Verification
     - test_name: verify_stub_client_returns_not_found
