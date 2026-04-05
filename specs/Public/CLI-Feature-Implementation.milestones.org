@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement Slack communication channel (M13)
+  :next_steps: Implement Telegram communication channel (M14)
   :last_updated: 2026-04-05
-  :current_milestone: M13
+  :current_milestone: M14
   :status: active
   :END:
 
@@ -736,7 +736,7 @@
 
 ** M13: Slack Channel Implementation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =SlackChannel= that sends messages via Slack Incoming Webhooks.
@@ -755,22 +755,22 @@
     - =ChannelRouter= can route messages to Slack based on urgency preferences.
 
 *** Deliverables
-    - [ ] Implement =SlackChannel= struct in =ah-core/src/slack_channel.rs=
-    - [ ] Read webhook URL from =ChannelRegistry= config
-    - [ ] Format messages using Slack Block Kit (=text= + optional =attachments= with color)
-    - [ ] Map =Urgency= levels to Slack colors (Critical=danger, High=warning, Normal=good)
-    - [ ] Integration with =ChannelRouter=: auto-construct from registry on router init
-    - [ ] Add unit tests with mock HTTP server (or test payload formatting without network)
-    - [ ] Add integration test: register Slack channel, route a message, verify payload format
+    - [X] Implement =SlackChannel= struct in =ah-core/src/slack_channel.rs=
+    - [X] Read webhook URL from =ChannelRegistry= config
+    - [X] Format messages using Slack Block Kit (=text= + optional =attachments= with color)
+    - [X] Map =Urgency= levels to Slack colors (Critical=danger, High=warning, Normal=good)
+    - [X] Integration with =ChannelRouter=: auto-construct from registry on router init
+    - [X] Add unit tests with mock HTTP server (or test payload formatting without network)
+    - [X] Add integration test: register Slack channel, route a message, verify payload format
 
 *** Verification
     - test_name: test_slack_message_formatting
       description: Verify SlackChannel produces correct JSON payload with Block Kit format
-      status: pending
+      status: passing
 
     - test_name: test_slack_urgency_colors
       description: Verify urgency levels map to correct Slack attachment colors
-      status: pending
+      status: passing
 
 *** Implementation Details
 

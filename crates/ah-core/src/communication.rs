@@ -130,6 +130,20 @@ impl ChannelRouter {
         Self { channels }
     }
 
+    /// Create a router from the channel registry, constructing channels from stored config.
+    pub fn from_registry(registry: &crate::channel_registry::ChannelRegistry) -> Self {
+        let mut channels: Vec<Box<dyn CommunicationChannel>> = vec![Box::new(CliChannel)];
+
+        if let Some(slack_config) = registry.channels.get("slack") {
+            if let Ok(slack) = crate::slack_channel::SlackChannel::from_config(&slack_config.config)
+            {
+                channels.push(Box::new(slack));
+            }
+        }
+
+        Self::new(channels)
+    }
+
     /// Create a router with just the CLI channel.
     pub fn cli_only() -> Self {
         Self::new(vec![Box::new(CliChannel)])
