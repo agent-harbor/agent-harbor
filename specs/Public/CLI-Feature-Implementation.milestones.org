@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete. Wire VoiceChannel into ChannelRouter from ah-cli.
+  :next_steps: Extend CommunicationChannel trait with bidirectional messaging (M18)
   :last_updated: 2026-04-05
-  :current_milestone: M17
-  :status: completed
+  :current_milestone: M18
+  :status: active
   :END:
 
 * Introduction
@@ -1024,6 +1024,319 @@
 
 *** Key Source Files
     - crates/ah-voice/src/channel.rs
+
+** M18: Bidirectional Channel Protocol — Core Types & Trait Extension
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extend the =CommunicationChannel= trait from send-only to bidirectional.
+   Add inbound message streaming, agent status events, and conversation context.
+   Inspired by OpenClaw's Gateway architecture but adapted for Agent Harbor's
+   Rust async runtime and trait-based extensibility.
+
+*** Current Reality
+    - =CommunicationChannel= has only =send()= — fire-and-forget outbound.
+    - No inbound message path (users cannot reply to agents through channels).
+    - No agent status events (working, waiting, completed, failed).
+    - =ChannelMessage= has no session/thread context.
+    - No delivery tracking or message IDs.
+
+*** Goal
+    - =CommunicationChannel= extended with =subscribe()= for inbound message streams.
+    - =AgentStatusEvent= type for reporting agent lifecycle state through channels.
+    - =ConversationContext= for session/thread-aware messaging.
+    - =MessageId= for delivery tracking.
+    - All existing channel implementations updated to compile with the new trait.
+
+*** Deliverables
+    - [ ] Add =InboundMessage= type: content, sender, channel_type, conversation_id, timestamp
+    - [ ] Add =ConversationContext=: conversation_id, thread_id, channel_type, optional reply_to
+    - [ ] Add =MessageId= (UUID) to =ChannelMessage= and return from =send()=
+    - [ ] Add =AgentStatusEvent= enum: Working { task, detail }, Waiting { reason }, Completed { task, summary }, Failed { task, error }, Heartbeat { status }
+    - [ ] Extend =CommunicationChannel= trait with =subscribe()= returning =tokio::sync::mpsc::Receiver<InboundMessage>=
+    - [ ] Extend =send()= signature to return =Result<MessageId, ChannelError>=
+    - [ ] Add =ChannelError= enum replacing =String= error type
+    - [ ] Update all 6 channel implementations to compile with new trait (stub =subscribe()= for non-interactive channels)
+    - [ ] Update =ChannelRouter= to merge inbound streams from all channels
+    - [ ] Add tests for new types and router inbound merging
+
+*** Verification
+    - test_name: test_inbound_message_stream
+      description: Subscribe to mock channel, send inbound message, verify receiver gets it
+      status: pending
+
+    - test_name: test_agent_status_event_serialization
+      description: Verify AgentStatusEvent serializes to JSON correctly
+      status: pending
+
+    - test_name: test_channel_router_merged_inbound
+      description: Two channels produce inbound messages, router merges them into single stream
+      status: pending
+
+*** Implementation Details
+
+    The key insight from OpenClaw: the Gateway owns a WebSocket hub that multiplexes
+    all channels. Our equivalent is the =ChannelRouter= becoming a bidirectional hub.
+
+    *Inbound architecture*: Each channel that supports receiving messages spawns a
+    background task that listens for inbound messages (e.g., Slack Events API webhook,
+    Telegram getUpdates polling) and pushes them to an =mpsc::Sender=. The router
+    merges all inbound receivers into a single stream for the Manager Agent.
+
+    Non-interactive channels (email, CLI stdout) return a =subscribe()= that
+    immediately returns a closed receiver — they can send but not receive.
+
+    #+begin_src rust
+    // Extended trait
+    pub trait CommunicationChannel: Send + Sync {
+        fn channel_type(&self) -> &str;
+        fn capabilities(&self) -> ChannelCapabilities;
+        fn status(&self) -> ChannelStatus;
+        fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError>;
+        fn subscribe(&self) -> Option<mpsc::Receiver<InboundMessage>>;
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-core/src/communication.rs (trait extension)
+
+** M19: Agent Status Event System
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement agent status reporting through communication channels. The Manager
+   Agent and task executor emit =AgentStatusEvent= values that are routed to
+   configured channels based on urgency and user preferences.
+
+*** Current Reality
+    - =AgentStatusEvent= type exists from M18 but nothing emits it.
+    - Task execution in =ah-core= has task/session lifecycle events but they
+      don't flow through communication channels.
+
+*** Goal
+    - Task lifecycle events (started, progress, completed, failed) automatically
+      emit =AgentStatusEvent= through the =ChannelRouter=.
+    - Users see status updates on their configured channels (Slack, Telegram, etc.).
+    - Smart suppression: routine "still working" updates suppressed unless user opts in.
+
+*** Deliverables
+    - [ ] Create =StatusReporter= struct that wraps =ChannelRouter= and maps task events to =AgentStatusEvent=
+    - [ ] Define status event categories: task_started, task_progress, task_completed, task_failed, session_started, session_completed, feedback_requested
+    - [ ] Implement suppression logic: only deliver events that cross urgency threshold per channel config
+    - [ ] Wire =StatusReporter= into =TaskManager= trait — emit events on state transitions
+    - [ ] Add =notification_preferences= to channel config: min_urgency, categories filter, quiet_hours
+    - [ ] Update =ChannelRegistry= to store notification preferences per channel
+    - [ ] Add tests for suppression logic and event mapping
+
+*** Verification
+    - test_name: test_status_reporter_task_completed
+      description: Task completes, StatusReporter emits event, mock channel receives it
+      status: pending
+
+    - test_name: test_status_suppression
+      description: Configure min_urgency=High, send Normal event, verify suppressed
+      status: pending
+
+*** Implementation Details
+
+    The =StatusReporter= sits between the task execution layer and channels:
+
+    #+begin_example
+    TaskManager → StatusReporter → ChannelRouter → [Slack, Telegram, WebUI, ...]
+    #+end_example
+
+    Each channel's config gains a =notification_preferences= section:
+    #+begin_src toml
+    [channels.slack.notifications]
+    min_urgency = "normal"
+    categories = ["task_completed", "task_failed", "feedback_requested"]
+    quiet_hours = { start = "22:00", end = "08:00", timezone = "UTC" }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-core/src/status_reporter.rs
+    - crates/ah-core/src/channel_registry.rs (notification preferences)
+
+** M20: Heartbeat Delivery System
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement the heartbeat check-in system from [[file:Manager-Agent.md][Manager-Agent.md]].
+   The Manager Agent is periodically invoked to check on tasks, and heartbeat
+   results are delivered through channels with smart suppression (inspired by
+   OpenClaw's =HEARTBEAT_OK= pattern).
+
+*** Current Reality
+    - Manager-Agent.md spec describes heartbeats but nothing is implemented.
+    - No periodic agent invocation mechanism exists.
+
+*** Goal
+    - =HeartbeatScheduler= triggers periodic Manager Agent invocations.
+    - Heartbeat results are delivered through channels with =HEARTBEAT_OK= suppression.
+    - Configurable interval per workspace (default 30 minutes).
+
+*** Deliverables
+    - [ ] Create =HeartbeatScheduler= in =ah-core= using =tokio::time::interval=
+    - [ ] Define =HeartbeatResult= enum: Ok(summary), Alert(message, urgency), Error(detail)
+    - [ ] Implement =HEARTBEAT_OK= suppression: if result is Ok and summary is short, don't deliver
+    - [ ] Deliver Alert and Error results through =ChannelRouter= with appropriate urgency
+    - [ ] Add heartbeat interval config to workspace/server configuration
+    - [ ] Add =ah manager heartbeat= CLI command for on-demand heartbeat trigger
+    - [ ] Add tests for suppression logic, interval scheduling, and delivery
+
+*** Verification
+    - test_name: test_heartbeat_ok_suppressed
+      description: Heartbeat returns Ok, verify no channel delivery
+      status: pending
+
+    - test_name: test_heartbeat_alert_delivered
+      description: Heartbeat returns Alert, verify channel receives message with correct urgency
+      status: pending
+
+*** Implementation Details
+
+    OpenClaw pattern adapted:
+    - =HEARTBEAT_OK= equivalent: =HeartbeatResult::Ok(summary)= where =summary.len() < 300=
+      is suppressed (not delivered to channels).
+    - Alerts always delivered. Errors delivered as Critical urgency.
+    - The heartbeat invocation itself calls the Manager Agent's analysis step
+      without a user prompt — it checks task state, pending feedback, and workspace health.
+
+    #+begin_src rust
+    pub struct HeartbeatScheduler {
+        interval: Duration,
+        router: Arc<ChannelRouter>,
+        workspace_root: PathBuf,
+    }
+
+    impl HeartbeatScheduler {
+        pub async fn run(&self) {
+            let mut interval = tokio::time::interval(self.interval);
+            loop {
+                interval.tick().await;
+                match self.run_heartbeat().await {
+                    HeartbeatResult::Ok(summary) if summary.len() < 300 => {
+                        // Suppressed — nothing to report
+                        tracing::debug!("Heartbeat OK: {summary}");
+                    }
+                    HeartbeatResult::Alert(msg, urgency) => {
+                        self.router.route(&ChannelMessage { content: msg, urgency, .. });
+                    }
+                    HeartbeatResult::Error(detail) => {
+                        self.router.route(&ChannelMessage { content: detail, urgency: Urgency::Critical, .. });
+                    }
+                }
+            }
+        }
+    }
+    #+end_src
+
+*** Key Source Files
+    - crates/ah-core/src/heartbeat.rs
+    - crates/ah-cli/src/manager.rs (ah manager heartbeat command)
+
+** M21: Slack & Telegram Inbound Message Handling
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Implement inbound message receiving for Slack and Telegram channels.
+   Users can reply to agent messages and the replies flow back to the Manager Agent.
+
+*** Current Reality
+    - =subscribe()= returns =None= for Slack and Telegram (M18 stubs).
+    - Slack webhook is send-only (Incoming Webhook, not Events API).
+    - Telegram is send-only (sendMessage, not getUpdates).
+
+*** Goal
+    - Slack: listen for messages via Slack Events API or Socket Mode.
+    - Telegram: poll for updates via getUpdates long polling.
+    - Inbound messages delivered to Manager Agent through =ChannelRouter=.
+    - Conversation threading: replies to agent messages are correlated.
+
+*** Deliverables
+    - [ ] Implement Telegram getUpdates polling in a background =tokio::task=
+    - [ ] Parse incoming Telegram messages, map to =InboundMessage=
+    - [ ] Implement =subscribe()= for =TelegramChannel= returning the message receiver
+    - [ ] Implement Slack Socket Mode connection (or Events API webhook receiver)
+    - [ ] Parse incoming Slack events, map to =InboundMessage=
+    - [ ] Implement =subscribe()= for =SlackChannel= returning the message receiver
+    - [ ] Thread correlation: match reply thread_ts (Slack) or reply_to_message_id (Telegram) to outbound =MessageId=
+    - [ ] Add integration tests with mock HTTP responses
+
+*** Verification
+    - test_name: test_telegram_inbound_polling
+      description: Mock Telegram getUpdates response, verify InboundMessage produced
+      status: pending
+
+    - test_name: test_slack_inbound_event
+      description: Mock Slack event payload, verify InboundMessage produced
+      status: pending
+
+*** Implementation Details
+
+    *Telegram*: Long polling via =getUpdates= with =offset= parameter. Background
+    task calls the API every 5 seconds, maps new messages to =InboundMessage=,
+    sends through =mpsc::Sender=.
+
+    *Slack*: Two options:
+    1. *Socket Mode* (recommended): WebSocket connection to Slack's real-time API.
+       No public endpoint needed. Uses the =tungstenite= crate (already a workspace dep).
+    2. *Events API*: HTTP webhook endpoint. Requires the REST server to expose a
+       =/api/slack/events= handler.
+
+    Socket Mode is preferred since it works behind NAT/firewalls and doesn't require
+    exposing a public endpoint.
+
+*** Key Source Files
+    - crates/ah-core/src/slack_channel.rs (extended with inbound)
+    - crates/ah-core/src/telegram_channel.rs (extended with inbound)
+
+** M22: Conversation Context & Session Threading
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add conversation context to messages so that bidirectional exchanges maintain
+   coherent threads across channels. An agent's response to a user message on
+   Slack stays in the same Slack thread.
+
+*** Current Reality
+    - Messages have no conversation or thread context.
+    - Outbound messages can't be correlated with inbound replies.
+    - Each =send()= is independent — no conversational continuity.
+
+*** Goal
+    - =ChannelMessage= carries =ConversationContext= with conversation_id and thread_id.
+    - Outbound messages in a thread use the same thread_id (Slack thread_ts, Telegram reply_to).
+    - Inbound messages include their conversation context for routing to the correct agent session.
+    - =ChannelRouter= maintains a conversation registry mapping conversation_ids to sessions.
+
+*** Deliverables
+    - [ ] Add =conversation_context: Option<ConversationContext>= to =ChannelMessage=
+    - [ ] Implement Slack threading: =send()= includes =thread_ts= when context has thread_id
+    - [ ] Implement Telegram threading: =send()= includes =reply_to_message_id= when context has thread_id
+    - [ ] Implement =ConversationRegistry= in =ChannelRouter=: maps conversation_id → task_id/session_id
+    - [ ] When inbound message has conversation context, route to the associated session
+    - [ ] When agent starts a new conversation, allocate a conversation_id and store mapping
+    - [ ] Add tests for thread propagation and conversation routing
+
+*** Verification
+    - test_name: test_slack_thread_propagation
+      description: Send message with thread context, verify Slack payload includes thread_ts
+      status: pending
+
+    - test_name: test_conversation_routing
+      description: Inbound message with conversation_id routed to correct task session
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/communication.rs (ConversationContext, ConversationRegistry)
+    - crates/ah-core/src/slack_channel.rs (thread_ts support)
+    - crates/ah-core/src/telegram_channel.rs (reply_to support)
 
 * References
   - [[file:CLI.md][CLI.md]] — Target command surface
