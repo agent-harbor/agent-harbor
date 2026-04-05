@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build all local documentation docsets.
+#
+# Runs all docset generation scripts in sequence. Each script installs
+# its output to $DASHT_DOCSETS_DIR.
+#
+# Usage:
+#   build-all-docsets              # Build everything
+#   build-all-docsets --rust       # Rust docsets only
+#   build-all-docsets --js         # JavaScript/TypeScript only
+#   build-all-docsets --system     # System docs (man pages, macOS) only
+#   build-all-docsets --python     # Python docsets only
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# Check for required tools
+MISSING=()
+for cmd in cargo-docset dashing dasht doc2dash pandoc sqlite3; do
+    command -v "$cmd" &>/dev/null || MISSING+=("$cmd")
+done
+
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+    echo "Error: Missing tools: ${MISSING[*]}" >&2
+    echo "Enter 'nix develop' to get all required tools." >&2
+    exit 1
+fi
+
+run_step() {
+    local desc="$1"
+    shift
+    echo ""
+    echo "=== $desc ==="
+    "$@" || echo "  WARNING: $desc failed (continuing)" >&2
+}
+
+build_rust() {
+    run_step "Rust workspace docset" "$SCRIPT_DIR/build-rust-workspace-docset"
+    run_step "Rust stdlib docset" "$SCRIPT_DIR/build-rust-stdlib-docset"
+    run_step "Additional Rust crate docsets" "$SCRIPT_DIR/build-crate-docset" --all-targets
+}
+
+build_system() {
+    run_step "Linux man pages docset" "$SCRIPT_DIR/build-linux-manpages-docset"
+    run_step "macOS Xcode docsets" "$SCRIPT_DIR/extract-xcode-docsets"
+}
+
+build_python() {
+    run_step "Python docsets" "$SCRIPT_DIR/build-python-docsets" --all
+}
+
+build_go() {
+    run_step "Go stdlib docset" "$SCRIPT_DIR/build-go-stdlib-docset"
+}
+
+build_js() {
+    run_step "JS framework docsets" "$SCRIPT_DIR/build-js-frameworks-docsets" --all
+    run_step "JS tooling docsets" "$SCRIPT_DIR/build-js-tooling-docsets" --all
+    run_step "TypeScript & Node.js docsets" "$SCRIPT_DIR/build-ts-node-docsets" --all
+}
+
+case "${1:-}" in
+    --rust)   build_rust ;;
+    --system) build_system ;;
+    --python) build_python ;;
+    --go)     build_go ;;
+    --js)     build_js ;;
+    "")
+        echo "Building ALL docsets..."
+        build_rust
+        build_system
+        build_python
+        build_go
+        build_js
+        echo ""
+        echo "=== Build complete ==="
+        echo "Query docsets: scripts/local-docs/query-docsets <pattern>"
+        echo "List docsets:  scripts/local-docs/query-docsets --list"
+        ;;
+    *)
+        echo "Usage: build-all-docsets [--rust|--system|--python|--go|--js]" >&2
+        exit 1
+        ;;
+esac

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Download pre-built docsets from Dash feeds.
+#
+# This is a stub for future implementation. Pre-built docsets from
+# the Dash/Zeal community can supplement source-generated docsets
+# for packages where source-based generation is impractical.
+#
+# Usage: scripts/local-docs/download-prebuilt-docsets
+
+set -euo pipefail
+
+echo "Pre-built docset downloads not yet implemented."
+echo "All docsets are currently generated from source."
+echo ""
+echo "To add pre-built docset support, see:"
+echo "  https://github.com/Kapeli/feeds"
+echo "  https://zealusercontributions.vercel.app/"

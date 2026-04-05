@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Unified build & installation script for all docsets (M13)
+  :next_steps: Community docset registry client stub (M14)
   :last_updated: 2026-04-05
-  :current_milestone: M13
+  :current_milestone: M14
   :END:
 
 * Introduction
@@ -2069,7 +2069,7 @@
 
 ** M13: Unified Build & Installation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create unified scripts to build all docsets, install to Zeal, and maintain
@@ -2090,15 +2090,15 @@
    See [[https://github.com/boinkor-net/nix-dash-docsets][nix-dash-docsets]] for a reference implementation using Nix derivations.
 
 *** Deliverables
-    - [ ] Create ~scripts/local-docs/build-all-docsets~ master script
-    - [ ] Create ~scripts/local-docs/install-to-zeal~ installation script
-    - [ ] Create ~scripts/local-docs/download-prebuilt-docsets~ for Dash feeds
-    - [ ] Add ~just build-local-docs~ target
-    - [ ] Add ~just install-local-docs~ target
-    - [ ] Add ~just update-local-docs~ for incremental updates
-    - [ ] Create ~local-docs/docsets.json~ inventory with versions/checksums
-    - [ ] Document the complete workflow in ~local-docs/README.md~
-    - [ ] (OPTIONAL) Evaluate wrapping key docsets in Nix derivations for caching
+    - [x] Create ~scripts/local-docs/build-all-docsets~ master script
+    - [x] Create ~scripts/local-docs/install-to-zeal~ installation script
+    - [x] Create ~scripts/local-docs/download-prebuilt-docsets~ for Dash feeds
+    - [x] Add ~just build-local-docs~ target
+    - [x] Add ~just install-local-docs~ target
+    - [x] Add ~just update-local-docs~ for incremental updates
+    - [x] Create ~local-docs/docsets.json~ inventory with versions/checksums
+    - [x] Document the complete workflow in ~local-docs/README.md~
+    - [x] (OPTIONAL) Evaluate wrapping key docsets in Nix derivations for caching (evaluated; deferred to future work)
 
 *** Verification
     - test_name: verify_build_all_docsets

@@ -1,6 +1,11 @@
 bootout
+browsable
+dasht
+docset
+docsets
 ENODEV
 frontends
+pandoc
 Resumability
 Skippability
 Tabnine

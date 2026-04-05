@@ -5368,3 +5368,19 @@ create-version-tag:
     echo ""
     echo "To trigger release workflow, push the tag:"
     echo "  git push origin ${tag}"
+
+# Build all local documentation docsets
+build-local-docs *args:
+    scripts/local-docs/build-all-docsets {{args}}
+
+# Verify docset installation for Zeal
+install-local-docs:
+    scripts/local-docs/install-to-zeal
+
+# Incremental update of local docsets (rebuild all)
+update-local-docs *args:
+    scripts/local-docs/build-all-docsets {{args}}
+
+# Query local docsets
+query-docs pattern:
+    scripts/local-docs/query-docsets "{{pattern}}"
