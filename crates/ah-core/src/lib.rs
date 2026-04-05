@@ -19,6 +19,7 @@ pub mod communication;
 pub mod db;
 pub mod devshell;
 pub mod editor;
+pub mod email_channel;
 pub mod error;
 pub mod event_matching;
 pub mod expected_events;

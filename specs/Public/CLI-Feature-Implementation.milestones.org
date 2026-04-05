@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement Email communication channel (M15)
+  :next_steps: Implement WebUI communication channel (M16)
   :last_updated: 2026-04-05
-  :current_milestone: M15
+  :current_milestone: M16
   :status: active
   :END:
 
@@ -861,7 +861,7 @@
 
 ** M15: Email Channel Implementation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =EmailChannel= that sends messages via SMTP using the =lettre= crate.
@@ -877,22 +877,22 @@
     - Subject line includes urgency level and category.
 
 *** Deliverables
-    - [ ] Add =lettre = { version = "0.11", features = ["tokio1", "rustls-tls", "smtp-transport"] }= to workspace
-    - [ ] Implement =EmailChannel= struct in =ah-core/src/email_channel.rs=
-    - [ ] Read =smtp_host=, =from=, =to= from =ChannelRegistry= config
-    - [ ] Optional SMTP auth via =smtp_username= and =smtp_password= config keys
-    - [ ] Format subject as =[AH: <Urgency>] <title or category>=
-    - [ ] Add unit tests for email message construction (no actual SMTP in tests)
-    - [ ] Add integration with =ChannelRouter=
+    - [X] Add =lettre = { version = "0.11", features = ["tokio1", "rustls-tls", "smtp-transport"] }= to workspace
+    - [X] Implement =EmailChannel= struct in =ah-core/src/email_channel.rs=
+    - [X] Read =smtp_host=, =from=, =to= from =ChannelRegistry= config
+    - [X] Optional SMTP auth via =smtp_username= and =smtp_password= config keys
+    - [X] Format subject as =[AH: <Urgency>] <title or category>=
+    - [X] Add unit tests for email message construction (no actual SMTP in tests)
+    - [X] Add integration with =ChannelRouter=
 
 *** Verification
     - test_name: test_email_message_construction
       description: Verify EmailChannel produces correct lettre Message with subject and body
-      status: pending
+      status: passing
 
     - test_name: test_email_requires_smtp_config
       description: Verify error when smtp_host/from/to are missing
-      status: pending
+      status: passing
 
 *** Implementation Details
 

@@ -149,6 +149,13 @@ impl ChannelRouter {
             }
         }
 
+        if let Some(email_config) = registry.channels.get("email") {
+            if let Ok(email) = crate::email_channel::EmailChannel::from_config(&email_config.config)
+            {
+                channels.push(Box::new(email));
+            }
+        }
+
         Self::new(channels)
     }
 
