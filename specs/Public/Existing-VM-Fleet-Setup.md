@@ -15,7 +15,7 @@ Milestones tracking implementation progress are in [Multi-OS-Testing.status.md](
 
 ## Context and Motivation
 
-The [Multi-OS Testing](Multi-OS-Testing.md) spec defines a leader/follower model where executors enrolled via `ah agent enroll` (see [Executor Enrollment](Executor-Enrollment.md)) run commands across Linux, macOS, and Windows. The [VM-Recipes](VM-Recipes-for-Multi-OS-Testing.md) spec covers creating VMs from scratch, but this requires lengthy build times (30–90 minutes per OS) and QEMU/KVM infrastructure.
+The [Multi-OS Testing](Multi-OS-Testing.md) spec defines a leader/follower model where executors enrolled via `ah executor enroll` (see [Executor Enrollment](Executor-Enrollment.md)) run commands across Linux, macOS, and Windows. The [VM-Recipes](VM-Recipes-for-Multi-OS-Testing.md) spec covers creating VMs from scratch, but this requires lengthy build times (30–90 minutes per OS) and QEMU/KVM infrastructure.
 
 In practice, developers and CI environments often have **pre-existing VMs** — cloud instances, on-premises machines, or local VMs managed by third-party hypervisors (Parallels, VMware, UTM, Hyper-V). These machines need a standardized recipe to become fleet workers, and the development workflow requires a fast iteration loop: sync code, build, test, fix, repeat.
 
@@ -29,7 +29,7 @@ ah-fleet-orchestrator (M5F–M5G)
         └── ah-domain-types, ah-config-types
 ```
 
-All crates follow the library-first pattern established by `ah-followerd`, `ah-access-pointd`, and `ah-fleetctl`: the library exposes all logic, and a thin CLI binary delegates to it.
+All crates follow the library-first pattern established by `ah-followerd`, `ah-serverd`, and `ah-fleetctl`: the library exposes all logic, and a thin CLI binary delegates to it.
 
 ---
 

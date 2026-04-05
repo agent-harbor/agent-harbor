@@ -1536,12 +1536,12 @@ For different audiences:
 ```
 ````
 
-#### Status File Generation Prompt
+#### Milestone File Generation Prompt
 
 ```markdown
-# Generate Initial Status File
+# Generate Initial Milestone File
 
-You are creating a status file to track implementation of this specification.
+You are creating a milestone file to track implementation of this specification.
 
 ## PRD Summary
 
@@ -1576,7 +1576,7 @@ Let's think step by step:
 
 ## Output Format
 
-Create a status file following the Status-Files.md specification.
+Create a milestone file following the Milestone-Files.md specification.
 All milestones should have status: planned.
 All tests should have status: pending.
 
@@ -1739,7 +1739,7 @@ but focused specification from the provided description.
 3. Generate Tier 1 and relevant Tier 2 documents (see Spec-Writing.md)
 4. Mark all content as [status:proposed]
 5. After all documents, perform one error-correction pass
-6. Finalize with Spec-Index.md and initial status file
+6. Finalize with Spec-Index.md and initial milestone file
 
 ## Project Description
 
@@ -1778,7 +1778,7 @@ specification suite with extensive research and multiple error-correction passes
 4. Generate all applicable documents from Tiers 1-5 (see Spec-Writing.md)
 5. Mark all content as [status:proposed]
 6. Perform 3-5 error-correction passes using extended thinking
-7. Finalize with Spec-Index.md, Research/ folder, and initial status file
+7. Finalize with Spec-Index.md, Research/ folder, and initial milestone file
 
 ## Project Description
 
@@ -1883,7 +1883,7 @@ per minute per IP for unauthenticated endpoints.
 
 ## Integration with Existing Infrastructure
 
-### Relationship to Status Files
+### Relationship to Milestone Files
 
 Generated specifications create an initial `.status.md` file with:
 
@@ -2014,7 +2014,7 @@ specs/Public/deepspec-20251216-150000/
 
 ## References
 
-- [Status-Files.md](Status-Files.md) - Status file format specification
+- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Supervisor agent orchestration
 - [Scenario-Format.md](Scenario-Format.md) - Test scenario format
 - [Workflows.md](Workflows.md) - Workflow command specification

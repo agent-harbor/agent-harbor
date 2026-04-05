@@ -7,6 +7,7 @@ ENODEV
 frontends
 pandoc
 Resumability
+serverd
 Skippability
 Tabnine
 WWDR

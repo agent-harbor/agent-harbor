@@ -2,21 +2,21 @@
 
 ## 0) Terminology / Glossary
 
-- **Client** — the user running the `ah task` command (and optionally opening an SSH session through the access point).
-- **Access point server** — the central service running `ah agent access-point` (address supplied to clients/executors via the `remote-server` option).
-- **Executors** — machines executing `ah agent enroll` (also pointed at the same `remote-server`).
+- **Client** — the user running the `ah task` command (and optionally opening an SSH session through the server).
+- **Server** — the central service running `ah server` (address supplied to clients/executors via the `remote-server` option).
+- **Executors** — machines executing `ah executor enroll` (also pointed at the same `remote-server`).
 
 ---
 
 ## 1) Goals & Requirements
 
-We’re building a Nomad‑like system with a **single public access point** that everything dials into. We need:
+We’re building a Nomad‑like system with a **single public server** that everything dials into. We need:
 
-1. **Executor connectivity (egress‑only):** Each executor connects _outbound_ to the access point, stays connected, and exposes internal capabilities (SSH, task execution).
-2. **Client can SSH into workers via the access point:** External users (the "client" running `ah task` or an ops shell) reach **executors' SSH** _through_ the access point, ideally over **HTTPS :443** (HTTP CONNECT or WebSocket), so firewalls are simple.
-3. **Server‑initiated commands (RPC):** The access point can issue RPC‑like commands to executors.
-4. **Sophisticated placement:** Access point is scheduling‑aware (executor resources/labels/affinity); tasks are directed to specific executors.
-5. **Strong auth & encryption:** Mutual authentication for executors↔access point; authenticated, authorized clients; defense‑in‑depth.
+1. **Executor connectivity (egress‑only):** Each executor connects _outbound_ to the server, stays connected, and exposes internal capabilities (SSH, task execution).
+2. **Client can SSH into workers via the server:** External users (the "client" running `ah task` or an ops shell) reach **executors' SSH** _through_ the server, ideally over **HTTPS :443** (HTTP CONNECT or WebSocket), so firewalls are simple.
+3. **Server‑initiated commands (RPC):** The server can issue RPC‑like commands to executors.
+4. **Sophisticated placement:** Server is scheduling‑aware (executor resources/labels/affinity); tasks are directed to specific executors.
+5. **Strong auth & encryption:** Mutual authentication for executors↔server; authenticated, authorized clients; defense‑in‑depth.
 6. **Rust‑first implementation**, with a browser terminal option.
 
 Out of scope here: observability/metrics. (We’ll add later.)
@@ -27,7 +27,7 @@ Out of scope here: observability/metrics. (We’ll add later.)
 
 ### 2.1 Components
 
-- **aw‑serve (access point)**
+- **aw‑serve (server)**
   - Listens on **HTTPS :443**.
   - Terminates user auth (OIDC/JWT and/or mTLS) and exposes two ingress paths:
     - **HTTP CONNECT tunnel**: native SSH clients can tunnel to a specific executor's SSH.
@@ -42,13 +42,13 @@ Out of scope here: observability/metrics. (We’ll add later.)
   - Hosts an internal **SSH server** (system `sshd`) and executes tasks.
 
 - **ah CLI (client)**
-  - For tasks: calls `ah agent access-point`'s [REST-Service/API.md](REST-Service/API.md) to submit work.
+  - For tasks: calls `ah server`'s [REST-Service/API.md](REST-Service/API.md) to submit work.
   - For SSH: either uses **HTTP CONNECT** via standard `ssh` `ProxyCommand`, or uses the **web UI** with a terminal emulator.
 
 ### 2.2 Transports at a glance
 
-- **Executor ↔ Access point:** QUIC (UDP/443) via `quinn`, with **mTLS** using SPIFFE SVIDs. Multiplex **many independent streams** (control/RPC/tunnels) over one connection.
-- **Client ↔ Access point:** HTTPS (TCP/443). Two modes:
+- **Executor ↔ Server:** QUIC (UDP/443) via `quinn`, with **mTLS** using SPIFFE SVIDs. Multiplex **many independent streams** (control/RPC/tunnels) over one connection.
+- **Client ↔ Server:** HTTPS (TCP/443). Two modes:
   - **HTTP CONNECT** (H1/H2) → byte‑for‑byte SSH tunnel to an executor's local `sshd`.
   - **WebTransport/WebSocket** → server‑side SSH client to the executor; browser gets a PTY stream.
 
@@ -65,7 +65,7 @@ Out of scope here: observability/metrics. (We’ll add later.)
 ### 3.2 SPIRE deployment (managed via NixOS modules)
 
 - **spire‑server** runs in our control environment; issues SVIDs under `spiffe://<org>/...`.
-- **spire‑agent** runs on every executor and on the access point host; exposes the **Workload API** over a Unix socket.
+- **spire‑agent** runs on every executor and on the server host; exposes the **Workload API** over a Unix socket.
 - **Node attestors:** pick per environment (e.g., `x509pop`, cloud IID, or k8s).
 - **Workload attestors:** match the aw‑agent and aw‑serve binaries/UIDs or cgroups.
 
@@ -97,7 +97,7 @@ enum PeerPolicy {
 
 Built‑in providers:
 
-- SPIFFE (default): Reads X.509 SVID + trust bundle from the SPIRE Workload API UDS, auto‑rotates, and enforces `PeerPolicy::SpiffeId` against the access point.
+- SPIFFE (default): Reads X.509 SVID + trust bundle from the SPIRE Workload API UDS, auto‑rotates, and enforces `PeerPolicy::SpiffeId` against the server.
 - Files: Reads PEM keypair and CA bundle from disk, watches for changes (inotify/kqueue) and hot‑reconnects; enforces `SanAllowlist` with DNS/URI and optional SPKI pins.
 - Vault: Fetches short‑lived certs from Vault PKI (AppRole/JWT/etc.), renews on TTL, and enforces `SanAllowlist`.
 - Exec: Runs an external command that prints PEM materials; refreshes on a fixed interval; enforces `SanAllowlist`.
@@ -138,11 +138,11 @@ References:
 
 ---
 
-## 4) Transport Layer (Executor ↔ Access Point)
+## 4) Transport Layer (Executor ↔ Server)
 
 ### 4.1 QUIC session
 
-- The agent dials `quic://<access-point>:443` using **`quinn`**. The `quinn` endpoint is configured with **`rustls`** tied to SPIFFE‑delivered certs/roots.
+- The agent dials `quic://<server>:443` using **`quinn`**. The `quinn` endpoint is configured with **`rustls`** tied to SPIFFE‑delivered certs/roots.
 - One QUIC connection per executor; **streams** for:
   1. **Control** (hello/heartbeat, resource reports, liveness)
   2. **RPC** (bidirectional request/response, server‑initiated)
@@ -167,7 +167,7 @@ If UDP/QUIC is blocked, provide an alternate TCP transport (e.g., TLS + HTTP/2 w
 
 ---
 
-## 5) Edge Ingress on :443 (Client ↔ Access Point)
+## 5) Edge Ingress on :443 (Client ↔ Server)
 
 ### 5.1 HTTP CONNECT tunnel for native SSH
 
@@ -207,7 +207,7 @@ If UDP/QUIC is blocked, provide an alternate TCP transport (e.g., TLS + HTTP/2 w
 
 ### 5.2 Browser terminal over WebSocket
 
-- **Why:** Browsers can’t open raw TCP, so we terminate SSH at the access point and expose a PTY stream to the browser.
+- **Why:** Browsers can’t open raw TCP, so we terminate SSH at the server and expose a PTY stream to the browser.
 - **Flow:**
   - Browser connects `wss://ap.example.com/ssh/w-123` (JWT in header/cookie).
   - aw‑serve creates an SSH **client session** to the executor (via QUIC `OpenTcp` to local `sshd`), requests a PTY + shell, then bridges WS ⇄ SSH channel.
@@ -225,16 +225,16 @@ If UDP/QUIC is blocked, provide an alternate TCP transport (e.g., TLS + HTTP/2 w
 
 ### 6.1 Framework choice
 
-Use quic-rpc as the primary RPC framework over our existing quinn connection. It maps cleanly to our transport model: one executor maintains a single QUIC connection to the access point; each RPC is a separate QUIC stream. This gives us natural isolation and backpressure per call, avoids head‑of‑line blocking, and keeps cancellation semantics simple (drop the stream = cancel the call).
+Use quic-rpc as the primary RPC framework over our existing quinn connection. It maps cleanly to our transport model: one executor maintains a single QUIC connection to the server; each RPC is a separate QUIC stream. This gives us natural isolation and backpressure per call, avoids head‑of‑line blocking, and keeps cancellation semantics simple (drop the stream = cancel the call).
 
 ### 6.2 QUIC ↔ RPC mapping
 
 - **Connection:** one QUIC connection per executor (mutually authenticated with SPIFFE SVIDs).
 - **Streams:**
   - **Control:** long‑lived unidirectional stream (hello/heartbeat/config).
-  - **RPC:** **one bi‑stream per request** created by the access point when it invokes a method on an executor (e.g., `LaunchSession`).
+  - **RPC:** **one bi‑stream per request** created by the server when it invokes a method on an executor (e.g., `LaunchSession`).
   - **Tunnels:** separate bi‑streams for OpenTcp/SSH sessions.
-- **Flow control:** QUIC stream‑level flow control provides natural backpressure. If an executor is saturated, new RPC streams will queue at the access point until the peer credits more window.
+- **Flow control:** QUIC stream‑level flow control provides natural backpressure. If an executor is saturated, new RPC streams will queue at the server until the peer credits more window.
 - **Cancellation:** callers drop the stream handle; the callee observes EOF and aborts work if safe.
 
 ### 6.3 Service definition pattern
@@ -243,7 +243,7 @@ Expose a single `ExecutorControl` service over `quic-rpc`. All payloads derive `
 
 - `request_id` (ULID, optional): lets the scheduler safely retry idempotent calls.
 - `trace` block: OpenTelemetry trace/span context propagated end-to-end.
-- `authz_context`: entitlements already validated by the executor access point deamon (tenant, project, RBAC role) so the executor can perform fine-grained policy checks locally.
+- `authz_context`: entitlements already validated by the server daemon (tenant, project, RBAC role) so the executor can perform fine-grained policy checks locally.
 
 #### LaunchSession (server → executor)
 
@@ -344,7 +344,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 ### 6.5 Idempotency, retries, and deadlines
 
 - **Idempotency keys:** include `rpc_id` and `task_id` so an executor can de‑duplicate repeats after network loss.
-- **Retries:** access point may retry non‑started operations; executors should implement at‑least‑once semantics guarded by idempotency.
+- **Retries:** server may retry non‑started operations; executors should implement at‑least‑once semantics guarded by idempotency.
 - **Deadlines:** include optional `deadline_ms` in request metadata; the callee should abort on expiry and close the stream.
 
 ### 6.6 Example RPC flow (server → executor)
@@ -369,7 +369,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
   - `HealthChecks`: results of executor-local probes (SSH loopback, workspace mount availability, container runtime health). Each probe records `name`, `status`, `latency_ms`, and optional `details`.
   - `alerts`: optional array of warning strings for transient conditions (disk pressure, GPU ECC errors, etc.).
 
-- Access point consumes the heartbeat stream to keep its resource graph current, then invokes `LaunchSession` when placing new work.
+- Server consumes the heartbeat stream to keep its resource graph current, then invokes `LaunchSession` when placing new work.
 
 ---
 
@@ -382,7 +382,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
   - Executors use OS `sshd` host keys as usual (rotate per your policy).
   - aw‑serve’s SSH client for web terminal uses short‑lived ephemeral keys or a managed keyring.
 
-- **Audit:** Access point logs who opened which tunnel to which executor (and why). (Details to be filled in phase 2.)
+- **Audit:** Server logs who opened which tunnel to which executor (and why). (Details to be filled in phase 2.)
 
 ---
 
@@ -411,7 +411,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 
 The following sketches show how we’ll model this declaratively. (Names are illustrative.)
 
-### 9.1 Access point host
+### 9.1 Server host
 
 ```nix
 { config, pkgs, lib, ... }:
@@ -430,7 +430,7 @@ in {
         "SPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock"
         "AH_LISTEN_ADDR=0.0.0.0:443"
       ];
-      ExecStart = "${pkgs.ah}/bin/ah agent access-point";    # our binary
+      ExecStart = "${pkgs.ah}/bin/ah server";    # our binary
       DynamicUser = true;
       AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
     };
@@ -454,7 +454,7 @@ in {
         "SPIFFE_ENDPOINT_SOCKET=/run/spire/sockets/agent.sock"
         "AH_REMOTE_SERVER=https://ap.example.com"  # used by enroll
       ];
-      ExecStart = "${pkgs.ah}/bin/ah agent enroll --remote-server ${config.environment.variables.AH_REMOTE_SERVER} --identity spiffe --spiffe-socket /run/spire/sockets/agent.sock --expected-server-id spiffe://example.org/ah/serve";
+      ExecStart = "${pkgs.ah}/bin/ah executor enroll --remote-server ${config.environment.variables.AH_REMOTE_SERVER} --identity spiffe --spiffe-socket /run/spire/sockets/agent.sock --expected-server-id spiffe://example.org/ah/serve";
       DynamicUser = true;
     };
   };
@@ -532,7 +532,7 @@ Usage: `ssh ubuntu@w-123`.
 
 ## 12) Edge cases & notes
 
-- **Client IP visibility on executor:** executor's `sshd` sees `127.0.0.1` because the agent dials localhost. Log real client IP at the access point.
+- **Client IP visibility on executor:** executor's `sshd` sees `127.0.0.1` because the agent dials localhost. Log real client IP at the server.
 - **Rate limiting & DoS:** apply per‑user/rate policies at CONNECT/WebSocket handlers.
 - **Large file copy over RPC:** prefer SSH `scp`/`sftp` through the tunnel, or dedicated artifact storage.
 - **Firewalling on executors:** `sshd` can be bound to `127.0.0.1` only; agent is the only path in.

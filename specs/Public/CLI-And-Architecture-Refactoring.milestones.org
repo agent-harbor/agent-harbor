@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M6 terminology sweep across remaining specs (Executor-Enrollment.md, ACP.md, Multi-OS-Testing.md, WebUI-PRD.md, Configuration.md, State-Persistence.md, Spec-Writing.md, Agent-Anti-Halting.md)
-  :last_updated: 2026-03-17
-  :current_milestone: M6
+  :next_steps: Execute M7 mass file rename on main branch (.status.org → .milestones.org, pre-commit hook, CI workflows)
+  :last_updated: 2026-04-05
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -237,7 +237,7 @@
 
 ** M6: Extended Terminology Sweep
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Current Reality
@@ -252,20 +252,20 @@
       explicitly historical context.
 
 *** Deliverables
-    - [ ] Executor-Enrollment.md: access point → server, ah agent enroll → ah executor enroll (~10 occurrences)
-    - [ ] ACP.md: access point → server terminology (~3 occurrences)
-    - [ ] Multi-OS-Testing.md: ah agent enroll → ah executor enroll, access point → server (~5 occurrences)
-    - [ ] Configuration.md: ah agent access-point → ah server (~1 occurrence)
-    - [ ] State-Persistence.md: access point server → server (~1 occurrence)
-    - [ ] WebUI-PRD.md: ah agent access-point → ah server, access point daemon → server (~3 occurrences)
-    - [ ] REST-Service/API.md: access point daemon → server (~1 occurrence)
-    - [ ] REST-Service/Tech-Stack.md: access point → server references
-    - [ ] Spec-Writing.md: Status File → Milestone File, Status-Files.md → Milestone-Files.md, .status.org → .milestones.org (~10 occurrences)
-    - [ ] Agent-Anti-Halting.md: status file → milestone file, .status.org → .milestones.org (~15 occurrences)
-    - [ ] Existing-VM-Fleet-Setup.md: ah agent enroll → ah executor enroll (~1 occurrence)
-    - [ ] Packaging.md: .status.org → .milestones.org references (~3 occurrences)
-    - [ ] Various .status.md files: terminology where relevant (these are legacy markdown status files, not .milestones.org)
-    - [ ] Validate all cross-references between specs resolve correctly
+    - [x] Executor-Enrollment.md: access point → server, ah agent enroll → ah executor enroll (~10 occurrences)
+    - [x] ACP.md: access point → server terminology (~3 occurrences)
+    - [x] Multi-OS-Testing.md: ah agent enroll → ah executor enroll, access point → server (~5 occurrences)
+    - [x] Configuration.md: ah agent access-point → ah server (~1 occurrence)
+    - [x] State-Persistence.md: access point server → server (~1 occurrence)
+    - [x] WebUI-PRD.md: ah agent access-point → ah server, access point daemon → server (~3 occurrences)
+    - [x] REST-Service/API.md: access point daemon → server (~1 occurrence)
+    - [x] REST-Service/Tech-Stack.md: access point → server references
+    - [x] Spec-Writing.md: Status File → Milestone File, Status-Files.md → Milestone-Files.md, .status.org → .milestones.org (~10 occurrences)
+    - [x] Agent-Anti-Halting.md: status file → milestone file, .status.org → .milestones.org (~15 occurrences)
+    - [x] Existing-VM-Fleet-Setup.md: ah agent enroll → ah executor enroll (~1 occurrence)
+    - [x] Packaging.md: .status.org → .milestones.org references (~3 occurrences)
+    - [x] Various .status.md files: terminology where relevant (these are legacy markdown status files, not .milestones.org)
+    - [x] Validate all cross-references between specs resolve correctly
 
 *** Verification
     - test_name: grep_no_agent_access_point_in_specs

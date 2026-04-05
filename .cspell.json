@@ -1572,6 +1572,7 @@
     "serde",
     "serialize",
     "Serialize",
+    "serverd",
     "sess",
     "setattr",
     "setattrlist",

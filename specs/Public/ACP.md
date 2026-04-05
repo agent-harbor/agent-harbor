@@ -1,12 +1,12 @@
 # Agent Harbor ACP Behavior (Authoritative Reference)
 
-This document captures how Agent Harbor implements the Agent Client Protocol (ACP) when acting as an **access point** (server) or as an **ACP-aware client**. It consolidates requirements from `ACP.server.status.md`, `ACP.client.status.md`, `ACP.extensions.md`, and the sandbox / FS snapshot specs to describe the expected end-to-end behavior going forward.
+This document captures how Agent Harbor implements the Agent Client Protocol (ACP) when acting as a **server** or as an **ACP-aware client**. It consolidates requirements from `ACP.server.status.md`, `ACP.client.status.md`, `ACP.extensions.md`, and the sandbox / FS snapshot specs to describe the expected end-to-end behavior going forward.
 
 ---
 
 ## Roles and Transports
 
-- **Access point (server):** `ah agent access-point` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
+- **Server:** `ah server` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
 - **Client tunnel:** `ah acp` is a thin stdio ↔ UDS/WebSocket tunnel used by IDEs/CLIs; it must keep stdout JSON-only and log to files.
 
 ---
@@ -14,13 +14,13 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 ## Session Creation & Workspace Preparation
 
 1. **When `session/new` arrives** (from an ACP client):
-   - The access point selects the downstream agent (by model prefix or default).
+   - The server selects the downstream agent (by model prefix or default).
    - It **prepares a writable workspace** for the session using `prepare_workspace_with_fallback` (FS snapshots spec):
      - Provider chosen automatically (ZFS/Btrfs/AgentFS/Git; falls back to in-place only if explicitly configured).
      - The working copy is mounted so the agent **sees the original repo path** (Cow overlay) whenever supported; otherwise a worktree path is used.
      - A `cleanup_token` is recorded to allow deterministic teardown.
    - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
-2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the access point still records that choice but does not copy the FS.
+2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the server still records that choice but does not copy the FS.
 
 ---
 
@@ -36,10 +36,10 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 ## Command Execution & Terminals
 
-1. **terminal/create from the downstream agent** is intercepted by the access point and executed **inside the session sandbox**:
+1. **terminal/create from the downstream agent** is intercepted by the server and executed **inside the session sandbox**:
    - The command is launched via the **Passthrough recorder**, so recorder captures PTY output and metadata.
    - The passthrough recorder exposes a session socket that preserves output backlog (default 5 seconds after command completion), allowing late-joining followers to retrieve complete output and exit codes.
-   - Immediately after launch, the access point sends the ACP client a `terminal/create` response whose command is:
+   - Immediately after launch, the server sends the ACP client a `terminal/create` response whose command is:
      - `ah show-sandbox-execution "<original command>" --id <execution_id> --session-socket <path>`
      - This is the follower command the ACP client runs locally; it connects to the session socket and replays the live sandbox PTY stream (including backlog if joining late).
    - Multiple followers can attach to the same session socket simultaneously, each receiving backlog + live output; keystrokes from any follower are forwarded to the running process.
@@ -51,7 +51,7 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 ## File System Operations
 
-- **Edits are applied by the access point**, not by the downstream agent process:
+- **Edits are applied by the server**, not by the downstream agent process:
   - ACP `fs/*` requests are fulfilled directly against the session’s workspace branch.
   - Writes respect the sandboxed working copy (snapshot provider) and are captured in the recorder / change tracker.
   - Snapshot provider keeps isolation: CoW overlays or worktrees prevent mutation of the user’s original working copy unless `workingCopy=in-place` is explicitly selected.
@@ -60,15 +60,15 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 ## Model Discovery & Routing
 
-- On startup the access point probes each downstream agent (`initialize` + `session/new` probe) and collects their `availableModels`.
+- On startup the server probes each downstream agent (`initialize` + `session/new` probe) and collects their `availableModels`.
 - It advertises a combined list where **each modelId is prefixed with the agent name** (from `agentInfo.name`, or executable basename if absent), e.g. `opencode/grok-code-fast-1`.
-- When an ACP client requests `session/new` with a prefixed modelId, the access point routes to that agent and strips the prefix before forwarding.
+- When an ACP client requests `session/new` with a prefixed modelId, the server routes to that agent and strips the prefix before forwarding.
 
 ---
 
 ## Logging & Clean Shutdown
 
-- Access point and daemon log to the standard Harbor log location (file) by default; stdout is reserved for JSON-RPC only.
+- Server and daemon log to the standard Harbor log location (file) by default; stdout is reserved for JSON-RPC only.
 - On client disconnect or idle timeout:
   - All sandboxed terminals/processes for the session are terminated.
   - `cleanup_prepared_workspace` is called with the stored `cleanup_token`.
@@ -82,13 +82,13 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 - `terminal/create` returns a `show-sandbox-execution` follower command and the sandboxed process is recorded via passthrough recorder.
 - `fs/*` methods mutate only the session workspace branch; snapshots remain isolated from the user’s original tree.
 - Model list is aggregated and prefixed; routing honors the prefix.
-- Daemonize auto: if the UDS is missing/stale, `ah acp` respawns the access-point daemon and retries.
+- Daemonize auto: if the UDS is missing/stale, `ah acp` respawns the server daemon and retries.
 
 ---
 
 ## Shared Infrastructure
 
-The ACP implementation uses unified shared infrastructure across all integration paths (Access Point, ACP Pool/Session, TUI). For detailed architecture documentation, component reference, and usage examples, see:
+The ACP implementation uses unified shared infrastructure across all integration paths (Server, ACP Pool/Session, TUI). For detailed architecture documentation, component reference, and usage examples, see:
 
 - **[crates/ah-agents/README.md](../../crates/ah-agents/README.md)** - Comprehensive guide to the shared ACP infrastructure including:
   - Architecture diagrams and decision trees
