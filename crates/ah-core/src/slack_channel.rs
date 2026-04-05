@@ -5,14 +5,18 @@
 
 use crate::communication::{
     ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
-    MessageId, Urgency,
+    ConversationContext, InboundMessage, MessageId, Urgency,
 };
 use serde_json::json;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
 
 /// Slack channel that sends messages via Incoming Webhooks.
 pub struct SlackChannel {
     webhook_url: String,
     client: reqwest::Client,
+    /// Holds the inbound receiver until `subscribe()` is called (taken once).
+    inbound_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
 }
 
 impl SlackChannel {
@@ -21,6 +25,7 @@ impl SlackChannel {
         Self {
             webhook_url,
             client: reqwest::Client::new(),
+            inbound_rx: Mutex::new(None),
         }
     }
 
@@ -61,6 +66,58 @@ impl SlackChannel {
                 ]
             }]
         })
+    }
+
+    /// Parse a Slack Events API payload into an [`InboundMessage`].
+    ///
+    /// Expects the standard Events API envelope:
+    /// ```json
+    /// { "event": { "type": "message", "text": "...", "user": "U...", ... } }
+    /// ```
+    ///
+    /// Returns `None` for non-message events, bot messages, and sub-typed
+    /// messages (edits, joins, etc.) to avoid echo loops.
+    pub fn parse_event(event_json: &serde_json::Value) -> Option<InboundMessage> {
+        let event = event_json.get("event")?;
+        let event_type = event.get("type")?.as_str()?;
+
+        if event_type != "message" {
+            return None;
+        }
+
+        // Skip bot messages and sub-typed events (edits, joins, etc.)
+        if event.get("bot_id").is_some() || event.get("subtype").is_some() {
+            return None;
+        }
+
+        let text = event.get("text")?.as_str()?.to_string();
+        let user = event.get("user").and_then(|u| u.as_str()).unwrap_or("unknown").to_string();
+        let channel = event.get("channel").and_then(|c| c.as_str()).unwrap_or("").to_string();
+        let ts = event.get("ts").and_then(|t| t.as_str()).unwrap_or("0");
+        let thread_ts = event.get("thread_ts").and_then(|t| t.as_str()).map(String::from);
+
+        let timestamp = ts.split('.').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+
+        Some(InboundMessage {
+            content: text,
+            sender: user,
+            channel_type: "slack".to_string(),
+            conversation: Some(ConversationContext {
+                conversation_id: channel,
+                thread_id: thread_ts.or_else(|| Some(ts.to_string())),
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+            timestamp,
+        })
+    }
+
+    /// Store an externally-created receiver so that [`subscribe()`] can hand
+    /// it out.  This is useful when inbound messages are produced by an
+    /// external event source (e.g. a Socket Mode WebSocket task or an HTTP
+    /// handler for the Events API).
+    pub fn set_inbound_receiver(&self, rx: mpsc::Receiver<InboundMessage>) {
+        *self.inbound_rx.lock().unwrap() = Some(rx);
     }
 }
 
@@ -116,6 +173,10 @@ impl CommunicationChannel for SlackChannel {
                 }
             })
         })
+    }
+
+    fn subscribe(&self) -> Option<mpsc::Receiver<InboundMessage>> {
+        self.inbound_rx.lock().unwrap().take()
     }
 }
 
@@ -210,5 +271,129 @@ mod tests {
     fn test_slack_status_invalid_url() {
         let channel = SlackChannel::new("http://not-slack.com/webhook".to_string());
         assert!(matches!(channel.status(), ChannelStatus::Error(_)));
+    }
+
+    #[test]
+    fn test_parse_event_normal_message() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "message",
+                "text": "Hey agent, status?",
+                "user": "U12345",
+                "channel": "C99999",
+                "ts": "1700000000.000100"
+            }
+        });
+
+        let msg = SlackChannel::parse_event(&json).unwrap();
+        assert_eq!(msg.content, "Hey agent, status?");
+        assert_eq!(msg.sender, "U12345");
+        assert_eq!(msg.channel_type, "slack");
+        assert_eq!(msg.timestamp, 1700000000);
+
+        let conv = msg.conversation.as_ref().unwrap();
+        assert_eq!(conv.conversation_id, "C99999");
+        // No thread_ts, so thread_id falls back to ts
+        assert_eq!(conv.thread_id.as_deref(), Some("1700000000.000100"));
+        assert_eq!(conv.channel_type, "slack");
+    }
+
+    #[test]
+    fn test_parse_event_threaded_reply() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "message",
+                "text": "Replying in thread",
+                "user": "U55555",
+                "channel": "C11111",
+                "ts": "1700000002.000200",
+                "thread_ts": "1700000001.000100"
+            }
+        });
+
+        let msg = SlackChannel::parse_event(&json).unwrap();
+        assert_eq!(msg.content, "Replying in thread");
+
+        let conv = msg.conversation.as_ref().unwrap();
+        assert_eq!(conv.thread_id.as_deref(), Some("1700000001.000100"));
+    }
+
+    #[test]
+    fn test_parse_event_skips_bot_message() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "message",
+                "text": "I am a bot",
+                "bot_id": "B12345",
+                "channel": "C99999",
+                "ts": "1700000000.000100"
+            }
+        });
+
+        assert!(SlackChannel::parse_event(&json).is_none());
+    }
+
+    #[test]
+    fn test_parse_event_skips_subtype() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "message",
+                "subtype": "message_changed",
+                "text": "edited",
+                "user": "U12345",
+                "channel": "C99999",
+                "ts": "1700000000.000100"
+            }
+        });
+
+        assert!(SlackChannel::parse_event(&json).is_none());
+    }
+
+    #[test]
+    fn test_parse_event_skips_non_message_event() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "reaction_added",
+                "user": "U12345",
+                "reaction": "thumbsup"
+            }
+        });
+
+        assert!(SlackChannel::parse_event(&json).is_none());
+    }
+
+    #[test]
+    fn test_parse_event_missing_event_field() {
+        let json: serde_json::Value = serde_json::json!({ "challenge": "abc" });
+        assert!(SlackChannel::parse_event(&json).is_none());
+    }
+
+    #[test]
+    fn test_parse_event_missing_text() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "message",
+                "user": "U12345",
+                "channel": "C99999",
+                "ts": "1700000000.000100"
+            }
+        });
+
+        assert!(SlackChannel::parse_event(&json).is_none());
+    }
+
+    #[test]
+    fn test_parse_event_missing_user_defaults() {
+        let json: serde_json::Value = serde_json::json!({
+            "event": {
+                "type": "message",
+                "text": "anonymous msg",
+                "channel": "C99999",
+                "ts": "1700000000.000100"
+            }
+        });
+
+        let msg = SlackChannel::parse_event(&json).unwrap();
+        assert_eq!(msg.sender, "unknown");
     }
 }

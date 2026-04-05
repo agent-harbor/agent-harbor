@@ -5,15 +5,22 @@
 
 use crate::communication::{
     ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
-    MessageId, Urgency,
+    ConversationContext, InboundMessage, MessageId, Urgency,
 };
 use serde_json::json;
+use std::sync::Mutex;
+use tokio::sync::mpsc;
 
 /// Telegram channel that sends messages via the Bot API.
 pub struct TelegramChannel {
     bot_token: String,
     chat_id: String,
     client: reqwest::Client,
+    /// Holds the inbound receiver until `subscribe()` is called (taken once).
+    inbound_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
+    /// Handle to the background polling task, if started.
+    #[allow(dead_code)]
+    poll_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for TelegramChannel {
@@ -21,6 +28,7 @@ impl std::fmt::Debug for TelegramChannel {
         f.debug_struct("TelegramChannel")
             .field("chat_id", &self.chat_id)
             .field("bot_token", &"<redacted>")
+            .field("has_inbound_rx", &self.inbound_rx.lock().unwrap().is_some())
             .finish()
     }
 }
@@ -32,6 +40,8 @@ impl TelegramChannel {
             bot_token,
             chat_id,
             client: reqwest::Client::new(),
+            inbound_rx: Mutex::new(None),
+            poll_handle: Mutex::new(None),
         }
     }
 
@@ -75,6 +85,102 @@ impl TelegramChannel {
             "text": text,
             "parse_mode": "HTML"
         })
+    }
+
+    /// Parse a Telegram `getUpdates` response into [`InboundMessage`]s.
+    pub fn parse_updates(response_json: &serde_json::Value) -> Vec<InboundMessage> {
+        let mut messages = Vec::new();
+        if let Some(result) = response_json.get("result").and_then(|r| r.as_array()) {
+            for update in result {
+                if let Some(msg) = update.get("message") {
+                    let text = msg.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+                    let chat_id = msg
+                        .get("chat")
+                        .and_then(|c| c.get("id"))
+                        .and_then(|i| i.as_i64())
+                        .unwrap_or(0);
+                    let from = msg
+                        .get("from")
+                        .and_then(|f| f.get("username"))
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("unknown");
+                    let message_id = msg.get("message_id").and_then(|m| m.as_i64()).unwrap_or(0);
+                    let date = msg.get("date").and_then(|d| d.as_u64()).unwrap_or(0);
+
+                    if !text.is_empty() {
+                        messages.push(InboundMessage {
+                            content: text,
+                            sender: from.to_string(),
+                            channel_type: "telegram".to_string(),
+                            conversation: Some(ConversationContext {
+                                conversation_id: chat_id.to_string(),
+                                thread_id: Some(message_id.to_string()),
+                                channel_type: "telegram".to_string(),
+                                reply_to: None,
+                            }),
+                            timestamp: date,
+                        });
+                    }
+                }
+            }
+        }
+        messages
+    }
+
+    /// Start background polling for inbound messages via `getUpdates`.
+    ///
+    /// Returns a receiver for inbound messages and the polling task handle.
+    /// The receiver is also stored internally so that [`subscribe()`] can hand
+    /// it out via the [`CommunicationChannel`] trait.
+    pub fn start_polling(&self) -> (mpsc::Receiver<InboundMessage>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = mpsc::channel(100);
+        let bot_token = self.bot_token.clone();
+        let client = self.client.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut offset: i64 = 0;
+            loop {
+                let url = format!(
+                    "https://api.telegram.org/bot{}/getUpdates?offset={}&timeout=30",
+                    bot_token, offset
+                );
+                match client.get(&url).send().await {
+                    Ok(resp) => {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            let messages = Self::parse_updates(&json);
+                            // Update offset to acknowledge processed updates
+                            if let Some(last_update) = json
+                                .get("result")
+                                .and_then(|r| r.as_array())
+                                .and_then(|a| a.last())
+                                .and_then(|u| u.get("update_id"))
+                                .and_then(|id| id.as_i64())
+                            {
+                                offset = last_update + 1;
+                            }
+                            for msg in messages {
+                                if tx.send(msg).await.is_err() {
+                                    return; // Receiver dropped
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Telegram polling error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+
+        (rx, handle)
+    }
+
+    /// Start polling and store the receiver internally for [`subscribe()`].
+    pub fn enable_inbound(&self) {
+        let (rx, handle) = self.start_polling();
+        *self.inbound_rx.lock().unwrap() = Some(rx);
+        *self.poll_handle.lock().unwrap() = Some(handle);
     }
 }
 
@@ -130,6 +236,10 @@ impl CommunicationChannel for TelegramChannel {
                 }
             })
         })
+    }
+
+    fn subscribe(&self) -> Option<mpsc::Receiver<InboundMessage>> {
+        self.inbound_rx.lock().unwrap().take()
     }
 }
 
@@ -234,5 +344,161 @@ mod tests {
     fn test_telegram_status_empty_chat_id() {
         let channel = TelegramChannel::new("123:ABC".to_string(), String::new());
         assert!(matches!(channel.status(), ChannelStatus::Error(_)));
+    }
+
+    #[test]
+    fn test_parse_updates_single_message() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 100,
+                    "message": {
+                        "message_id": 42,
+                        "from": { "id": 1001, "username": "alice" },
+                        "chat": { "id": 9876 },
+                        "date": 1700000000,
+                        "text": "Hello agent!"
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert_eq!(msgs.len(), 1);
+
+        let m = &msgs[0];
+        assert_eq!(m.content, "Hello agent!");
+        assert_eq!(m.sender, "alice");
+        assert_eq!(m.channel_type, "telegram");
+        assert_eq!(m.timestamp, 1700000000);
+
+        let conv = m.conversation.as_ref().unwrap();
+        assert_eq!(conv.conversation_id, "9876");
+        assert_eq!(conv.thread_id.as_deref(), Some("42"));
+        assert_eq!(conv.channel_type, "telegram");
+        assert!(conv.reply_to.is_none());
+    }
+
+    #[test]
+    fn test_parse_updates_multiple_messages() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 100,
+                    "message": {
+                        "message_id": 1,
+                        "from": { "id": 10, "username": "bob" },
+                        "chat": { "id": 111 },
+                        "date": 1700000001,
+                        "text": "First"
+                    }
+                },
+                {
+                    "update_id": 101,
+                    "message": {
+                        "message_id": 2,
+                        "from": { "id": 20, "username": "carol" },
+                        "chat": { "id": 222 },
+                        "date": 1700000002,
+                        "text": "Second"
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, "First");
+        assert_eq!(msgs[0].sender, "bob");
+        assert_eq!(msgs[1].content, "Second");
+        assert_eq!(msgs[1].sender, "carol");
+    }
+
+    #[test]
+    fn test_parse_updates_empty_result() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": []
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_updates_missing_result() {
+        let json: serde_json::Value = serde_json::json!({ "ok": false });
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_updates_skips_empty_text() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 100,
+                    "message": {
+                        "message_id": 1,
+                        "from": { "id": 10, "username": "dave" },
+                        "chat": { "id": 111 },
+                        "date": 1700000000,
+                        "text": ""
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_updates_skips_non_text_update() {
+        // An update that has a "message" but no "text" field (e.g. a photo)
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 100,
+                    "message": {
+                        "message_id": 1,
+                        "from": { "id": 10 },
+                        "chat": { "id": 111 },
+                        "date": 1700000000,
+                        "photo": [{ "file_id": "abc" }]
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_updates_missing_username_defaults() {
+        let json: serde_json::Value = serde_json::json!({
+            "ok": true,
+            "result": [
+                {
+                    "update_id": 100,
+                    "message": {
+                        "message_id": 1,
+                        "from": { "id": 10 },
+                        "chat": { "id": 111 },
+                        "date": 1700000000,
+                        "text": "no username"
+                    }
+                }
+            ]
+        });
+
+        let msgs = TelegramChannel::parse_updates(&json);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].sender, "unknown");
     }
 }
