@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build a Dash/Zeal-compatible docset from the Cargo workspace.
+#
+# Usage: scripts/local-docs/build-rust-workspace-docset [--with-deps]
+#
+# By default, builds workspace crates only (--no-deps).
+# Pass --with-deps to include all dependency crates (much larger).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+DOCSET_NAME="Agent-Harbor"
+
+cd "$REPO_ROOT"
+
+# Default: workspace crates only (fast, focused)
+EXTRA_FLAGS="--no-deps"
+if [[ "${1:-}" == "--with-deps" ]]; then
+    EXTRA_FLAGS=""
+    DOCSET_NAME="Agent-Harbor-Full"
+    echo "Building workspace docset WITH dependencies (this may take a while)..."
+else
+    echo "Building workspace docset (workspace crates only)..."
+fi
+
+# Generate docset
+cargo docset docset --docset-name "$DOCSET_NAME" $EXTRA_FLAGS
+
+# Install to docsets directory
+mkdir -p "$DOCSET_DIR"
+rm -rf "${DOCSET_DIR:?}/${DOCSET_NAME}.docset"
+mv "${DOCSET_NAME}.docset" "$DOCSET_DIR/"
+
+# Report results
+ENTRY_COUNT=$(sqlite3 "$DOCSET_DIR/$DOCSET_NAME.docset/Contents/Resources/docSet.dsidx" \
+    "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+
+echo ""
+echo "Docset installed to: $DOCSET_DIR/$DOCSET_NAME.docset"
+echo "Indexed entries: $ENTRY_COUNT"
+echo ""
+echo "Entry types:"
+sqlite3 "$DOCSET_DIR/$DOCSET_NAME.docset/Contents/Resources/docSet.dsidx" \
+    "SELECT type, COUNT(*) as count FROM searchIndex GROUP BY type ORDER BY count DESC;" 2>/dev/null || true

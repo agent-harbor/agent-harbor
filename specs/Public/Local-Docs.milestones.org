@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate Rust workspace docset (M2: cargo-docset on full workspace)
+  :next_steps: Generate Rust stdlib docset (M3: cargo-docset on rust-docs component)
   :last_updated: 2026-04-05
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -625,19 +625,19 @@
 
 ** M2: Rust Workspace Docset
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate a docset from the entire Cargo workspace including all dependencies.
    This is the first docset we build and tests cargo-docset on the actual codebase.
 
 *** Deliverables
-    - [ ] Run ~cargo docset~ on workspace root
-    - [ ] Verify docset includes workspace crates (ah-*, agentfs-*, etc.)
-    - [ ] Verify docset includes key dependencies (tokio, serde, axum)
-    - [ ] Create ~scripts/local-docs/build-rust-workspace-docset~ script
-    - [ ] Install docset to ~$DASHT_DOCSETS_DIR~ and validate search works
-    - [ ] Document any cargo-docset flags needed (--no-deps, --package, etc.)
+    - [x] Run ~cargo docset~ on workspace root
+    - [x] Verify docset includes workspace crates (ah-*, agentfs-*, etc.)
+    - [x] Verify docset includes key dependencies (tokio, serde, axum)
+    - [x] Create ~scripts/local-docs/build-rust-workspace-docset~ script
+    - [x] Install docset to ~$DASHT_DOCSETS_DIR~ and validate search works
+    - [x] Document any cargo-docset flags needed (--no-deps, --package, etc.)
 
 *** Verification
     - test_name: verify_workspace_docset_structure
