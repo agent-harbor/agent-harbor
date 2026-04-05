@@ -129,6 +129,12 @@ pub enum Commands {
     /// Starting-point management commands
     #[command(name = "starting-points")]
     StartingPoints(starting_points::StartingPointsArgs),
+    /// Run the Agent Harbor server
+    ///
+    /// Starts the access-point server that accepts ACP connections and
+    /// dispatches them to agent processes. This is the canonical command;
+    /// `ah agent access-point` is a hidden backwards-compatibility alias.
+    Server(agent::access_point::AccessPointArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
     /// Garbage collection commands
@@ -154,11 +160,11 @@ pub enum AgentCommands {
     },
     Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),
+    /// (Hidden) Use `ah server` instead.
+    #[command(hide = true)]
     AccessPoint(agent::access_point::AccessPointArgs),
-    /// Enroll this host as a follower with a remote access point.
-    ///
-    /// Establishes a persistent QUIC connection to the access point and
-    /// maintains it to receive and execute RPC commands.
+    /// (Hidden) Use `ah executor enroll` instead.
+    #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
     Start(agent::start::AgentStartArgs),
     /// List available models for an agent
@@ -262,6 +268,7 @@ impl Cli {
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
             Commands::Search(_) => {}
+            Commands::Server(_) => {}
             Commands::Executor(_) => {}
             Commands::Gc(_) => {}
             Commands::StartingPoints(_) => {}

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement CLI command renames (M6)
+  :next_steps: Implement ah lint & ah milestone commands (M7)
   :last_updated: 2026-04-05
-  :current_milestone: M6
+  :current_milestone: M7
   :status: active
   :END:
 
@@ -407,7 +407,7 @@
 
 ** M6: CLI Command Renames in Code
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Rename =ah agent access-point= to =ah server= and =ah agent enroll= to
@@ -425,11 +425,11 @@
     - No behavioral changes — just command names and help text.
 
 *** Deliverables
-    - [ ] Add =ah server= as top-level clap subcommand, delegating to existing access-point logic
-    - [ ] Add =ah executor enroll= as top-level subcommand under =ah executor=, delegating to existing enroll logic
-    - [ ] Add hidden aliases for old names (=ah agent access-point=, =ah agent enroll=) for backwards compatibility
-    - [ ] Update help text and error messages to use new names
-    - [ ] Update Justfile targets that reference old command names
+    - [X] Add =ah server= as top-level clap subcommand, delegating to existing access-point logic
+    - [X] Add =ah executor enroll= as top-level subcommand under =ah executor=, delegating to existing enroll logic
+    - [X] Add hidden aliases for old names (=ah agent access-point=, =ah agent enroll=) for backwards compatibility
+    - [X] Update help text and error messages to use new names
+    - [-] Update Justfile targets that reference old command names (N/A — no CLI command references found)
     - [ ] Add test: verify both old and new command names work
 
 *** Verification

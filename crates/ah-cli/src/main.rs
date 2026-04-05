@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
                 || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
     );
     is_access_point = is_access_point
+        || matches!(cli.command, Commands::Server(_))
         || matches!(
             cli.command,
             Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
@@ -215,6 +216,7 @@ async fn main() -> Result<()> {
                 });
             ah_cli::search::run(args, &repo_root).await
         }
+        Commands::Server(args) => args.run().await,
         Commands::Executor(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
         Commands::StartingPoints(args) => args.run().await,
