@@ -4,7 +4,8 @@
 //! Email communication channel via SMTP using lettre.
 
 use crate::communication::{
-    ChannelCapabilities, ChannelMessage, ChannelStatus, CommunicationChannel, Urgency,
+    ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
+    MessageId, Urgency,
 };
 use std::collections::HashMap;
 
@@ -88,21 +89,29 @@ impl CommunicationChannel for EmailChannel {
         }
     }
 
-    fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+    fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         use lettre::transport::smtp::authentication::Credentials;
         use lettre::{Message, SmtpTransport, Transport};
 
         let subject = Self::format_subject(message);
+        let msg_id = message.id.clone();
 
         let email = Message::builder()
-            .from(self.from_addr.parse().map_err(|e| format!("Invalid from address: {e}"))?)
-            .to(self.to_addr.parse().map_err(|e| format!("Invalid to address: {e}"))?)
+            .from(
+                self.from_addr
+                    .parse()
+                    .map_err(|e| ChannelError::ConfigError(format!("Invalid from address: {e}")))?,
+            )
+            .to(self
+                .to_addr
+                .parse()
+                .map_err(|e| ChannelError::ConfigError(format!("Invalid to address: {e}")))?)
             .subject(subject)
             .body(message.content.clone())
-            .map_err(|e| format!("Failed to build email: {e}"))?;
+            .map_err(|e| ChannelError::DeliveryFailed(format!("Failed to build email: {e}")))?;
 
-        let mut transport_builder =
-            SmtpTransport::relay(&self.smtp_host).map_err(|e| format!("SMTP relay error: {e}"))?;
+        let mut transport_builder = SmtpTransport::relay(&self.smtp_host)
+            .map_err(|e| ChannelError::ConfigError(format!("SMTP relay error: {e}")))?;
 
         if let (Some(ref user), Some(ref pass)) = (&self.smtp_username, &self.smtp_password) {
             transport_builder =
@@ -110,8 +119,10 @@ impl CommunicationChannel for EmailChannel {
         }
 
         let mailer = transport_builder.build();
-        mailer.send(&email).map_err(|e| format!("SMTP send error: {e}"))?;
-        Ok(())
+        mailer
+            .send(&email)
+            .map_err(|e| ChannelError::DeliveryFailed(format!("SMTP send error: {e}")))?;
+        Ok(msg_id)
     }
 }
 
@@ -132,10 +143,12 @@ mod tests {
     #[test]
     fn test_email_subject_critical_with_title() {
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Server down".to_string(),
             urgency: Urgency::Critical,
             title: Some("Production Alert".to_string()),
             category: None,
+            conversation: None,
         };
         assert_eq!(
             EmailChannel::format_subject(&msg),
@@ -146,10 +159,12 @@ mod tests {
     #[test]
     fn test_email_subject_normal_with_category() {
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Task done".to_string(),
             urgency: Urgency::Normal,
             title: None,
             category: Some("task_complete".to_string()),
+            conversation: None,
         };
         assert_eq!(
             EmailChannel::format_subject(&msg),
@@ -160,10 +175,12 @@ mod tests {
     #[test]
     fn test_email_subject_no_title_or_category() {
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "test".to_string(),
             urgency: Urgency::Low,
             title: None,
             category: None,
+            conversation: None,
         };
         assert_eq!(
             EmailChannel::format_subject(&msg),

@@ -78,7 +78,8 @@ impl Default for VoiceChannel {
 mod channel_impl {
     use super::*;
     use ah_core::communication::{
-        ChannelCapabilities, ChannelMessage, ChannelStatus, CommunicationChannel,
+        ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
+        MessageId,
     };
 
     impl CommunicationChannel for VoiceChannel {
@@ -101,7 +102,7 @@ mod channel_impl {
             ChannelStatus::Connected
         }
 
-        fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+        fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
             // TTS output — stubbed for future implementation
             tracing::info!(
                 channel = "voice",
@@ -109,7 +110,7 @@ mod channel_impl {
                 "Voice output (TTS not yet implemented): {}",
                 message.content
             );
-            Ok(())
+            Ok(message.id.clone())
         }
     }
 }
@@ -147,14 +148,16 @@ mod tests {
     #[cfg(feature = "communication-channel")]
     #[test]
     fn test_voice_channel_send_stub() {
-        use ah_core::communication::{ChannelMessage, CommunicationChannel, Urgency};
+        use ah_core::communication::{ChannelMessage, CommunicationChannel, MessageId, Urgency};
         let channel = VoiceChannel::new();
         // TTS is stubbed — should succeed without error
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Hello from Agent Harbor".to_string(),
             urgency: Urgency::Normal,
             title: None,
             category: None,
+            conversation: None,
         };
         assert!(channel.send(&msg).is_ok());
     }

@@ -4,7 +4,8 @@
 //! Telegram communication channel via Bot API.
 
 use crate::communication::{
-    ChannelCapabilities, ChannelMessage, ChannelStatus, CommunicationChannel, Urgency,
+    ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
+    MessageId, Urgency,
 };
 use serde_json::json;
 
@@ -99,34 +100,33 @@ impl CommunicationChannel for TelegramChannel {
         }
     }
 
-    fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+    fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         let payload = self.format_payload(message);
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
         let client = self.client.clone();
+        let msg_id = message.id.clone();
 
         // Since CommunicationChannel::send is sync, we need to block on the async reqwest call.
         // Use block_in_place so this is safe even when called from within an async task
         // (Handle::block_on alone would panic in that situation).
-        let rt = tokio::runtime::Handle::try_current()
-            .map_err(|_| "No tokio runtime available for Telegram HTTP request".to_string())?;
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| {
+            ChannelError::Other("No tokio runtime available for Telegram HTTP request".to_string())
+        })?;
 
         tokio::task::block_in_place(|| {
             rt.block_on(async {
-                let resp = client
-                    .post(&url)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Telegram API request failed: {e}"))?;
+                let resp = client.post(&url).json(&payload).send().await.map_err(|e| {
+                    ChannelError::DeliveryFailed(format!("Telegram API request failed: {e}"))
+                })?;
 
                 if resp.status().is_success() {
-                    Ok(())
+                    Ok(msg_id)
                 } else {
-                    Err(format!(
+                    Err(ChannelError::DeliveryFailed(format!(
                         "Telegram API returned {}: {}",
                         resp.status(),
                         resp.text().await.unwrap_or_default()
-                    ))
+                    )))
                 }
             })
         })
@@ -142,10 +142,12 @@ mod tests {
         let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Task completed successfully".to_string(),
             urgency: Urgency::High,
             title: Some("Build Result".to_string()),
             category: Some("task_complete".to_string()),
+            conversation: None,
         };
 
         let payload = channel.format_payload(&msg);
@@ -163,10 +165,12 @@ mod tests {
         let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Server is down!".to_string(),
             urgency: Urgency::Critical,
             title: None,
             category: None,
+            conversation: None,
         };
 
         let payload = channel.format_payload(&msg);

@@ -7,7 +7,8 @@
 //! The actual SSE endpoint that subscribes to this broadcast is in ah-rest-server.
 
 use crate::communication::{
-    ChannelCapabilities, ChannelMessage, ChannelStatus, CommunicationChannel,
+    ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
+    MessageId,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -83,11 +84,11 @@ impl CommunicationChannel for WebUiChannel {
         }
     }
 
-    fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+    fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         let notification = Notification::from(message);
         // send() returns Err only if there are no receivers — not a real error
         let _ = self.sender.send(notification);
-        Ok(())
+        Ok(message.id.clone())
     }
 }
 
@@ -107,10 +108,12 @@ mod tests {
     #[test]
     fn test_webui_notification_from_message() {
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Task completed".to_string(),
             urgency: Urgency::Normal,
             title: Some("Build Result".to_string()),
             category: Some("task_complete".to_string()),
+            conversation: None,
         };
 
         let notification = Notification::from(&msg);
@@ -126,10 +129,12 @@ mod tests {
         let (channel, mut receiver) = WebUiChannel::with_capacity(16);
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Hello WebUI".to_string(),
             urgency: Urgency::High,
             title: None,
             category: None,
+            conversation: None,
         };
 
         channel.send(&msg).unwrap();
@@ -161,10 +166,12 @@ mod tests {
         assert!(
             channel
                 .send(&ChannelMessage {
+                    id: MessageId::new(),
                     content: "nobody listening".to_string(),
                     urgency: Urgency::Low,
                     title: None,
                     category: None,
+                    conversation: None,
                 })
                 .is_ok()
         );
@@ -185,10 +192,12 @@ mod tests {
         let mut recv2 = channel.subscribe();
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "broadcast".to_string(),
             urgency: Urgency::Normal,
             title: None,
             category: None,
+            conversation: None,
         };
 
         channel.send(&msg).unwrap();

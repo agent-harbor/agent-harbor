@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 /// Message urgency levels for routing decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -36,9 +37,83 @@ pub struct ChannelCapabilities {
     pub file_attachments: bool,
 }
 
+/// Unique message identifier for delivery tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MessageId(pub String);
+
+impl MessageId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+}
+
+impl Default for MessageId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Conversation context for threading messages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConversationContext {
+    /// Unique conversation identifier.
+    pub conversation_id: String,
+    /// Platform-specific thread ID (Slack thread_ts, Telegram message_id, etc.)
+    pub thread_id: Option<String>,
+    /// Channel this conversation belongs to.
+    pub channel_type: String,
+    /// Message this is a reply to (if any).
+    pub reply_to: Option<MessageId>,
+}
+
+/// An inbound message received from a user through a channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboundMessage {
+    /// Message content.
+    pub content: String,
+    /// Sender identifier (platform-specific: Slack user ID, Telegram chat ID, etc.)
+    pub sender: String,
+    /// Which channel this came from.
+    pub channel_type: String,
+    /// Conversation context for threading.
+    pub conversation: Option<ConversationContext>,
+    /// When the message was received (Unix timestamp).
+    pub timestamp: u64,
+}
+
+/// Agent status events reported through channels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentStatusEvent {
+    /// Agent is actively working on a task.
+    Working { task_id: String, detail: String },
+    /// Agent is waiting (for human feedback, external resource, etc.)
+    Waiting { task_id: String, reason: String },
+    /// Agent completed a task.
+    Completed { task_id: String, summary: String },
+    /// Agent encountered a failure.
+    Failed { task_id: String, error: String },
+    /// Periodic heartbeat check-in.
+    Heartbeat { status: String },
+}
+
+/// Structured error type for channel operations.
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
+pub enum ChannelError {
+    #[error("Channel not connected: {0}")]
+    NotConnected(String),
+    #[error("Delivery failed: {0}")]
+    DeliveryFailed(String),
+    #[error("Configuration error: {0}")]
+    ConfigError(String),
+    #[error("Channel error: {0}")]
+    Other(String),
+}
+
 /// A message to be sent through a communication channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelMessage {
+    /// Unique message identifier for delivery tracking.
+    pub id: MessageId,
     /// Message content (plain text or markdown depending on channel capabilities)
     pub content: String,
     /// Message urgency for routing
@@ -47,6 +122,8 @@ pub struct ChannelMessage {
     pub title: Option<String>,
     /// Optional category for filtering (e.g., "task_complete", "error", "feedback_request")
     pub category: Option<String>,
+    /// Conversation context for threading.
+    pub conversation: Option<ConversationContext>,
 }
 
 /// Status of a communication channel.
@@ -85,8 +162,13 @@ pub trait CommunicationChannel: Send + Sync {
     /// Current connection status.
     fn status(&self) -> ChannelStatus;
 
-    /// Send a message through the channel.
-    fn send(&self, message: &ChannelMessage) -> Result<(), String>;
+    /// Send a message through the channel. Returns a message ID for tracking.
+    fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError>;
+
+    /// Subscribe to inbound messages. Returns None if the channel doesn't support receiving.
+    fn subscribe(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
+        None // Default: no inbound support
+    }
 }
 
 /// CLI channel -- the built-in default channel using stdout/stderr.
@@ -110,12 +192,12 @@ impl CommunicationChannel for CliChannel {
         ChannelStatus::Connected // CLI is always available
     }
 
-    fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+    fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         if let Some(ref title) = message.title {
             warn!(urgency = ?message.urgency, "{title}");
         }
         info!("{}", message.content);
-        Ok(())
+        Ok(message.id.clone())
     }
 }
 
@@ -168,7 +250,8 @@ impl ChannelRouter {
     ///
     /// For Critical urgency, sends to ALL connected channels.
     /// For other urgencies, sends to the first connected channel that supports the content.
-    pub fn route(&self, message: &ChannelMessage) -> Result<(), String> {
+    /// Returns the MessageId from the first successful send.
+    pub fn route(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         let connected: Vec<&dyn CommunicationChannel> = self
             .channels
             .iter()
@@ -177,26 +260,67 @@ impl ChannelRouter {
             .collect();
 
         if connected.is_empty() {
-            return Err("No connected channels available".to_string());
+            return Err(ChannelError::NotConnected(
+                "No connected channels available".to_string(),
+            ));
         }
 
         if message.urgency == Urgency::Critical {
             // Critical messages go to ALL channels
+            let mut first_id = None;
             let mut last_err = None;
             for channel in &connected {
-                if let Err(e) = channel.send(message) {
-                    last_err = Some(e);
+                match channel.send(message) {
+                    Ok(id) => {
+                        if first_id.is_none() {
+                            first_id = Some(id);
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
                 }
             }
             if let Some(e) = last_err {
                 return Err(e);
             }
+            Ok(first_id.unwrap_or_else(MessageId::new))
         } else {
             // Normal messages go to the first suitable channel
-            connected[0].send(message)?;
+            connected[0].send(message)
+        }
+    }
+
+    /// Subscribe to inbound messages from all channels that support receiving.
+    ///
+    /// Returns a merged receiver that produces inbound messages from any channel.
+    /// Returns None if no channels support inbound messages.
+    pub fn subscribe_all(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
+        let mut receivers = Vec::new();
+        for channel in &self.channels {
+            if let Some(rx) = channel.subscribe() {
+                receivers.push(rx);
+            }
         }
 
-        Ok(())
+        if receivers.is_empty() {
+            return None;
+        }
+
+        let (merged_tx, merged_rx) = tokio::sync::mpsc::channel(256);
+
+        for mut rx in receivers {
+            let tx = merged_tx.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if tx.send(msg).await.is_err() {
+                        break; // merged receiver dropped
+                    }
+                }
+            });
+        }
+
+        Some(merged_rx)
     }
 
     /// List all registered channels with their status.
@@ -247,9 +371,9 @@ mod tests {
         fn status(&self) -> ChannelStatus {
             self.channel_status.clone()
         }
-        fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+        fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
             self.sent.lock().unwrap().push(message.clone());
-            Ok(())
+            Ok(message.id.clone())
         }
     }
 
@@ -276,10 +400,12 @@ mod tests {
         let router = ChannelRouter::new(vec![Box::new(ch1), Box::new(ch2)]);
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Critical alert".to_string(),
             urgency: Urgency::Critical,
             title: None,
             category: None,
+            conversation: None,
         };
 
         router.route(&msg).unwrap();
@@ -300,10 +426,12 @@ mod tests {
         let router = ChannelRouter::new(vec![Box::new(ch1), Box::new(ch2)]);
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Normal update".to_string(),
             urgency: Urgency::Normal,
             title: None,
             category: None,
+            conversation: None,
         };
 
         router.route(&msg).unwrap();
@@ -328,10 +456,12 @@ mod tests {
         let router = ChannelRouter::new(vec![Box::new(ch1), Box::new(ch2)]);
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "test".to_string(),
             urgency: Urgency::Normal,
             title: None,
             category: None,
+            conversation: None,
         };
 
         router.route(&msg).unwrap();
@@ -350,10 +480,12 @@ mod tests {
         ))]);
 
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "test".to_string(),
             urgency: Urgency::Normal,
             title: None,
             category: None,
+            conversation: None,
         };
 
         assert!(router.route(&msg).is_err());
@@ -401,5 +533,228 @@ mod tests {
         assert_eq!(channels.len(), 1);
         assert_eq!(channels[0].0, "cli");
         assert_eq!(channels[0].1, ChannelStatus::Connected);
+    }
+
+    #[test]
+    fn test_message_id_uniqueness() {
+        let id1 = MessageId::new();
+        let id2 = MessageId::new();
+        assert_ne!(id1, id2);
+        assert!(!id1.0.is_empty());
+    }
+
+    #[test]
+    fn test_message_id_default() {
+        let id: MessageId = Default::default();
+        assert!(!id.0.is_empty());
+    }
+
+    #[test]
+    fn test_send_returns_message_id() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ch = MockChannel::new("test", ChannelStatus::Connected, Arc::clone(&sent));
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "hello".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: None,
+        };
+        let returned_id = ch.send(&msg).unwrap();
+        assert_eq!(returned_id, msg.id);
+    }
+
+    #[test]
+    fn test_channel_error_display() {
+        let err = ChannelError::NotConnected("slack".to_string());
+        assert_eq!(err.to_string(), "Channel not connected: slack");
+
+        let err = ChannelError::DeliveryFailed("timeout".to_string());
+        assert_eq!(err.to_string(), "Delivery failed: timeout");
+
+        let err = ChannelError::ConfigError("missing token".to_string());
+        assert_eq!(err.to_string(), "Configuration error: missing token");
+
+        let err = ChannelError::Other("unknown".to_string());
+        assert_eq!(err.to_string(), "Channel error: unknown");
+    }
+
+    #[test]
+    fn test_agent_status_event_serialization() {
+        let event = AgentStatusEvent::Working {
+            task_id: "task-1".to_string(),
+            detail: "compiling".to_string(),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("Working"));
+        assert!(json.contains("task-1"));
+
+        let event = AgentStatusEvent::Heartbeat {
+            status: "healthy".to_string(),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("Heartbeat"));
+        assert!(json.contains("healthy"));
+    }
+
+    #[test]
+    fn test_conversation_context_default() {
+        let ctx = ConversationContext::default();
+        assert!(ctx.conversation_id.is_empty());
+        assert!(ctx.thread_id.is_none());
+        assert!(ctx.channel_type.is_empty());
+        assert!(ctx.reply_to.is_none());
+    }
+
+    #[test]
+    fn test_inbound_message_serialization() {
+        let msg = InboundMessage {
+            content: "hello".to_string(),
+            sender: "user123".to_string(),
+            channel_type: "slack".to_string(),
+            conversation: None,
+            timestamp: 1234567890,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let deserialized: InboundMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.content, "hello");
+        assert_eq!(deserialized.sender, "user123");
+        assert_eq!(deserialized.timestamp, 1234567890);
+    }
+
+    #[test]
+    fn test_subscribe_default_returns_none() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ch = MockChannel::new("test", ChannelStatus::Connected, sent);
+        // MockChannel uses default subscribe() which returns None
+        assert!(ch.subscribe().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_inbound_message_stream() {
+        struct InboundMockChannel {
+            tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<InboundMessage>>>,
+        }
+
+        impl CommunicationChannel for InboundMockChannel {
+            fn channel_type(&self) -> &str {
+                "inbound-mock"
+            }
+            fn capabilities(&self) -> ChannelCapabilities {
+                ChannelCapabilities::default()
+            }
+            fn status(&self) -> ChannelStatus {
+                ChannelStatus::Connected
+            }
+            fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
+                Ok(message.id.clone())
+            }
+            fn subscribe(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
+                *self.tx.lock().unwrap() = Some(tx);
+                Some(rx)
+            }
+        }
+
+        let channel = InboundMockChannel {
+            tx: std::sync::Mutex::new(None),
+        };
+
+        let mut rx = channel.subscribe().expect("should return a receiver");
+        let tx = channel.tx.lock().unwrap().take().unwrap();
+
+        tx.send(InboundMessage {
+            content: "hello from user".to_string(),
+            sender: "user1".to_string(),
+            channel_type: "inbound-mock".to_string(),
+            conversation: None,
+            timestamp: 100,
+        })
+        .await
+        .unwrap();
+
+        let msg = rx.recv().await.unwrap();
+        assert_eq!(msg.content, "hello from user");
+        assert_eq!(msg.sender, "user1");
+    }
+
+    #[tokio::test]
+    async fn test_channel_router_merged_inbound() {
+        // Channel that stores a pre-created receiver and exposes the sender.
+        // subscribe() hands out the receiver; the test sends via the sender.
+        struct InboundMockChannel2 {
+            name: String,
+            rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<InboundMessage>>>,
+            tx: tokio::sync::mpsc::Sender<InboundMessage>,
+        }
+
+        impl CommunicationChannel for InboundMockChannel2 {
+            fn channel_type(&self) -> &str {
+                &self.name
+            }
+            fn capabilities(&self) -> ChannelCapabilities {
+                ChannelCapabilities::default()
+            }
+            fn status(&self) -> ChannelStatus {
+                ChannelStatus::Connected
+            }
+            fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
+                Ok(message.id.clone())
+            }
+            fn subscribe(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
+                self.rx.lock().unwrap().take()
+            }
+        }
+
+        let (tx1, rx1) = tokio::sync::mpsc::channel(16);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(16);
+
+        let ch1 = InboundMockChannel2 {
+            name: "ch1".to_string(),
+            rx: std::sync::Mutex::new(Some(rx1)),
+            tx: tx1.clone(),
+        };
+        let ch2 = InboundMockChannel2 {
+            name: "ch2".to_string(),
+            rx: std::sync::Mutex::new(Some(rx2)),
+            tx: tx2.clone(),
+        };
+
+        let router = ChannelRouter::new(vec![Box::new(ch1), Box::new(ch2)]);
+        let mut merged = router.subscribe_all().expect("should have inbound channels");
+
+        tx1.send(InboundMessage {
+            content: "from ch1".to_string(),
+            sender: "user-a".to_string(),
+            channel_type: "ch1".to_string(),
+            conversation: None,
+            timestamp: 1,
+        })
+        .await
+        .unwrap();
+
+        tx2.send(InboundMessage {
+            content: "from ch2".to_string(),
+            sender: "user-b".to_string(),
+            channel_type: "ch2".to_string(),
+            conversation: None,
+            timestamp: 2,
+        })
+        .await
+        .unwrap();
+
+        let mut received = Vec::new();
+        // Use a timeout to avoid hanging if something goes wrong
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(1), merged.recv())
+                .await
+                .expect("timeout")
+                .expect("channel closed");
+            received.push(msg.content);
+        }
+
+        received.sort();
+        assert_eq!(received, vec!["from ch1", "from ch2"]);
     }
 }

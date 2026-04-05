@@ -4,7 +4,8 @@
 //! Slack communication channel via Incoming Webhooks.
 
 use crate::communication::{
-    ChannelCapabilities, ChannelMessage, ChannelStatus, CommunicationChannel, Urgency,
+    ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
+    MessageId, Urgency,
 };
 use serde_json::json;
 
@@ -85,34 +86,33 @@ impl CommunicationChannel for SlackChannel {
         }
     }
 
-    fn send(&self, message: &ChannelMessage) -> Result<(), String> {
+    fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         let payload = Self::format_payload(message);
         let url = self.webhook_url.clone();
         let client = self.client.clone();
+        let msg_id = message.id.clone();
 
         // Since CommunicationChannel::send is sync, we need to block on the async reqwest call.
         // Use block_in_place so this is safe even when called from within an async task
         // (Handle::block_on alone would panic in that situation).
-        let rt = tokio::runtime::Handle::try_current()
-            .map_err(|_| "No tokio runtime available for Slack HTTP request".to_string())?;
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| {
+            ChannelError::Other("No tokio runtime available for Slack HTTP request".to_string())
+        })?;
 
         tokio::task::block_in_place(|| {
             rt.block_on(async {
-                let resp = client
-                    .post(&url)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Slack webhook request failed: {e}"))?;
+                let resp = client.post(&url).json(&payload).send().await.map_err(|e| {
+                    ChannelError::DeliveryFailed(format!("Slack webhook request failed: {e}"))
+                })?;
 
                 if resp.status().is_success() {
-                    Ok(())
+                    Ok(msg_id)
                 } else {
-                    Err(format!(
+                    Err(ChannelError::DeliveryFailed(format!(
                         "Slack webhook returned {}: {}",
                         resp.status(),
                         resp.text().await.unwrap_or_default()
-                    ))
+                    )))
                 }
             })
         })
@@ -126,10 +126,12 @@ mod tests {
     #[test]
     fn test_slack_message_formatting_normal() {
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Task completed successfully".to_string(),
             urgency: Urgency::Normal,
             title: Some("Build Result".to_string()),
             category: Some("task_complete".to_string()),
+            conversation: None,
         };
 
         let payload = SlackChannel::format_payload(&msg);
@@ -145,10 +147,12 @@ mod tests {
     #[test]
     fn test_slack_message_formatting_critical() {
         let msg = ChannelMessage {
+            id: MessageId::new(),
             content: "Server is down!".to_string(),
             urgency: Urgency::Critical,
             title: None,
             category: None,
+            conversation: None,
         };
 
         let payload = SlackChannel::format_payload(&msg);
@@ -171,10 +175,12 @@ mod tests {
 
         for (expected_color, urgency) in colors {
             let msg = ChannelMessage {
+                id: MessageId::new(),
                 content: "test".to_string(),
                 urgency,
                 title: None,
                 category: None,
+                conversation: None,
             };
             let payload = SlackChannel::format_payload(&msg);
             let color = payload["attachments"][0]["color"].as_str().unwrap();

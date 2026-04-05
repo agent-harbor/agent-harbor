@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Extend CommunicationChannel trait with bidirectional messaging (M18)
+  :next_steps: Implement agent status reporting through channels (M19)
   :last_updated: 2026-04-05
-  :current_milestone: M18
+  :current_milestone: M19
   :status: active
   :END:
 
@@ -1027,7 +1027,7 @@
 
 ** M18: Bidirectional Channel Protocol — Core Types & Trait Extension
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Extend the =CommunicationChannel= trait from send-only to bidirectional.
@@ -1050,29 +1050,29 @@
     - All existing channel implementations updated to compile with the new trait.
 
 *** Deliverables
-    - [ ] Add =InboundMessage= type: content, sender, channel_type, conversation_id, timestamp
-    - [ ] Add =ConversationContext=: conversation_id, thread_id, channel_type, optional reply_to
-    - [ ] Add =MessageId= (UUID) to =ChannelMessage= and return from =send()=
-    - [ ] Add =AgentStatusEvent= enum: Working { task, detail }, Waiting { reason }, Completed { task, summary }, Failed { task, error }, Heartbeat { status }
-    - [ ] Extend =CommunicationChannel= trait with =subscribe()= returning =tokio::sync::mpsc::Receiver<InboundMessage>=
-    - [ ] Extend =send()= signature to return =Result<MessageId, ChannelError>=
-    - [ ] Add =ChannelError= enum replacing =String= error type
-    - [ ] Update all 6 channel implementations to compile with new trait (stub =subscribe()= for non-interactive channels)
-    - [ ] Update =ChannelRouter= to merge inbound streams from all channels
-    - [ ] Add tests for new types and router inbound merging
+    - [X] Add =InboundMessage= type: content, sender, channel_type, conversation_id, timestamp
+    - [X] Add =ConversationContext=: conversation_id, thread_id, channel_type, optional reply_to
+    - [X] Add =MessageId= (UUID) to =ChannelMessage= and return from =send()=
+    - [X] Add =AgentStatusEvent= enum: Working { task, detail }, Waiting { reason }, Completed { task, summary }, Failed { task, error }, Heartbeat { status }
+    - [X] Extend =CommunicationChannel= trait with =subscribe()= returning =tokio::sync::mpsc::Receiver<InboundMessage>=
+    - [X] Extend =send()= signature to return =Result<MessageId, ChannelError>=
+    - [X] Add =ChannelError= enum replacing =String= error type
+    - [X] Update all 6 channel implementations to compile with new trait (stub =subscribe()= for non-interactive channels)
+    - [X] Update =ChannelRouter= to merge inbound streams from all channels
+    - [X] Add tests for new types and router inbound merging
 
 *** Verification
     - test_name: test_inbound_message_stream
       description: Subscribe to mock channel, send inbound message, verify receiver gets it
-      status: pending
+      status: passing
 
     - test_name: test_agent_status_event_serialization
       description: Verify AgentStatusEvent serializes to JSON correctly
-      status: pending
+      status: passing
 
     - test_name: test_channel_router_merged_inbound
       description: Two channels produce inbound messages, router merges them into single stream
-      status: pending
+      status: passing
 
 *** Implementation Details
 
