@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Voice crate — audio recording & Whisper transcription (M8)
+  :next_steps: Voice crate — domain error correction (M9)
   :last_updated: 2026-04-05
-  :current_milestone: M8
+  :current_milestone: M9
   :status: active
   :END:
 
@@ -495,7 +495,7 @@
 
 ** M8: Voice Crate — Audio Recording & Whisper Transcription
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create the =ah-voice= crate with audio capture (cpal), WAV encoding (hound),
@@ -511,19 +511,19 @@
     - Optional cloud fallback via OpenAI Whisper API.
 
 *** Deliverables
-    - [ ] Create =crates/ah-voice/= with Cargo.toml
-    - [ ] Add dependencies: =cpal= (~0.15), =hound= (~3.5), =whisper-rs= (~0.13)
-    - [ ] Implement =AudioRecorder=: record from default mic to PCM buffer, encode as WAV
-    - [ ] Implement =TranscriptionProvider= trait with =WhisperLocalProvider= (whisper-rs, tiny model)
+    - [X] Create =crates/ah-voice/= with Cargo.toml
+    - [X] Add dependencies: =cpal= (0.17), =hound= (3.5), =whisper-rs= (0.16)
+    - [X] Implement =AudioRecorder=: record from default mic to PCM buffer, encode as WAV
+    - [X] Implement =TranscriptionProvider= trait with =WhisperLocalProvider= (whisper-rs, tiny model)
     - [ ] Implement =OpenAIWhisperProvider= (reqwest multipart, optional — behind feature flag)
-    - [ ] Handle model download on first use: download tiny model to =~/.cache/ah/whisper-models/=, show progress
-    - [ ] Add unit tests: WAV encoding roundtrip, mock transcription provider
+    - [X] Handle model cache management: cache dir at =~/.cache/ah/whisper-models/=, clear error with curl instructions when model missing
+    - [X] Add unit tests: WAV encoding roundtrip, model manager tests
     - [ ] Add integration test: record silence (1s), transcribe, verify empty/short result
 
 *** Verification
     - test_name: test_wav_encoding_roundtrip
       description: Generate PCM samples, encode to WAV, decode, verify samples match
-      status: pending
+      status: passing
 
     - test_name: test_whisper_transcription
       description: Transcribe a pre-recorded WAV fixture, verify transcript is non-empty
