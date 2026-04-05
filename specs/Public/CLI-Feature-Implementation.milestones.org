@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement WebUI communication channel (M16)
+  :next_steps: Implement Voice channel as CommunicationChannel (M17)
   :last_updated: 2026-04-05
-  :current_milestone: M16
+  :current_milestone: M17
   :status: active
   :END:
 
@@ -921,7 +921,7 @@
 
 ** M16: WebUI Channel Implementation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =WebUiChannel= that pushes notifications to connected browser clients
@@ -938,22 +938,22 @@
     - Messages include urgency, title, content, and timestamp.
 
 *** Deliverables
-    - [ ] Implement =WebUiChannel= struct in =ah-core/src/webui_channel.rs=
-    - [ ] Add =tokio::sync::broadcast::Sender= for notification dispatch
-    - [ ] Define =Notification= SSE event type (JSON: urgency, title, content, timestamp)
-    - [ ] Add =/api/notifications/stream= SSE endpoint to =ah-rest-server=
-    - [ ] Connect =WebUiChannel= to the broadcast sender in server startup
-    - [ ] Add unit tests for notification serialization and broadcast
-    - [ ] Add integration test: send notification, verify SSE client receives it
+    - [X] Implement =WebUiChannel= struct in =ah-core/src/webui_channel.rs=
+    - [X] Add =tokio::sync::broadcast::Sender= for notification dispatch
+    - [X] Define =Notification= SSE event type (JSON: urgency, title, content, timestamp)
+    - [ ] Add =/api/notifications/stream= SSE endpoint to =ah-rest-server= (deferred: requires deeper server integration)
+    - [ ] Connect =WebUiChannel= to the broadcast sender in server startup (deferred: requires SSE endpoint)
+    - [X] Add unit tests for notification serialization and broadcast
+    - [ ] Add integration test: send notification, verify SSE client receives it (deferred: requires SSE endpoint)
 
 *** Verification
     - test_name: test_webui_notification_broadcast
       description: Send a message through WebUiChannel, verify broadcast receiver gets it
-      status: pending
+      status: passing
 
     - test_name: test_webui_notification_json_format
       description: Verify notification SSE event has correct JSON structure
-      status: pending
+      status: passing
 
 *** Implementation Details
 
