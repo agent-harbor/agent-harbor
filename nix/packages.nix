@@ -19,6 +19,42 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
 
+      # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
+      # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
+      doc2dash = pkgs.python3Packages.buildPythonApplication rec {
+        pname = "doc2dash";
+        version = "3.1.0";
+        pyproject = true;
+
+        src = pkgs.fetchPypi {
+          inherit pname version;
+          hash = "sha256-N/YcjY9qlV0kZrnAc+sr/0TMVDUr+BevtIo6yK721ZQ=";
+        };
+
+        build-system = with pkgs.python3Packages; [
+          hatchling
+          hatch-vcs
+          hatch-fancy-pypi-readme
+        ];
+
+        dependencies = with pkgs.python3Packages; [
+          attrs
+          beautifulsoup4
+          click
+          rich
+        ];
+
+        # Tests require network access and optional test dependencies
+        doCheck = false;
+
+        meta = with pkgs.lib; {
+          description = "Create docsets for Dash.app-compatible API browsers";
+          homepage = "https://doc2dash.hynek.me/";
+          license = licenses.mit;
+          maintainers = [ ];
+        };
+      };
+
       # Common hashes for git dependencies (used by all workspace builds)
       gitDepHashes = {
         "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
@@ -1107,6 +1143,7 @@
         sandbox-tools = sandbox-tools;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
+        doc2dash = doc2dash;
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
         # Cross-platform: all inputs provide both Linux and macOS builds.
         ai-coding-agents = ai-coding-agents;

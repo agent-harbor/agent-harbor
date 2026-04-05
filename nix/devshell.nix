@@ -111,6 +111,7 @@
           pkgs.dashing # Universal HTML-to-docset converter (CSS selector-based, Go)
           pkgs.w3m # Terminal HTML viewer (used by dasht for formatted output)
           pkgs.pandoc # Document converter (man pages → HTML for docset generation)
+          self'.packages.doc2dash # Sphinx/intersphinx to Dash docset converter (PyPI, M1)
 
           # Google Repo tool for managing vendored dependencies
           # Used by `just sync-vendor-deps` to clone repos from .repo-manifest.xml

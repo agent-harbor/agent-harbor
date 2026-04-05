@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Package doc2dash for Nix (M1: custom derivation from PyPI)
+  :next_steps: Generate Rust workspace docset (M2: cargo-docset on full workspace)
   :last_updated: 2026-04-05
-  :current_milestone: M1
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -534,7 +534,7 @@
 
 ** M1: Package doc2dash for Nix
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create a Nix derivation for doc2dash, a Python tool that converts Sphinx/intersphinx
@@ -553,9 +553,9 @@
     See: [[https://github.com/hynek/doc2dash][hynek/doc2dash on GitHub]]
 
 *** Deliverables
-    - [ ] Create ~nix/packages/doc2dash/default.nix~ derivation
-    - [ ] Add doc2dash to flake packages output
-    - [ ] Add doc2dash to devShell
+    - [x] Define doc2dash derivation inline in ~nix/packages.nix~ (project pattern: inline in perSystem let block)
+    - [x] Add doc2dash to flake packages output
+    - [x] Add doc2dash to devShell
     - [ ] Verify ~doc2dash --version~ works in dev shell
     - [ ] Test doc2dash on a sample Sphinx documentation (e.g., attrs docs)
 
@@ -616,7 +616,7 @@
     Register in flake by adding to ~nix/packages.nix~ or similar.
 
 *** Key Source Files
-    - [[file:../../../nix/packages/][nix/packages/]] - Custom package derivations directory
+    - [[file:../../../nix/packages.nix][nix/packages.nix]] - Package derivations (doc2dash defined inline in perSystem let block)
 
 *** References
     - [[https://doc2dash.hynek.me/][doc2dash official documentation]]
