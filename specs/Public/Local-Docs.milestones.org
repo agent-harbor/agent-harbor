@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate JS tooling docsets from node_modules/yarn cache (M11: Vite, Playwright, Vitest, Zod, Tailwind CSS)
+  :next_steps: Generate TypeScript & Node.js docsets from Nix-provided toolchains (M12)
   :last_updated: 2026-04-05
-  :current_milestone: M11
+  :current_milestone: M12
   :END:
 
 * Introduction
@@ -1740,7 +1740,7 @@
 
 ** M11: JavaScript Tooling Docsets
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate docsets for Vite, Playwright, Vitest, Zod, and Tailwind CSS from
@@ -1748,13 +1748,13 @@
    packages and dashing for any pre-built HTML docs included in packages.
 
 *** Deliverables
-    - [ ] Generate Vite docset from package TypeScript definitions
-    - [ ] Generate Playwright docset from package TypeScript definitions
-    - [ ] Generate Vitest docset from package TypeScript definitions
-    - [ ] Generate Zod docset from package TypeScript definitions
-    - [ ] Generate Tailwind CSS docset (config reference from package)
-    - [ ] Create dashing.json configs for each tool
-    - [ ] Create ~scripts/local-docs/build-js-tooling-docsets~
+    - [x] Generate Vite docset from package TypeScript definitions
+    - [x] Generate Playwright docset from package TypeScript definitions
+    - [x] Generate Vitest docset from package TypeScript definitions
+    - [x] Generate Zod docset from package TypeScript definitions
+    - [x] Generate Tailwind CSS docset (config reference from package)
+    - [x] Create dashing.json configs for each tool
+    - [x] Create ~scripts/local-docs/build-js-tooling-docsets~
 
 *** Verification
     - test_name: verify_vite_docset
@@ -1911,12 +1911,12 @@
     the utility category headings rather than every class variant.
 
 *** Key Source Files
-    - scripts/local-docs/build-js-tooling-docsets (to be created)
-    - local-docs/dashing-configs/vite.json (to be created)
-    - local-docs/dashing-configs/playwright.json (to be created)
-    - local-docs/dashing-configs/vitest.json (to be created)
-    - local-docs/dashing-configs/zod.json (to be created)
-    - local-docs/dashing-configs/tailwind.json (to be created)
+    - scripts/local-docs/build-js-tooling-docsets - Main build script for JS tooling docsets
+    - local-docs/dashing-configs/vite.json - Dashing config for Vite docset
+    - local-docs/dashing-configs/playwright.json - Dashing config for Playwright docset
+    - local-docs/dashing-configs/vitest.json - Dashing config for Vitest docset
+    - local-docs/dashing-configs/zod.json - Dashing config for Zod docset
+    - local-docs/dashing-configs/tailwind.json - Dashing config for Tailwind CSS docset
 
 *** References
     - [[https://vitejs.dev/][Vite Documentation]]

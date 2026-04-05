@@ -1,0 +1,10 @@
+{
+  "name": "Tailwind",
+  "package": "tailwind",
+  "index": "index.html",
+  "selectors": {
+    "h1": "Guide",
+    "h2": "Section"
+  },
+  "ignore": []
+}

@@ -1,0 +1,13 @@
+{
+  "name": "Vitest",
+  "package": "vitest",
+  "index": "index.html",
+  "selectors": {
+    ".tsd-kind-function": "Function",
+    ".tsd-kind-class": "Class",
+    ".tsd-kind-interface": "Interface",
+    ".tsd-kind-type-alias": "Type",
+    ".tsd-kind-variable": "Variable"
+  },
+  "ignore": []
+}
