@@ -53,7 +53,7 @@ impl SlackChannel {
         }
         text.push_str(&message.content);
 
-        json!({
+        let mut payload = json!({
             "text": text,
             "attachments": [{
                 "color": color,
@@ -65,7 +65,16 @@ impl SlackChannel {
                     }
                 ]
             }]
-        })
+        });
+
+        // Add thread_ts for threaded replies
+        if let Some(ref ctx) = message.conversation {
+            if let Some(ref thread_id) = ctx.thread_id {
+                payload["thread_ts"] = serde_json::Value::String(thread_id.clone());
+            }
+        }
+
+        payload
     }
 
     /// Parse a Slack Events API payload into an [`InboundMessage`].
@@ -395,5 +404,60 @@ mod tests {
 
         let msg = SlackChannel::parse_event(&json).unwrap();
         assert_eq!(msg.sender, "unknown");
+    }
+
+    #[test]
+    fn test_slack_thread_propagation() {
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Threaded reply".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "C12345".to_string(),
+                thread_id: Some("1700000001.000100".to_string()),
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+        };
+
+        let payload = SlackChannel::format_payload(&msg);
+        assert_eq!(payload["thread_ts"].as_str().unwrap(), "1700000001.000100");
+    }
+
+    #[test]
+    fn test_slack_no_thread_ts_without_context() {
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "No thread".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: None,
+        };
+
+        let payload = SlackChannel::format_payload(&msg);
+        assert!(payload.get("thread_ts").is_none());
+    }
+
+    #[test]
+    fn test_slack_no_thread_ts_without_thread_id() {
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "No thread id".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "C12345".to_string(),
+                thread_id: None,
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+        };
+
+        let payload = SlackChannel::format_payload(&msg);
+        assert!(payload.get("thread_ts").is_none());
     }
 }

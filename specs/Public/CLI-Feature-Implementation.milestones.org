@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement conversation context & session threading (M22)
+  :next_steps: All milestones M1-M22 complete
   :last_updated: 2026-04-05
   :current_milestone: M22
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -1298,7 +1298,7 @@
 
 ** M22: Conversation Context & Session Threading
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add conversation context to messages so that bidirectional exchanges maintain
@@ -1317,22 +1317,22 @@
     - =ChannelRouter= maintains a conversation registry mapping conversation_ids to sessions.
 
 *** Deliverables
-    - [ ] Add =conversation_context: Option<ConversationContext>= to =ChannelMessage=
-    - [ ] Implement Slack threading: =send()= includes =thread_ts= when context has thread_id
-    - [ ] Implement Telegram threading: =send()= includes =reply_to_message_id= when context has thread_id
-    - [ ] Implement =ConversationRegistry= in =ChannelRouter=: maps conversation_id → task_id/session_id
-    - [ ] When inbound message has conversation context, route to the associated session
-    - [ ] When agent starts a new conversation, allocate a conversation_id and store mapping
-    - [ ] Add tests for thread propagation and conversation routing
+    - [X] Add =conversation_context: Option<ConversationContext>= to =ChannelMessage= (pre-existing from M18)
+    - [X] Implement Slack threading: =send()= includes =thread_ts= when context has thread_id
+    - [X] Implement Telegram threading: =send()= includes =reply_to_message_id= when context has thread_id
+    - [X] Implement =ConversationRegistry= in =ChannelRouter=: maps conversation_id → task_id/session_id
+    - [X] When inbound message has conversation context, route to the associated session
+    - [X] When agent starts a new conversation, allocate a conversation_id and store mapping
+    - [X] Add tests for thread propagation and conversation routing
 
 *** Verification
     - test_name: test_slack_thread_propagation
       description: Send message with thread context, verify Slack payload includes thread_ts
-      status: pending
+      status: passing
 
     - test_name: test_conversation_routing
       description: Inbound message with conversation_id routed to correct task session
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-core/src/communication.rs (ConversationContext, ConversationRegistry)

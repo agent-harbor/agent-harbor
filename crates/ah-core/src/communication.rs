@@ -7,6 +7,7 @@
 //! See `specs/Public/Communication-Channels.md`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -201,15 +202,71 @@ impl CommunicationChannel for CliChannel {
     }
 }
 
+/// Registry mapping conversations to task sessions.
+///
+/// Provides an in-memory mapping from `conversation_id` to `task_id` so that
+/// inbound messages arriving on an existing conversation thread can be routed
+/// to the correct agent session.
+pub struct ConversationRegistry {
+    /// Maps conversation_id -> task_id.
+    conversations: std::sync::Mutex<HashMap<String, String>>,
+}
+
+impl ConversationRegistry {
+    pub fn new() -> Self {
+        Self {
+            conversations: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Register a new conversation for a task.
+    pub fn register(&self, conversation_id: &str, task_id: &str) {
+        self.conversations
+            .lock()
+            .unwrap()
+            .insert(conversation_id.to_string(), task_id.to_string());
+    }
+
+    /// Look up which task a conversation belongs to.
+    pub fn lookup_task(&self, conversation_id: &str) -> Option<String> {
+        self.conversations.lock().unwrap().get(conversation_id).cloned()
+    }
+
+    /// Remove a conversation mapping.
+    pub fn unregister(&self, conversation_id: &str) -> Option<String> {
+        self.conversations.lock().unwrap().remove(conversation_id)
+    }
+
+    /// List all active conversations as (conversation_id, task_id) pairs.
+    pub fn list(&self) -> Vec<(String, String)> {
+        self.conversations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+impl Default for ConversationRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Routes messages to appropriate channels based on urgency and preferences.
 pub struct ChannelRouter {
     channels: Vec<Box<dyn CommunicationChannel>>,
+    conversations: ConversationRegistry,
 }
 
 impl ChannelRouter {
     /// Create a new router with the given channels.
     pub fn new(channels: Vec<Box<dyn CommunicationChannel>>) -> Self {
-        Self { channels }
+        Self {
+            channels,
+            conversations: ConversationRegistry::new(),
+        }
     }
 
     /// Create a router from the channel registry, constructing channels from stored config.
@@ -329,6 +386,33 @@ impl ChannelRouter {
             .iter()
             .map(|c| (c.channel_type(), c.status(), c.capabilities()))
             .collect()
+    }
+
+    /// Access the conversation registry.
+    pub fn conversations(&self) -> &ConversationRegistry {
+        &self.conversations
+    }
+
+    /// Allocate a new conversation context for a task and register the mapping.
+    pub fn start_conversation(&self, task_id: &str) -> ConversationContext {
+        let conversation_id = Uuid::new_v4().to_string();
+        self.conversations.register(&conversation_id, task_id);
+        ConversationContext {
+            conversation_id,
+            thread_id: None,
+            channel_type: String::new(),
+            reply_to: None,
+        }
+    }
+
+    /// Route an inbound message to the associated task session.
+    ///
+    /// Returns `Some((task_id, message))` if the message's conversation is
+    /// registered, or `None` if there is no matching session.
+    pub fn route_inbound(&self, msg: InboundMessage) -> Option<(String, InboundMessage)> {
+        let conv = msg.conversation.as_ref()?;
+        let task_id = self.conversations.lookup_task(&conv.conversation_id)?;
+        Some((task_id, msg))
     }
 }
 
@@ -756,5 +840,145 @@ mod tests {
 
         received.sort();
         assert_eq!(received, vec!["from ch1", "from ch2"]);
+    }
+
+    // --- ConversationRegistry tests ---
+
+    #[test]
+    fn test_conversation_registry_register_and_lookup() {
+        let registry = ConversationRegistry::new();
+        registry.register("conv-1", "task-A");
+        registry.register("conv-2", "task-B");
+
+        assert_eq!(registry.lookup_task("conv-1"), Some("task-A".to_string()));
+        assert_eq!(registry.lookup_task("conv-2"), Some("task-B".to_string()));
+        assert_eq!(registry.lookup_task("conv-3"), None);
+    }
+
+    #[test]
+    fn test_conversation_registry_unregister() {
+        let registry = ConversationRegistry::new();
+        registry.register("conv-1", "task-A");
+
+        let removed = registry.unregister("conv-1");
+        assert_eq!(removed, Some("task-A".to_string()));
+        assert_eq!(registry.lookup_task("conv-1"), None);
+
+        // Unregistering a non-existent entry returns None
+        assert_eq!(registry.unregister("conv-1"), None);
+    }
+
+    #[test]
+    fn test_conversation_registry_list() {
+        let registry = ConversationRegistry::new();
+        assert!(registry.list().is_empty());
+
+        registry.register("conv-1", "task-A");
+        registry.register("conv-2", "task-B");
+
+        let mut entries = registry.list();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("conv-1".to_string(), "task-A".to_string()),
+                ("conv-2".to_string(), "task-B".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_conversation_registry_overwrite() {
+        let registry = ConversationRegistry::new();
+        registry.register("conv-1", "task-A");
+        registry.register("conv-1", "task-B");
+
+        assert_eq!(registry.lookup_task("conv-1"), Some("task-B".to_string()));
+    }
+
+    // --- ChannelRouter conversation routing tests ---
+
+    #[test]
+    fn test_router_start_conversation() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
+        let router = ChannelRouter::new(vec![Box::new(ch)]);
+
+        let ctx = router.start_conversation("task-42");
+
+        // The conversation should be registered
+        assert_eq!(
+            router.conversations().lookup_task(&ctx.conversation_id),
+            Some("task-42".to_string())
+        );
+        // thread_id starts as None (no platform thread yet)
+        assert!(ctx.thread_id.is_none());
+    }
+
+    #[test]
+    fn test_router_route_inbound_known_conversation() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
+        let router = ChannelRouter::new(vec![Box::new(ch)]);
+
+        router.conversations().register("conv-abc", "task-99");
+
+        let msg = InboundMessage {
+            content: "user reply".to_string(),
+            sender: "user-1".to_string(),
+            channel_type: "slack".to_string(),
+            conversation: Some(ConversationContext {
+                conversation_id: "conv-abc".to_string(),
+                thread_id: Some("1700000001.000100".to_string()),
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+            timestamp: 100,
+        };
+
+        let result = router.route_inbound(msg);
+        assert!(result.is_some());
+        let (task_id, routed_msg) = result.unwrap();
+        assert_eq!(task_id, "task-99");
+        assert_eq!(routed_msg.content, "user reply");
+    }
+
+    #[test]
+    fn test_router_route_inbound_unknown_conversation() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
+        let router = ChannelRouter::new(vec![Box::new(ch)]);
+
+        let msg = InboundMessage {
+            content: "orphan message".to_string(),
+            sender: "user-1".to_string(),
+            channel_type: "slack".to_string(),
+            conversation: Some(ConversationContext {
+                conversation_id: "conv-unknown".to_string(),
+                thread_id: None,
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+            timestamp: 200,
+        };
+
+        assert!(router.route_inbound(msg).is_none());
+    }
+
+    #[test]
+    fn test_router_route_inbound_no_conversation_context() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
+        let router = ChannelRouter::new(vec![Box::new(ch)]);
+
+        let msg = InboundMessage {
+            content: "no context".to_string(),
+            sender: "user-1".to_string(),
+            channel_type: "cli".to_string(),
+            conversation: None,
+            timestamp: 300,
+        };
+
+        assert!(router.route_inbound(msg).is_none());
     }
 }

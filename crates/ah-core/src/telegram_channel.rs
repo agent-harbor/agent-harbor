@@ -80,11 +80,22 @@ impl TelegramChannel {
         }
         text.push_str(&message.content);
 
-        json!({
+        let mut payload = json!({
             "chat_id": self.chat_id,
             "text": text,
             "parse_mode": "HTML"
-        })
+        });
+
+        // Add reply_to_message_id for threaded replies
+        if let Some(ref ctx) = message.conversation {
+            if let Some(ref thread_id) = ctx.thread_id {
+                if let Ok(msg_id) = thread_id.parse::<i64>() {
+                    payload["reply_to_message_id"] = json!(msg_id);
+                }
+            }
+        }
+
+        payload
     }
 
     /// Parse a Telegram `getUpdates` response into [`InboundMessage`]s.
@@ -500,5 +511,66 @@ mod tests {
         let msgs = TelegramChannel::parse_updates(&json);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].sender, "unknown");
+    }
+
+    #[test]
+    fn test_telegram_reply_to_message_id_propagation() {
+        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Threaded reply".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "12345".to_string(),
+                thread_id: Some("42".to_string()),
+                channel_type: "telegram".to_string(),
+                reply_to: None,
+            }),
+        };
+
+        let payload = channel.format_payload(&msg);
+        assert_eq!(payload["reply_to_message_id"].as_i64().unwrap(), 42);
+    }
+
+    #[test]
+    fn test_telegram_no_reply_without_context() {
+        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "No reply".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: None,
+        };
+
+        let payload = channel.format_payload(&msg);
+        assert!(payload.get("reply_to_message_id").is_none());
+    }
+
+    #[test]
+    fn test_telegram_no_reply_with_non_numeric_thread_id() {
+        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string());
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Bad thread id".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "12345".to_string(),
+                thread_id: Some("not-a-number".to_string()),
+                channel_type: "telegram".to_string(),
+                reply_to: None,
+            }),
+        };
+
+        let payload = channel.format_payload(&msg);
+        assert!(payload.get("reply_to_message_id").is_none());
     }
 }
