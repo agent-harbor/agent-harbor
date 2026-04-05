@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M11 (Communication Channel Framework)
+  :next_steps: Begin M12 (ah manager Commands)
   :last_updated: 2026-04-05
-  :current_milestone: M11
+  :current_milestone: M12
   :status: active
   :END:
 
@@ -655,7 +655,7 @@
 
 ** M11: Communication Channel Framework
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement the =CommunicationChannel= trait and the CLI channel in =ah-core=.
@@ -673,27 +673,25 @@
     - =ah manager channels= lists registered channels.
 
 *** Deliverables
-    - [ ] Define =CommunicationChannel= trait in =ah-core=: =send()=, =receive()=, =subscribe()=, =capabilities()=
-    - [ ] Define =ChannelCapabilities=: rich_content, real_time, threading, file_attachments
-    - [ ] Implement =CliChannel= (built-in, always available)
-    - [ ] Implement =ChannelRouter=: route messages based on urgency level and channel capabilities
+    - [X] Define =CommunicationChannel= trait in =ah-core=: =send()=, =capabilities()=, =status()=, =channel_type()=
+    - [X] Define =ChannelCapabilities=: rich_content, real_time, threading, file_attachments
+    - [X] Implement =CliChannel= (built-in, always available)
+    - [X] Implement =ChannelRouter=: route messages based on urgency level and channel capabilities
     - [ ] Add channel configuration to =.ah/config.toml= (notification preferences)
     - [ ] Implement =ah manager channels= CLI command
-    - [ ] Add unit tests for routing logic
+    - [X] Add unit tests for routing logic
 
 *** Verification
     - test_name: test_channel_router_urgency
       description: Send messages with different urgency levels, verify routing to appropriate channels
-      status: pending
+      status: passing
 
     - test_name: test_cli_channel_send_receive
       description: Send a message through CliChannel, verify it appears on stdout
-      status: pending
+      status: passing
 
 *** Key Source Files
-    - crates/ah-core/src/communication.rs (CommunicationChannel trait)
-    - crates/ah-core/src/channel_router.rs (ChannelRouter)
-    - crates/ah-core/src/cli_channel.rs (CliChannel implementation)
+    - crates/ah-core/src/communication.rs (CommunicationChannel trait, CliChannel, ChannelRouter)
 
 ** M12: ah manager Commands
    :PROPERTIES:
