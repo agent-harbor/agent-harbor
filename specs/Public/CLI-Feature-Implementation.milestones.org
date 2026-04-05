@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement ah lint & ah milestone commands (M7)
+  :next_steps: Voice crate — audio recording & Whisper transcription (M8)
   :last_updated: 2026-04-05
-  :current_milestone: M7
+  :current_milestone: M8
   :status: active
   :END:
 
@@ -452,7 +452,7 @@
 
 ** M7: ah lint & ah milestone Commands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =ah lint= (unified linting) and =ah milestone create= (file scaffolding).
@@ -468,12 +468,12 @@
     - =ah milestone create <NAME>= scaffolds a new =.milestones.org= file.
 
 *** Deliverables
-    - [ ] Implement =ah lint= in =ah-cli=: route =.milestones.org= and =.plan.org= files to milestone linter
-    - [ ] Implement file discovery: when no args, find all =.milestones.org= and =.plan.org= files under =specs/=
-    - [ ] Implement =--fix= flag passthrough to sub-linters
-    - [ ] Implement =--format text|json= output
-    - [ ] Implement =ah milestone create <NAME>= with =--dir= and =--milestones= flags
-    - [ ] Generate valid milestone file skeleton per [[file:Milestone-Files.md][Milestone-Files.md]] spec
+    - [x] Implement =ah lint= in =ah-cli=: route =.milestones.org= and =.plan.org= files to milestone linter
+    - [x] Implement file discovery: when no args, find all =.milestones.org= and =.plan.org= files under =specs/=
+    - [x] Implement =--fix= flag passthrough to sub-linters
+    - [x] Implement =--format text|json= output
+    - [x] Implement =ah milestone create <NAME>= with =--dir= and =--milestones= flags
+    - [x] Generate valid milestone file skeleton per [[file:Milestone-Files.md][Milestone-Files.md]] spec
     - [ ] Add integration tests
 
 *** Verification

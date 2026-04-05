@@ -219,6 +219,20 @@ async fn main() -> Result<()> {
         Commands::Server(args) => args.run().await,
         Commands::Executor(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
+        Commands::Lint(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::lint::run(args, &repo_root).await
+        }
+        Commands::Milestone(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::milestone::run(args, &repo_root).await
+        }
         Commands::StartingPoints(args) => args.run().await,
         Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),

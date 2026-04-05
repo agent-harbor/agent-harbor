@@ -23,6 +23,8 @@ pub(crate) mod display_session;
 pub mod executor;
 pub mod gc;
 pub mod health;
+pub mod lint;
+pub mod milestone;
 pub mod onboard;
 pub(crate) mod parallel_query;
 pub(crate) mod provider_discovery;
@@ -139,6 +141,10 @@ pub enum Commands {
     Executor(executor::ExecutorArgs),
     /// Garbage collection commands
     Gc(gc::GcArgs),
+    /// Lint AH-specific files (.milestones.org, .status.org, .plan.org)
+    Lint(lint::LintArgs),
+    /// Milestone file management commands
+    Milestone(milestone::MilestoneArgs),
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -271,6 +277,8 @@ impl Cli {
             Commands::Server(_) => {}
             Commands::Executor(_) => {}
             Commands::Gc(_) => {}
+            Commands::Lint(_) => {}
+            Commands::Milestone(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::System { .. } => {}
             Commands::Vm(_) => {}
