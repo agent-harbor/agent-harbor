@@ -16,6 +16,8 @@ pub struct ScannerConfig {
     pub extra_paths: Vec<PathBuf>,
     /// Paths to ignore.
     pub ignore_patterns: Vec<String>,
+    /// Directory containing Dash/Zeal docsets (e.g., $DASHT_DOCSETS_DIR).
+    pub docsets_dir: Option<PathBuf>,
 }
 
 impl ScannerConfig {
@@ -29,6 +31,7 @@ impl ScannerConfig {
                 ".git".to_string(),
                 ".yarn".to_string(),
             ],
+            docsets_dir: None,
         }
     }
 }

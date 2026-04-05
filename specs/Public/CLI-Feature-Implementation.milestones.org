@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Integrate Local-Docs docsets and Agent Memory files into Semantic Index (M3)
+  :next_steps: Implement workspace detection and .ah-workspace configuration parsing (M4)
   :last_updated: 2026-04-05
-  :current_milestone: M3
+  :current_milestone: M4
   :status: active
   :END:
 
@@ -285,7 +285,7 @@
 
 ** M3: ah search — Docset & Memory Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Integrate Local-Docs docsets and Agent Memory files into the Semantic Index.
@@ -302,21 +302,21 @@
     - Docset entries ingested as =dependency_doc= type documents.
 
 *** Deliverables
-    - [ ] Implement docset ingester: read =docSet.dsidx= SQLite databases, extract =searchIndex= entries, index as =dependency_doc=
-    - [ ] Implement memory file scanner: discover =.ah/memory/*.md= and =.ah/memory/episodes/*.md=, index as =memory= doc type
-    - [ ] Add =dependency_doc= and =memory= to =DocType= enum
-    - [ ] Extend =ah search reindex= to include docsets and memory
-    - [ ] Configure docset discovery: read =DASHT_DOCSETS_DIR= for docset paths
-    - [ ] Add integration tests: index a sample docset, verify search returns docset entries
+    - [X] Implement docset ingester: read =docSet.dsidx= SQLite databases, extract =searchIndex= entries, index as =dependency_doc=
+    - [X] Implement memory file scanner: discover =.ah/memory/*.md= and =.ah/memory/episodes/*.md=, index as =memory= doc type
+    - [X] Add =dependency_doc= and =memory= to =DocType= enum
+    - [X] Extend =ah search reindex= to include docsets and memory
+    - [X] Configure docset discovery: read =DASHT_DOCSETS_DIR= for docset paths
+    - [X] Add integration tests: index a sample docset, verify search returns docset entries
 
 *** Verification
     - test_name: test_docset_ingestion
       description: Create a minimal .docset with 5 entries, ingest, verify ah search --docs returns them
-      status: pending
+      status: passing
 
     - test_name: test_memory_search
       description: Create sample .ah/memory/ files, verify ah search --memory returns them with correct snippets
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-semantic-index/src/docset_ingester.rs (Dash docset reader)

@@ -129,6 +129,18 @@ async fn run_reindex(repo_root: &Path, show_stats: bool) -> anyhow::Result<()> {
         index.index_document(&doc.meta, &doc.content).await?;
     }
 
+    // Ingest docsets from DASHT_DOCSETS_DIR
+    if let Ok(docsets_dir) = std::env::var("DASHT_DOCSETS_DIR") {
+        let docsets_path = PathBuf::from(&docsets_dir);
+        if docsets_path.is_dir() {
+            eprintln!("Ingesting docsets from {}...", docsets_path.display());
+            let count =
+                ah_semantic_index::docset_ingester::ingest_all_docsets(&index, &docsets_path)
+                    .await?;
+            eprintln!("Ingested {count} docset entries.");
+        }
+    }
+
     if show_stats {
         let count = index.document_count().await?;
         let vocab = index.vocabulary().await?;
