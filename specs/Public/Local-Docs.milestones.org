@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Validate CLI querying across combined docsets (M4: dasht-query-line on Rust Workspace + Stdlib)
+  :next_steps: Generate docsets for additional Rust crate dependencies from cargo cache (M5: rsdocs2docset for ratatui, rusqlite, quinn, etc.)
   :last_updated: 2026-04-05
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -831,7 +831,7 @@
 
 ** M4: CLI Query Validation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Validate that CLI-based docset querying works across multiple combined docsets.
@@ -839,13 +839,13 @@
    M2 and M3 to prove the querying workflow works correctly.
 
 *** Deliverables
-    - [ ] Verify ~dasht-query-line~ returns results from single docset (Rust Workspace)
-    - [ ] Verify ~dasht-query-line~ returns combined results from both Rust docsets
-    - [ ] Query for a term that exists in both docsets (e.g., ~Option~, ~Result~)
-    - [ ] Verify results distinguish between workspace crates and stdlib
-    - [ ] Test ~dasht-query-html~ for formatted output (optional)
-    - [ ] Create ~scripts/local-docs/query-docsets~ wrapper script for common queries
-    - [ ] Document query workflow and dasht configuration
+    - [x] Verify ~dasht-query-line~ returns results from single docset (Rust Workspace)
+    - [x] Verify ~dasht-query-line~ returns combined results from both Rust docsets
+    - [x] Query for a term that exists in both docsets (e.g., ~Option~, ~Result~)
+    - [x] Verify results distinguish between workspace crates and stdlib
+    - [x] Test ~dasht-query-html~ for formatted output (optional)
+    - [x] Create ~scripts/local-docs/query-docsets~ wrapper script for common queries
+    - [x] Document query workflow and dasht configuration
 
 *** Verification
     - test_name: verify_dasht_single_docset_query
@@ -912,7 +912,7 @@
     #+end_src
 
 *** Key Source Files
-    - scripts/local-docs/query-docsets (to be created)
+    - scripts/local-docs/query-docsets
 
 *** References
     - [[https://github.com/sunaku/dasht][dasht GitHub repository]]
