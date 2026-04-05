@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build Dash/Zeal-compatible docsets for TypeScript and Node.js.
+#
+# TypeScript: generates from lib.*.d.ts files bundled with the typescript package
+# Node.js: generates from @types/node definitions or Node.js source markdown docs
+#
+# Usage:
+#   build-ts-node-docsets --typescript    # Build TypeScript docset
+#   build-ts-node-docsets --nodejs        # Build Node.js docset
+#   build-ts-node-docsets --all           # Build both
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+
+mkdir -p "$DOCSET_DIR"
+
+build_typescript() {
+    echo "Building TypeScript docset..."
+
+    # Locate typescript package
+    local ts_path
+    ts_path="$(cd "$REPO_ROOT" && node -e "console.log(require.resolve('typescript/package.json'))" 2>/dev/null | xargs dirname)" || {
+        echo "  Error: typescript package not found." >&2
+        return 1
+    }
+
+    echo "  TypeScript at: $ts_path"
+
+    # Find the best lib entry point
+    local entry_point=""
+    for candidate in "lib/lib.es2023.full.d.ts" "lib/lib.es2022.full.d.ts" "lib/lib.esnext.full.d.ts"; do
+        if [[ -f "$ts_path/$candidate" ]]; then
+            entry_point="$ts_path/$candidate"
+            break
+        fi
+    done
+
+    if [[ -z "$entry_point" ]]; then
+        echo "  Error: No suitable lib.*.d.ts found in $ts_path/lib/" >&2
+        return 1
+    fi
+
+    echo "  Entry point: $entry_point"
+
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+
+    echo "  Running TypeDoc..."
+    npx typedoc \
+        --entryPoints "$entry_point" \
+        --out "$work_dir/docs" \
+        --name "TypeScript" \
+        --excludePrivate 2>/dev/null || {
+        echo "  Warning: TypeDoc failed" >&2
+        return 1
+    }
+
+    cat > "$work_dir/docs/dashing.json" << 'DASHEOF'
+{
+  "name": "TypeScript",
+  "package": "typescript",
+  "index": "index.html",
+  "selectors": {
+    ".tsd-kind-type-alias": "Type",
+    ".tsd-kind-interface": "Interface",
+    ".tsd-kind-class": "Class",
+    ".tsd-kind-function": "Function",
+    ".tsd-kind-variable": "Variable"
+  },
+  "ignore": []
+}
+DASHEOF
+
+    (cd "$work_dir/docs" && dashing build "TypeScript")
+
+    rm -rf "${DOCSET_DIR:?}/TypeScript.docset"
+    mv "$work_dir/docs/TypeScript.docset" "$DOCSET_DIR/"
+
+    local count
+    count=$(sqlite3 "$DOCSET_DIR/TypeScript.docset/Contents/Resources/docSet.dsidx" \
+        "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+    echo "  Installed: $DOCSET_DIR/TypeScript.docset ($count entries)"
+
+    # Verify utility types
+    echo "  Utility type check:"
+    for t in Partial Pick Omit Record; do
+        local found
+        found=$(sqlite3 "$DOCSET_DIR/TypeScript.docset/Contents/Resources/docSet.dsidx" \
+            "SELECT COUNT(*) FROM searchIndex WHERE name = '$t';" 2>/dev/null || echo "0")
+        echo "    $t: $found entries"
+    done
+}
+
+build_nodejs() {
+    echo "Building Node.js docset..."
+
+    # Try @types/node first (TypeDoc approach)
+    local types_node
+    types_node="$(cd "$REPO_ROOT" && node -e "console.log(require.resolve('@types/node/index.d.ts'))" 2>/dev/null)" || true
+
+    if [[ -n "$types_node" && -f "$types_node" ]]; then
+        echo "  Using @types/node at: $(dirname "$types_node")"
+
+        local work_dir
+        work_dir=$(mktemp -d)
+        trap "rm -rf '$work_dir'" RETURN
+
+        echo "  Running TypeDoc..."
+        npx typedoc \
+            --entryPoints "$types_node" \
+            --out "$work_dir/docs" \
+            --name "Node.js" \
+            --excludePrivate 2>/dev/null || {
+            echo "  Warning: TypeDoc on @types/node failed, trying markdown approach" >&2
+            build_nodejs_from_markdown
+            return $?
+        }
+
+        cat > "$work_dir/docs/dashing.json" << 'DASHEOF'
+{
+  "name": "Node.js",
+  "package": "nodejs",
+  "index": "index.html",
+  "selectors": {
+    ".tsd-kind-function": "Function",
+    ".tsd-kind-class": "Class",
+    ".tsd-kind-interface": "Interface",
+    ".tsd-kind-type-alias": "Type",
+    ".tsd-kind-module": "Module",
+    ".tsd-kind-variable": "Variable"
+  },
+  "ignore": []
+}
+DASHEOF
+
+        (cd "$work_dir/docs" && dashing build "Node.js")
+
+        rm -rf "${DOCSET_DIR:?}/Node.js.docset"
+        mv "$work_dir/docs/Node.js.docset" "$DOCSET_DIR/"
+
+        local count
+        count=$(sqlite3 "$DOCSET_DIR/Node.js.docset/Contents/Resources/docSet.dsidx" \
+            "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+        echo "  Installed: $DOCSET_DIR/Node.js.docset ($count entries)"
+    else
+        echo "  @types/node not found, trying markdown approach..."
+        build_nodejs_from_markdown
+    fi
+}
+
+build_nodejs_from_markdown() {
+    # Fallback: build from Node.js source markdown docs
+    local node_src
+    node_src="$(nix eval --raw 'nixpkgs#nodejs.src' 2>/dev/null)" || {
+        echo "  Error: Could not locate Node.js source." >&2
+        return 1
+    }
+
+    if [[ ! -d "$node_src/doc/api" ]]; then
+        echo "  Error: Node.js API docs not found at $node_src/doc/api" >&2
+        return 1
+    fi
+
+    echo "  Building from Node.js source markdown: $node_src/doc/api"
+
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+    mkdir -p "$work_dir/html"
+
+    # Convert markdown API docs to HTML
+    for md in "$node_src"/doc/api/*.md; do
+        local name
+        name=$(basename "${md%.md}")
+        pandoc "$md" --metadata "title=$name" -s -o "$work_dir/html/${name}.html" 2>/dev/null || continue
+    done
+
+    local page_count
+    page_count=$(find "$work_dir/html" -name "*.html" | wc -l)
+    echo "  Converted $page_count API docs to HTML"
+
+    # Generate index
+    cat > "$work_dir/html/index.html" << 'INDEXEOF'
+<!DOCTYPE html>
+<html><head><title>Node.js API</title></head>
+<body><h1>Node.js API Documentation</h1><ul>
+INDEXEOF
+
+    for f in "$work_dir"/html/*.html; do
+        [[ "$(basename "$f")" == "index.html" ]] && continue
+        local name
+        name=$(basename "$f" .html)
+        echo "  <li><a href=\"$(basename "$f")\">${name}</a></li>" >> "$work_dir/html/index.html"
+    done
+    echo "</ul></body></html>" >> "$work_dir/html/index.html"
+
+    cat > "$work_dir/html/dashing.json" << 'DASHEOF'
+{
+  "name": "Node.js",
+  "package": "nodejs",
+  "index": "index.html",
+  "selectors": {
+    "h1": "Module",
+    "h2": "Section",
+    "h3": "Function",
+    "h4": "Method"
+  },
+  "ignore": []
+}
+DASHEOF
+
+    (cd "$work_dir/html" && dashing build "Node.js")
+
+    rm -rf "${DOCSET_DIR:?}/Node.js.docset"
+    mv "$work_dir/html/Node.js.docset" "$DOCSET_DIR/"
+    echo "  Installed: $DOCSET_DIR/Node.js.docset"
+}
+
+case "${1:-}" in
+    --typescript) build_typescript ;;
+    --nodejs)     build_nodejs ;;
+    --all)
+        echo "Building TypeScript and Node.js docsets..."
+        echo ""
+        build_typescript || echo "  (TypeScript failed, continuing)" >&2
+        echo ""
+        build_nodejs || echo "  (Node.js failed, continuing)" >&2
+        echo ""
+        echo "Done."
+        ;;
+    *)
+        echo "Usage: build-ts-node-docsets {--typescript|--nodejs|--all}" >&2
+        exit 1
+        ;;
+esac

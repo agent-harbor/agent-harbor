@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate TypeScript & Node.js docsets from Nix-provided toolchains (M12)
+  :next_steps: Unified build & installation script for all docsets (M13)
   :last_updated: 2026-04-05
-  :current_milestone: M12
+  :current_milestone: M13
   :END:
 
 * Introduction
@@ -1928,18 +1928,18 @@
 
 ** M12: TypeScript & Node.js Docsets
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate docsets for TypeScript language features and Node.js APIs from
    sources bundled with the Nix-provided toolchains.
 
 *** Deliverables
-    - [ ] Generate TypeScript docset from typescript package lib files
-    - [ ] Generate Node.js docset from node source or @types/node
-    - [ ] Verify TypeScript covers: types, interfaces, generics, utility types
-    - [ ] Verify Node.js covers: fs, path, http, child_process, stream
-    - [ ] Create ~scripts/local-docs/build-ts-node-docsets~
+    - [x] Generate TypeScript docset from typescript package lib files
+    - [x] Generate Node.js docset from node source or @types/node
+    - [x] Verify TypeScript covers: types, interfaces, generics, utility types
+    - [x] Verify Node.js covers: fs, path, http, child_process, stream
+    - [x] Create ~scripts/local-docs/build-ts-node-docsets~
 
 *** Verification
     - test_name: verify_typescript_docset
@@ -2059,7 +2059,7 @@
     | util | promisify, inspect, format |
 
 *** Key Source Files
-    - scripts/local-docs/download-ts-node-docsets (to be created)
+    - scripts/local-docs/build-ts-node-docsets
 
 *** References
     - [[https://www.typescriptlang.org/docs/][TypeScript Documentation]]
