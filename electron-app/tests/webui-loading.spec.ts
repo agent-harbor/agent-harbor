@@ -56,7 +56,7 @@ test.describe('WebUI Loading', () => {
     // Check that we can make API calls (sessions endpoint)
     const response = await page.evaluate(async () => {
       const config = (window as any).agentHarborConfig;
-      const baseUrl = config?.apiBaseUrl || 'http://localhost:3001';
+      const baseUrl = config?.apiBaseUrl || window.location.origin;
       try {
         const res = await fetch(`${baseUrl}/api/v1/sessions?perPage=10`);
         return { status: res.status, ok: res.ok };
@@ -126,10 +126,12 @@ test.describe('Mode-specific behavior', () => {
   test('mock mode should use mock server', async ({ page, mode }) => {
     test.skip(mode !== 'mock', 'Only runs in mock mode');
 
-    // In mock mode, the health endpoint should work
+    // In mock mode, the health endpoint should work at the dynamic port
     const response = await page.evaluate(async () => {
       try {
-        const res = await fetch('http://localhost:3001/health');
+        const config = (window as any).agentHarborConfig;
+        const baseUrl = config?.apiBaseUrl || window.location.origin;
+        const res = await fetch(`${baseUrl}/health`);
         return res.ok;
       } catch {
         return false;

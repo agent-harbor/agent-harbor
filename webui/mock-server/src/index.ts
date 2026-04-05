@@ -140,7 +140,7 @@ function serveStaticFile(res: http.ServerResponse, urlPath: string): boolean {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url || '/', `http://localhost:${PORT}`);
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
 
   log(`${req.method} ${pathname}`);
@@ -349,7 +349,14 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, () => {
-  log(`Server listening on http://localhost:${PORT}`);
+  const actualPort = (server.address() as { port: number }).port;
+
+  // Machine-parseable port announcement — always printed (even in quiet mode)
+  // so that test harnesses can discover the dynamically assigned port.
+  // See docs/contributors/how-to-solve-test-concurrency-issues.md
+  console.log(`[mock-server] listening on port ${actualPort}`);
+
+  log(`Server listening on http://localhost:${actualPort}`);
   log(`CSR build available: ${hasCSRBuild()}`);
   if (hasCSRBuild()) {
     log(`Serving static files from: ${WEBUI_DIST_DIR}`);

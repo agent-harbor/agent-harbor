@@ -8,34 +8,16 @@ import { _electron as electron } from 'playwright';
 import type { ElectronApplication, Page } from 'playwright';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'node:module';
+import { resolveElectronExecutable } from './helpers/electron-path';
+import { spawnMockServer, type MockServer } from './helpers/mock-server';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const require = createRequire(import.meta.url);
 
 // Chromium flags needed for headless CI environments (NixOS runners)
 const ciChromiumArgs = process.env.CI
   ? ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-zygote']
   : [];
-
-/**
- * Resolve Electron executable.
- *
- * On NixOS the npm-installed binary cannot run (dynamic linker mismatch),
- * so prefer the nix-provided path exported by the dev shell.
- */
-function resolveElectronExecutable(): string | undefined {
-  if (process.env.AH_ELECTRON_PATH) {
-    return process.env.AH_ELECTRON_PATH;
-  }
-  try {
-    const binPath = require('electron') as unknown as string;
-    return binPath;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * Static Integration Tests
@@ -51,76 +33,33 @@ function resolveElectronExecutable(): string | undefined {
 test.describe('Static WebUI Integration', () => {
   let electronApp: ElectronApplication;
   let window: Page;
-  let mockServer: any;
+  let mockServer: MockServer;
 
   test.beforeAll(async () => {
-    const { spawn, execSync } = await import('child_process');
-
-    // Kill any leftover mock server from a previous test to avoid EADDRINUSE
-    if (process.platform === 'linux') {
-      try {
-        execSync('fuser -k 3001/tcp 2>/dev/null; sleep 0.5', { stdio: 'ignore' });
-      } catch {
-        // No process on the port — expected
-      }
-    }
-
-    // Start mock server
     console.log('Starting mock server...');
-    const mockServerPath = path.join(__dirname, '../../webui/mock-server');
-    mockServer = spawn('yarn', ['node', 'dist/index.js'], {
-      cwd: mockServerPath,
-      stdio: 'inherit',
-      env: { ...process.env, QUIET_MODE: 'true' },
-    });
-
-    // Wait for mock server to be ready
-    console.log('Waiting for mock server...');
-    const maxRetries = 30;
-    for (let i = 0; i < maxRetries; i++) {
-      try {
-        const response = await fetch('http://localhost:3001/health');
-        if (response.ok) {
-          console.log('Mock server is ready!');
-          break;
-        }
-      } catch {
-        // Server not ready yet
-      }
-      await new Promise(resolve => setTimeout(resolve, 100));
-      if (i === maxRetries - 1) {
-        throw new Error('Mock server failed to start after 3 seconds');
-      }
-    }
+    mockServer = await spawnMockServer();
+    console.log(`Mock server is ready on port ${mockServer.port}`);
 
     const electronExecutable = resolveElectronExecutable();
 
     console.log('Launching Electron...');
-    // Launch Electron app
     electronApp = await electron.launch({
       executablePath: electronExecutable,
       args: [...ciChromiumArgs, path.join(__dirname, '../dist-electron/index.js')],
       env: {
         ...process.env,
         NODE_ENV: 'test',
-        WEBUI_URL: 'http://localhost:3001',
+        WEBUI_URL: mockServer.url,
       },
     });
 
-    // Get the first window
     window = await electronApp.firstWindow();
-
-    // Wait for app to be ready
     await window.waitForLoadState('domcontentloaded');
   });
 
   test.afterAll(async () => {
     await electronApp.close();
-
-    // Stop mock server
-    if (mockServer) {
-      mockServer.kill();
-    }
+    mockServer.kill();
   });
 
   test('should load Electron window successfully', async () => {
