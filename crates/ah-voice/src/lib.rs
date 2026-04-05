@@ -6,6 +6,7 @@
 //! Provides audio recording, transcription, and domain error correction.
 //! See `specs/Public/Voice-Channel.md` for the full specification.
 
+pub mod channel;
 pub mod correction;
 pub mod model_manager;
 pub mod recorder;

@@ -2184,6 +2184,7 @@ dependencies = [
 name = "ah-voice"
 version = "0.1.0"
 dependencies = [
+ "ah-core",
  "ah-semantic-index",
  "cpal",
  "dirs 5.0.1",

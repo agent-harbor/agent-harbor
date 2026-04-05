@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement Voice channel as CommunicationChannel (M17)
+  :next_steps: All milestones complete. Wire VoiceChannel into ChannelRouter from ah-cli.
   :last_updated: 2026-04-05
   :current_milestone: M17
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -983,7 +983,7 @@
 
 ** M17: Voice Channel as CommunicationChannel
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Wrap the existing =ah-voice= crate as a =CommunicationChannel= implementation.
@@ -1001,16 +1001,16 @@
     - Integrates with =ChannelRouter= as a bidirectional channel.
 
 *** Deliverables
-    - [ ] Implement =VoiceChannel= struct in =ah-voice/src/channel.rs=
-    - [ ] Implement =receive()= path: record, transcribe, correct, return as =ChannelMessage=
-    - [ ] Stub =send()= for TTS output (log to stderr, mark as future work)
+    - [X] Implement =VoiceChannel= struct in =ah-voice/src/channel.rs=
+    - [X] Implement =receive()= path: record, transcribe, correct, return as =ChannelMessage=
+    - [X] Stub =send()= for TTS output (log to tracing, mark as future work)
     - [ ] Wire into =ChannelRouter= construction
-    - [ ] Add unit tests
+    - [X] Add unit tests
 
 *** Verification
     - test_name: test_voice_channel_capabilities
       description: Verify VoiceChannel declares real_time=true, rich_content=false
-      status: pending
+      status: implemented
 
 *** Implementation Details
 

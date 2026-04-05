@@ -16,6 +16,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
+[dependencies.ah-core]
+workspace = true
+optional = true
+
 [dependencies.ah-semantic-index]
 workspace = true
 optional = true
@@ -33,6 +37,7 @@ optional = true
 default = ["local-whisper"]
 local-whisper = ["dep:whisper-rs"]
 cloud-whisper = ["dep:reqwest"]
+communication-channel = ["dep:ah-core"]
 semantic-index = ["dep:ah-semantic-index"]
 
 [dev-dependencies]
