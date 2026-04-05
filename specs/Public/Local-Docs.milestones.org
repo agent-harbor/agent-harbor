@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate JS core framework docsets from node_modules/yarn cache (M10: SolidJS, React, Next.js)
+  :next_steps: Generate JS tooling docsets from node_modules/yarn cache (M11: Vite, Playwright, Vitest, Zod, Tailwind CSS)
   :last_updated: 2026-04-05
-  :current_milestone: M10
+  :current_milestone: M11
   :END:
 
 * Introduction
@@ -1576,7 +1576,7 @@
 
 ** M10: JavaScript Core Frameworks Docsets
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate docsets for SolidJS, React, and Next.js from package sources
@@ -1584,11 +1584,11 @@
    documentation source in the npm package.
 
 *** Deliverables
-    - [ ] Locate framework sources in node_modules or yarn cache
-    - [ ] Build documentation from source using each framework's doc tooling
-    - [ ] Create dashing.json configs for each framework
-    - [ ] Create ~scripts/local-docs/build-js-frameworks-docsets~
-    - [ ] Add fallback to community registry for complex frameworks
+    - [x] Locate framework sources in node_modules or yarn cache
+    - [x] Build documentation from source using each framework's doc tooling
+    - [x] Create dashing.json configs for each framework
+    - [x] Create ~scripts/local-docs/build-js-frameworks-docsets~
+    - [x] Add fallback to community registry for complex frameworks
 
 *** Verification
     - test_name: verify_solidjs_docset
