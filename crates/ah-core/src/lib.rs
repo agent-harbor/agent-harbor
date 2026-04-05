@@ -48,6 +48,7 @@ pub mod task_manager_init;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
 pub mod user_home;
+pub mod workspace;
 pub mod workspace_files_enumerator;
 pub mod workspace_terms_enumerator;
 

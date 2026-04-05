@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement workspace detection and .ah-workspace configuration parsing (M4)
+  :next_steps: Implement ah workspace CLI commands (M5)
   :last_updated: 2026-04-05
-  :current_milestone: M4
+  :current_milestone: M5
   :status: active
   :END:
 
@@ -324,7 +324,7 @@
 
 ** M4: Workspace Detection & Configuration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement the workspace auto-detection algorithm from [[file:Workspaces.md][Workspaces.md]]
@@ -341,30 +341,29 @@
     - Workspace ID is stable (derived from canonical path).
 
 *** Deliverables
-    - [ ] Implement workspace detection in =ah-repo= (or new =ah-workspace= module in =ah-core=):
+    - [X] Implement workspace detection in =ah-repo= (or new =ah-workspace= module in =ah-core=):
           explicit marker (.ah-workspace) → implicit AH state (.ah/) → top-most VCS parent → single-repo fallback → CWD fallback
-    - [ ] Parse =.ah-workspace= TOML: =name=, =repos=, =server= fields
-    - [ ] Generate stable workspace ID from canonical path (SHA-256 of resolved path)
-    - [ ] Enumerate constituent repositories within a detected workspace
-    - [ ] Add unit tests: single-repo, multi-repo, explicit marker, edge cases (symlinks, nested repos)
+    - [X] Parse =.ah-workspace= TOML: =name=, =repos=, =server= fields
+    - [X] Generate stable workspace ID from canonical path (SHA-256 of resolved path)
+    - [X] Enumerate constituent repositories within a detected workspace
+    - [X] Add unit tests: single-repo, multi-repo, explicit marker, edge cases (symlinks, nested repos)
     - [ ] Integrate into =ah-cli=: replace bare =repo_root()= calls with =workspace_root()= where appropriate
 
 *** Verification
     - test_name: test_workspace_auto_detect_single_repo
       description: CWD inside a single Git repo → workspace = repo root
-      status: pending
+      status: passing
 
     - test_name: test_workspace_auto_detect_multi_repo
       description: CWD in parent of two Git repos → workspace = parent directory
-      status: pending
+      status: passing
 
     - test_name: test_workspace_explicit_marker
       description: .ah-workspace file in ancestor → workspace = that ancestor regardless of repo layout
-      status: pending
+      status: passing
 
 *** Key Source Files
-    - crates/ah-core/src/workspace.rs (detection algorithm)
-    - crates/ah-core/src/workspace_config.rs (.ah-workspace TOML parsing)
+    - crates/ah-core/src/workspace.rs (detection algorithm + .ah-workspace TOML parsing)
 
 ** M5: ah workspace CLI Commands
    :PROPERTIES:
