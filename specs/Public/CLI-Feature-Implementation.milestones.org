@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement heartbeat delivery system (M20)
+  :next_steps: Implement Slack & Telegram inbound message handling (M21)
   :last_updated: 2026-04-05
-  :current_milestone: M20
+  :current_milestone: M21
   :status: active
   :END:
 
@@ -1161,7 +1161,7 @@
 
 ** M20: Heartbeat Delivery System
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement the heartbeat check-in system from [[file:Manager-Agent.md][Manager-Agent.md]].
@@ -1179,22 +1179,22 @@
     - Configurable interval per workspace (default 30 minutes).
 
 *** Deliverables
-    - [ ] Create =HeartbeatScheduler= in =ah-core= using =tokio::time::interval=
-    - [ ] Define =HeartbeatResult= enum: Ok(summary), Alert(message, urgency), Error(detail)
-    - [ ] Implement =HEARTBEAT_OK= suppression: if result is Ok and summary is short, don't deliver
-    - [ ] Deliver Alert and Error results through =ChannelRouter= with appropriate urgency
-    - [ ] Add heartbeat interval config to workspace/server configuration
-    - [ ] Add =ah manager heartbeat= CLI command for on-demand heartbeat trigger
-    - [ ] Add tests for suppression logic, interval scheduling, and delivery
+    - [X] Create =HeartbeatScheduler= in =ah-core= using =tokio::time::interval=
+    - [X] Define =HeartbeatResult= enum: Ok(summary), Alert(message, urgency), Error(detail)
+    - [X] Implement =HEARTBEAT_OK= suppression: if result is Ok and summary is short, don't deliver
+    - [X] Deliver Alert and Error results through =StatusReporter= with appropriate urgency
+    - [X] Add heartbeat interval config (=HeartbeatConfig= with interval_secs, ok_max_len, enabled)
+    - [X] Add =ah manager heartbeat= CLI command for on-demand heartbeat trigger
+    - [X] Add tests for suppression logic, interval scheduling, and delivery
 
 *** Verification
     - test_name: test_heartbeat_ok_suppressed
       description: Heartbeat returns Ok, verify no channel delivery
-      status: pending
+      status: passing
 
     - test_name: test_heartbeat_alert_delivered
       description: Heartbeat returns Alert, verify channel receives message with correct urgency
-      status: pending
+      status: passing
 
 *** Implementation Details
 

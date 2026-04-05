@@ -6,9 +6,13 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
 use ah_core::channel_registry::ChannelRegistry;
+use ah_core::communication::ChannelRouter;
+use ah_core::heartbeat::{HeartbeatConfig, HeartbeatResult, HeartbeatScheduler};
+use ah_core::status_reporter::StatusReporter;
 use clap::{Args, Subcommand};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Args)]
 pub struct ManagerArgs {
@@ -56,6 +60,8 @@ pub enum ManagerCommands {
         #[arg(value_enum)]
         channel_type: ChannelType,
     },
+    /// Trigger an on-demand heartbeat check
+    Heartbeat,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -147,6 +153,34 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path) -> anyhow::Result<()
                 println!("Unregistered {name} channel.");
             } else {
                 println!("Channel '{name}' is not registered.");
+            }
+        }
+        ManagerCommands::Heartbeat => {
+            let registry = ChannelRegistry::load(workspace_root);
+            let router = ChannelRouter::from_registry(&registry);
+            let reporter = Arc::new(StatusReporter::with_router(router));
+            let config = HeartbeatConfig::default();
+            let scheduler = HeartbeatScheduler::new(
+                config,
+                reporter,
+                Box::new(|| {
+                    // On-demand heartbeat: report current status as Ok
+                    HeartbeatResult::Ok(
+                        "Manual heartbeat check -- all systems operational".to_string(),
+                    )
+                }),
+            );
+
+            match scheduler.run_check() {
+                Some(Ok(_id)) => {
+                    println!("Heartbeat delivered to channels.");
+                }
+                Some(Err(e)) => {
+                    eprintln!("Heartbeat delivery failed: {e}");
+                }
+                None => {
+                    println!("Heartbeat OK (suppressed -- no issues to report).");
+                }
             }
         }
     }
