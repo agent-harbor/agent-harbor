@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate Python stdlib and key package docsets from Nix store sources (M8: stdlib, pytest, attrs, pydantic, typer)
+  :next_steps: Generate Go stdlib docset from Nix Go toolchain sources (M9: fmt, net/http, context, io, os)
   :last_updated: 2026-04-05
-  :current_milestone: M8
+  :current_milestone: M9
   :END:
 
 * Introduction
@@ -1260,7 +1260,7 @@
 
 ** M8: Python Standard Library & Packages Docsets
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate docsets for Python stdlib and key packages from sources already
@@ -1268,14 +1268,14 @@
    docs and dashing for MkDocs-based projects.
 
 *** Deliverables
-    - [ ] Generate Python stdlib docset from Nix Python package docs
-    - [ ] Build pytest docs from nix store source with doc2dash (Sphinx-based)
-    - [ ] Build attrs docs from nix store source with doc2dash (Sphinx-based)
-    - [ ] Build pydantic docs from nix store source with dashing (MkDocs-based)
-    - [ ] Build typer docs from nix store source with dashing (MkDocs-based)
-    - [ ] Create ~scripts/local-docs/build-python-docsets~
-    - [ ] Create ~local-docs/dashing-configs/pydantic.json~
-    - [ ] Create ~local-docs/dashing-configs/typer.json~
+    - [x] Generate Python stdlib docset from Nix Python package docs
+    - [x] Build pytest docs from nix store source with doc2dash (Sphinx-based)
+    - [x] Build attrs docs from nix store source with doc2dash (Sphinx-based)
+    - [x] Build pydantic docs from nix store source with dashing (MkDocs-based)
+    - [x] Build typer docs from nix store source with dashing (MkDocs-based)
+    - [x] Create ~scripts/local-docs/build-python-docsets~
+    - [x] Create ~local-docs/dashing-configs/pydantic.json~
+    - [x] Create ~local-docs/dashing-configs/typer.json~
 
 *** Verification
     - test_name: verify_python_stdlib_docset
