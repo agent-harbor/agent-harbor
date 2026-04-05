@@ -50,6 +50,7 @@ pub mod task_manager;
 pub mod task_manager_init;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
+pub mod telegram_channel;
 pub mod user_home;
 pub mod workspace;
 pub mod workspace_files_enumerator;

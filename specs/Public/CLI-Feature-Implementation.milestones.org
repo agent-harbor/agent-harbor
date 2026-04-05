@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement Telegram communication channel (M14)
+  :next_steps: Implement Email communication channel (M15)
   :last_updated: 2026-04-05
-  :current_milestone: M14
+  :current_milestone: M15
   :status: active
   :END:
 
@@ -803,7 +803,7 @@
 
 ** M14: Telegram Channel Implementation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =TelegramChannel= that sends messages via the Telegram Bot API.
@@ -820,22 +820,22 @@
     - Needs both =bot_token= and =chat_id= from config.
 
 *** Deliverables
-    - [ ] Implement =TelegramChannel= struct in =ah-core/src/telegram_channel.rs=
-    - [ ] Read =bot_token= and =chat_id= from =ChannelRegistry= config
-    - [ ] Send messages via =POST https://api.telegram.org/bot<TOKEN>/sendMessage=
-    - [ ] Format with =parse_mode: "HTML"=; map urgency to emoji prefixes
-    - [ ] Add =--chat-id= flag to =ah manager join telegram= in CLI
-    - [ ] Add unit tests for payload formatting
-    - [ ] Add integration with =ChannelRouter=
+    - [X] Implement =TelegramChannel= struct in =ah-core/src/telegram_channel.rs=
+    - [X] Read =bot_token= and =chat_id= from =ChannelRegistry= config
+    - [X] Send messages via =POST https://api.telegram.org/bot<TOKEN>/sendMessage=
+    - [X] Format with =parse_mode: "HTML"=; map urgency to emoji prefixes
+    - [X] Add =--chat-id= flag to =ah manager join telegram= in CLI
+    - [X] Add unit tests for payload formatting
+    - [X] Add integration with =ChannelRouter=
 
 *** Verification
     - test_name: test_telegram_message_formatting
       description: Verify TelegramChannel produces correct JSON payload with HTML format
-      status: pending
+      status: passing
 
     - test_name: test_telegram_requires_chat_id
       description: Verify error when chat_id is missing from config
-      status: pending
+      status: passing
 
 *** Implementation Details
 

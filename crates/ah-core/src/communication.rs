@@ -141,6 +141,14 @@ impl ChannelRouter {
             }
         }
 
+        if let Some(telegram_config) = registry.channels.get("telegram") {
+            if let Ok(telegram) =
+                crate::telegram_channel::TelegramChannel::from_config(&telegram_config.config)
+            {
+                channels.push(Box::new(telegram));
+            }
+        }
+
         Self::new(channels)
     }
 

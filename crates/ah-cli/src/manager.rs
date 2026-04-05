@@ -32,6 +32,10 @@ pub enum ManagerCommands {
         #[arg(long)]
         bot_token: Option<String>,
 
+        /// Chat ID (for Telegram)
+        #[arg(long)]
+        chat_id: Option<String>,
+
         /// SMTP host (for email)
         #[arg(long)]
         smtp_host: Option<String>,
@@ -77,6 +81,7 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path) -> anyhow::Result<()
             channel_type,
             webhook_url,
             bot_token,
+            chat_id,
             smtp_host,
             from,
             to,
@@ -87,6 +92,9 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path) -> anyhow::Result<()
             }
             if let Some(token) = bot_token {
                 config.insert("bot_token".to_string(), token.clone());
+            }
+            if let Some(id) = chat_id {
+                config.insert("chat_id".to_string(), id.clone());
             }
             if let Some(host) = smtp_host {
                 config.insert("smtp_host".to_string(), host.clone());
