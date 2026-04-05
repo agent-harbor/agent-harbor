@@ -170,6 +170,8 @@ OPTIONS
   --create-metadata-commits <yes|no> Control creation of metadata-only commits when task files are disabled (default: yes; implied yes when task files are enabled)
   --notifications <yes|no>          Enable/disable OS notifications on task completion (default: yes)
   --follow                           Launch TUI/WebUI (according to `ui` config) and focus on monitoring the newly created task
+  --voice-input                      Record voice, transcribe+correct, use as task prompt
+  --voice-prompt-file <FILE>         Use a pre-recorded audio file as the task prompt
 ```
 
 Notes:
@@ -1626,8 +1628,8 @@ OPTIONS
 
 BEHAVIOR:
 
-- If `--remote-server` is not provided, `ah webui` starts a local access point daemon
-  in‑process (same code path as `ah agent access-point`) and points the WebUI at it.
+- If `--remote-server` is not provided, `ah webui` starts a local server daemon
+  in‑process (same code path as `ah server`) and points the WebUI at it.
 
 ### 9) Shell Completion
 
@@ -1744,7 +1746,7 @@ OPTIONS
 BEHAVIOR:
 
 - Endpoint resolution order: explicit transport flags → `--endpoint` → config keys (`acp.socket-path` / `acp.ws-url`) → platform default UDS path.
-- `daemonize=auto`: if no access point is running, start it in the background (prefer installer-provisioned service; otherwise double-fork/LaunchAgent/Scheduled Task/DETACHED_PROCESS), then connect; enforces idle shutdown (default 24h). For a UDS endpoint, `ah acp` first attempts to connect; on failure it spawns `ah agent access-point --acp-uds <socket>` and retries, removing stale sockets when necessary.
+- `daemonize=auto`: if no server is running, start it in the background (prefer installer-provisioned service; otherwise double-fork/LaunchAgent/Scheduled Task/DETACHED_PROCESS), then connect; enforces idle shutdown (default 24h). For a UDS endpoint, `ah acp` first attempts to connect; on failure it spawns `ah server --acp-uds <socket>` and retries, removing stale sockets when necessary.
 - `daemonize=never`: run the hybrid access-point bridge inline in the `ah acp` process over stdio; no multi-client reuse—session dies with the process. If no access point is reachable, this spins up the same stdio ACP transport used by the access-point daemon.
 - `daemonize=disabled`: refuse to start a daemon; error if none is running.
 - REST bridge mode (`--remote-server`): streams REST SSE TaskEvents as ACP `session/update`; ACP RPCs become REST calls.
@@ -1942,19 +1944,17 @@ ah research --service gemini -o results.md "Compare RISC-V and ARM"
 }
 ```
 
-### 10) Agent Utilities (`ah agent ...`)
+### 10) Server & Executor
 
-Subcommands used only in agent dev environments live under `ah agent ...`. This keeps end‑user command space clean while still scriptable for agents.
-
-#### ah agent access-point
+#### ah server
 
 ```text
-ah agent access-point [OPTIONS]
+ah server [OPTIONS]
 
 DESCRIPTION
-  Run a local access point daemon for executors. The access point accepts QUIC control
-  connections, exposes an HTTP CONNECT handler for SSH/Mutagen tunneling, and provides
-  the REST/SSE API for UIs and CLI. When `--max-concurrent-tasks > 0`, this daemon also
+  Run the Agent Harbor server. The server accepts QUIC control connections from
+  executors, exposes an HTTP CONNECT handler for SSH/Mutagen tunneling, and provides
+  the REST/SSE API for UIs and CLI. When `--max-concurrent-tasks > 0`, the server also
   acts as an executor on the same host (dual role).
 
 OPTIONS
@@ -1976,17 +1976,17 @@ BEHAVIOR:
 NOTE: The following command is part of the same daemon code path; flags select
 identity provider and optional embedded REST API.
 
-#### ah agent enroll
+#### ah executor enroll
 
 ```text
-ah agent enroll [OPTIONS]
+ah executor enroll [OPTIONS]
 
 DESCRIPTION
-  Enroll an executor machine with an Agent Harbor access point server. The executor
+  Enroll an executor machine with an Agent Harbor server. The executor
   stays connected and ready to receive tasks.
 
 OPTIONS (choose identity via --identity; SPIFFE is default)
-  --remote-server <URL>          Access point server URL (default: from config)
+  --remote-server <URL>          Server URL (default: from config)
   --rest-api <yes|no>            Enable the REST API (default: no)
   --bind <ADDRESS>               Bind address for the REST API (default: 0.0.0.0)
   --port <P>                     Port to listen on
@@ -2031,7 +2031,7 @@ BEHAVIOR:
 - `--ssh` defaults to `enabled`; when `disabled`, CONNECT/OpenTcp to this executor is refused.
 - `--ssh-dst` specifies the exact destination enforced by the agent for `OpenTcp` (default `127.0.0.1:22`).
 
-When `--rest-api yes` and `--bind/--port` are set, the daemon also serves the REST API documented in [REST-Service/API.md](REST-Service/API.md). This is the same code path used by `ah agent access-point`, so enabling it effectively turns the enrolling executor into a valid `remote-server` for `ah task` clients.
+When `--rest-api yes` and `--bind/--port` are set, the daemon also serves the REST API documented in [REST-Service/API.md](REST-Service/API.md). This is the same code path used by `ah server`, so enabling it effectively turns the enrolling executor into a valid `remote-server` for `ah task` clients.
 
 ACP TRANSPORT OPTIONS (access-point path):
 
@@ -3528,13 +3528,280 @@ ah gc starting-points --json
 ah gc starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 ```
 
+### 14) Search (`ah search`)
+
+Unified access to the [Semantic Index](Semantic-Index.md). Searches across specs, documentation, memory files, and dependency docs using hybrid BM25 + vector search.
+
+#### ah search
+
+```text
+ah search [OPTIONS] <QUERY>
+
+DESCRIPTION
+  Search across all indexed content using hybrid keyword + semantic search.
+  Returns ranked results with relevance scores and text snippets.
+
+OPTIONS
+  --specs                    Limit search to specification files
+  --docs                     Limit search to dependency documentation
+  --code                     Limit search to code documentation
+  --memory                   Limit search to agent memory files
+  --mode <hybrid|keyword|grep>  Search mode (default: hybrid)
+  --limit <N>                Maximum results (default: 10)
+  --format <text|json>       Output format (default: text)
+```
+
+EXAMPLES:
+
+```bash
+# Search across all indexed content
+ah search "how does session forking work"
+
+# Search only specs
+ah search --specs "ACP bridge configuration"
+
+# Search dependency docs
+ah search --docs "tokio spawn task"
+
+# Search agent memory
+ah search --memory "authentication decisions"
+
+# Combine scopes
+ah search --specs --memory "sandbox filesystem isolation"
+
+# JSON output for scripting
+ah search --limit 5 --format json "workspace detection"
+```
+
+#### ah search reindex
+
+```text
+ah search reindex [OPTIONS]
+
+DESCRIPTION
+  Rebuild the semantic index from scratch.
+
+OPTIONS
+  --stats                    Show index statistics after reindex
+```
+
+#### ah search refs
+
+```text
+ah search refs <FILE>
+
+DESCRIPTION
+  Show the cross-reference graph for a document.
+```
+
+#### ah search orphans
+
+```text
+ah search orphans
+
+DESCRIPTION
+  Find indexed documents with no incoming cross-references.
+```
+
+### 15) Linting (`ah lint`)
+
+Unified linting for AH-specific file formats. Dispatches to the appropriate linter based on file extension. When invoked without arguments, discovers and lints all known AH file types in the current project.
+
+#### ah lint
+
+```text
+ah lint [OPTIONS] [FILE...]
+
+DESCRIPTION
+  Lint AH-specific files for structural validity. When FILE arguments are provided,
+  each file is routed to the appropriate linter by extension. When no arguments are
+  given, discovers and lints all known AH file types in the project.
+
+  Currently supported formats:
+    .milestones.org    Milestone file linter (structure, properties, test/path verification)
+
+OPTIONS
+  --fix                      Auto-fix issues where possible (passed to sub-linters)
+  --check-tests              Only validate test name references (milestone files)
+  --format <text|json>       Output format (default: text)
+```
+
+EXAMPLES:
+
+```bash
+# Lint all AH-specific files in the project
+ah lint
+
+# Lint a specific milestone file
+ah lint specs/Public/MVP.milestones.org
+
+# Lint with auto-fix
+ah lint --fix specs/Public/MVP.milestones.org
+
+# Lint multiple files (extension determines linter)
+ah lint specs/Public/MVP.milestones.org specs/Public/TUI.milestones.org
+```
+
+### 16) Milestone Files (`ah milestone`)
+
+Commands for creating `.milestones.org` files. Validation is handled by `ah lint`. See [Milestone-Files.md](Milestone-Files.md).
+
+#### ah milestone create
+
+```text
+ah milestone create [OPTIONS] <NAME>
+
+DESCRIPTION
+  Create a new milestone file with the standard structure (Document, Introduction,
+  Milestones sections). The file is created in specs/Public/ by default.
+
+OPTIONS
+  --dir <PATH>               Directory to create the file in (default: specs/Public/)
+  --milestones <N>           Number of initial milestone stubs (default: 3)
+```
+
+EXAMPLES:
+
+```bash
+# Create a new milestone file
+ah milestone create My-Feature
+
+# Create with custom location and milestone count
+ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
+```
+
+### 17) Manager Agent (`ah manager`)
+
+Commands for managing the workspace's [Manager Agent](Manager-Agent.md) and its communication channels. See [Communication-Channels.md](Communication-Channels.md).
+
+#### ah manager join
+
+```text
+ah manager join <CHANNEL_TYPE> [OPTIONS]
+
+DESCRIPTION
+  Register a communication channel with the current workspace's Manager Agent.
+
+CHANNEL TYPES
+  slack        --webhook-url <URL> --bot-token <TOKEN>
+  telegram     --bot-token <TOKEN>
+  email        --smtp-host <HOST> --from <ADDR> --to <ADDR>
+```
+
+#### ah manager channels
+
+```text
+ah manager channels
+
+DESCRIPTION
+  List registered communication channels and their status.
+```
+
+#### ah manager leave
+
+```text
+ah manager leave <CHANNEL_TYPE>
+
+DESCRIPTION
+  Unregister a communication channel.
+```
+
+### 18) Voice (`ah voice`)
+
+Developer and debugging commands for the voice processing pipeline. See [Voice-Channel.md](Voice-Channel.md). For task submission via voice, use `ah task --voice-input`.
+
+#### ah voice record
+
+```text
+ah voice record [OPTIONS]
+
+DESCRIPTION
+  Record audio from microphone and save to file.
+
+OPTIONS
+  --output <PATH>            Output file path (default: recording.wav)
+```
+
+#### ah voice transcribe
+
+```text
+ah voice transcribe <FILE>
+
+DESCRIPTION
+  Transcribe an audio file using the configured ASR provider.
+```
+
+#### ah voice correct
+
+```text
+ah voice correct <TEXT>
+
+DESCRIPTION
+  Test domain error correction on text input.
+```
+
+#### ah voice rebuild-dictionary
+
+```text
+ah voice rebuild-dictionary
+
+DESCRIPTION
+  Rebuild the domain dictionary from the Semantic Index vocabulary.
+```
+
+#### ah voice voices
+
+```text
+ah voice voices
+
+DESCRIPTION
+  List available TTS voices.
+```
+
+### 19) Workspace (`ah workspace`)
+
+Commands for managing [Workspaces](Workspaces.md). Workspaces are typically auto-detected, but these commands allow explicit management.
+
+#### ah workspace list
+
+```text
+ah workspace list [OPTIONS]
+
+DESCRIPTION
+  List workspaces registered with the server.
+
+OPTIONS
+  --format <text|json>       Output format (default: text)
+```
+
+#### ah workspace show
+
+```text
+ah workspace show [NAME]
+
+DESCRIPTION
+  Show details about a workspace (repos, manager status, memory files).
+```
+
+#### ah workspace create
+
+```text
+ah workspace create <PATH> [OPTIONS]
+
+DESCRIPTION
+  Explicitly create a workspace at the given directory path.
+
+OPTIONS
+  --name <NAME>              Friendly name for the workspace
+```
+
 ### Local State
 
 Local enumeration and management of running sessions is backed by the canonical state database described in [State-Persistence.md](State-Persistence.md). The SQLite database is authoritative; no PID files are used.
 
 ### Daemonization
 
-`ah webui`, `ah agent access-point`, and `ah agent enroll --rest-api yes` all invoke the shared **daemon** path in the codebase.
+`ah webui`, `ah server`, and `ah executor enroll --rest-api yes` all invoke the shared **daemon** path in the codebase.
 
 ### Multiplexer Integration
 

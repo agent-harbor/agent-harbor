@@ -93,9 +93,208 @@ refer to the canonical term and include the legacy name in parentheses.
 | Process Execution | `CommandStart` / `CommandChunk` / `CommandEnd`      | (not exposed today)                                   | Augment |
 | Pipeline Segment  | `PipelineSegmentStatus`                             | `PipelineStage`                                       | RAN     |
 
+## Agent Roles
+
+**Manager Agent**
+
+- **Definition**: The persistent-feeling meta-agent that orchestrates all Agent Harbor activity. Stateless per-session but reconstructs rich context from external state (Semantic Index, Agent Memory, user profile) on every invocation. Evolution of the Start-Up Agent.
+- **Code**: Implemented in the TypeScript loop driver layer.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md). Subsumes the Start-Up Agent role when enabled.
+
+**Start-Up Agent**
+
+- **Definition**: The original meta-agent that analyzes an incoming task and selects an execution strategy (ONE-OFF, PLANNING, RESEARCH, CUSTOM LOOP, SPEC_WRITING), then terminates.
+- **Code**: `startup_agent` session role in the loop driver.
+- **Notes**: Predecessor to the Manager Agent. See [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md).
+
+**Implementation Agent**
+
+- **Definition**: The primary coding agent (e.g., Claude Code, Codex) that executes milestone work within a session. Receives context-rich prompts from the Manager Agent including cited specs and past decisions.
+- **Code**: `implementation` session role.
+- **Notes**: See [Implementation-Agent.md](Implementation-Agent.md).
+
+**Coordinator**
+
+- **Definition**: An agent that runs after an implementation session to detect goal abandonment and select appropriate reviewers for the completed work.
+- **Code**: `coordinator` session role.
+- **Notes**: Detects when an implementation agent has drifted from the milestone objectives.
+
+**Supervisor**
+
+- **Definition**: A stateless orchestrator that evaluates the combined state of implementation work and review feedback. Decides whether to merge changes, request more reviews, or continue to the next milestone.
+- **Code**: `supervisor` session role.
+- **Notes**: Merges review fixes, verifies workspace integrity, and drives the loop forward.
+
+**Reviewer**
+
+- **Definition**: A specialized review agent launched in an isolated workspace to validate a specific quality dimension. Types include security reviewer, test integrity reviewer, code quality reviewer, and spec compliance reviewer.
+- **Code**: `reviewer` session role.
+- **Notes**: Reviewers proactively fix confirmed issues (e.g., reproducing bugs in tests) rather than just reporting them.
+
+## Memory & Knowledge
+
+**Semantic Index**
+
+- **Definition**: The foundational knowledge retrieval layer. Provides hybrid BM25 + vector search over project documents (specs, milestone files, code docs, dependency docs). Returns ranked results with relevance scores and text snippets.
+- **Code**: `SemanticIndex` trait with SQLite + sqlite-vec + FTS5 default backend.
+- **Notes**: See [Semantic-Index.md](Semantic-Index.md). Indexes existing documents; does not store agent-generated knowledge (that is Agent Memory).
+
+**Agent Memory**
+
+- **Definition**: The persistence layer for experiential knowledge accumulated by agents. Stored as markdown files in the workspace's `.ah/memory/` directory. Agents create and edit these files directly using standard file operations. The Semantic Index indexes memory files alongside specs and documentation for semantic recall.
+- **Code**: Plain markdown files; no dedicated trait or database table.
+- **Notes**: See [Agent-Memory.md](Agent-Memory.md). Memory categories correspond to files: `preferences.md`, `decisions.md`, `procedures.md`, `project-context.md`, and `episodes/*.md`.
+
+**Memory Category**
+
+- **Definition**: Classification of a memory file. Categories:
+  - **Preferences** (`preferences.md`): User preferences and working patterns.
+  - **Decisions** (`decisions.md`): Architectural choices and design rationale.
+  - **Procedures** (`procedures.md`): How-to knowledge for this workspace.
+  - **Project Context** (`project-context.md`): Facts about the project and codebase.
+  - **Episodes** (`episodes/*.md`): Narrative records of specific tasks or sessions.
+- **Notes**: Top-level files hold long-lived knowledge; episodes are consolidated over time.
+
+**Heartbeat**
+
+- **Definition**: A periodic, proactive invocation of the Manager Agent to check on in-progress tasks, surface issues, and suggest actions. Triggered automatically by the server on a configurable interval, not by user request.
+- **Code**: `HeartbeatPolicy` trait.
+- **Notes**: Configurable interval (default 30 minutes). Can also be triggered by task completion, error thresholds, or idle detection. `ah manager heartbeat` provides on-demand triggering for scripting and debugging.
+
+**Memory Consolidation**
+
+- **Definition**: The process of extracting durable facts, decisions, and procedures from old episode files and merging them into the top-level memory files. Agents perform this as part of regular task execution when the episodes directory grows large.
+- **Notes**: Driven by prompt engineering, not a scheduled job. After consolidation, the original episode files are deleted.
+
+## Communication
+
+**Communication Channel**
+
+- **Definition**: An abstract interface for delivering messages between Agent Harbor and users. Each channel implements `send()`, `receive()`, and `subscribe()` with declared capabilities (rich content, real-time, threading).
+- **Code**: `CommunicationChannel` trait.
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md). Built-in channels: CLI, WebUI, REST API. Future: Slack, email, voice.
+
+**Voice Channel**
+
+- **Definition**: A `CommunicationChannel` implementation for spoken interaction. Supports real-time conversation and async voice memos. Uses domain error correction to fix ASR mistakes on project-specific terms.
+- **Code**: `VoiceChannel` implementing `CommunicationChannel`.
+- **Notes**: See [Voice-Channel.md](Voice-Channel.md).
+
+**Voice Memo**
+
+- **Definition**: An async voice recording submitted by the user, which is transcribed, domain-corrected, parsed for intent, and routed to the Manager Agent. Enables hands-free task submission.
+- **Notes**: Flow: record → transcribe → correct → parse intent → route.
+
+**Transcription**
+
+- **Definition**: The process of converting audio speech to text via an ASR (Automatic Speech Recognition) engine. The raw transcript then undergoes domain error correction.
+- **Code**: `TranscriptionProvider` trait (Whisper local default, cloud alternatives).
+
+**Domain Error Correction**
+
+- **Definition**: Post-transcription correction of domain-specific terms that ASR engines misrecognize. Uses the Semantic Index's vocabulary table to match garbled terms to known project terminology via edit distance, phonetic similarity, and contextual disambiguation.
+- **Code**: `DomainErrorCorrector` interface.
+- **Notes**: Key examples: “agent office” → “AgentFS”, “a seep” → “ACP”, “sequel light vec” → “sqlite-vec”.
+
+**Notification Preference**
+
+- **Definition**: User-configurable rules that determine which communication channel receives which type of message at which urgency level. Includes quiet hours and critical-message overrides.
+- **Notes**: Configured per-channel, per-message-category. Example: task completions to Slack, failures to email, feedback requests to CLI.
+
+## Task Orchestration
+
+**Task**
+
+- **Definition**: The user's unit of work — what the user wants to achieve. Strategy-agnostic. Tracks prompt, workspace path, status, and timestamps. May span multiple sessions.
+- **Code**: Stored in SQLite: `id`, `prompt`, `workspace_path`, `status`, `created_at`, `updated_at`.
+- **UI**: Task cards in WebUI and TUI dashboard.
+
+**Session**
+
+- **Definition**: A single agent execution that contributes to task progress. Bounded by context window and execution time. Belongs to exactly one task.
+- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
+- **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
+
+**Execution Strategy**
+
+- **Definition**: The approach the Start-Up Agent / Manager Agent selects for a task. One of: ONE-OFF (single session), PLANNING (milestoned iteration), RESEARCH (web search then plan), CUSTOM LOOP (specialized iteration), or SPEC_WRITING (generate specs then plan).
+- **Code**: Stored in `.ah/loop-state/loop-config.json`, not in the database.
+
+**Loop Driver**
+
+- **Definition**: The TypeScript orchestration layer that drives task execution by launching agent sessions via the Agent Harbor API. Manages loop state, iteration, and strategy-specific logic.
+- **Code**: TypeScript layer above the Rust platform. Reads/writes `.ah/loop-state/` files.
+
+**Milestone**
+
+- **Definition**: A major checkpoint within a PLANNING strategy's `.milestones.org` file. Contains deliverables and verification criteria. Implementation agents work on one milestone at a time.
+
+**Deliverable**
+
+- **Definition**: A specific, verifiable output within a milestone (e.g., “API endpoint returns paginated results”, “unit tests pass for the auth module”).
+
+**Verification Criteria**
+
+- **Definition**: Conditions that must be met for a deliverable to be considered complete. Typically includes test commands, expected outputs, or code review approval.
+
+## Plans & Progress
+
+**Milestone File**
+
+- **Definition**: An Emacs Org-mode file (`.milestones.org`) that tracks the implementation progress of an Agent Harbor initiative. Contains milestones with deliverables, verification criteria, implementation details, and outstanding tasks.
+- **Code**: Validated by `ah lint` (dispatched by `.milestones.org` extension), also run by the pre-commit hook.
+- **Notes**: See [Milestone-Files.md](Milestone-Files.md). Formerly called "status files" with the `.status.org` extension.
+
+## Workspace & Storage
+
+**Workspace**
+
+- **Definition**: A directory containing one or more VCS repositories that are managed together. Auto-detected by walking up from the current directory to find the top-most directory that directly contains VCS-root subdirectories. Can be explicitly marked with a `.ah-workspace` file.
+- **Code**: Auto-detection in `ah-core`; configuration in `.ah-workspace/config.toml`.
+- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes.
+
+**Server**
+
+- **Definition**: The Agent Harbor backend process that manages workspaces, tasks, sessions, and agent execution. Provides the REST API and WebUI.
+- **Code**: `ah server` CLI command (formerly `ah agent access-point`).
+- **Notes**: A server can host multiple workspaces. Single-tenant mode uses SQLite; multi-tenant mode uses PostgreSQL.
+
+**Executor**
+
+- **Definition**: A compute resource (local machine or remote) that runs agent sessions on behalf of a server. Enrolls with a server to receive task assignments. An executor can serve multiple teams.
+- **Code**: `ah executor enroll` CLI command (formerly `ah agent enroll`).
+- **Notes**: Executors provide sandboxed environments for agent execution.
+
+**FS Snapshot**
+
+- **Definition**: A point-in-time capture of the filesystem state in an agent's workspace. Used for time-travel, rollback, and session forking. Implemented via copy-on-write mechanisms.
+- **Code**: Snapshot providers in the Rust platform layer.
+- **Notes**: See [CLI-FS-Snapshot-Provider-Selection.md](CLI-FS-Snapshot-Provider-Selection.md).
+
+**Workspace Branch**
+
+- **Definition**: A git branch (or branch-like construct) associated with a task's workspace. Agents work on workspace branches; the supervisor merges completed work.
+- **Notes**: Each task typically gets its own branch to isolate changes.
+
+**AgentFS**
+
+- **Definition**: Agent Harbor's filesystem abstraction layer. Provides sandboxed, observable file access for agents. Supports FUSE-based mounting for transparent interception of file operations.
+- **Notes**: Enables features like copy-on-write snapshots and file access auditing.
+
+**Copy-on-Write**
+
+- **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
+- **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentFS.
+
 ## Usage Guidance
 
 1. Prefer **Tool Invocation**, **Shell Execution**, **Process Execution** in specs and docs.
 2. When referencing code, include legacy names in parentheses:
    - “Shell Execution (`SandboxCommandStarted/Completed`)”.
 3. Use **Activity Card** for timeline cards; use **Activity Row** for WebUI list rows.
+4. Use **Manager Agent** (not “Start-Up Agent”) when referring to the evolved orchestrator with memory and semantic search capabilities.
+5. Distinguish **Semantic Index** (indexes existing documents) from **Agent Memory** (stores agent-generated knowledge as markdown files).
+6. Use **Communication Channel** as the generic term; name the specific channel when the distinction matters (e.g., “Voice Channel”, “Slack Channel”).
+7. Use **Milestone File** and `.milestones.org` (not “status file” or `.status.org`).
+8. Use **Server** (not “access point”) and **Executor** (not “enrolled agent”) for infrastructure components.
+9. Use **Workspace** when referring to the multi-repo directory scope managed by a Manager Agent.

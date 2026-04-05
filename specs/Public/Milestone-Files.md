@@ -1,30 +1,30 @@
 ---
-title: Status Files Specification
+title: Milestone Files Specification
 status: Draft
-last_updated: 2025-12-13
+last_updated: 2026-03-17
 ---
 
-# Status Files Specification
+# Milestone Files Specification
 
 ## Overview
 
-Status files track the implementation progress of Agent Harbor initiatives. They serve as the primary coordination mechanism between AI agents, the supervisor agent, and human reviewers. This specification defines the structure, mandatory properties, update patterns, and linting requirements for status files.
+Milestone files track the implementation progress of Agent Harbor initiatives. They serve as the primary coordination mechanism between AI agents, the Manager Agent, and human reviewers. This specification defines the structure, mandatory properties, update patterns, and linting requirements for milestone files.
 
-Status files use **Emacs Org-mode format** (`.status.org`) instead of Markdown to enforce stricter structure and enable richer property-based metadata.
+Milestone files use **Emacs Org-mode format** (`.milestones.org`) instead of Markdown to enforce stricter structure and enable richer property-based metadata.
 
 ## Goals
 
 - Provide a machine-parseable format for tracking implementation progress
 - Enable automated verification of cited test names and file paths
 - Establish clear patterns for agent session workflows
-- Support the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor orchestration
+- Support the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) orchestration
 - Eliminate superfluous sections through strict linting
 
 ## File Naming and Location
 
-- Status files use the extension `.status.org`
+- Milestone files use the extension `.milestones.org`
 - They are placed in `specs/Public/` or subdirectories alongside related specification files
-- Naming convention: `<InitiativeName>.status.org` (e.g., `MVP.status.org`, `TUI.status.org`)
+- Naming convention: `<InitiativeName>.milestones.org` (e.g., `MVP.milestones.org`, `TUI.milestones.org`)
 
 ## Property Syntax
 
@@ -52,10 +52,10 @@ The linter enforces this requirement and will reject files using the single-line
 
 ## Document Structure
 
-Status files have a strict structure with **exactly these sections** in order:
+Milestone files have a strict structure with **exactly these sections** in order:
 
 ```org
-#+TITLE: <Initiative Name> Status
+#+TITLE: <Initiative Name> Milestones
 
 * Document
   :PROPERTIES:
@@ -110,7 +110,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 | Property              | Required | Description                                          |
 | --------------------- | -------- | ---------------------------------------------------- |
-| `#+TITLE`             | Yes      | Initiative name followed by "Status"                 |
+| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"             |
 | `:next_steps:`        | Yes      | Current actionable next steps (updated each session) |
 | `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                     |
 | `:current_milestone:` | Yes      | ID of milestone currently being worked on            |
@@ -144,7 +144,7 @@ Each verification entry MUST have:
 Test names must be:
 
 1. **Exist in specified file**: When `file` is provided, the linter verifies the test name exists in that file
-2. **Unique**: No two tests should have the same name within a status file
+2. **Unique**: No two tests should have the same name within a milestone file
 3. **Descriptive**: Indicate what is being tested
 4. **Prefixed**: Use consistent prefixes by category:
    - `test_` for Rust unit tests
@@ -179,7 +179,7 @@ Test names must be:
 
 ### Initial State (Planning Phase)
 
-When a status file is first created, it contains:
+When a milestone file is first created, it contains:
 
 1. **Introduction**: Context, goals, and links to specs
 2. **Milestones**: Each with:
@@ -228,7 +228,7 @@ When a milestone is completed:
 
 ## Session Update Pattern
 
-Every agent session working on a status file MUST follow this pattern:
+Every agent session working on a milestone file MUST follow this pattern:
 
 ### 1. Session Start
 
@@ -246,7 +246,7 @@ Every agent session working on a status file MUST follow this pattern:
 
 ### 3. Session End (MANDATORY)
 
-Every session MUST end with a status file update that includes:
+Every session MUST end with a milestone file update that includes:
 
 1. **Update `next_steps`**: What should be done next
 2. **Update `last_updated`**: Current date
@@ -311,15 +311,15 @@ The linter enforces that **only these sections** are present:
 **Prohibited sections** (will cause linter failure):
 
 - `Overview` (use Introduction instead)
-- `Approach` (belongs in specification files, not status)
+- `Approach` (belongs in specification files, not milestone files)
 - `Timeline` (we don't estimate timelines)
 - `Dependencies` (document in Introduction's related_specs)
 - `Future Work` (use Outstanding Tasks or new milestones)
 - Any custom/ad-hoc sections
 
-## Status File Linter
+## Milestone File Linter
 
-The linter (`ah-status-lint`) validates status files and is run by the pre-commit hook.
+The `ah lint` command validates milestone files (dispatched by the `.milestones.org` extension). It is also run automatically by the pre-commit hook.
 
 ### Validation Rules
 
@@ -361,28 +361,40 @@ The linter (`ah-status-lint`) validates status files and is run by the pre-commi
 2. `test_name` entries have all required fields
 3. `last_updated` is a valid date
 
+### Creating Milestone Files
+
+```bash
+# Create a new milestone file with standard structure
+ah milestone create My-Feature
+
+# Create with custom location and milestone count
+ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
+```
+
+The `ah milestone create` command generates a new `.milestones.org` file with the correct structure: `#+TITLE`, `* Document` with required properties, `* Introduction`, and `* Milestones` with the specified number of milestone stubs.
+
 ### Linter Commands
 
 ```bash
-# Lint all status files
-just lint-status-files
+# Lint all AH-specific files (discovers .milestones.org files automatically)
+ah lint
 
-# Lint a specific file
-ah-status-lint specs/Public/MVP.status.org
+# Lint a specific milestone file
+ah lint specs/Public/MVP.milestones.org
 
 # Lint with auto-fix (where possible)
-ah-status-lint --fix specs/Public/MVP.status.org
+ah lint --fix specs/Public/MVP.milestones.org
 
 # Check test existence only
-ah-status-lint --check-tests specs/Public/MVP.status.org
+ah lint --check-tests specs/Public/MVP.milestones.org
 ```
 
 ### Linter Output
 
 ```
-$ ah-status-lint specs/Public/R9.status.org
+$ ah lint specs/Public/R9.milestones.org
 
-specs/Public/R9.status.org:
+specs/Public/R9.milestones.org:
   [ERROR] Line 45: Test 'test_nonexistent_function' not found in codebase
   [ERROR] Line 67: Path 'crates/missing/src/lib.rs' does not exist
   [WARN]  Line 23: Section 'Future Work' is not allowed; use Outstanding Tasks
@@ -391,36 +403,10 @@ specs/Public/R9.status.org:
 3 errors, 1 warning
 ```
 
-## Migration from Markdown Status Files
-
-Existing `.status.md` files should be migrated to `.status.org` format:
-
-1. Convert markdown headers to org-mode headers
-2. Add required document properties
-3. Restructure sections to match allowed sections
-4. Convert verification lists to property-based format
-5. Run linter to validate
-6. Delete old `.status.md` file
-
-### Migration Script
-
-Migration is performed using Claude Code via the `scripts/migrate-status-file.sh` script:
-
-```bash
-# Convert a markdown status file to org format
-scripts/migrate-status-file.sh specs/Public/MVP.status.md
-
-# The script will:
-# 1. Read the source .status.md file
-# 2. Use Claude Code (--print mode) to convert to org format
-# 3. Write the result to a corresponding .status.org file
-# 4. Optionally remove the old .status.md file after verification
-```
-
-## Example Complete Status File
+## Example Complete Milestone File
 
 ```org
-#+TITLE: Command Tracing Status
+#+TITLE: Command Tracing Milestones
 
 * Document
   :PROPERTIES:
@@ -544,15 +530,22 @@ scripts/migrate-status-file.sh specs/Public/MVP.status.md
 
 ## Integration with Long-Horizon Task Execution
 
-Status files are the primary artifact consumed by the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor agent:
+Milestone files are the primary artifact consumed by the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) orchestration:
 
-1. **Supervisor reads status file** to understand current milestone and next steps
+1. **Manager Agent reads milestone file** to understand current milestone and next steps
 2. **Implementation agent works** on tasks from current milestone
-3. **Session ends with mandatory status update** including next_steps
-4. **Supervisor reviews update** and decides whether to:
+3. **Session ends with mandatory milestone file update** including next_steps
+4. **Manager Agent reviews update** and decides whether to:
    - Continue on current milestone
    - Launch code review agents
    - Request revisions
    - Advance to next milestone
 
 See [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) for full workflow details.
+
+## Cross-References
+
+- [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — the execution framework that consumes milestone files
+- [Manager Agent](Manager-Agent.md) — reads milestone files for task context and milestone tracking
+- [Semantic Index](Semantic-Index.md) — indexes milestone files as `doc_type: "milestone"` for semantic search
+- [Repository Layout](Repository-Layout.md) — crate placement within the workspace

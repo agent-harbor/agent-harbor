@@ -163,6 +163,9 @@ agent-harbor/
 │  │  └─ src/lib.rs            # Core recording functionality (PTY capture, vt100 parsing)
 │  ├─ ah-snapshot-service/     # Lib: shared snapshot orchestration (provider selection + recorder IPC) reused by CLI/REST/ACP
 │  ├─ ah-gui-webui-manager/    # Lib: WebUI process lifecycle management (native addon)
+│  ├─ semantic-search/         # Lib: project-agnostic hybrid BM25+vector search (SQLite FTS5 + sqlite-vec, RRF, embeddings)
+│  ├─ ah-doc-index/            # Lib: AH-specific document indexing (spec/status parsers, heading-aware chunking, cross-ref graph)
+│  ├─ ah-audio/                # Lib: shared audio processing (ASR, domain error correction, TTS, VAD)
 │  └─ platform-helpers/        # Per-OS helpers (paths, perms, names)
 ├─ legacy/                     # Temporary home for the Ruby implementation
 │  └─ ruby/
@@ -232,11 +235,13 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 ### Crate mapping (selected)
 
 - CLI/TUI: `ah-cli`, `ah-tui`, `tui-testing`, `ah-core`, `ah-domain-types`, `ah-logging`, `config-core`, `ah-config-types`, `ah-state`, `ah-repo`, `ah-workflows`, `ah-rest-client`, `ah-rest-server`, `ah-scenario-format`, `ah-notify`, `ah-fleet`, `ah-agents`, `ah-agent-claude`, `ah-agent-codex`, `ah-schemas`.
-- Testing Tools: `cargo-test-catalog` (cargo subcommand for building and managing test catalogs from Rust test metadata), `ah-status-lint` (linter for status.org files).
+- Testing Tools: `cargo-test-catalog` (cargo subcommand for building and managing test catalogs from Rust test metadata), `ah-milestone-lint` (linter for `.milestones.org` files). The `ah lint` CLI command dispatches to format-specific linter crates via `ah-core`.
 - GUI (Electron native addons): `ah-gui-webui-manager`. (`ah-gui-core` deprecated)
 - AgentFS: `agentfs` (high-level client with transport abstraction), `agentfs-core`, `agentfs-proto`, `agentfs-client`, `agentfs-daemon`, `agentfs-fuse`, `agentfs-fuse-host`, `agentfs-fuse-stress`, `agentfs-winfsp-host`, `agentfs-ffi`, `agentfs-fskit-sys`, `agentfs-fskit-bridge`, `agentfs-fskit-host`, `agentfs-fskit-unified`, `agentfs-backstore-macos`, `agentfs-interpose-shim`, `agentfs-control-cli`, `agentfs-test-helper`, `agentfs-e2e-tests` (filesystem-agnostic integration tests for all transports), `agentfs-concurrency-stress-tests`.
 - Sandbox (Local profile): `sandbox-core`, `sandbox-fs`, `sandbox-seccomp`, `sandbox-cgroups`, `sandbox-net`, `sandbox-proto`, `sbx-helper`.
 - Command Trace (R9): `ah-command-trace-shim`, `ah-command-trace-proto`, `ah-command-trace-server`, `ah-command-trace-e2e-tests`.
+- Search & Knowledge: `semantic-search` (project-agnostic hybrid BM25+vector search), `ah-doc-index` (AH-specific spec/doc indexing, cross-reference graph). Agent Memory is a module in `ah-core`.
+- Audio: `ah-audio` (transcription, domain error correction, TTS, VAD — shared across TUI, WebUI, Electron, and communication channels).
 
 ### Electron GUI structure
 

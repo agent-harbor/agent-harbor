@@ -1566,9 +1566,9 @@ test-fs-snapshots-unit:
 lint-specs:
     scripts/lint-specs.sh
 
-# Lint all status.org files (with full test and path verification)
-lint-status-files:
-    cargo run -p ah-status-lint -- --all specs/
+# Lint all milestone files (with full test and path verification)
+lint-milestone-files:
+    cargo run -p ah-milestone-lint -- --all specs/
 
 # Build cgroup enforcement test binaries (fork_bomb, memory_hog, cpu_burner, test_orchestrator)
 build-cgroup-test-binaries:
@@ -3605,8 +3605,8 @@ repomix-command-tracing *args:
         --include "{{REPOMIX_COMMAND_TRACING_PATTERNS}}" \
         {{args}}
 
-# Anti-Halting / Long-Horizon Task Execution include patterns
-REPOMIX_ANTI_HALTING_PATTERNS := replace("""
+# Long-Horizon Task Execution include patterns
+REPOMIX_LONG_HORIZON_PATTERNS := replace("""
 README.md
 specs/AGENTS.md
 specs/Public/Long-Horizon-Task-Execution.md
@@ -3621,21 +3621,58 @@ specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
 specs/Public/Multi-OS-Testing.md
 specs/Public/Prompt-Engineering.md
 specs/Public/Stuck-Commands-Diagnostics.status.md
+specs/Public/Manager-Agent.md
+specs/Public/Semantic-Index.md
+specs/Public/Agent-Memory.md
+specs/Public/Communication-Channels.md
+specs/Public/Voice-Channel.md
+specs/Public/Agent-Anti-Halting.md
+specs/Public/Implementation-Agent.md
+specs/Public/Spec-Writing.md
+specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
+specs/Public/Glossary.md
+specs/Public/Long-Horizon-Loop-Driver.milestones.org
+specs/Public/ACP.md
+specs/Public/Extras-Framework.md
+specs/Public/Local-Mode.md
 """, "\n", ",")
 
-# Create repomix bundle of anti-halting and long-horizon task execution specs
-repomix-anti-halting-specs *args:
-    @echo "📦 Creating Anti-Halting / Long-Horizon Task Execution repomix snapshot..."
+# Create repomix bundle of long-horizon task execution specs
+repomix-long-horizon *args:
+    @echo "📦 Creating Long-Horizon Task Execution repomix snapshot..."
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
         . \
-        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Anti-Halting-Specs.md \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Long-Horizon.md \
         --style markdown \
-        --header-text "Anti-Halting and Long-Horizon Task Execution - Specifications and Code Review Agents" \
-        --include "{{REPOMIX_ANTI_HALTING_PATTERNS}}" \
+        --header-text "Long-Horizon Task Execution - Complete Specification Suite" \
+        --include "{{REPOMIX_LONG_HORIZON_PATTERNS}}" \
         {{args}}
 
-# Sandbox specs include patterns (architecture docs for security review, no status files)
+# Manager Agent include patterns
+REPOMIX_MANAGER_AGENT_PATTERNS := replace("""
+specs/Public/Manager-Agent.md
+specs/Public/Semantic-Index.md
+specs/Public/Agent-Memory.md
+specs/Public/Communication-Channels.md
+specs/Public/Voice-Channel.md
+specs/Public/Glossary.md
+specs/Public/Long-Horizon-Task-Execution.md
+""", "\n", ",")
+
+# Create repomix bundle of manager agent specs
+repomix-manager-agent *args:
+    @echo "📦 Creating Manager Agent repomix snapshot..."
+    mkdir -p {{REPOMIX_OUT_DIR}}
+    repomix \
+        . \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Manager-Agent.md \
+        --style markdown \
+        --header-text "Manager Agent - Semantic Memory and Communication Specifications" \
+        --include "{{REPOMIX_MANAGER_AGENT_PATTERNS}}" \
+        {{args}}
+
+# Sandbox specs include patterns (architecture docs for security review, no milestone files)
 REPOMIX_SANDBOX_PATTERNS := replace("""
 specs/Public/Sandbox-Profiles.md
 specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
@@ -4075,7 +4112,7 @@ test-loop-driver:
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help
-#        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.status.org
+#        just run-loop-driver parse specs/Public/Long-Horizon-Loop-Driver.milestones.org
 run-loop-driver *args:
     cd packages/loop-driver && node dist/cli.js {{args}}
 
