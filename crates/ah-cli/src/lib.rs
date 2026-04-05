@@ -41,6 +41,7 @@ pub mod transport;
 pub mod tui;
 pub mod vm;
 pub mod webui;
+pub mod workspace_cmd;
 
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
@@ -139,6 +140,8 @@ pub enum Commands {
     },
     /// VM management commands
     Vm(vm::VmArgs),
+    /// Workspace management commands (list, show, create)
+    Workspace(workspace_cmd::WorkspaceArgs),
 }
 
 #[derive(Subcommand)]
@@ -264,6 +267,7 @@ impl Cli {
             Commands::StartingPoints(_) => {}
             Commands::System { .. } => {}
             Commands::Vm(_) => {}
+            Commands::Workspace(_) => {}
         }
     }
 

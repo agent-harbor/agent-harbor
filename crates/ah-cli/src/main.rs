@@ -220,5 +220,9 @@ async fn main() -> Result<()> {
         Commands::StartingPoints(args) => args.run().await,
         Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),
+        Commands::Workspace(ref args) => {
+            let cwd = std::env::current_dir()?;
+            ah_cli::workspace_cmd::run(args, &cwd).await
+        }
     }
 }

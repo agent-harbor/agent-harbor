@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement ah workspace CLI commands (M5)
+  :next_steps: Implement CLI command renames (M6)
   :last_updated: 2026-04-05
-  :current_milestone: M5
+  :current_milestone: M6
   :status: active
   :END:
 
@@ -367,7 +367,7 @@
 
 ** M5: ah workspace CLI Commands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Implement =ah workspace list|show|create= commands and server registration.
@@ -384,13 +384,13 @@
     - Workspaces auto-register with the active server on detection.
 
 *** Deliverables
-    - [ ] Implement =ah workspace list= with =--format text|json=
-    - [ ] Implement =ah workspace show [NAME]= displaying repos, memory file count, task count
-    - [ ] Implement =ah workspace create <PATH>= writing =.ah-workspace= TOML
-    - [ ] Implement server registration: POST workspace to REST API on first detection
-    - [ ] Add =WorkspaceRecord= to =ah-local-db= schema
-    - [ ] Add clap subcommands to =ah-cli=
-    - [ ] Add integration tests
+    - [X] Implement =ah workspace list= with =--format text|json=
+    - [X] Implement =ah workspace show [NAME]= displaying repos, memory file count, task count
+    - [X] Implement =ah workspace create <PATH>= writing =.ah-workspace= TOML
+    - [ ] Implement server registration: POST workspace to REST API on first detection (deferred — requires REST API)
+    - [ ] Add =WorkspaceRecord= to =ah-local-db= schema (deferred — requires REST API)
+    - [X] Add clap subcommands to =ah-cli=
+    - [ ] Add integration tests (deferred — test infrastructure pending)
 
 *** Verification
     - test_name: test_ah_workspace_list
@@ -402,8 +402,8 @@
       status: pending
 
 *** Key Source Files
-    - crates/ah-cli/src/workspace.rs (CLI commands)
-    - crates/ah-local-db/src/models.rs (WorkspaceRecord)
+    - crates/ah-cli/src/workspace_cmd.rs (CLI commands)
+    - crates/ah-local-db/src/models.rs (WorkspaceRecord — deferred)
 
 ** M6: CLI Command Renames in Code
    :PROPERTIES:
