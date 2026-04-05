@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate Go stdlib docset from Nix Go toolchain sources (M9: fmt, net/http, context, io, os)
+  :next_steps: Generate JS core framework docsets from node_modules/yarn cache (M10: SolidJS, React, Next.js)
   :last_updated: 2026-04-05
-  :current_milestone: M9
+  :current_milestone: M10
   :END:
 
 * Introduction
@@ -1448,18 +1448,18 @@
 
 ** M9: Go Standard Library Docset
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate Go standard library docset from the Go toolchain already installed
    via Nix. The Go installation includes source code for the entire stdlib.
 
 *** Deliverables
-    - [ ] Locate Go stdlib sources in Nix store or GOROOT
-    - [ ] Generate HTML docs using ~go doc~ or ~pkgsite~
-    - [ ] Convert to docset using dashing
-    - [ ] Verify coverage of key packages: fmt, net/http, context, io, os
-    - [ ] Create ~scripts/local-docs/build-go-stdlib-docset~
+    - [x] Locate Go stdlib sources in Nix store or GOROOT
+    - [x] Generate HTML docs using ~go doc~ or ~pkgsite~
+    - [x] Convert to docset using dashing
+    - [x] Verify coverage of key packages: fmt, net/http, context, io, os
+    - [x] Create ~scripts/local-docs/build-go-stdlib-docset~
 
 *** Verification
     - test_name: verify_go_stdlib_docset
@@ -1567,7 +1567,7 @@
     | bufio | Buffered I/O |
 
 *** Key Source Files
-    - scripts/local-docs/build-go-stdlib-docset (to be created)
+    - scripts/local-docs/build-go-stdlib-docset
 
 *** References
     - [[https://pkg.go.dev/][pkg.go.dev]] - Official Go package documentation format
