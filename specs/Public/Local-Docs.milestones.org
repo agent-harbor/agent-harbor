@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate docset from Linux man pages for syscall/library reference (M6: man2docset for man2/man3/man7)
+  :next_steps: Extract and convert macOS API documentation from Xcode's bundled docsets (M7: CoreFoundation, FSEvents, Security)
   :last_updated: 2026-04-05
-  :current_milestone: M6
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -1030,7 +1030,7 @@
 
 ** M6: Linux Man Pages Docset
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create a docset from Linux man pages for syscalls used in the codebase.
@@ -1038,14 +1038,14 @@
    create the docset. This avoids needing mandocset which is not in nixpkgs.
 
 *** Deliverables
-    - [ ] Locate man pages in nixpkgs man-pages package
-    - [ ] Convert target man pages to HTML using pandoc
-    - [ ] Create dashing.json configuration for man page structure
-    - [ ] Generate ~Linux-Syscalls.docset~
-    - [ ] Target sections: 2 (syscalls), 3 (library functions), 7 (conventions)
-    - [ ] Priority pages: unshare(2), namespaces(7), seccomp(2), mount(2),
+    - [x] Locate man pages in nixpkgs man-pages package
+    - [x] Convert target man pages to HTML using pandoc
+    - [x] Create dashing.json configuration for man page structure
+    - [x] Generate ~Linux-Syscalls.docset~
+    - [x] Target sections: 2 (syscalls), 3 (library functions), 7 (conventions)
+    - [x] Priority pages: unshare(2), namespaces(7), seccomp(2), mount(2),
           fork(2), execve(2), socket(2), unix(7), clone(2), pivot_root(2)
-    - [ ] Create ~scripts/local-docs/build-linux-manpages-docset~
+    - [x] Create ~scripts/local-docs/build-linux-manpages-docset~
 
 *** Verification
     - test_name: verify_linux_manpages_docset
