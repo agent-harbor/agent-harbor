@@ -23,9 +23,9 @@ default = [
   "iterm2",
   "ghostty",
   "tilix",
-  "windows-terminal",
   # Note: ah-native is not in default due to cyclic dependency through ah-recorder -> ah-core -> ah-mux
   # Enable explicitly with features = ["ah-native"] when needed
+  "windows-terminal",
 ]
 # Multiplexer backend features
 tmux = []

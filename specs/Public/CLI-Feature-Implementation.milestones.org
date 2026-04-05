@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement ah-semantic-index crate with SQLite FTS5 backend (M0)
+  :next_steps: Add fastembed embeddings and vector search with RRF hybrid fusion (M1)
   :last_updated: 2026-04-05
-  :current_milestone: M0
+  :current_milestone: M1
   :status: active
   :END:
 
@@ -89,7 +89,7 @@
 
 ** M0: Semantic Index Crate — Schema & Indexing
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create the =ah-semantic-index= crate with the SQLite schema, document ingestion,
@@ -107,16 +107,16 @@
     - Schema matches [[file:Semantic-Index.md][Semantic-Index.md]]: =documents=, =docs_fts=, =vocabulary= tables.
 
 *** Deliverables
-    - [ ] Create =crates/ah-semantic-index/= with Cargo.toml depending on =rusqlite= (=bundled-full= feature for FTS5)
-    - [ ] Define =SemanticIndex= trait: =index_document=, =query=, =remove=, =update=, =vocabulary=
-    - [ ] Define types: =DocumentMeta=, =RankedResult=, =QueryOptions=, =DocType= enum
-    - [ ] Implement SQLite schema: =documents= table, =docs_fts= FTS5 virtual table, =vocabulary= table
-    - [ ] Implement =index_document=: insert into =documents= + sync to =docs_fts=
-    - [ ] Implement =query= (BM25 only): FTS5 =MATCH= with =bm25()= scoring
-    - [ ] Implement =remove= and =update= (content-hash based change detection)
-    - [ ] Implement =vocabulary= extraction: tokenize indexed content, populate =vocabulary= table
-    - [ ] Add integration tests: index 10 sample docs, verify BM25 search returns correct results
-    - [ ] Add to workspace members in root Cargo.toml
+    - [x] Create =crates/ah-semantic-index/= with Cargo.toml depending on =rusqlite= (=bundled-full= feature for FTS5)
+    - [x] Define =SemanticIndex= trait: =index_document=, =query=, =remove=, =update=, =vocabulary=
+    - [x] Define types: =DocumentMeta=, =RankedResult=, =QueryOptions=, =DocType= enum
+    - [x] Implement SQLite schema: =documents= table, =docs_fts= FTS5 virtual table, =vocabulary= table
+    - [x] Implement =index_document=: insert into =documents= + sync to =docs_fts=
+    - [x] Implement =query= (BM25 only): FTS5 =MATCH= with =bm25()= scoring
+    - [x] Implement =remove= and =update= (content-hash based change detection)
+    - [x] Implement =vocabulary= extraction: tokenize indexed content, populate =vocabulary= table
+    - [x] Add integration tests: index 10 sample docs, verify BM25 search returns correct results
+    - [x] Add to workspace members in root Cargo.toml
 
 *** Verification
     - test_name: test_semantic_index_bm25_search

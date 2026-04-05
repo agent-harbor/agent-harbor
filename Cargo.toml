@@ -108,6 +108,7 @@ members = [
   # Windows sandbox e2e smoke tests
   "crates/ah-sandbox-windows-e2e-tests",
   "crates/ah-scenario-format",
+  "crates/ah-semantic-index",
   "crates/ah-snapshot-service",
   "crates/ah-ssh-bridge",
   # Agent stall detector for anti-halting system (thinking progress watchdog)
@@ -281,6 +282,7 @@ ah-sandbox-supervisor-proto = { path = "./crates/ah-sandbox-supervisor-proto" }
 ah-sandbox-windows = { path = "./crates/ah-sandbox-windows" }
 ah-sandbox-windows-e2e-tests = { path = "./crates/ah-sandbox-windows-e2e-tests" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
+ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
@@ -377,7 +379,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 rstest = "0.23"
 # Downgraded from 0.37 to 0.31 to be compatible with sqlx's libsqlite3-sys ^0.28.0 requirement
 # This is temporary until full migration to sqlx is complete (M1 milestone)
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.31", features = ["bundled-full"] }
 rust-embed = "8"
 rustls = { version = "0.23", default-features = false }
 rustls-native-certs = "0.8"
@@ -387,6 +389,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 serial_test = "3.2"
+sha2 = "0.10"
 tar = "0.4"
 tempfile = "3.0"
 thiserror = "1.0"
@@ -457,7 +460,6 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 
 [patch.crates-io]
 detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014" }
-
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
