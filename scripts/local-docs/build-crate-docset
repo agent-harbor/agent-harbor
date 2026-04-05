@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build a Dash/Zeal-compatible docset for a specific Rust crate.
+#
+# Uses cargo-docset with --package to generate docs from cached sources.
+# The crate must be a dependency of the workspace (in Cargo.toml or transitive).
+#
+# Usage:
+#   build-crate-docset <crate-name>              # Build docset for one crate
+#   build-crate-docset --all-targets              # Build docsets for all target crates
+#
+# Examples:
+#   build-crate-docset ratatui
+#   build-crate-docset tokio
+#   build-crate-docset --all-targets
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+
+# Target crates for --all-targets mode
+TARGET_CRATES=(
+    ratatui
+    rusqlite
+    quinn
+    rustls
+    nix
+    tokio
+    serde
+    axum
+    hyper
+    clap
+    tracing
+    anyhow
+)
+
+build_crate_docset() {
+    local crate="$1"
+    local docset_name="Rust-${crate}"
+
+    echo "Building docset for crate: $crate"
+    cd "$REPO_ROOT"
+
+    # Generate docset using cargo-docset (already in devShell)
+    cargo docset docset \
+        --package "$crate" \
+        --no-deps \
+        --docset-name "$docset_name"
+
+    # Install to docsets directory
+    mkdir -p "$DOCSET_DIR"
+    rm -rf "${DOCSET_DIR:?}/${docset_name}.docset"
+    mv "${docset_name}.docset" "$DOCSET_DIR/"
+
+    # Report
+    local count
+    count=$(sqlite3 "$DOCSET_DIR/$docset_name.docset/Contents/Resources/docSet.dsidx" \
+        "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+    echo "  Installed: $DOCSET_DIR/$docset_name.docset ($count entries)"
+}
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: build-crate-docset <crate-name>" >&2
+    echo "       build-crate-docset --all-targets" >&2
+    exit 1
+fi
+
+if [[ "$1" == "--all-targets" ]]; then
+    echo "Building docsets for all target crates..."
+    for crate in "${TARGET_CRATES[@]}"; do
+        build_crate_docset "$crate" || echo "  Warning: Failed to build docset for $crate" >&2
+    done
+    echo ""
+    echo "Done. Built docsets for ${#TARGET_CRATES[@]} crates."
+else
+    build_crate_docset "$1"
+fi

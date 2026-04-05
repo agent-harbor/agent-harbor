@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Generate docsets for additional Rust crate dependencies from cargo cache (M5: rsdocs2docset for ratatui, rusqlite, quinn, etc.)
+  :next_steps: Generate docset from Linux man pages for syscall/library reference (M6: man2docset for man2/man3/man7)
   :last_updated: 2026-04-05
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -920,7 +920,7 @@
 
 ** M5: Additional Rust Crates Docsets
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Generate docsets for important crates that are dependencies but not explicitly
@@ -928,11 +928,11 @@
    NO internet downloads required.
 
 *** Deliverables
-    - [ ] Add rsdocs2docset to devShell (or package if not in nixpkgs)
-    - [ ] Create script to generate docs from cargo cache sources
-    - [ ] Process generated HTML with rsdocs2docset (PRIMARY tool)
-    - [ ] Target crates: ratatui, rusqlite, quinn, rustls, nix (libc wrapper)
-    - [ ] Create ~scripts/local-docs/build-crate-docset <crate> <version>~
+    - [x] Use cargo-docset (already in devShell from M0) instead of rsdocs2docset (not in nixpkgs); supports ~--package <crate> --no-deps~ for per-crate docsets
+    - [x] Create script to generate docs from cargo cache sources
+    - [x] cargo-docset handles rustdoc generation and docset conversion in one step (no separate HTML processing needed)
+    - [x] Target crates: ratatui, rusqlite, quinn, rustls, nix, tokio, serde, axum, hyper, clap, tracing, anyhow
+    - [x] Create ~scripts/local-docs/build-crate-docset~ with ~--all-targets~ batch mode
 
 *** Verification
     - test_name: verify_external_crate_docset
@@ -1020,7 +1020,7 @@
     incomplete indexing (misses trait impls and method anchors).
 
 *** Key Source Files
-    - scripts/local-docs/build-crate-docset (to be created)
+    - scripts/local-docs/build-crate-docset
 
 *** References
     - [[https://docs.rs/about/builds][docs.rs - About Documentation Builds]]
