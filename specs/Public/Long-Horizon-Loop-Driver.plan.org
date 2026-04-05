@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement the execution loop that drives long-horizon task execution from status files
-  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Status-Files.md][Status-Files.md]], [[file:../ACP.extensions.md][ACP.extensions.md]]
+  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Milestone-Files.md][Milestone-Files.md]], [[file:../ACP.extensions.md][ACP.extensions.md]]
   :END:
 
   The Long-Horizon Loop Driver is the orchestration component that executes the
@@ -237,7 +237,7 @@
     #+begin_example
     task-tracker/
     ├── AGENTS.md                 # Instructions for agents
-    ├── task-tracker.status.org   # Multi-milestone status file
+    ├── task-tracker.plan.org   # Multi-milestone status file
     ├── src/
     │   └── (agent creates this)
     ├── tests/
@@ -418,7 +418,7 @@
     └── loop-driver-m0/
         ├── repo/                    # Git repo for agent to work in
         │   ├── .git/
-        │   └── hello.status.org     # Minimal status file
+        │   └── hello.plan.org     # Minimal status file
         └── user-home/               # Isolated $HOME for agent
             └── .ah/                 # Agent Harbor config
     #+end_example
@@ -1327,7 +1327,7 @@
     Verification steps:
     1. Run loop driver with dump mode
     2. Verify ~startup-decision.json~ shows ~strategy: "PLANNING"~
-    3. Verify a ~.status.org~ file was created in the workspace
+    3. Verify a ~.plan.org~ file was created in the workspace
     4. Verify status file has valid structure (milestones, deliverables, verification)
     5. Verify at least 2 milestones were planned
 
@@ -1514,7 +1514,7 @@
 * References
   - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] - Main specification
   - [[file:Implementation-Agent.md][Implementation-Agent.md]] - Implementation agent prompt
-  - [[file:Status-Files.md][Status-Files.md]] - Status file format specification
+  - [[file:Milestone-Files.md][Milestone-Files.md]] - Status file format specification
   - [[file:../ACP.extensions.md][ACP.extensions.md]] - ACP extension methods
   - [[file:Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]] - Review agent specifications
   - [[file:Agent-Anti-Halting.md][Agent-Anti-Halting.md]] - Anti-halting measures (applied by infrastructure)

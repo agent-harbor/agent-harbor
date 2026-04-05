@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Execute per-scenario trace/fuzz/fix loops for TUI dashboard reliability using real dashboard sessions plus automated regressions.
-  :related_specs: [[file:TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-UX.status.org][TUI-Dashboard-UX.status.org]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Status-Files.md][Status-Files.md]]
+  :related_specs: [[file:TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-UX.plan.org][TUI-Dashboard-UX.plan.org]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Milestone-Files.md][Milestone-Files.md]]
   :END:
 
   This status file tracks long-horizon validation loops for dashboard scenarios.
@@ -53,7 +53,7 @@
 
 *** Key Source Files
     - specs/Public/TUI-Dashboard-Test-Scenarios.md - Master scenario registry and coverage status.
-    - specs/Public/TUI-Dashboard-Live-Scenario-Loop.status.org - Long-horizon loop tracker for live validation.
+    - specs/Public/TUI-Dashboard-Live-Scenario-Loop.plan.org - Long-horizon loop tracker for live validation.
 
 *** Outstanding Tasks
     - [ ] None.
@@ -454,7 +454,7 @@
 
 *** Key Source Files
     - specs/Public/TUI-Dashboard-Test-Scenarios.md - Scenario source of truth.
-    - specs/Public/TUI-Dashboard-UX.status.org - UX milestone and verification status.
+    - specs/Public/TUI-Dashboard-UX.plan.org - UX milestone and verification status.
     - scripts/qa-dashboard-live.sh - Live dashboard driver with agent-matrix and section dispatch fixes.
     - crates/ah-agents/src/binary_resolver.rs - Codex binary selection logic for Nix-shell correctness.
     - crates/ah-core/src/local_task_manager.rs - PTY status classifier and pause-state heuristics.

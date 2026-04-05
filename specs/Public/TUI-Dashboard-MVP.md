@@ -19,7 +19,7 @@ This document defines the minimum UX and default behaviors required for the
 - Robust task lifecycle transitions and tmux cleanup for long-running daily-driver usage
 - Repository path selection UX that supports manual entry plus directory-level suggestions
 
-Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
+Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 
 ## Goals
 
@@ -137,5 +137,5 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 ## Verification
 
-See `TUI-Dashboard-UX.status.org` for concrete, greppable tests and their passing/failing
+See `TUI-Dashboard-UX.plan.org` for concrete, greppable tests and their passing/failing
 status.

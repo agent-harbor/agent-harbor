@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Enable GUI tests (terminal multiplexers) to run in isolated Linux sessions without disrupting developer workflow
-  :related_specs: [[file:Repository-Layout.md][Repository-Layout.md]], [[file:Status-Files.md][Status-Files.md]], [[file:Headless-GUI-Testing-macOS.status.org][Headless-GUI-Testing-macOS.status.org]]
+  :related_specs: [[file:Repository-Layout.md][Repository-Layout.md]], [[file:Milestone-Files.md][Milestone-Files.md]], [[file:Headless-GUI-Testing-macOS.plan.org][Headless-GUI-Testing-macOS.plan.org]]
   :END:
 
   This initiative addresses the problem of GUI tests creating windows that pop up and steal
@@ -36,7 +36,7 @@
   The terminal-only multiplexers run *inside* a terminal and just need a PTY. The GUI
   terminals *are* the terminal window and need a display server.
 
-  See [[file:Headless-GUI-Testing-macOS.status.org][Headless-GUI-Testing-macOS.status.org]] for the parallel macOS implementation.
+  See [[file:Headless-GUI-Testing-macOS.plan.org][Headless-GUI-Testing-macOS.plan.org]] for the parallel macOS implementation.
 
 * Milestones
 

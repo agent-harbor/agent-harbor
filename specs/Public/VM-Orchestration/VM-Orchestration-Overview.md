@@ -283,7 +283,7 @@ specs/Public/VM-Orchestration/
 ## References
 
 - [Session-Starting-Points.md](../Session-Starting-Points.md) - Starting point management spec
-- [Session-Starting-Points.status.org](../Session-Starting-Points.status.org) - Implementation status and milestones
+- [Session-Starting-Points.plan.org](../Session-Starting-Points.plan.org) - Implementation status and milestones
 - [Sandboxing-Strategies.md](../Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) - Sandboxing overview
 - [Multi-OS-Testing.md](../Multi-OS-Testing.md) - Leader/followers fleet execution
 - [Executor-Enrollment.md](../Executor-Enrollment.md) - Executor enrollment protocol

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Track and resolve failing tests across the repository, starting from leaf components and moving to higher-level integrations, while preserving behavior across operating systems.
-  :related_specs: [[file:Status-Files.md][Status-Files.md]], [[file:Repository-Layout.md][Repository-Layout.md]], [[file:../../docs/Component-Architecture.md][Component-Architecture.md]]
+  :related_specs: [[file:Milestone-Files.md][Milestone-Files.md]], [[file:Repository-Layout.md][Repository-Layout.md]], [[file:../../docs/Component-Architecture.md][Component-Architecture.md]]
   :END:
 
   This status file replaces the markdown test fix tracker and follows the status file specification.
@@ -754,7 +754,7 @@
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:LLM-API-Proxy-Integration-Tests.status.org][LLM-API-Proxy-Integration-Tests.status.org]]
+    Related docs: [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]]
 
 ** M041: cloud-automation-core::tests::driver_events_are_parsed_from_ndjson
    :PROPERTIES:

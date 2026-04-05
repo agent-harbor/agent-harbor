@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Refactor ACP client tests into a matrix-based structure to eliminate code duplication and ensure comprehensive cross-agent coverage
-  :related_specs: [[file:LLM-API-Proxy-Integration-Tests.status.org][LLM-API-Proxy-Integration-Tests.status.org]]
+  :related_specs: [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]]
   :END:
 
   The ACP client test suite currently has significant code duplication across agent-specific

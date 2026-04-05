@@ -13,7 +13,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Fix RestTaskHarness to properly test the end-to-end REST→ACP→tool execution pipeline instead of using simulation mode
-  :related_specs: [[file:Unified-Test-Harness.status.org][Unified-Test-Harness.status.org]], [[file:Scenario-Format.md][Scenario-Format.md]]
+  :related_specs: [[file:Unified-Test-Harness.plan.org][Unified-Test-Harness.plan.org]], [[file:Scenario-Format.md][Scenario-Format.md]]
   :END:
 
 ** Prerequisites: Read These First
@@ -764,7 +764,7 @@
    | [[file:Scenario-Format.md][Scenario-Format.md]] | Test architecture philosophy | "Real-Agent Integration Tests" - explains mock-only-LLM approach |
    | tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md | Technical design | "ACP Protocol Roles", "RestTaskHarness" current vs intended |
    | tests/e2e-tests/acp-client-runs-scenario/README.md | User-facing docs | "Test Architecture Philosophy", "Known Limitations" |
-   | [[file:Unified-Test-Harness.status.org][Unified-Test-Harness.status.org]] | Parent initiative | M3 limitations, overall harness architecture |
+   | [[file:Unified-Test-Harness.plan.org][Unified-Test-Harness.plan.org]] | Parent initiative | M3 limitations, overall harness architecture |
 
 ** Current Implementation (Understand What Exists)
 
@@ -838,6 +838,6 @@
       Upstream ACP specification
 
 ** Related Status Files
-    - [[file:Unified-Test-Harness.status.org][Unified-Test-Harness.status.org]] - Parent initiative
+    - [[file:Unified-Test-Harness.plan.org][Unified-Test-Harness.plan.org]] - Parent initiative
     - [[file:REST-Service/REST-Service.status.md][REST-Service.status.md]] - REST server implementation status
-    - [[file:LLM-API-Proxy-Integration-Tests.status.org][LLM-API-Proxy-Integration-Tests.status.org]] - LLM proxy testing
+    - [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]] - LLM proxy testing

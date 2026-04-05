@@ -179,7 +179,7 @@ cat /etc/passwd                   # Reads from lower layer (if Lazy mode)
 
 ## Implementation Status
 
-See [Branch-Directory-Architecture.status.org](Branch-Directory-Architecture.status.org) for implementation progress tracking.
+See [Branch-Directory-Architecture.plan.org](Branch-Directory-Architecture.plan.org) for implementation progress tracking.
 
 ## References
 

@@ -55,7 +55,7 @@
 
 *** Verification
     - test_name: catalog_exists
-      file: specs/Public/WebUI-Test-Migration.status.org
+      file: specs/Public/WebUI-Test-Migration.plan.org
       description: Catalog document exists and covers all tests
       status: passing
 
@@ -67,7 +67,7 @@
     - 4 deprecated/empty tests
 
 *** Key Source Files
-    - specs/Public/WebUI-Test-Migration.status.org - This file
+    - specs/Public/WebUI-Test-Migration.plan.org - This file
 
 ** M1: Draft Save Status Migration
    :PROPERTIES:

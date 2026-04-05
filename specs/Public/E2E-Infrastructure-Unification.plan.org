@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Complete the integration of command tracing shim with SSE events and automatic snapshots for Native TUI mode
-  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.status.org][3rd-Party-Agent-Snapshots-Support]], [[file:Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]]
+  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.plan.org][3rd-Party-Agent-Snapshots-Support]], [[file:Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][E2E Test DESIGN.md]]
   :END:
 
   This initiative addresses gaps in the Native TUI mode infrastructure. While the
@@ -805,7 +805,7 @@
 
 * References
 
-  - [[file:3rd-Party-Agent-Snapshots-Support.status.org][Third-Party Agent Snapshots Support]] - Data structures (done)
+  - [[file:3rd-Party-Agent-Snapshots-Support.plan.org][Third-Party Agent Snapshots Support]] - Data structures (done)
   - [[file:Command-Execution-Tracing.md][Command Execution Tracing]] - Shim architecture
   - [[file:../../crates/ah-agents/src/command_trace_bridge.rs][command_trace_bridge.rs]] - Bridge implementation
   - [[file:../../crates/ah-core/src/shim_event_adapter.rs][shim_event_adapter.rs]] - Event adapter

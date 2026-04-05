@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Integrate Long-Horizon Task Execution into the official product CLI, TUI, GUI, and REST API
-  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Long-Horizon-Loop-Driver.status.org][Long-Horizon-Loop-Driver.status.org]], [[file:CLI.md][CLI.md]], [[file:REST-Service/API.md][API.md]], [[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]]
+  :related_specs: [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Long-Horizon-Loop-Driver.plan.org][Long-Horizon-Loop-Driver.plan.org]], [[file:CLI.md][CLI.md]], [[file:REST-Service/API.md][API.md]], [[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]]
   :END:
 
   This initiative integrates the Long-Horizon Task Execution system into Agent Harbor's
@@ -346,7 +346,7 @@
 
 * References
   - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] - Main long-horizon execution specification
-  - [[file:Long-Horizon-Loop-Driver.status.org][Long-Horizon-Loop-Driver.status.org]] - Loop driver implementation status
+  - [[file:Long-Horizon-Loop-Driver.plan.org][Long-Horizon-Loop-Driver.plan.org]] - Loop driver implementation status
   - [[file:CLI.md][CLI.md]] - CLI specification with --task-executor option
   - [[file:REST-Service/API.md][API.md]] - REST API specification with taskExecutor field
   - [[file:Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] - GUI specification with Electron interpreter

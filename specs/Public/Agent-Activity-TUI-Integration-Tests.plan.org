@@ -19,7 +19,7 @@
 
 ** Relationship to Unit Tests
 
-   This file complements =Agent-Activity-TUI-Tests.status.org= which contains **unit tests**:
+   This file complements =Agent-Activity-TUI-Tests.plan.org= which contains **unit tests**:
 
    | Unit Tests (other file) | Integration Tests (this file) |
    |-------------------------|-------------------------------|
@@ -820,7 +820,7 @@
    - Subshell processes captured
 
 * References
-  - [[file:Agent-Activity-TUI-Tests.status.org][Agent-Activity-TUI-Tests.status.org]] - Unit tests for individual features
+  - [[file:Agent-Activity-TUI-Tests.plan.org][Agent-Activity-TUI-Tests.plan.org]] - Unit tests for individual features
   - [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - Product requirements
   - [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]] - Command tracing design
   - [[file:Scenario-Format.md][Scenario-Format.md]] - Scenario file format specification
