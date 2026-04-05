@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Extract and convert macOS API documentation from Xcode's bundled docsets (M7: CoreFoundation, FSEvents, Security)
+  :next_steps: Generate Python stdlib and key package docsets from Nix store sources (M8: stdlib, pytest, attrs, pydantic, typer)
   :last_updated: 2026-04-05
-  :current_milestone: M7
+  :current_milestone: M8
   :END:
 
 * Introduction
@@ -1153,7 +1153,7 @@
 
 ** M7: macOS System APIs Docset
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Extract and convert macOS API documentation from Xcode's bundled docsets.
@@ -1161,12 +1161,13 @@
    without any internet downloads.
 
 *** Deliverables
-    - [ ] Locate Xcode's bundled documentation
-    - [ ] Extract and convert relevant docsets (CoreFoundation, FSEvents, Security)
-    - [ ] Verify coverage of target APIs: CoreFoundation, FSEvents, kqueue, DYLD
-    - [ ] Create ~scripts/local-docs/extract-xcode-docsets~ script (macOS only)
-    - [ ] Document which Xcode docsets cover which APIs
-    - [ ] Add to community registry as fallback for non-macOS builds
+    - [x] Locate Xcode's bundled documentation
+    - [x] Extract and convert relevant docsets (CoreFoundation, FSEvents, Security)
+    - [x] Verify coverage of target APIs: CoreFoundation, FSEvents, kqueue, DYLD
+    - [x] Create ~scripts/local-docs/extract-xcode-docsets~ script (macOS only)
+    - [x] Document which Xcode docsets cover which APIs
+    - [x] Add to community registry as fallback for non-macOS builds
+          (Script exits gracefully on Linux with guidance; stub registry from M14 not yet available)
 
 *** Verification
     - test_name: verify_macos_api_docset

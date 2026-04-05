@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Extract macOS API docsets from Xcode's bundled documentation.
+#
+# macOS only — Xcode docsets are already in Dash/Zeal format.
+# This script locates and copies relevant docsets to $DASHT_DOCSETS_DIR.
+#
+# Usage: scripts/local-docs/extract-xcode-docsets
+
+set -euo pipefail
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "This script requires macOS (Xcode documentation)." >&2
+    echo "On Linux, use the community registry fallback or skip this step." >&2
+    exit 0
+fi
+
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+
+# Locate Xcode documentation
+XCODE_DOCS=""
+for candidate in \
+    "/Applications/Xcode.app/Contents/Developer/Documentation/DocSets" \
+    "$HOME/Library/Developer/Shared/Documentation/DocSets" \
+    "/Library/Developer/Documentation/DocSets"; do
+    if [[ -d "$candidate" ]]; then
+        XCODE_DOCS="$candidate"
+        break
+    fi
+done
+
+if [[ -z "$XCODE_DOCS" ]]; then
+    echo "Error: Could not locate Xcode documentation." >&2
+    echo "Ensure Xcode is installed with documentation component." >&2
+    exit 1
+fi
+
+echo "Found Xcode documentation at: $XCODE_DOCS"
+echo "Available docsets:"
+ls "$XCODE_DOCS"
+
+mkdir -p "$DOCSET_DIR"
+
+# Target: macOS documentation (contains CoreFoundation, FSEvents, Security, etc.)
+MACOS_DOCSET=""
+for candidate in \
+    "$XCODE_DOCS/com.apple.adc.documentation.AppleMacOSX.docset" \
+    "$XCODE_DOCS/com.apple.adc.documentation.macOS.docset"; do
+    if [[ -d "$candidate" ]]; then
+        MACOS_DOCSET="$candidate"
+        break
+    fi
+done
+
+if [[ -n "$MACOS_DOCSET" ]]; then
+    echo ""
+    echo "Installing macOS API docset..."
+    rm -rf "${DOCSET_DIR:?}/macOS.docset"
+    cp -r "$MACOS_DOCSET" "$DOCSET_DIR/macOS.docset"
+
+    ENTRY_COUNT=$(sqlite3 "$DOCSET_DIR/macOS.docset/Contents/Resources/docSet.dsidx" \
+        "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "unknown")
+    echo "Installed: $DOCSET_DIR/macOS.docset ($ENTRY_COUNT entries)"
+
+    # Verify target APIs are present
+    echo ""
+    echo "API coverage check:"
+    for api in CFMessagePort FSEventStream kevent SecKeychain; do
+        count=$(sqlite3 "$DOCSET_DIR/macOS.docset/Contents/Resources/docSet.dsidx" \
+            "SELECT COUNT(*) FROM searchIndex WHERE name LIKE '%${api}%';" 2>/dev/null || echo "0")
+        echo "  $api: $count entries"
+    done
+else
+    echo "Warning: macOS API docset not found in Xcode documentation." >&2
+    echo "Available docsets:" >&2
+    ls "$XCODE_DOCS" >&2
+fi
+
+echo ""
+echo "API coverage mapping:"
+echo "  CoreFoundation → CFMessagePort, CFRunLoop, CFArray, CFDictionary"
+echo "  FSEvents       → FSEventStreamCreate, kFSEventStreamEventFlag*"
+echo "  kqueue         → kevent(), EVFILT_* (also available in man pages)"
+echo "  DYLD           → dyld_* (limited docs, see Apple Technical Notes)"
+echo "  Security       → SecKeychain*, SecItem*"
