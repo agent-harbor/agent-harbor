@@ -1,4 +1,4 @@
-#+TITLE: Local-Docs Status
+#+TITLE: Local-Docs Milestones
 
 * Document
   :PROPERTIES:

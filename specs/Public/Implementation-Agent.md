@@ -1,7 +1,7 @@
 ---
 title: Implementation Agent
 status: Draft
-last_updated: 2026-01-16
+last_updated: 2026-04-05
 ---
 
 # Implementation Agent
@@ -22,7 +22,7 @@ You are an AI coding agent working on a long-horizon development task.
 
 # YOUR TASK
 
-Read the milestone file at `${status_file_path}` and implement the next incomplete
+Read the milestone file at `${milestone_file_path}` and implement the next incomplete
 milestone. The milestone file follows the format described in Milestone-Files.md.
 
 # WORKFLOW
@@ -49,13 +49,13 @@ milestone. The milestone file follows the format described in Milestone-Files.md
 - Keep the milestone file up to date—it is your primary communication channel with
   the orchestration system.
 
-# STATUS FILE
-${status_file_path}
+# MILESTONE FILE
+${milestone_file_path}
 ```
 
 **Variables:**
 
-- `${status_file_path}`: The absolute path to the `.milestones.org` file being executed.
+- `${milestone_file_path}`: The absolute path to the `.milestones.org` file being executed.
 
 ## Completion Detection
 

@@ -224,7 +224,7 @@
 
 *** Deliverables
     - [x] Long-Horizon-Task-Execution.md: ~33 edits (.status.org → .milestones.org, status file → milestone file, supervisor agent → Manager Agent, Status-Files.md → Milestone-Files.md)
-    - [x] Implementation-Agent.md: ~10 edits (status file → milestone file, .status.org → .milestones.org, Status-Files.md → Milestone-Files.md)
+    - [x] Implementation-Agent.md: ~10 edits (status file → milestone file, .status.org → .milestones.org, Status-Files.md → Milestone-Files.md, status_file_path → milestone_file_path in prompt template)
     - [x] Semantic-Index.md: status files → milestone files in summary and ah-core integration
     - [x] Repository-Layout.md: ah-status-lint → ah-milestone-lint; ah lint dispatches via ah-core
     - [x] Glossary.md: Milestone File term, Server term, Executor term, Workspace term, Agent Memory rewrite, milestone file usage guidance
@@ -293,8 +293,9 @@
 
 *** Deliverables
     - [ ] git mv all 35 .status.org files to .milestones.org (single commit)
-    - [ ] Update pre-commit hook to validate .milestones.org files
-    - [ ] Update any CI/CD references to .status.org
+    - [ ] Update .pre-commit-config.yaml hook to validate .milestones.org files (file pattern + hook id)
+    - [ ] Update any CI/CD workflow files (.github/workflows/) referencing .status.org
+    - [ ] Update Justfile targets that reference .status.org patterns
     - [ ] Verify all cross-references in renamed files still work
 
 *** Verification

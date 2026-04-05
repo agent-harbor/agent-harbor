@@ -1,7 +1,7 @@
 ---
 title: Long-Horizon Task Execution
 status: Draft
-last_updated: 2026-01-20
+last_updated: 2026-04-05
 ---
 
 # Long-Horizon Task Execution
@@ -12,9 +12,9 @@ Long-Horizon Task Execution enables Agent Harbor to autonomously drive multi-mil
 
 This specification defines the architecture and behaviors for:
 
-1. **Start-Up Agent**: A meta-agent that analyzes incoming tasks and selects the appropriate execution strategy (one-off, planning, research, or custom loop).
+1. **Manager Agent** (evolved from Start-Up Agent): A meta-agent that analyzes incoming tasks, queries the Semantic Index and Agent Memory, and selects the appropriate execution strategy (one-off, planning, research, or custom loop). See [Manager-Agent.md](Manager-Agent.md) for the full specification.
 2. **Task/Session Model**: Tasks are the primary user-facing entity; each task may spawn multiple agent sessions across loop iterations.
-3. **Anti-Halting Detection and Mitigation**: Automatically detect stuck or hanging commands, provide diagnostic feedback, and enable agents to interact with backgrounded processes waiting for input.
+3. **Anti-Halting Detection and Mitigation**: Automatically detect stuck or hanging commands, provide diagnostic feedback, and enable agents to interact with backgrounded processes waiting for input. See [Agent-Anti-Halting.md](Agent-Anti-Halting.md).
 4. **Manager Agent Orchestration**: Drive milestone completion by coordinating implementation agents, reviewers, and researchers.
 5. **Automated Code Review**: Deploy specialized review agents at milestone boundaries to validate quality, security, and correctness.
 6. **Research Integration**: Leverage external AI agents and web search to overcome blocking difficulties.

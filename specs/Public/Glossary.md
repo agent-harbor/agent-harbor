@@ -192,7 +192,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Domain Error Correction**
 
-- **Definition**: Post-transcription correction of domain-specific terms that ASR engines misrecognize. Uses the Semantic Index's vocabulary table to match garbled terms to known project terminology via edit distance, phonetic similarity, and contextual disambiguation.
+- **Definition**: Post-transcription correction of domain-specific terms that ASR engines mis-recognize. Uses the Semantic Index's vocabulary table to match garbled terms to known project terminology via edit distance, phonetic similarity, and contextual disambiguation.
 - **Code**: `DomainErrorCorrector` interface.
 - **Notes**: Key examples: “agent office” → “AgentFS”, “a seep” → “ACP”, “sequel light vec” → “sqlite-vec”.
 
@@ -200,6 +200,14 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: User-configurable rules that determine which communication channel receives which type of message at which urgency level. Includes quiet hours and critical-message overrides.
 - **Notes**: Configured per-channel, per-message-category. Example: task completions to Slack, failures to email, feedback requests to CLI.
+
+## Anti-Halting
+
+**Anti-Halting**
+
+- **Definition**: The set of detection and mitigation strategies that prevent agents from becoming stuck during long-horizon execution. Covers: deadlocked processes, interactive prompts waiting for input, infinite loops, network timeouts, and idle sessions.
+- **Code**: Diagnostics in `ah-core`; mitigation prompts in the TypeScript loop driver.
+- **Notes**: See [Agent-Anti-Halting.md](Agent-Anti-Halting.md). Anti-halting is a subsystem of [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md), not a standalone feature.
 
 ## Task Orchestration
 
@@ -217,7 +225,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Execution Strategy**
 
-- **Definition**: The approach the Start-Up Agent / Manager Agent selects for a task. One of: ONE-OFF (single session), PLANNING (milestoned iteration), RESEARCH (web search then plan), CUSTOM LOOP (specialized iteration), or SPEC_WRITING (generate specs then plan).
+- **Definition**: The approach the Start-Up Agent / Manager Agent selects for a task. One of: ONE-OFF (single session), PLANNING (milestone-driven iteration), RESEARCH (web search then plan), CUSTOM LOOP (specialized iteration), or SPEC_WRITING (generate specs then plan).
 - **Code**: Stored in `.ah/loop-state/loop-config.json`, not in the database.
 
 **Loop Driver**
