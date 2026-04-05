@@ -6,8 +6,10 @@
 //! This crate provides the [`SemanticIndex`] trait and a default SQLite+FTS5
 //! backend. See `specs/Public/Semantic-Index.md` for the full specification.
 
+pub mod embedding;
 mod sqlite_backend;
 
+pub use embedding::{EmbeddingProvider, FastEmbedProvider};
 pub use sqlite_backend::SqliteSemanticIndex;
 
 use serde::{Deserialize, Serialize};

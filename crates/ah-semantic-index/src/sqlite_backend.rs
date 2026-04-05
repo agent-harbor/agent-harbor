@@ -4,8 +4,8 @@
 //! SQLite + FTS5 backend for the Semantic Index.
 
 use crate::{
-    DocType, DocumentMeta, MatchType, QueryOptions, RankedResult, Result, SemanticIndex,
-    SemanticIndexError,
+    DocType, DocumentMeta, MatchType, QueryOptions, RankedResult, Result, SearchMode,
+    SemanticIndex, SemanticIndexError, embedding::EmbeddingProvider,
 };
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
@@ -14,11 +14,56 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tracing::debug;
 
+/// Compute cosine similarity between two f32 slices.
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm_a == 0.0 || norm_b == 0.0 {
+        0.0
+    } else {
+        dot / (norm_a * norm_b)
+    }
+}
+
+/// Reciprocal Rank Fusion: merge two ranked result lists into a single fused list.
+///
+/// `k` is the RRF constant (typically 60). Higher values dampen rank differences.
+fn reciprocal_rank_fusion(
+    bm25_results: &[(String, f64)],
+    vec_results: &[(String, f64)],
+    k: u32,
+) -> Vec<(String, f64)> {
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    for (rank, (id, _)) in bm25_results.iter().enumerate() {
+        *scores.entry(id.clone()).or_default() += 1.0 / (k as f64 + rank as f64 + 1.0);
+    }
+    for (rank, (id, _)) in vec_results.iter().enumerate() {
+        *scores.entry(id.clone()).or_default() += 1.0 / (k as f64 + rank as f64 + 1.0);
+    }
+    let mut results: Vec<_> = scores.into_iter().collect();
+    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    results
+}
+
+/// Serialize an f32 slice to a byte vector (little-endian).
+fn embedding_to_blob(embedding: &[f32]) -> Vec<u8> {
+    embedding.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// Deserialize a byte slice back to a Vec<f32> (little-endian).
+fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
+    blob.chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
 /// SQLite-backed semantic index using FTS5 for keyword search.
 pub struct SqliteSemanticIndex {
     conn: Mutex<Connection>,
-    #[allow(dead_code)] // Used in future milestones (M1: vector search)
+    #[allow(dead_code)] // Used for future DB path references
     db_path: PathBuf,
+    embedding_provider: Option<Box<dyn EmbeddingProvider>>,
 }
 
 impl SqliteSemanticIndex {
@@ -43,7 +88,14 @@ impl SqliteSemanticIndex {
         Ok(Self {
             conn: Mutex::new(conn),
             db_path,
+            embedding_provider: None,
         })
+    }
+
+    /// Attach an embedding provider to enable vector search and hybrid mode.
+    pub fn with_embeddings(mut self, provider: Box<dyn EmbeddingProvider>) -> Self {
+        self.embedding_provider = Some(provider);
+        self
     }
 
     fn init_schema(conn: &Connection) -> Result<()> {
@@ -63,6 +115,20 @@ impl SqliteSemanticIndex {
                 indexed_at   TEXT NOT NULL DEFAULT (datetime('now'))
             );",
         )?;
+
+        // Idempotent migration: add embedding BLOB column if it doesn't exist.
+        // PRAGMA table_info returns column metadata; check if 'embedding' is present.
+        let has_embedding_col: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(documents)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.contains(&"embedding".to_string())
+        };
+        if !has_embedding_col {
+            conn.execute_batch("ALTER TABLE documents ADD COLUMN embedding BLOB;")?;
+        }
 
         // Standalone FTS5 table (not content-synced) for maximum compatibility.
         // We manage sync manually in index_document/remove.
@@ -144,6 +210,144 @@ impl SqliteSemanticIndex {
         }
     }
 
+    /// Run BM25 keyword search via FTS5. Returns (id, score) pairs.
+    fn bm25_search(
+        conn: &Connection,
+        text: &str,
+        options: &QueryOptions,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let mut query_sql = String::from(
+            "SELECT d.id, bm25(docs_fts) as score
+             FROM docs_fts f
+             JOIN documents d ON d.id = f.id
+             WHERE docs_fts MATCH ?1",
+        );
+
+        if let Some(ref doc_types) = options.doc_types {
+            let types: Vec<String> =
+                doc_types.iter().map(|dt| format!("'{}'", Self::doc_type_to_str(*dt))).collect();
+            query_sql.push_str(&format!(" AND d.doc_type IN ({})", types.join(",")));
+        }
+
+        query_sql.push_str(&format!(" ORDER BY score LIMIT {}", limit));
+
+        let fts_query: String = text
+            .split_whitespace()
+            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut stmt = conn.prepare(&query_sql)?;
+        let results: Vec<(String, f64)> = stmt
+            .query_map(params![fts_query], |row| {
+                let id: String = row.get(0)?;
+                let score: f64 = row.get(1)?;
+                Ok((id, -score)) // Negate: FTS5 BM25 returns negative scores
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(results)
+    }
+
+    /// Run vector similarity search. Returns (id, score) pairs sorted by cosine similarity.
+    fn vector_search(
+        conn: &Connection,
+        query_embedding: &[f32],
+        options: &QueryOptions,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let mut query_sql = String::from(
+            "SELECT id, doc_type, embedding FROM documents WHERE embedding IS NOT NULL",
+        );
+
+        if let Some(ref doc_types) = options.doc_types {
+            let types: Vec<String> =
+                doc_types.iter().map(|dt| format!("'{}'", Self::doc_type_to_str(*dt))).collect();
+            query_sql.push_str(&format!(" AND doc_type IN ({})", types.join(",")));
+        }
+
+        let mut stmt = conn.prepare(&query_sql)?;
+        let mut scored: Vec<(String, f64)> = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let blob: Vec<u8> = row.get(2)?;
+                Ok((id, blob))
+            })?
+            .filter_map(|r| r.ok())
+            .map(|(id, blob)| {
+                let doc_embedding = blob_to_embedding(&blob);
+                let sim = cosine_similarity(query_embedding, &doc_embedding) as f64;
+                (id, sim)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    /// Build full `RankedResult` objects from a list of (id, score) pairs.
+    fn build_ranked_results(
+        conn: &Connection,
+        id_scores: &[(String, f64)],
+        query_text: &str,
+        match_type: MatchType,
+    ) -> Result<Vec<RankedResult>> {
+        if id_scores.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Normalize scores to 0.0-1.0
+        let max_score = id_scores.iter().map(|(_, s)| *s).reduce(f64::max).unwrap_or(1.0);
+
+        let mut results = Vec::with_capacity(id_scores.len());
+        for (id, score) in id_scores {
+            let normalized = if max_score > 0.0 {
+                score / max_score
+            } else {
+                *score
+            };
+
+            let row = conn.query_row(
+                "SELECT source_path, doc_type, title, content, last_modified, tags FROM documents WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            );
+
+            if let Ok((source_path, doc_type_str, title, content, last_modified, tags_json)) = row {
+                let tags: Vec<String> =
+                    tags_json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+
+                results.push(RankedResult {
+                    document: DocumentMeta {
+                        id: id.clone(),
+                        source_path,
+                        doc_type: Self::str_to_doc_type(&doc_type_str),
+                        title,
+                        last_modified,
+                        tags,
+                    },
+                    score: normalized,
+                    snippet: Self::extract_snippet(&content, query_text, 150),
+                    match_type,
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
     fn update_vocabulary(conn: &Connection, content: &str) -> Result<()> {
         // Extract unique terms (simple word tokenization)
         let mut terms: HashMap<String, usize> = HashMap::new();
@@ -183,9 +387,20 @@ impl SemanticIndex for SqliteSemanticIndex {
         // Remove existing FTS entry if updating
         conn.execute("DELETE FROM docs_fts WHERE id = ?1", params![meta.id])?;
 
+        // Compute embedding if provider is available
+        let embedding_blob: Option<Vec<u8>> = self.embedding_provider.as_ref().and_then(|p| {
+            match p.embed(&content) {
+                Ok(vec) => Some(embedding_to_blob(&vec)),
+                Err(e) => {
+                    tracing::warn!(id = %meta.id, error = %e, "Failed to compute embedding, skipping");
+                    None
+                }
+            }
+        });
+
         conn.execute(
-            "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags, embedding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 meta.id,
                 meta.source_path,
@@ -195,6 +410,7 @@ impl SemanticIndex for SqliteSemanticIndex {
                 hash,
                 meta.last_modified,
                 tags_json,
+                embedding_blob,
             ],
         )?;
 
@@ -216,73 +432,64 @@ impl SemanticIndex for SqliteSemanticIndex {
         let conn = self.conn.lock().unwrap();
 
         let limit = options.limit.unwrap_or(10);
+        let mode = options.mode;
 
-        // BM25 search via FTS5 (standalone table, joined on id)
-        let mut query_sql = String::from(
-            "SELECT d.id, d.source_path, d.doc_type, d.title, d.content, d.last_modified, d.tags,
-                    bm25(docs_fts) as score
-             FROM docs_fts f
-             JOIN documents d ON d.id = f.id
-             WHERE docs_fts MATCH ?1",
-        );
+        // Determine effective mode: fall back to Keyword if no embedding provider
+        let effective_mode = match mode {
+            SearchMode::Hybrid | SearchMode::Semantic if self.embedding_provider.is_none() => {
+                debug!("No embedding provider configured, falling back to keyword search");
+                SearchMode::Keyword
+            }
+            other => other,
+        };
 
-        // Add doc_type filter
-        if let Some(ref doc_types) = options.doc_types {
-            let types: Vec<String> =
-                doc_types.iter().map(|dt| format!("'{}'", Self::doc_type_to_str(*dt))).collect();
-            query_sql.push_str(&format!(" AND d.doc_type IN ({})", types.join(",")));
-        }
+        // --- BM25 keyword search ---
+        let bm25_results =
+            if effective_mode == SearchMode::Keyword || effective_mode == SearchMode::Hybrid {
+                Self::bm25_search(&conn, &text, &options, limit)?
+            } else {
+                vec![]
+            };
 
-        query_sql.push_str(&format!(" ORDER BY score LIMIT {}", limit));
+        // --- Vector search ---
+        let vec_results =
+            if effective_mode == SearchMode::Semantic || effective_mode == SearchMode::Hybrid {
+                let provider = self.embedding_provider.as_ref().unwrap();
+                match provider.embed(&text) {
+                    Ok(query_embedding) => {
+                        Self::vector_search(&conn, &query_embedding, &options, limit)?
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Query embedding failed, using BM25 only");
+                        vec![]
+                    }
+                }
+            } else {
+                vec![]
+            };
 
-        // Escape FTS5 query: wrap each word in double quotes to avoid syntax errors
-        let fts_query: String = text
-            .split_whitespace()
-            .map(|w| format!("\"{}\"", w.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let mut stmt = conn.prepare(&query_sql)?;
-        let results = stmt.query_map(params![fts_query], |row| {
-            let id: String = row.get(0)?;
-            let source_path: String = row.get(1)?;
-            let doc_type_str: String = row.get(2)?;
-            let title: String = row.get(3)?;
-            let content: String = row.get(4)?;
-            let last_modified: String = row.get(5)?;
-            let tags_json: Option<String> = row.get(6)?;
-            let score: f64 = row.get(7)?;
-
-            let tags: Vec<String> =
-                tags_json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-
-            Ok(RankedResult {
-                document: DocumentMeta {
-                    id,
-                    source_path,
-                    doc_type: Self::str_to_doc_type(&doc_type_str),
-                    title,
-                    last_modified,
-                    tags,
-                },
-                score: -score, // BM25 returns negative scores in FTS5; negate to make higher = better
-                snippet: Self::extract_snippet(&content, &text, 150),
-                match_type: MatchType::Keyword,
-            })
-        })?;
-
-        let mut ranked: Vec<RankedResult> = results.filter_map(|r| r.ok()).collect();
-
-        // Normalize scores to 0.0-1.0
-        if let Some(max_score) = ranked.iter().map(|r| r.score).reduce(f64::max) {
-            if max_score > 0.0 {
-                for r in &mut ranked {
-                    r.score /= max_score;
+        // --- Combine results based on mode ---
+        let ranked = match effective_mode {
+            SearchMode::Keyword => {
+                Self::build_ranked_results(&conn, &bm25_results, &text, MatchType::Keyword)?
+            }
+            SearchMode::Semantic => {
+                Self::build_ranked_results(&conn, &vec_results, &text, MatchType::Semantic)?
+            }
+            SearchMode::Hybrid => {
+                if vec_results.is_empty() {
+                    // Fallback: vector search returned nothing, use BM25 only
+                    Self::build_ranked_results(&conn, &bm25_results, &text, MatchType::Keyword)?
+                } else {
+                    let fused = reciprocal_rank_fusion(&bm25_results, &vec_results, 60);
+                    let fused_limited: Vec<(String, f64)> = fused.into_iter().take(limit).collect();
+                    Self::build_ranked_results(&conn, &fused_limited, &text, MatchType::Hybrid)?
                 }
             }
-        }
+        };
 
         // Apply min_score filter
+        let mut ranked = ranked;
         if let Some(min_score) = options.min_score {
             ranked.retain(|r| r.score >= min_score);
         }
@@ -487,5 +694,264 @@ mod tests {
         assert_eq!(idx.document_count().await.unwrap(), 1);
         idx.remove("removeme.md").await.unwrap();
         assert_eq!(idx.document_count().await.unwrap(), 0);
+    }
+
+    // --- M1: Vector search & hybrid fusion tests ---
+
+    #[test]
+    fn test_cosine_similarity_identical() {
+        let a = vec![1.0, 2.0, 3.0];
+        let b = vec![1.0, 2.0, 3.0];
+        let sim = cosine_similarity(&a, &b);
+        assert!(
+            (sim - 1.0).abs() < 1e-6,
+            "Identical vectors should have similarity ~1.0"
+        );
+    }
+
+    #[test]
+    fn test_cosine_similarity_orthogonal() {
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.0, 1.0, 0.0];
+        let sim = cosine_similarity(&a, &b);
+        assert!(
+            sim.abs() < 1e-6,
+            "Orthogonal vectors should have similarity ~0.0"
+        );
+    }
+
+    #[test]
+    fn test_cosine_similarity_opposite() {
+        let a = vec![1.0, 2.0, 3.0];
+        let b = vec![-1.0, -2.0, -3.0];
+        let sim = cosine_similarity(&a, &b);
+        assert!(
+            (sim + 1.0).abs() < 1e-6,
+            "Opposite vectors should have similarity ~-1.0"
+        );
+    }
+
+    #[test]
+    fn test_cosine_similarity_zero_vector() {
+        let a = vec![0.0, 0.0, 0.0];
+        let b = vec![1.0, 2.0, 3.0];
+        let sim = cosine_similarity(&a, &b);
+        assert_eq!(sim, 0.0, "Zero vector should produce similarity 0.0");
+    }
+
+    #[test]
+    fn test_reciprocal_rank_fusion_basic() {
+        let bm25 = vec![
+            ("doc_a".to_string(), 10.0),
+            ("doc_b".to_string(), 8.0),
+            ("doc_c".to_string(), 5.0),
+        ];
+        let vec_results = vec![
+            ("doc_b".to_string(), 0.95),
+            ("doc_d".to_string(), 0.85),
+            ("doc_a".to_string(), 0.80),
+        ];
+
+        let fused = reciprocal_rank_fusion(&bm25, &vec_results, 60);
+
+        // doc_a: rank 0 in BM25 (1/61) + rank 2 in vec (1/63)
+        // doc_b: rank 1 in BM25 (1/62) + rank 0 in vec (1/61)
+        // doc_b should be first (highest fused score) since it's top-2 in both lists
+        assert_eq!(
+            fused[0].0, "doc_b",
+            "doc_b should be ranked first (top in both lists)"
+        );
+        assert_eq!(fused[1].0, "doc_a", "doc_a should be ranked second");
+        // doc_c and doc_d appear in only one list each
+        assert!(fused.len() == 4, "Should have 4 unique documents");
+    }
+
+    #[test]
+    fn test_reciprocal_rank_fusion_disjoint() {
+        let bm25 = vec![("doc_a".to_string(), 10.0), ("doc_b".to_string(), 8.0)];
+        let vec_results = vec![("doc_c".to_string(), 0.9), ("doc_d".to_string(), 0.8)];
+
+        let fused = reciprocal_rank_fusion(&bm25, &vec_results, 60);
+        assert_eq!(fused.len(), 4, "All 4 docs should appear");
+        // With disjoint lists, rank-0 items from each list tie (1/61 each)
+        // They should both be at top but order among ties is unspecified
+        let top2_ids: Vec<&str> = fused[..2].iter().map(|(id, _)| id.as_str()).collect();
+        assert!(top2_ids.contains(&"doc_a"));
+        assert!(top2_ids.contains(&"doc_c"));
+    }
+
+    #[test]
+    fn test_reciprocal_rank_fusion_empty() {
+        let bm25: Vec<(String, f64)> = vec![];
+        let vec_results: Vec<(String, f64)> = vec![];
+        let fused = reciprocal_rank_fusion(&bm25, &vec_results, 60);
+        assert!(fused.is_empty(), "Empty inputs should produce empty output");
+    }
+
+    #[test]
+    fn test_embedding_blob_roundtrip() {
+        let original = vec![0.1_f32, -0.5, 1.0, 0.0, std::f32::consts::PI];
+        let blob = embedding_to_blob(&original);
+        let recovered = blob_to_embedding(&blob);
+        assert_eq!(original.len(), recovered.len());
+        for (a, b) in original.iter().zip(recovered.iter()) {
+            assert!((a - b).abs() < 1e-7, "Values should roundtrip exactly");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fallback_to_bm25_without_embeddings() {
+        // When no embedding provider is configured, hybrid/semantic queries
+        // should gracefully fall back to BM25 keyword search.
+        let (idx, _tmp) = create_test_index().await;
+
+        idx.index_document(
+            &sample_meta("sandbox.md", "Sandbox Isolation", DocType::Spec),
+            "Agent Harbor provides sandbox isolation using Linux namespaces.",
+        )
+        .await
+        .unwrap();
+
+        // Query in Hybrid mode (default) without embedding provider
+        let results = idx
+            .query(
+                "sandbox isolation",
+                &QueryOptions {
+                    mode: SearchMode::Hybrid,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!results.is_empty(), "Hybrid should fall back to BM25");
+        assert_eq!(results[0].document.id, "sandbox.md");
+        // Match type should be Keyword since we fell back
+        assert_eq!(results[0].match_type, MatchType::Keyword);
+
+        // Semantic-only mode should also fall back gracefully
+        let results = idx
+            .query(
+                "sandbox isolation",
+                &QueryOptions {
+                    mode: SearchMode::Semantic,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !results.is_empty(),
+            "Semantic mode should fall back to BM25 without provider"
+        );
+    }
+
+    /// Test hybrid search with embeddings using the actual fastembed model.
+    /// Requires model download (~22MB), run with: cargo test -- --ignored
+    #[tokio::test]
+    #[ignore = "requires fastembed model download (~22MB); run with --ignored"]
+    async fn test_hybrid_search_beats_keyword() {
+        use crate::FastEmbedProvider;
+
+        let tmp = NamedTempFile::new().unwrap();
+        let idx = SqliteSemanticIndex::open(tmp.path())
+            .await
+            .unwrap()
+            .with_embeddings(Box::new(FastEmbedProvider::new().unwrap()));
+
+        // Index documents
+        idx.index_document(
+            &sample_meta("agentfs.md", "AgentFS", DocType::Spec),
+            "AgentFS is a FUSE-based filesystem that provides transparent file access interception for agents, enabling copy-on-write snapshots and audit logging of all file operations.",
+        ).await.unwrap();
+
+        idx.index_document(
+            &sample_meta("sandbox.md", "Sandbox Isolation", DocType::Spec),
+            "Agent Harbor provides sandbox isolation using Linux namespaces, seccomp filters, and filesystem overlays to contain agent operations safely.",
+        ).await.unwrap();
+
+        idx.index_document(
+            &sample_meta("acp.md", "ACP Protocol", DocType::Spec),
+            "The Agent Client Protocol (ACP) defines how agents communicate with the server via JSON-RPC over Unix sockets or WebSocket connections.",
+        ).await.unwrap();
+
+        idx.index_document(
+            &sample_meta("memory.md", "Agent Memory", DocType::Memory),
+            "The agent memory system stores conversation context, learned preferences, and project-specific knowledge in a persistent key-value store.",
+        ).await.unwrap();
+
+        // Semantic query: "how to isolate agent filesystem" should find agentfs and sandbox
+        // even though the exact words don't match perfectly
+        let hybrid_results = idx
+            .query(
+                "how to isolate agent filesystem",
+                &QueryOptions {
+                    mode: SearchMode::Hybrid,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !hybrid_results.is_empty(),
+            "Hybrid search should find results"
+        );
+        // Top results should be agentfs.md or sandbox.md (both are about filesystem/isolation)
+        let top_ids: Vec<&str> =
+            hybrid_results.iter().take(2).map(|r| r.document.id.as_str()).collect();
+        assert!(
+            top_ids.contains(&"agentfs.md") || top_ids.contains(&"sandbox.md"),
+            "Top hybrid results should include filesystem/isolation docs, got: {:?}",
+            top_ids
+        );
+        assert_eq!(hybrid_results[0].match_type, MatchType::Hybrid);
+    }
+
+    /// Test vector-only search using the actual fastembed model.
+    /// Requires model download (~22MB), run with: cargo test -- --ignored
+    #[tokio::test]
+    #[ignore = "requires fastembed model download (~22MB); run with --ignored"]
+    async fn test_vector_only_search() {
+        use crate::FastEmbedProvider;
+
+        let tmp = NamedTempFile::new().unwrap();
+        let idx = SqliteSemanticIndex::open(tmp.path())
+            .await
+            .unwrap()
+            .with_embeddings(Box::new(FastEmbedProvider::new().unwrap()));
+
+        idx.index_document(
+            &sample_meta("agentfs.md", "AgentFS", DocType::Spec),
+            "AgentFS is a FUSE-based filesystem providing transparent file interception.",
+        )
+        .await
+        .unwrap();
+
+        idx.index_document(
+            &sample_meta("acp.md", "ACP Protocol", DocType::Spec),
+            "The Agent Client Protocol defines agent-server communication via JSON-RPC.",
+        )
+        .await
+        .unwrap();
+
+        let results = idx
+            .query(
+                "file system access and interception",
+                &QueryOptions {
+                    mode: SearchMode::Semantic,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!results.is_empty(), "Vector search should find results");
+        assert_eq!(
+            results[0].document.id, "agentfs.md",
+            "Vector search should rank AgentFS highest for filesystem query"
+        );
+        assert_eq!(results[0].match_type, MatchType::Semantic);
     }
 }

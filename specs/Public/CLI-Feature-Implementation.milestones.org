@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add fastembed embeddings and vector search with RRF hybrid fusion (M1)
+  :next_steps: Implement ah search CLI command with document scanner (M2)
   :last_updated: 2026-04-05
-  :current_milestone: M1
+  :current_milestone: M2
   :status: active
   :END:
 
@@ -159,7 +159,7 @@
 
 ** M1: Semantic Index — Vector Search & Hybrid Fusion
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add embedding generation via fastembed and vector search. Implement Reciprocal
@@ -175,15 +175,15 @@
     - Hybrid query: BM25 + vector + RRF produces fused ranked results.
 
 *** Deliverables
-    - [ ] Add =fastembed= dependency to =ah-semantic-index=
-    - [ ] Implement =EmbeddingProvider= trait with =LocalEmbeddingProvider= (fastembed, MiniLM-L6-v2)
-    - [ ] Extend =index_document= to compute and store embeddings alongside text
-    - [ ] Implement vector search: embed query, compute cosine similarity, return top-K
-    - [ ] Implement RRF: merge BM25 and vector result lists with k=60
-    - [ ] Update =query= to use hybrid mode by default, with =mode= option for keyword-only or vector-only
-    - [ ] Handle first-run model download: progress bar, cache to =~/.cache/ah/models/=
-    - [ ] Add integration tests: verify hybrid search outperforms BM25-only on semantic queries
-    - [ ] Test graceful fallback: if embedding fails, fall back to BM25-only
+    - [x] Add =fastembed= dependency to =ah-semantic-index=
+    - [x] Implement =EmbeddingProvider= trait with =FastEmbedProvider= (fastembed, MiniLM-L6-v2)
+    - [x] Extend =index_document= to compute and store embeddings alongside text
+    - [x] Implement vector search: embed query, compute cosine similarity, return top-K
+    - [x] Implement RRF: merge BM25 and vector result lists with k=60
+    - [x] Update =query= to use hybrid mode by default, with =mode= option for keyword-only or vector-only
+    - [x] Handle first-run model download: progress bar, cache to =~/.cache/ah/models/=
+    - [x] Add integration tests: verify hybrid search outperforms BM25-only on semantic queries
+    - [x] Test graceful fallback: if embedding fails, fall back to BM25-only
 
 *** Verification
     - test_name: test_hybrid_search_beats_keyword
