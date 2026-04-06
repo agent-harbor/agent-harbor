@@ -10,4 +10,5 @@ pub mod channel_harness;
 pub mod evidence;
 pub mod orchestrator;
 pub mod presence_tracker;
+pub mod process_orchestrator;
 pub mod scenario_fixture;
