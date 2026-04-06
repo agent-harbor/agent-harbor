@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add --default-llm-provider-url flag to ah server (M6)
+  :next_steps: Create workspace fixture with pre-built semantic index (M7)
   :last_updated: 2026-04-07
-  :current_milestone: M6
+  :current_milestone: M7
   :status: active
   :END:
 
@@ -188,7 +188,7 @@
 
 ** M6: Server Default LLM Provider Flag
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add =--default-llm-provider-url= flag to =ah server=. When set, all agents

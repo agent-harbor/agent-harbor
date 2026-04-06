@@ -28,9 +28,10 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
-    CreateTaskResponse, FleetAssignment, LongHorizonTaskListResponse, LongHorizonTaskResponse,
-    PauseTaskRequest, ResumeTaskRequest, SessionStatus, TaskControlResponse,
-    TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks, TaskSessionsResponse,
+    CreateTaskResponse, FleetAssignment, LlmApiStyle, LlmProviderConfig,
+    LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest, ResumeTaskRequest,
+    SessionStatus, TaskControlResponse, TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks,
+    TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
@@ -188,6 +189,25 @@ pub async fn create_task(
     State(state): State<AppState>,
     Json(request): Json<CreateTaskRequest>,
 ) -> ServerResult<Json<CreateTaskResponse>> {
+    // Inject default LLM provider if not specified in request
+    let mut request = request;
+    if request.llm_provider.is_none() {
+        if let Some(ref default_url) = state.config.execution.default_llm_provider_url {
+            tracing::info!(
+                default_llm_provider_url = %default_url,
+                "Injecting default LLM provider URL into task request"
+            );
+            request.llm_provider = Some(LlmProviderConfig {
+                api_style: LlmApiStyle::Anthropic,
+                base_url: default_url
+                    .parse()
+                    .expect("default-llm-provider-url must be a valid URL"),
+                api_key: "default-key".to_string(),
+                model: None,
+            });
+        }
+    }
+
     // Validate prompt is not empty
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(

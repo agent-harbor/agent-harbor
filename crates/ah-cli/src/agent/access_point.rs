@@ -1267,6 +1267,12 @@ pub struct AccessPointArgs {
     /// Use "disable" to skip workspace snapshotting (useful for tests).
     #[arg(long = "fs-snapshots", value_enum, default_value_t = FsSnapshotsType::Auto)]
     pub fs_snapshots: FsSnapshotsType,
+
+    /// Default LLM provider URL for all spawned agents.
+    /// When set, tasks without an explicit llmProvider will use this URL.
+    /// Used in E2E tests to route all agents through the LlmMockServer.
+    #[arg(long = "default-llm-provider-url")]
+    pub default_llm_provider_url: Option<String>,
 }
 
 impl AccessPointArgs {
