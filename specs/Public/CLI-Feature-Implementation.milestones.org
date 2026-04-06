@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All communication channel E2E tests complete; next: review and merge
-  :last_updated: 2026-04-05
-  :current_milestone: M25
+  :next_steps: Extend scenario format with role tags and channel events (M26)
+  :last_updated: 2026-04-06
+  :current_milestone: M26
   :status: active
   :END:
 
@@ -1549,6 +1549,137 @@
     - crates/ah-core/src/communication.rs (integration tests)
     - crates/ah-core/src/status_reporter.rs (pipeline tests)
     - crates/ah-core/src/heartbeat.rs (E2E tests)
+
+** M26: Scenario Format Extension — Role Tags & Channel Events
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extend =ah-scenario-format= with the single-timeline role-tag model from the
+   [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified E2E Test Design]].
+
+*** Deliverables
+    - [ ] Add optional =role: String= field to =TimelineEvent= (or wrapper struct)
+    - [ ] Add =channelInbound= event type: channel, content, sender, thread_id
+    - [ ] Add =presenceChange= event type: active_channel
+    - [ ] Add =server.roles= config: map of role_id to =llmApiStyle= + =matchHeader=
+    - [ ] Add =fleet= top-level config: shape, mode, workspace_fixture
+    - [ ] Add =assert.channel_outbound= assertion: channel, category, content_contains
+    - [ ] Parse/validate extended format; existing single-role scenarios must still load unchanged
+    - [ ] Unit tests: load a multi-role scenario YAML, verify roles parsed, events tagged, channels present
+    - [ ] Unit tests: load existing single-role scenario, verify no regression
+
+*** Verification
+    - test_name: test_multi_role_scenario_parse
+      description: Load full-loop scenario YAML, verify 5 roles and 15+ timeline events with role tags
+      status: pending
+
+    - test_name: test_single_role_scenario_backwards_compat
+      description: Load existing single-role scenario, verify it loads identically to before
+      status: pending
+
+*** Key Source Files
+    - crates/ah-scenario-format/src/model.rs (TimelineEvent, new event types)
+    - crates/ah-scenario-format/src/loader.rs (parsing)
+    - tests/unified-e2e/scenarios/full-loop-with-fleet-and-channels.yaml
+
+** M27: LLM API Proxy Multi-Role Mode
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extend the proxy's =ScenarioPlayer= to support role-filtered playback.
+
+*** Deliverables
+    - [ ] Load =server.roles= config and create per-role cursor state
+    - [ ] Read =X-AH-E2E-Role= header from incoming LLM API requests
+    - [ ] Filter timeline events by role when advancing a role's cursor
+    - [ ] Events without a =role= field are skipped by the proxy (harness-only)
+    - [ ] Unit tests: two roles in one timeline, verify independent cursor advancement
+    - [ ] Integration test: start proxy, send requests with different role headers, verify correct responses
+
+*** Verification
+    - test_name: test_proxy_role_routing
+      description: Send LLM request with role=implementation header, verify it gets the implementation role's response
+      status: pending
+
+    - test_name: test_proxy_independent_cursors
+      description: Advance manager cursor, verify implementation cursor is still at start
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/scenario/mod.rs (role-filtered playback)
+
+** M28: Channel Test Infrastructure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Build the channel simulation layer for the unified E2E test.
+
+*** Deliverables
+    - [ ] =ChannelTestHarness= struct: starts wiremock for Slack/Telegram, creates channel objects
+    - [ ] =InboundInjector=: processes =channelInbound= events from timeline, pushes to ChannelRouter
+    - [ ] =OutboundCollector=: reads wiremock =received_requests()= as channel delivery evidence
+    - [ ] =PresenceTracker=: processes =presenceChange= events, updates ChannelRouter active channel
+    - [ ] =assert_channel_outbound()=: verifies expected messages were delivered to expected channels
+    - [ ] Unit tests: inject inbound, verify routing; change presence, verify next outbound goes to new channel
+
+*** Verification
+    - test_name: test_channel_harness_inbound_injection
+      description: Inject channelInbound event, verify ChannelRouter receives it
+      status: pending
+
+    - test_name: test_presence_change_routes_outbound
+      description: Change presence to Telegram, send outbound, verify it hits Telegram mock server
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/src/channel_harness.rs
+    - tests/unified-e2e/src/presence_tracker.rs
+
+** M29: Unified Orchestrator & Full E2E Test
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Wire everything together into the running unified E2E test.
+
+*** Deliverables
+    - [ ] =UnifiedTestOrchestrator=: lifecycle management (proxy, server, fleet, channels)
+    - [ ] Fleet setup: spawn mock executors with temp workspaces
+    - [ ] Agent wrapper installation with role-routing environment variables
+    - [ ] Loop driver execution with SSE event collection
+    - [ ] Three-layer verification: SSE events, channel delivery, workspace file state
+    - [ ] The actual =test_unified_e2e_full_loop= test function
+    - [ ] Test loads =full-loop-with-fleet-and-channels.yaml= and runs end-to-end
+    - [ ] Strong assertions: verify file created, fleet commands executed, channel messages routed correctly
+
+*** Verification
+    - test_name: test_unified_e2e_full_loop
+      description: Complete 7-act scenario executing all subsystems together
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/src/orchestrator.rs
+    - tests/unified-e2e/tests/full_loop.rs
+
+** M30: Evidence Capture & CI Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add evidence capture for debugging and CI integration.
+
+*** Deliverables
+    - [ ] Dump directory structure with proxy logs, session transcripts, channel evidence
+    - [ ] Auto-generated SUMMARY.md with pass/fail per verification layer
+    - [ ] =just test-unified-e2e= Justfile target
+    - [ ] CI workflow snippet in the design doc
+
+*** Key Source Files
+    - tests/unified-e2e/src/evidence.rs
+    - Justfile (new target)
 
 * References
   - [[file:CLI.md][CLI.md]] — Target command surface

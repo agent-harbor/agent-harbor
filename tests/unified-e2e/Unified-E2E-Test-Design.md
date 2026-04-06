@@ -530,47 +530,56 @@ dumps/<timestamp>_unified_e2e/
 
 ### Phase 1: Scenario Format Extension
 
-Extend `ah-scenario-format` with:
+Extend `ah-scenario-format` with the single-timeline role-tag model:
 
-- `roles` map with `role_identification` metadata
-- `channel_events` timeline
-- `fleet` configuration block
-- `workspace_assertions` block
-- `fleet_dispatch` annotation on tool calls
-- `expected_events` extended with channel and fleet event types
+- Add optional `role: <id>` field to the `TimelineEvent` enum/struct
+- Add `channelInbound` event type (channel, content, sender, thread_id)
+- Add `presenceChange` event type (active_channel)
+- Add `server.roles` config map (role_id → llmApiStyle + matchHeader)
+- Add `fleet` top-level config block (shape, mode, workspace_fixture)
+- Add `assert.channel_outbound` assertion (channel, category, content_contains)
+- Parse and validate the extended format; existing single-role scenarios unchanged
 
 ### Phase 2: LLM API Proxy Multi-Role Mode
 
-Extend the proxy with:
+Extend the proxy's `ScenarioPlayer` to support role-filtered playback:
 
-- Role routing via HTTP header or API key pattern
-- Per-role turn tracking (independent state machines)
-- Coordinated scenario loading from the extended format
+- Load `server.roles` config from the scenario
+- When a request arrives, read the role from `X-AH-E2E-Role` header
+- Maintain a per-role cursor into the shared timeline
+- Skip events tagged for other roles when advancing a cursor
+- Events without a `role` field are ignored by the proxy (harness-only)
 
 ### Phase 3: Channel Test Infrastructure
 
-Build channel simulation layer:
+Build the channel simulation layer that processes `channelInbound` and
+`presenceChange` events from the timeline:
 
-- `ChannelTestHarness`: manages mock Slack/Telegram servers
-- `InboundInjector`: injects messages into ChannelRouter per timeline
-- `OutboundCollector`: captures messages sent to mock servers
-- `PresenceTracker`: simulates user channel switching
+- `ChannelTestHarness`: starts wiremock servers for Slack/Telegram, creates
+  channels pointing at them, wires into ChannelRouter
+- `InboundInjector`: processes `channelInbound` events by pushing messages
+  into the ChannelRouter's inbound stream
+- `OutboundCollector`: captures wiremock received_requests as channel outbound
+  evidence for `assert.channel_outbound` verification
+- `PresenceTracker`: processes `presenceChange` events by updating the
+  ChannelRouter's active channel preference
 
-### Phase 4: Unified Orchestrator
+### Phase 4: Unified Orchestrator & Full E2E Test
 
-Wire everything together:
+Wire everything together into a running test:
 
-- `UnifiedTestOrchestrator`: lifecycle management
-- Fleet setup with real executors
-- Agent wrapper installation with role routing
-- Loop driver execution with SSE collection
-- Three-layer verification (events, channels, workspace)
+- `UnifiedTestOrchestrator`: lifecycle management (proxy, server, fleet, channels)
+- Fleet setup with real mock executors on temp workspaces
+- Agent wrapper installation with role routing environment variables
+- Loop driver execution collecting SSE events
+- Three-layer verification: SSE events, channel delivery, workspace file state
+- The actual test function that loads the scenario and runs end-to-end
 
-### Phase 5: Evidence Capture & Reporting
+### Phase 5: Evidence Capture & CI Integration
 
-- Dump directory structure
-- Auto-generated SUMMARY.md with pass/fail for each verification layer
-- CI integration with artifact upload on failure
+- Dump directory structure for debugging failed tests
+- Auto-generated SUMMARY.md with pass/fail per verification layer
+- Justfile target and CI workflow snippet
 
 ## Relationship to Existing Test Infrastructure
 
