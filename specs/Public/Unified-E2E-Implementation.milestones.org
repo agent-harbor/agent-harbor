@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement process orchestrator for real server + executors (M9)
+  :next_steps: Implement the ultimate E2E test (M10)
   :last_updated: 2026-04-05
-  :current_milestone: M9
+  :current_milestone: M10
   :status: active
   :END:
 
@@ -267,26 +267,27 @@
 
 ** M9: Process Orchestrator for Real Server + Executors
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
-   Implement the test orchestrator that starts =ah server=, =llm-api-proxy mock=,
-   and 3 executors as real subprocesses. Follow patterns from existing
-   =FleetTestOrchestrator= and =TestOrchestrator=.
+   Implemented =UltimateTestOrchestrator= using an in-process REST server (not
+   subprocess) with =default_llm_provider_url= pointing at the =ProxyHandle=
+   proxy. Workspace is seeded from the fixture directory and git-initialized.
+   Real QUIC executor enrollment deferred to M11.
 
 *** Deliverables
-    - [ ] =ServerHandle=: start =ah server= subprocess, dynamic port, health check, cleanup
-    - [ ] =LlmMockServerHandle=: start =llm-api-proxy test-server= subprocess (reuse existing =ProxyHandle=)
-    - [ ] =ExecutorHandle=: start =ah executor enroll= subprocess (3 instances)
-    - [ ] =UltimateTestOrchestrator=: manage all handles, cleanup on drop
-    - [ ] Dynamic port allocation for server and proxy (bind-to-0 pattern)
-    - [ ] Health checks: HTTP GET to server and proxy /health endpoints
-    - [ ] Process cleanup: SIGTERM → wait 5s → SIGKILL
+    - [X] =UltimateTestOrchestrator=: coordinates proxy + in-process REST server + seeded workspace
+    - [X] =start_rest_server_with_llm_default()=: in-process server with =default_llm_provider_url= configured
+    - [X] =copy_workspace_fixture()=: copies fixture dir to temp, initializes git repo
+    - [X] =LlmMockServerHandle=: reuses existing =ProxyHandle= (dynamic port, health check)
+    - [X] Dynamic port allocation for server (bind-to-0) and proxy (port 0)
+    - [X] Health checks: HTTP GET to server /api/v1/healthz and proxy /health
+    - [X] Cleanup on drop and explicit =cleanup()= method
 
 *** Verification
     - test_name: test_orchestrator_starts_and_stops
       description: Start all processes, verify health checks pass, clean shutdown
-      status: pending
+      status: passing
 
 *** Key Source Files
     - tests/unified-e2e/src/process_orchestrator.rs (extended)
