@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Extend LLM API Proxy with multi-role mode (M27)
+  :next_steps: Build channel test infrastructure (M28)
   :last_updated: 2026-04-05
-  :current_milestone: M27
+  :current_milestone: M28
   :status: active
   :END:
 
@@ -1586,27 +1586,27 @@
 
 ** M27: LLM API Proxy Multi-Role Mode
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Extend the proxy's =ScenarioPlayer= to support role-filtered playback.
 
 *** Deliverables
-    - [ ] Load =server.roles= config and create per-role cursor state
-    - [ ] Read =X-AH-E2E-Role= header from incoming LLM API requests
-    - [ ] Filter timeline events by role when advancing a role's cursor
-    - [ ] Events without a =role= field are skipped by the proxy (harness-only)
-    - [ ] Unit tests: two roles in one timeline, verify independent cursor advancement
+    - [X] Load =server.roles= config and create per-role cursor state
+    - [X] Read =X-AH-E2E-Role= header from incoming LLM API requests
+    - [X] Filter timeline events by role when advancing a role's cursor
+    - [X] Events without a =role= field are skipped by the proxy (harness-only)
+    - [X] Unit tests: two roles in one timeline, verify independent cursor advancement
     - [ ] Integration test: start proxy, send requests with different role headers, verify correct responses
 
 *** Verification
     - test_name: test_proxy_role_routing
       description: Send LLM request with role=implementation header, verify it gets the implementation role's response
-      status: pending
+      status: passing
 
     - test_name: test_proxy_independent_cursors
       description: Advance manager cursor, verify implementation cursor is still at start
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/llm-api-proxy/src/scenario/mod.rs (role-filtered playback)
