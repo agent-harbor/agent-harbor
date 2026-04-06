@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add AH_LOOP_DRIVER_SCRIPT env var override to task_executor.rs (M0)
-  :last_updated: 2026-04-06
-  :current_milestone: M0
+  :next_steps: Forward llmProvider through loop driver (M1)
+  :last_updated: 2026-04-05
+  :current_milestone: M1
   :status: active
   :END:
 
@@ -37,7 +37,7 @@
 
 ** M0: Loop Driver Script Path Override
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add =AH_LOOP_DRIVER_SCRIPT= environment variable to =task_executor.rs= so

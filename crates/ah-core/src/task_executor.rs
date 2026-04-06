@@ -608,27 +608,25 @@ impl AgentHarborExecutor {
         self.server_port
     }
 
-    /// Resolve the loop driver script path.
+    /// Resolve the path to the loop driver JavaScript entry point.
     ///
-    /// TODO: Implement proper path resolution based on installation type.
-    /// For now, this returns the constant path relative to the current
-    /// working directory.
+    /// Resolution order:
+    /// 1. `AH_LOOP_DRIVER_SCRIPT` environment variable (for dev/test overrides)
+    /// 2. Default path `lib/loop-driver/index.js` (production installations)
     fn resolve_loop_driver_path(&self) -> ExecutorResult<PathBuf> {
-        // TODO: Implement proper script path resolution:
-        // 1. Check if we're in a development environment (monorepo)
-        // 2. Check if we're in a GUI installation (bundled app)
-        // 3. Check if we're in a CLI installation (installed binary)
-        //
-        // For now, use the constant path relative to the working directory.
+        if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                tracing::debug!(path = %path.display(), "Using loop driver from AH_LOOP_DRIVER_SCRIPT");
+                return Ok(path);
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "AH_LOOP_DRIVER_SCRIPT set but file not found, falling back to default"
+            );
+        }
+
         let path = PathBuf::from(LOOP_DRIVER_SCRIPT);
-
-        // In production, we would validate that the script exists:
-        // if !path.exists() {
-        //     return Err(TaskExecutorError::ConfigError(
-        //         format!("Loop driver script not found at: {}", path.display())
-        //     ));
-        // }
-
         Ok(path)
     }
 }
