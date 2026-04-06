@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Evidence capture & CI integration (M30)
+  :next_steps: All M26-M30 complete
   :last_updated: 2026-04-05
   :current_milestone: M30
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -1677,16 +1677,16 @@
 
 ** M30: Evidence Capture & CI Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add evidence capture for debugging and CI integration.
 
 *** Deliverables
-    - [ ] Dump directory structure with proxy logs, session transcripts, channel evidence
-    - [ ] Auto-generated SUMMARY.md with pass/fail per verification layer
-    - [ ] =just test-unified-e2e= Justfile target
-    - [ ] CI workflow snippet in the design doc
+    - [X] Dump directory structure with proxy logs, session transcripts, channel evidence
+    - [X] Auto-generated SUMMARY.md with pass/fail per verification layer
+    - [X] =just test-unified-e2e= Justfile target
+    - [X] CI workflow snippet in the design doc
 
 *** Key Source Files
     - tests/unified-e2e/src/evidence.rs
