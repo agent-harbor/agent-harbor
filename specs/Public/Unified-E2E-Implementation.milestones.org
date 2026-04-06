@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Forward llmProvider through loop driver (M1)
+  :next_steps: In-process server with AgentHarbor executor support (M2)
   :last_updated: 2026-04-05
-  :current_milestone: M1
+  :current_milestone: M2
   :status: active
   :END:
 
@@ -60,7 +60,7 @@
 
 ** M1: Forward llmProvider Through Loop Driver
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    The loop driver currently does NOT forward =llmProvider= from the original

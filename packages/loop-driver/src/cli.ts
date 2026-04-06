@@ -59,6 +59,10 @@ program
     'in_place',
   )
   .option('--parallel-reviews', 'Enable parallel review execution')
+  .option('--llm-api-style <style>', 'LLM provider API style (openai or anthropic)')
+  .option('--llm-base-url <url>', 'LLM provider base URL')
+  .option('--llm-api-key <key>', 'LLM provider API key')
+  .option('--llm-model <model>', 'LLM provider model override')
   .option('-v, --verbose', 'Enable verbose output')
   .action(async options => {
     try {
@@ -162,6 +166,10 @@ interface RunOptions {
   timeout: string;
   workingCopyMode: string;
   parallelReviews?: boolean;
+  llmApiStyle?: string;
+  llmBaseUrl?: string;
+  llmApiKey?: string;
+  llmModel?: string;
   verbose?: boolean;
 }
 
@@ -196,6 +204,17 @@ async function runCommand(options: RunOptions): Promise<void> {
     forceStrategy = options.strategy as Strategy;
   }
 
+  // Build llmProvider config if CLI flags are provided
+  const llmProvider =
+    options.llmBaseUrl && options.llmApiKey
+      ? {
+          apiStyle: (options.llmApiStyle ?? 'openai') as 'openai' | 'anthropic',
+          baseUrl: options.llmBaseUrl,
+          apiKey: options.llmApiKey,
+          model: options.llmModel,
+        }
+      : undefined;
+
   // Build configuration
   const config: LoopConfig = {
     apiBaseUrl: options.apiUrl,
@@ -210,6 +229,7 @@ async function runCommand(options: RunOptions): Promise<void> {
     sessionTimeoutMs: parseInt(options.timeout, 10),
     workingCopyMode: options.workingCopyMode as LoopConfig['workingCopyMode'],
     parallelReviews: options.parallelReviews ?? false,
+    llmProvider,
   };
 
   console.log('Loop Driver Configuration:');

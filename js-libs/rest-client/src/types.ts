@@ -193,6 +193,18 @@ export interface CreateTaskRequest {
     url: string;
   }>;
   /**
+   * LLM provider configuration (API URL, key, style).
+   *
+   * When specified, spawned agents will use this provider instead of defaults.
+   * Used to route agents through the LLM API Proxy in E2E tests.
+   */
+  llmProvider?: {
+    apiStyle: 'openai' | 'anthropic';
+    baseUrl: string;
+    apiKey: string;
+    model?: string | undefined;
+  };
+  /**
    * Task executor configuration for selecting execution mode.
    *
    * Controls whether the task is executed directly (native) or via the

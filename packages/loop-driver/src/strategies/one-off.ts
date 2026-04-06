@@ -230,6 +230,7 @@ export class OneOffStrategy implements ExecutionStrategy {
         flavor: 'ah' as const,
         nonInteractive: true,
       },
+      ...(config.llmProvider ? { llmProvider: config.llmProvider } : {}),
       labels: {
         'loop-driver': 'true',
         'loop-id': state.loopId,
