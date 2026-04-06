@@ -402,7 +402,7 @@ impl AgentExecutor {
             // Pass sockets exactly once to avoid duplicate CLI args.
             // ACP agents forward sockets internally; recorder only needs the task-manager socket.
             // Native agents rely on recorder forwarding, so include both sockets.
-            let is_acp = agent_type == "acp";
+            let is_acp = agent_type.eq_ignore_ascii_case("acp");
             if let Some(socket_name) = task_manager_socket_path {
                 cmd_parts.push("--task-manager-socket".to_string());
                 cmd_parts.push(socket_name.to_string());
