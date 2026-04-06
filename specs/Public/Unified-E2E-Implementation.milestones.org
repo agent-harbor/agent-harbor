@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Create workspace fixture with pre-built semantic index (M7)
+  :next_steps: Write definitive multi-role scenario YAML for 2-milestone loop (M8)
   :last_updated: 2026-04-07
-  :current_milestone: M7
+  :current_milestone: M8
   :status: active
   :END:
 
@@ -214,7 +214,7 @@
 
 ** M7: Workspace Fixture with Pre-Built Semantic Index
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create the seeded workspace fixture with specs, memory files, a milestone file,
