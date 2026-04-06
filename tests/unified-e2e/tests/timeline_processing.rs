@@ -137,15 +137,15 @@ async fn test_scenario_roles_config_parsed() {
         "Should have implementation role"
     );
 
+    // Verify role configs have the correct API style
+    // Note: matchHeader is no longer required — roles are identified by
+    // API key pattern (test-key-<role>) or initial prompt content matching.
     let mgr = &roles["manager_agent"];
     assert_eq!(
         mgr.llm_api_style.as_deref(),
         Some("anthropic"),
         "manager_agent should use anthropic API style"
     );
-    let mgr_header = mgr.match_header.as_ref().expect("manager_agent should have matchHeader");
-    assert_eq!(mgr_header.name, "X-AH-E2E-Role");
-    assert_eq!(mgr_header.value, "manager_agent");
 
     let imp = &roles["implementation"];
     assert_eq!(
@@ -153,9 +153,6 @@ async fn test_scenario_roles_config_parsed() {
         Some("anthropic"),
         "implementation should use anthropic API style"
     );
-    let imp_header = imp.match_header.as_ref().expect("implementation should have matchHeader");
-    assert_eq!(imp_header.name, "X-AH-E2E-Role");
-    assert_eq!(imp_header.value, "implementation");
 }
 
 #[tokio::test(flavor = "multi_thread")]

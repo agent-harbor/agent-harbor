@@ -119,25 +119,28 @@ fleet:
   mode: coordinated
   workspace_fixture: fixtures/sample-workspace
 
-# Per-role LLM API Proxy configuration (how to identify each role's requests)
+# Per-role LLM API Proxy configuration.
+# Role identification: proxy extracts role from API key pattern (test-key-<role>)
+# or initial prompt content ("You are an Implementation Agent").
+# No custom headers required — works with unmodified third-party agents.
 server:
   mode: mock
   roles:
     manager_agent:
       llmApiStyle: anthropic
-      matchHeader: { name: X-AH-E2E-Role, value: manager_agent }
+      # Identified by: API key test-key-manager_agent OR prompt "You are the Start-Up Agent"
     implementation:
       llmApiStyle: anthropic
-      matchHeader: { name: X-AH-E2E-Role, value: implementation }
+      # Identified by: API key test-key-implementation OR prompt "You are an Implementation Agent"
     coordinator:
       llmApiStyle: anthropic
-      matchHeader: { name: X-AH-E2E-Role, value: coordinator }
+      # Identified by: API key test-key-coordinator OR prompt "You are a Coordinator Agent"
     reviewer_code_quality:
       llmApiStyle: anthropic
-      matchHeader: { name: X-AH-E2E-Role, value: reviewer_code_quality }
+      # Identified by: API key test-key-reviewer_code_quality OR prompt "You are a Review Agent"
     supervisor:
       llmApiStyle: anthropic
-      matchHeader: { name: X-AH-E2E-Role, value: supervisor }
+      # Identified by: API key test-key-supervisor OR prompt "You are the Supervisor Agent"
 
 # ── Single unified timeline ───────────────────────────────────
 #
@@ -333,6 +336,45 @@ agent itself — the proxy never sees them.
 
 This is exactly how the existing single-role `ScenarioPlayer` works, with one
 additional filter: skip events whose `role` doesn't match the requesting session.
+
+### How the Proxy Identifies Roles (No Custom Headers Required)
+
+The proxy must identify which role an LLM request belongs to **without** requiring
+the agent (Claude Code, Codex, etc.) to send custom headers. Three mechanisms are
+used, in priority order:
+
+1. **API key pattern** (primary for E2E tests): The agent wrapper script sets
+   `ANTHROPIC_API_KEY=test-key-implementation`. The proxy extracts "implementation"
+   from the key prefix. This works because the REST server passes the API key through
+   to the agent process, and the agent includes it in LLM requests.
+
+2. **Initial prompt content** (fallback): The loop driver's prompt templates have
+   distinctive role identifiers: "You are an Implementation Agent", "You are a
+   Coordinator Agent", etc. The proxy matches these against the first user message
+   to identify the role. This works with any agent without wrapper changes.
+
+3. **Explicit header** (test infrastructure only): `X-AH-E2E-Role` header for
+   direct testing of the proxy without a real agent.
+
+The real execution flow:
+
+```
+1. Loop driver calls createTask() with labels: {role: "implementation", ...}
+2. REST server spawns agent process with ANTHROPIC_API_KEY=test-key-implementation
+   and ANTHROPIC_BASE_URL pointing to the LLM API Proxy
+3. Agent (Claude Code) sends LLM request with Authorization: Bearer test-key-implementation
+4. Proxy extracts "implementation" from API key → routes to implementation timeline
+5. Proxy returns the next llmResponse tagged role: implementation
+6. Agent processes response, executes tools, sends next request
+7. Proxy advances the implementation cursor, returns next response
+```
+
+This design means:
+
+- **No changes to third-party agents** — they use standard LLM API auth
+- **No custom headers** — agents don't need to know about roles
+- **Agent wrappers are minimal** — just set API key and base URL
+- **The loop driver controls the flow** — it decides when to create each role's session
 
 ## Test Orchestrator Architecture
 

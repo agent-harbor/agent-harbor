@@ -264,8 +264,11 @@ impl ScenarioPlayer {
         let scenario = self.find_scenario_for_request(request).await?;
         let scenario = scenario.clone();
 
-        // Extract role from X-AH-E2E-Role header for multi-role scenarios
-        let role = request.headers.get("x-ah-e2e-role").cloned();
+        // Determine role for multi-role scenarios using three mechanisms:
+        // 1. Explicit X-AH-E2E-Role header (test infrastructure)
+        // 2. API key pattern: "test-key-<role>" (agent wrapper scripts)
+        // 3. Initial prompt content matching against server.roles config
+        let role = self.identify_role(request, &scenario);
 
         // Get or create session for this API key
         let tool_profiles = self.tool_profiles.clone();
@@ -275,6 +278,10 @@ impl ScenarioPlayer {
             s.role = role.clone();
             s
         });
+        // Update role if session was created without one (first request didn't have enough info)
+        if session.role.is_none() {
+            session.role = role;
+        }
 
         // Process the request using the full algorithm
         let response = session.process_request(request, &scenario).await?;
@@ -836,6 +843,60 @@ impl ScenarioPlayer {
         }
 
         Ok(())
+    }
+
+    /// Identify the role for a request in a multi-role scenario.
+    ///
+    /// Three identification mechanisms, in priority order:
+    /// 1. Explicit `X-AH-E2E-Role` header (set by test infrastructure)
+    /// 2. API key pattern: keys like "test-key-implementation" → role "implementation"
+    /// 3. Initial prompt content: match "You are an Implementation Agent" etc.
+    fn identify_role(&self, request: &ProxyRequest, scenario: &Scenario) -> Option<String> {
+        // 1. Explicit header (highest priority — test infrastructure)
+        if let Some(role) = request.headers.get("x-ah-e2e-role") {
+            return Some(role.clone());
+        }
+
+        // 2. API key pattern: "test-key-<role>"
+        if let Some(api_key) = request
+            .headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .or_else(|| request.headers.get("x-api-key").map(|s| s.as_str()))
+        {
+            if let Some(role) = api_key.strip_prefix("test-key-") {
+                // Verify the role exists in the scenario's server.roles config
+                if let Some(ref server) = scenario.server {
+                    if let Some(ref roles) = server.roles {
+                        if roles.contains_key(role) {
+                            return Some(role.to_string());
+                        }
+                    }
+                }
+                // Even without server.roles config, accept the role from API key
+                return Some(role.to_string());
+            }
+        }
+
+        // 3. Initial prompt content matching against known role prompt prefixes
+        if let Some(prompt) = extract_prompt_from_request(request) {
+            let role_prefixes = [
+                ("startup", "You are the Start-Up Agent"),
+                ("manager_agent", "You are the Start-Up Agent"),
+                ("implementation", "You are an Implementation Agent"),
+                ("coordinator", "You are a Coordinator Agent"),
+                ("reviewer", "You are a Review Agent"),
+                ("supervisor", "You are the Supervisor Agent"),
+            ];
+
+            for (role, prefix) in &role_prefixes {
+                if prompt.contains(prefix) {
+                    return Some(role.to_string());
+                }
+            }
+        }
+
+        None
     }
 
     /// Find the appropriate scenario for a request

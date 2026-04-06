@@ -12,14 +12,8 @@ server:
   roles:
     manager_agent:
       llmApiStyle: anthropic
-      matchHeader:
-        name: X-AH-E2E-Role
-        value: manager_agent
     implementation:
       llmApiStyle: anthropic
-      matchHeader:
-        name: X-AH-E2E-Role
-        value: implementation
 
 timeline:
   # User sends task via Slack
