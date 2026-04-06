@@ -5,9 +5,9 @@ use crate::{
     Result, ScenarioError,
     model::{
         AgentEditsData, AgentFileReadsData, AgentPermissionRequestData, AgentPlanData,
-        AssertionData, ErrorData, ResponseElement, Scenario, SetModeData, SetModelData,
-        TimelineEvent, ToolUseData, UserInputEntry, extract_prompt_from_input_content,
-        extract_text_from_content_block,
+        AssertionData, ChannelInboundData, ErrorData, PresenceChangeData, ResponseElement,
+        Scenario, SetModeData, SetModelData, TimelineEvent, ToolUseData, UserInputEntry,
+        extract_prompt_from_input_content, extract_text_from_content_block,
     },
 };
 use serde_yaml::Value;
@@ -42,8 +42,8 @@ impl PlaybackIterator {
             value: "running".into(),
         });
 
-        for event in &scenario.timeline {
-            builder.process_event(event)?;
+        for tagged in &scenario.timeline {
+            builder.process_event(&tagged.event)?;
         }
 
         if !builder.completed {
@@ -136,6 +136,12 @@ pub enum PlaybackEventKind {
     AgentPermissionRequest {
         data: AgentPermissionRequestData,
         meta: Option<serde_yaml::Value>,
+    },
+    ChannelInbound {
+        data: ChannelInboundData,
+    },
+    PresenceChange {
+        data: PresenceChangeData,
     },
 }
 
@@ -237,6 +243,16 @@ impl TimelineBuilder {
                 self.push_event(PlaybackEventKind::AgentPermissionRequest {
                     data: agent_permission_request.clone(),
                     meta: meta.clone(),
+                });
+            }
+            TimelineEvent::ChannelInbound { channel_inbound } => {
+                self.push_event(PlaybackEventKind::ChannelInbound {
+                    data: channel_inbound.clone(),
+                });
+            }
+            TimelineEvent::PresenceChange { presence_change } => {
+                self.push_event(PlaybackEventKind::PresenceChange {
+                    data: presence_change.clone(),
                 });
             }
         }

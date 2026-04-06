@@ -802,8 +802,8 @@ impl ScenarioPlayer {
 
     /// Validate scenario structure and constraints
     fn validate_scenario(scenario: &Scenario) -> Result<()> {
-        for event in &scenario.timeline {
-            if let TimelineEvent::LlmResponse { llm_response, .. } = event {
+        for tagged in &scenario.timeline {
+            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
                 let mut has_thinking = false;
                 let mut has_assistant = false;
 
@@ -960,7 +960,7 @@ impl ScenarioSession {
             let has_session_boundary = scenario
                 .timeline
                 .iter()
-                .any(|event| matches!(event, TimelineEvent::SessionStart { .. }));
+                .any(|tagged| matches!(&tagged.event, TimelineEvent::SessionStart { .. }));
 
             if has_session_boundary {
                 // For session load scenarios, mark the session as loaded and return success
@@ -1055,7 +1055,7 @@ impl ScenarioSession {
             scenario
                 .timeline
                 .iter()
-                .position(|event| matches!(event, TimelineEvent::SessionStart { .. }))
+                .position(|tagged| matches!(&tagged.event, TimelineEvent::SessionStart { .. }))
                 .map(|idx| idx + 1) // Start after the sessionStart event
                 .unwrap_or(0)
         } else {
@@ -1063,8 +1063,8 @@ impl ScenarioSession {
         };
 
         // Scan timeline from the appropriate starting point to find matching userInput
-        for (idx, event) in scenario.timeline.iter().enumerate().skip(start_index) {
-            if let TimelineEvent::UserInputs { user_inputs } = event {
+        for (idx, tagged) in scenario.timeline.iter().enumerate().skip(start_index) {
+            if let TimelineEvent::UserInputs { user_inputs } = &tagged.event {
                 if self.user_input_entries_match(user_inputs, &user_content) {
                     return self.llm_response_after_index(scenario, idx, client_format, streaming);
                 }
@@ -1084,7 +1084,9 @@ impl ScenarioSession {
         streaming: bool,
     ) -> Result<ProxyResponse> {
         for next_idx in (idx + 1)..scenario.timeline.len() {
-            if let TimelineEvent::LlmResponse { llm_response, .. } = &scenario.timeline[next_idx] {
+            if let TimelineEvent::LlmResponse { llm_response, .. } =
+                &scenario.timeline[next_idx].event
+            {
                 let mut response_parts = Vec::new();
                 for element in llm_response {
                     match element {
@@ -1104,7 +1106,7 @@ impl ScenarioSession {
                 // included in the LLM response when tool events follow immediately.
                 let mut look_ahead_idx = next_idx + 1;
                 while look_ahead_idx < scenario.timeline.len() {
-                    match &scenario.timeline[look_ahead_idx] {
+                    match &scenario.timeline[look_ahead_idx].event {
                         TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
                             response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
                             look_ahead_idx += 1;
@@ -1143,8 +1145,8 @@ impl ScenarioSession {
         let tool_content = self.extract_last_tool_content(request)?;
 
         // Scan timeline to find matching agentToolUse and its following llmResponse
-        for (idx, event) in scenario.timeline.iter().enumerate() {
-            if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        for (idx, tagged) in scenario.timeline.iter().enumerate() {
+            if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event {
                 let agent_yaml = serde_yaml::to_value(agent_tool_use)?;
                 if self.tool_execution_matches(&agent_yaml, &tool_content)? {
                     return self.llm_response_after_index(scenario, idx, client_format, streaming);
@@ -1356,8 +1358,8 @@ impl ScenarioSession {
         streaming: bool,
     ) -> Result<ProxyResponse> {
         while self.current_event_index < scenario.timeline.len() {
-            let event = &scenario.timeline[self.current_event_index];
-            match event {
+            let tagged = &scenario.timeline[self.current_event_index];
+            match &tagged.event {
                 TimelineEvent::LlmResponse { llm_response, .. } => {
                     let mut response_parts = Vec::new();
                     for element in llm_response {

@@ -955,6 +955,28 @@ impl ScenarioSessionStore {
                     ),
                 )?;
             }
+            PlaybackEventKind::ChannelInbound { data } => {
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("channel inbound: {:?}", data),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
+            PlaybackEventKind::PresenceChange { data } => {
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("presence change: {:?}", data),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
         }
         Ok(())
     }

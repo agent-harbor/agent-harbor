@@ -22,8 +22,11 @@ pub struct Scenario {
     pub acp: Option<AcpConfig>,
     #[serde(default)]
     pub rules: Option<Rules>,
+    /// Fleet configuration for multi-executor scenarios.
     #[serde(default)]
-    pub timeline: Vec<TimelineEvent>,
+    pub fleet: Option<FleetConfig>,
+    #[serde(default)]
+    pub timeline: Vec<TaggedTimelineEvent>,
     pub expect: Option<ExpectConfig>,
 }
 
@@ -37,8 +40,8 @@ impl Scenario {
         let mut first_after_boundary: Option<String> = None;
         let mut after_session_start = false;
 
-        for event in &self.timeline {
-            match event {
+        for tagged in &self.timeline {
+            match &tagged.event {
                 TimelineEvent::SessionStart { .. } => {
                     after_session_start = true;
                     first_after_boundary = None; // Reset when we hit a new boundary
@@ -78,8 +81,8 @@ impl Scenario {
         let mut session_start_meta: Option<&serde_yaml::Value> = None;
         let mut after_boundary = false;
 
-        for event in &self.timeline {
-            match event {
+        for tagged in &self.timeline {
+            match &tagged.event {
                 TimelineEvent::SessionStart {
                     session_start: data,
                     meta,
@@ -92,9 +95,9 @@ impl Scenario {
                 }
                 _ => {
                     if after_boundary {
-                        live.push(event);
+                        live.push(&tagged.event);
                     } else {
-                        historical.push(event);
+                        historical.push(&tagged.event);
                     }
                 }
             }
@@ -136,8 +139,8 @@ impl Scenario {
         }
 
         // Validate content blocks in timeline
-        for event in &self.timeline {
-            match event {
+        for tagged in &self.timeline {
+            match &tagged.event {
                 TimelineEvent::UserInputs { user_inputs, .. } => {
                     for input in user_inputs {
                         // Validate _meta field if present
@@ -437,6 +440,23 @@ pub struct ServerConfig {
     pub mode: Option<String>,
     pub llm_api_style: Option<String>,
     pub coalesce_thinking_with_tool_use: Option<bool>,
+    /// Per-role LLM API Proxy configuration for multi-role scenarios.
+    #[serde(default)]
+    pub roles: Option<HashMap<String, RoleConfig>>,
+}
+
+/// Per-role LLM API configuration for multi-role scenarios.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleConfig {
+    pub llm_api_style: Option<String>,
+    pub match_header: Option<MatchHeaderConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MatchHeaderConfig {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -508,6 +528,74 @@ pub struct AcpModelInfo {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+}
+
+/// Channel inbound event — simulates a user message arriving on a channel.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelInboundData {
+    pub channel: String,
+    pub content: String,
+    #[serde(default)]
+    pub sender: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
+/// Presence change event — simulates user switching active channel.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceChangeData {
+    pub active_channel: String,
+}
+
+/// Fleet configuration for multi-executor scenarios.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetConfig {
+    pub shape: HashMap<String, FleetShapeEntry>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub workspace_fixture: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FleetShapeEntry {
+    pub min: u32,
+    pub max: u32,
+}
+
+/// Channel outbound assertion data.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelOutboundAssertion {
+    pub channel: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub content_contains: Option<String>,
+}
+
+/// A timeline event optionally tagged with a role for multi-role scenarios.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaggedTimelineEvent {
+    /// Optional role identifier for multi-role scenarios.
+    /// When present, this event is consumed only by the agent session
+    /// assigned to this role. When absent, the event is processed by
+    /// the test harness (assertions, channel events, etc.).
+    #[serde(default)]
+    pub role: Option<String>,
+
+    /// The actual timeline event.
+    #[serde(flatten)]
+    pub event: TimelineEvent,
+}
+
+impl From<TimelineEvent> for TaggedTimelineEvent {
+    fn from(event: TimelineEvent) -> Self {
+        Self { role: None, event }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -608,6 +696,16 @@ pub enum TimelineEvent {
     },
     Merge {
         merge: bool,
+    },
+    /// Simulated channel inbound message (unified E2E test)
+    ChannelInbound {
+        #[serde(rename = "channelInbound")]
+        channel_inbound: ChannelInboundData,
+    },
+    /// Simulated presence change (unified E2E test)
+    PresenceChange {
+        #[serde(rename = "presenceChange")]
+        presence_change: PresenceChangeData,
     },
     Complete {
         complete: bool,
@@ -876,6 +974,7 @@ pub struct AssertionData {
     pub json: Option<JsonAssertions>,
     pub git: Option<GitAssertions>,
     pub acp: Option<AcpAssertions>,
+    pub channel_outbound: Option<ChannelOutboundAssertion>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

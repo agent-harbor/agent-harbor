@@ -433,14 +433,18 @@ timeline:
             ah: None,
             server: None,
             acp: Some(valid_config),
-            timeline: vec![TimelineEvent::SessionStart {
-                meta: None,
-                session_start: SessionStartData {
-                    session_id: None,
-                    expected_prompt_response: None,
-                },
-            }],
+            timeline: vec![
+                TimelineEvent::SessionStart {
+                    meta: None,
+                    session_start: SessionStartData {
+                        session_id: None,
+                        expected_prompt_response: None,
+                    },
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -471,6 +475,7 @@ timeline:
             acp: Some(invalid_config),
             timeline: vec![],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -500,13 +505,17 @@ timeline:
             ah: None,
             server: None,
             acp: Some(config_without_unstable),
-            timeline: vec![TimelineEvent::SetModel {
-                meta: None,
-                set_model: SetModelData {
-                    model_id: "claude-3-sonnet".to_string(),
-                },
-            }],
+            timeline: vec![
+                TimelineEvent::SetModel {
+                    meta: None,
+                    set_model: SetModelData {
+                        model_id: "claude-3-sonnet".to_string(),
+                    },
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -530,13 +539,17 @@ timeline:
             ah: None,
             server: None,
             acp: Some(config_with_unstable),
-            timeline: vec![TimelineEvent::SetModel {
-                meta: None,
-                set_model: SetModelData {
-                    model_id: "claude-3-sonnet".to_string(),
-                },
-            }],
+            timeline: vec![
+                TimelineEvent::SetModel {
+                    meta: None,
+                    set_model: SetModelData {
+                        model_id: "claude-3-sonnet".to_string(),
+                    },
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -573,11 +586,15 @@ timeline:
             ah: None,
             server: None,
             acp: None,
-            timeline: vec![TimelineEvent::AgentPermissionRequest {
-                agent_permission_request: request_data,
-                meta: None,
-            }],
+            timeline: vec![
+                TimelineEvent::AgentPermissionRequest {
+                    agent_permission_request: request_data,
+                    meta: None,
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -728,21 +745,25 @@ timeline:
             server: None,
             acp: None,
             rules: None,
-            timeline: vec![TimelineEvent::Initialize {
-                initialize: InitializeData {
-                    protocol_version: 1,
-                    client_capabilities: ClientCapabilities {
-                        fs: Some(FilesystemCapabilities {
-                            read_text_file: Some(true),
-                            write_text_file: Some(true),
-                        }),
-                        terminal: Some(true),
+            fleet: None,
+            timeline: vec![
+                TimelineEvent::Initialize {
+                    initialize: InitializeData {
+                        protocol_version: 1,
+                        client_capabilities: ClientCapabilities {
+                            fs: Some(FilesystemCapabilities {
+                                read_text_file: Some(true),
+                                write_text_file: Some(true),
+                            }),
+                            terminal: Some(true),
+                        },
+                        client_info: None,
+                        meta: Some(serde_yaml::Value::String("oops".into())),
+                        expected_response: None,
                     },
-                    client_info: None,
-                    meta: Some(serde_yaml::Value::String("oops".into())),
-                    expected_response: None,
-                },
-            }],
+                }
+                .into(),
+            ],
             expect: None,
         };
 
@@ -783,16 +804,20 @@ timeline:
             ah: None,
             server: None,
             acp: Some(baseline_config),
-            timeline: vec![TimelineEvent::LlmResponse {
-                meta: None,
-                llm_response: vec![ResponseElement::Assistant {
-                    assistant: vec![AssistantStep {
-                        relative_time: 100,
-                        content: ContentBlock::Text("Hello world".to_string()),
+            timeline: vec![
+                TimelineEvent::LlmResponse {
+                    meta: None,
+                    llm_response: vec![ResponseElement::Assistant {
+                        assistant: vec![AssistantStep {
+                            relative_time: 100,
+                            content: ContentBlock::Text("Hello world".to_string()),
+                        }],
                     }],
-                }],
-            }],
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -837,8 +862,9 @@ timeline:
                     meta: None,
                     expected_response: None,
                 }],
-            }],
+            }.into()],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -866,8 +892,9 @@ timeline:
                     meta: None,
                     expected_response: None,
                 }],
-            }],
+            }.into()],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -911,6 +938,7 @@ timeline:
             acp: Some(sse_config),
             timeline: vec![],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -949,6 +977,7 @@ timeline:
             acp: Some(http_only_config),
             timeline: vec![],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -983,6 +1012,7 @@ timeline:
             }),
             timeline: vec![],
             rules: None,
+            fleet: None,
             expect: None,
         };
         assert!(scenario_missing_boundary.validate_acp_requirements().is_err());
@@ -1007,14 +1037,18 @@ timeline:
                 unstable: None,
                 models: None,
             }),
-            timeline: vec![TimelineEvent::SessionStart {
-                meta: None,
-                session_start: SessionStartData {
-                    session_id: None,
-                    expected_prompt_response: None,
-                },
-            }],
+            timeline: vec![
+                TimelineEvent::SessionStart {
+                    meta: None,
+                    session_start: SessionStartData {
+                        session_id: None,
+                        expected_prompt_response: None,
+                    },
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
         assert!(scenario_missing_capability.validate_acp_requirements().is_err());
@@ -1039,14 +1073,18 @@ timeline:
                 unstable: None,
                 models: None,
             }),
-            timeline: vec![TimelineEvent::SessionStart {
-                meta: None,
-                session_start: SessionStartData {
-                    session_id: Some("sess-1".into()),
-                    expected_prompt_response: None,
-                },
-            }],
+            timeline: vec![
+                TimelineEvent::SessionStart {
+                    meta: None,
+                    session_start: SessionStartData {
+                        session_id: Some("sess-1".into()),
+                        expected_prompt_response: None,
+                    },
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
         assert!(scenario_aligned.validate_acp_requirements().is_ok());
@@ -1166,15 +1204,16 @@ timeline:
                         meta: None,
                         expected_response: None,
                     }],
-                },
+                }.into(),
                 TimelineEvent::SetModel {
         meta: None,
                     set_model: model::SetModelData {
                         model_id: "claude-3-sonnet".to_string(),
                     },
-                },
+                }.into(),
             ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -1202,8 +1241,9 @@ timeline:
                     meta: None,
                     expected_response: None,
                 }],
-            }],
+            }.into()],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -1247,31 +1287,38 @@ timeline:
                 unstable: None,
                 models: None,
             }),
-            timeline: vec![TimelineEvent::LlmResponse {
-                meta: None,
-                llm_response: vec![ResponseElement::Assistant {
-                    assistant: vec![AssistantStep {
-                        relative_time: 0,
-                        content: ContentBlock::Rich(image_block.clone()),
+            timeline: vec![
+                TimelineEvent::LlmResponse {
+                    meta: None,
+                    llm_response: vec![ResponseElement::Assistant {
+                        assistant: vec![AssistantStep {
+                            relative_time: 0,
+                            content: ContentBlock::Rich(image_block.clone()),
+                        }],
                     }],
-                }],
-            }],
+                }
+                .into(),
+            ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
         assert!(scenario_without_image_cap.validate_acp_requirements().is_err());
 
         let scenario_with_image_cap = Scenario {
-            timeline: vec![TimelineEvent::LlmResponse {
-                meta: None,
-                llm_response: vec![ResponseElement::Assistant {
-                    assistant: vec![AssistantStep {
-                        relative_time: 0,
-                        content: ContentBlock::Rich(image_block),
+            timeline: vec![
+                TimelineEvent::LlmResponse {
+                    meta: None,
+                    llm_response: vec![ResponseElement::Assistant {
+                        assistant: vec![AssistantStep {
+                            relative_time: 0,
+                            content: ContentBlock::Rich(image_block),
+                        }],
                     }],
-                }],
-            }],
+                }
+                .into(),
+            ],
             ..scenario_without_image_cap.clone()
         };
 
@@ -1316,19 +1363,23 @@ timeline:
             timeline: vec![
                 TimelineEvent::Status {
                     status: "before".into(),
-                },
+                }
+                .into(),
                 TimelineEvent::SessionStart {
                     meta: Some(Value::String("meta".into())),
                     session_start: model::SessionStartData {
                         session_id: Some("sess".into()),
                         expected_prompt_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::Status {
                     status: "after".into(),
-                },
+                }
+                .into(),
             ],
             rules: None,
+            fleet: None,
             expect: None,
         };
 
@@ -1428,15 +1479,19 @@ timeline: []
             server: None,
             acp: None,
             rules: None,
-            timeline: vec![TimelineEvent::AgentFileReads {
-                agent_file_reads: AgentFileReadsData {
-                    files: vec![FileReadSpec {
-                        path: "/tmp/test".to_string(),
-                        expected_content: None,
-                    }],
-                },
-                meta: Some(serde_yaml::Value::String("not a map".into())),
-            }],
+            fleet: None,
+            timeline: vec![
+                TimelineEvent::AgentFileReads {
+                    agent_file_reads: AgentFileReadsData {
+                        files: vec![FileReadSpec {
+                            path: "/tmp/test".to_string(),
+                            expected_content: None,
+                        }],
+                    },
+                    meta: Some(serde_yaml::Value::String("not a map".into())),
+                }
+                .into(),
+            ],
             expect: None,
         };
 
@@ -1527,5 +1582,313 @@ mimeType: audio/wav
             }
             _ => panic!("Expected Rich variant"),
         }
+    }
+
+    // ---- M26: Role Tags & Channel Events tests ----
+
+    /// Verifies that a multi-role scenario YAML with role-tagged events parses correctly.
+    #[test]
+    fn test_multi_role_scenario_parse() {
+        let yaml = r#"
+name: multi-role-e2e
+server:
+  llmApiStyle: anthropic
+  roles:
+    manager:
+      llmApiStyle: anthropic
+      matchHeader:
+        name: X-AH-E2E-Role
+        value: manager
+    implementation:
+      llmApiStyle: openai
+      matchHeader:
+        name: X-AH-E2E-Role
+        value: implementation
+fleet:
+  shape:
+    claude:
+      min: 1
+      max: 3
+    opencode:
+      min: 1
+      max: 1
+  mode: local
+  workspaceFixture: basic-repo
+timeline:
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll delegate this task"
+  - channelInbound:
+      channel: slack
+      content: "New task assigned"
+      sender: user-1
+      threadId: thread-123
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: "Working on the implementation"
+  - presenceChange:
+      activeChannel: telegram
+  - role: manager
+    agentToolUse:
+      toolName: listTasks
+      args: {}
+      result: "2 tasks pending"
+      status: ok
+  - assert:
+      text:
+        contains:
+          - "delegate"
+      channelOutbound:
+        channel: slack
+        contentContains: "status update"
+  - complete: true
+"#;
+        let scenario: Scenario = serde_yaml::from_str(yaml).expect("parse multi-role scenario");
+        assert_eq!(scenario.name, "multi-role-e2e");
+
+        // Verify server.roles parsed
+        let server = scenario.server.as_ref().expect("server config");
+        let roles = server.roles.as_ref().expect("roles config");
+        assert_eq!(roles.len(), 2);
+        assert!(roles.contains_key("manager"));
+        assert!(roles.contains_key("implementation"));
+        let manager_role = &roles["manager"];
+        assert_eq!(manager_role.llm_api_style.as_deref(), Some("anthropic"));
+        let mh = manager_role.match_header.as_ref().expect("matchHeader");
+        assert_eq!(mh.name, "X-AH-E2E-Role");
+        assert_eq!(mh.value, "manager");
+        let impl_role = &roles["implementation"];
+        assert_eq!(impl_role.llm_api_style.as_deref(), Some("openai"));
+
+        // Verify fleet config parsed
+        let fleet = scenario.fleet.as_ref().expect("fleet config");
+        assert_eq!(fleet.shape.len(), 2);
+        assert_eq!(fleet.shape["claude"].min, 1);
+        assert_eq!(fleet.shape["claude"].max, 3);
+        assert_eq!(fleet.mode.as_deref(), Some("local"));
+        assert_eq!(fleet.workspace_fixture.as_deref(), Some("basic-repo"));
+
+        // Verify timeline events and role tags
+        assert_eq!(scenario.timeline.len(), 7);
+
+        // Event 0: role=manager llmResponse
+        assert_eq!(scenario.timeline[0].role.as_deref(), Some("manager"));
+        assert!(matches!(
+            &scenario.timeline[0].event,
+            TimelineEvent::LlmResponse { .. }
+        ));
+
+        // Event 1: channelInbound (no role)
+        assert!(scenario.timeline[1].role.is_none());
+        match &scenario.timeline[1].event {
+            TimelineEvent::ChannelInbound { channel_inbound } => {
+                assert_eq!(channel_inbound.channel, "slack");
+                assert_eq!(channel_inbound.content, "New task assigned");
+                assert_eq!(channel_inbound.sender.as_deref(), Some("user-1"));
+                assert_eq!(channel_inbound.thread_id.as_deref(), Some("thread-123"));
+            }
+            other => panic!("Expected ChannelInbound, got {:?}", other),
+        }
+
+        // Event 2: role=implementation llmResponse
+        assert_eq!(scenario.timeline[2].role.as_deref(), Some("implementation"));
+        assert!(matches!(
+            &scenario.timeline[2].event,
+            TimelineEvent::LlmResponse { .. }
+        ));
+
+        // Event 3: presenceChange (no role)
+        assert!(scenario.timeline[3].role.is_none());
+        match &scenario.timeline[3].event {
+            TimelineEvent::PresenceChange { presence_change } => {
+                assert_eq!(presence_change.active_channel, "telegram");
+            }
+            other => panic!("Expected PresenceChange, got {:?}", other),
+        }
+
+        // Event 4: role=manager agentToolUse
+        assert_eq!(scenario.timeline[4].role.as_deref(), Some("manager"));
+        assert!(matches!(
+            &scenario.timeline[4].event,
+            TimelineEvent::AgentToolUse { .. }
+        ));
+
+        // Event 5: assert with channelOutbound
+        assert!(scenario.timeline[5].role.is_none());
+        match &scenario.timeline[5].event {
+            TimelineEvent::Assert { assert } => {
+                let co = assert.channel_outbound.as_ref().expect("channelOutbound assertion");
+                assert_eq!(co.channel, "slack");
+                assert_eq!(co.content_contains.as_deref(), Some("status update"));
+            }
+            other => panic!("Expected Assert, got {:?}", other),
+        }
+
+        // Event 6: complete
+        assert!(matches!(
+            &scenario.timeline[6].event,
+            TimelineEvent::Complete { .. }
+        ));
+    }
+
+    /// Verifies that existing single-role scenarios still load unchanged (backwards compat).
+    #[test]
+    fn test_single_role_scenario_backwards_compat() {
+        // Re-use the existing SAMPLE constant which has no role fields
+        let scenario: Scenario = serde_yaml::from_str(SAMPLE).expect("parse single-role scenario");
+        assert_eq!(scenario.name, "demo");
+        assert_eq!(scenario.timeline.len(), 5);
+
+        // All events should have role = None
+        for tagged in &scenario.timeline {
+            assert!(
+                tagged.role.is_none(),
+                "Expected no role for single-role scenario, but got {:?}",
+                tagged.role
+            );
+        }
+
+        // Verify events parse correctly
+        assert!(matches!(
+            &scenario.timeline[0].event,
+            TimelineEvent::LlmResponse { .. }
+        ));
+        assert!(matches!(
+            &scenario.timeline[1].event,
+            TimelineEvent::AgentToolUse { .. }
+        ));
+        assert!(matches!(
+            &scenario.timeline[2].event,
+            TimelineEvent::AdvanceMs { .. }
+        ));
+        assert!(matches!(
+            &scenario.timeline[3].event,
+            TimelineEvent::LlmResponse { .. }
+        ));
+        assert!(matches!(
+            &scenario.timeline[4].event,
+            TimelineEvent::Complete { .. }
+        ));
+
+        // Verify the CONTROL scenario also loads
+        let control: Scenario = serde_yaml::from_str(CONTROL).expect("parse control scenario");
+        assert_eq!(control.timeline.len(), 6);
+        for tagged in &control.timeline {
+            assert!(tagged.role.is_none());
+        }
+    }
+
+    /// Verifies ChannelInbound event parsing with minimal and full fields.
+    #[test]
+    fn test_channel_inbound_parsing() {
+        let yaml = r#"
+name: channel-test
+timeline:
+  - channelInbound:
+      channel: slack
+      content: "Hello"
+  - channelInbound:
+      channel: telegram
+      content: "Full message"
+      sender: bot-user
+      threadId: t-456
+"#;
+        let scenario: Scenario = serde_yaml::from_str(yaml).expect("parse channel scenario");
+        assert_eq!(scenario.timeline.len(), 2);
+
+        // Minimal channelInbound
+        match &scenario.timeline[0].event {
+            TimelineEvent::ChannelInbound { channel_inbound } => {
+                assert_eq!(channel_inbound.channel, "slack");
+                assert_eq!(channel_inbound.content, "Hello");
+                assert!(channel_inbound.sender.is_none());
+                assert!(channel_inbound.thread_id.is_none());
+            }
+            other => panic!("Expected ChannelInbound, got {:?}", other),
+        }
+
+        // Full channelInbound
+        match &scenario.timeline[1].event {
+            TimelineEvent::ChannelInbound { channel_inbound } => {
+                assert_eq!(channel_inbound.channel, "telegram");
+                assert_eq!(channel_inbound.content, "Full message");
+                assert_eq!(channel_inbound.sender.as_deref(), Some("bot-user"));
+                assert_eq!(channel_inbound.thread_id.as_deref(), Some("t-456"));
+            }
+            other => panic!("Expected ChannelInbound, got {:?}", other),
+        }
+    }
+
+    /// Verifies PresenceChange event parsing.
+    #[test]
+    fn test_presence_change_parsing() {
+        let yaml = r#"
+name: presence-test
+timeline:
+  - presenceChange:
+      activeChannel: telegram
+"#;
+        let scenario: Scenario = serde_yaml::from_str(yaml).expect("parse presence scenario");
+        assert_eq!(scenario.timeline.len(), 1);
+        match &scenario.timeline[0].event {
+            TimelineEvent::PresenceChange { presence_change } => {
+                assert_eq!(presence_change.active_channel, "telegram");
+            }
+            other => panic!("Expected PresenceChange, got {:?}", other),
+        }
+    }
+
+    /// Verifies server.roles config parsing.
+    #[test]
+    fn test_server_roles_config() {
+        let yaml = r#"
+name: roles-config
+server:
+  llmApiStyle: anthropic
+  roles:
+    alpha:
+      llmApiStyle: anthropic
+      matchHeader:
+        name: X-Role
+        value: alpha
+    beta:
+      llmApiStyle: openai
+timeline: []
+"#;
+        let scenario: Scenario = serde_yaml::from_str(yaml).expect("parse roles config");
+        let server = scenario.server.unwrap();
+        let roles = server.roles.unwrap();
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles["alpha"].llm_api_style.as_deref(), Some("anthropic"));
+        assert_eq!(roles["beta"].llm_api_style.as_deref(), Some("openai"));
+        let header = roles["alpha"].match_header.as_ref().unwrap();
+        assert_eq!(header.name, "X-Role");
+    }
+
+    /// Verifies fleet config parsing.
+    #[test]
+    fn test_fleet_config() {
+        let yaml = r#"
+name: fleet-test
+fleet:
+  shape:
+    worker:
+      min: 2
+      max: 5
+  mode: docker
+  workspaceFixture: monorepo
+timeline: []
+"#;
+        let scenario: Scenario = serde_yaml::from_str(yaml).expect("parse fleet config");
+        let fleet = scenario.fleet.unwrap();
+        assert_eq!(fleet.shape.len(), 1);
+        assert_eq!(fleet.shape["worker"].min, 2);
+        assert_eq!(fleet.shape["worker"].max, 5);
+        assert_eq!(fleet.mode.as_deref(), Some("docker"));
+        assert_eq!(fleet.workspace_fixture.as_deref(), Some("monorepo"));
     }
 }

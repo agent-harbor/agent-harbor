@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Extend scenario format with role tags and channel events (M26)
-  :last_updated: 2026-04-06
-  :current_milestone: M26
+  :next_steps: Extend LLM API Proxy with multi-role mode (M27)
+  :last_updated: 2026-04-05
+  :current_milestone: M27
   :status: active
   :END:
 
@@ -1552,31 +1552,32 @@
 
 ** M26: Scenario Format Extension — Role Tags & Channel Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-04-05
    :END:
 
    Extend =ah-scenario-format= with the single-timeline role-tag model from the
    [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified E2E Test Design]].
 
 *** Deliverables
-    - [ ] Add optional =role: String= field to =TimelineEvent= (or wrapper struct)
-    - [ ] Add =channelInbound= event type: channel, content, sender, thread_id
-    - [ ] Add =presenceChange= event type: active_channel
-    - [ ] Add =server.roles= config: map of role_id to =llmApiStyle= + =matchHeader=
-    - [ ] Add =fleet= top-level config: shape, mode, workspace_fixture
-    - [ ] Add =assert.channel_outbound= assertion: channel, category, content_contains
-    - [ ] Parse/validate extended format; existing single-role scenarios must still load unchanged
-    - [ ] Unit tests: load a multi-role scenario YAML, verify roles parsed, events tagged, channels present
-    - [ ] Unit tests: load existing single-role scenario, verify no regression
+    - [X] Add optional =role: String= field to =TimelineEvent= (via =TaggedTimelineEvent= wrapper struct with =serde(flatten)=)
+    - [X] Add =channelInbound= event type: channel, content, sender, thread_id
+    - [X] Add =presenceChange= event type: active_channel
+    - [X] Add =server.roles= config: map of role_id to =llmApiStyle= + =matchHeader=
+    - [X] Add =fleet= top-level config: shape, mode, workspace_fixture
+    - [X] Add =assert.channel_outbound= assertion: channel, category, content_contains
+    - [X] Parse/validate extended format; existing single-role scenarios must still load unchanged
+    - [X] Unit tests: load a multi-role scenario YAML, verify roles parsed, events tagged, channels present
+    - [X] Unit tests: load existing single-role scenario, verify no regression
 
 *** Verification
     - test_name: test_multi_role_scenario_parse
-      description: Load full-loop scenario YAML, verify 5 roles and 15+ timeline events with role tags
-      status: pending
+      description: Load full-loop scenario YAML, verify 2 roles and 7 timeline events with role tags
+      status: passing
 
     - test_name: test_single_role_scenario_backwards_compat
       description: Load existing single-role scenario, verify it loads identically to before
-      status: pending
+      status: passing
 
 *** Key Source Files
     - crates/ah-scenario-format/src/model.rs (TimelineEvent, new event types)

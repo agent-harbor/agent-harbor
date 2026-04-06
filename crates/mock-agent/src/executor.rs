@@ -623,7 +623,7 @@ impl ScenarioExecutor {
         mcp_servers_override: Option<serde_json::Value>,
     ) -> AcpTranscript {
         let playbook = self.build_playbook();
-        let init_event = self.scenario.timeline.iter().find_map(|ev| match ev {
+        let init_event = self.scenario.timeline.iter().find_map(|ev| match &ev.event {
             TimelineEvent::Initialize { initialize } => Some(initialize),
             _ => None,
         });
@@ -680,8 +680,8 @@ impl ScenarioExecutor {
 
         // Execute timeline events in simulation mode
         let timeline = self.scenario.timeline.clone();
-        for event in &timeline {
-            self.simulate_event(event).await?;
+        for tagged in &timeline {
+            self.simulate_event(&tagged.event).await?;
         }
 
         tracing::info!("Scenario simulation completed");
@@ -1407,7 +1407,9 @@ fn push_actions_for_event(
         | TimelineEvent::Complete { .. }
         | TimelineEvent::Merge { .. }
         | TimelineEvent::Assert { .. }
-        | TimelineEvent::Screenshot { .. } => {}
+        | TimelineEvent::Screenshot { .. }
+        | TimelineEvent::ChannelInbound { .. }
+        | TimelineEvent::PresenceChange { .. } => {}
     }
 }
 
