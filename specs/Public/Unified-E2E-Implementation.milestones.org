@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Write definitive multi-role scenario YAML for 2-milestone loop (M8)
-  :last_updated: 2026-04-07
-  :current_milestone: M8
+  :next_steps: Implement process orchestrator for real server + executors (M9)
+  :last_updated: 2026-04-05
+  :current_milestone: M9
   :status: active
   :END:
 
@@ -239,7 +239,7 @@
 
 ** M8: Complete Multi-Role Scenario for 2-Milestone Loop
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Write the definitive scenario YAML that drives the full 2-milestone loop
@@ -247,15 +247,15 @@
    the loop driver's TypeScript prompt templates expect.
 
 *** Deliverables
-    - [ ] Manager Agent responses: explore workspace, read memory, query index, select PLANNING
-    - [ ] Implementation responses (M0): read milestone file, write greeting.py, write tests, run fleet pytest, update milestone
-    - [ ] Coordinator responses (M0): analyze changes, select code_quality reviewer
-    - [ ] Reviewer responses (M0): review code, approve
-    - [ ] Supervisor responses (M0): CONTINUE_DEVELOPMENT
-    - [ ] Implementation responses (M1): write farewell.py, run fleet pytest, update milestone
-    - [ ] Coordinator + reviewer + supervisor responses (M1): approve, DEVELOPMENT_COMPLETE
-    - [ ] Channel events: Slack inbound, presence change to Telegram
-    - [ ] Verify scenario parses with existing format tests
+    - [x] Manager Agent responses: explore workspace, read memory, query index, select PLANNING
+    - [x] Implementation responses (M0): read milestone file, write greeting.py, write tests, run fleet pytest
+    - [x] Coordinator responses (M0): analyze changes, select code_quality reviewer
+    - [x] Reviewer responses (M0): review code, approve
+    - [x] Supervisor responses (M0): request_feedback, then CONTINUE_DEVELOPMENT
+    - [x] Implementation responses (M1): write farewell.py, write tests, run fleet pytest
+    - [x] Coordinator + reviewer + supervisor responses (M1): approve, DEVELOPMENT_COMPLETE
+    - [x] Channel events: presenceChange to Telegram between M0 and M1
+    - [x] Verify scenario parses with existing format tests
 
 *** Verification
     - test_name: test_ultimate_scenario_parses
