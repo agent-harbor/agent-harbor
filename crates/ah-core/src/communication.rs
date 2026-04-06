@@ -982,3 +982,141 @@ mod tests {
         assert!(router.route_inbound(msg).is_none());
     }
 }
+
+/// Integration tests exercising the full notification pipeline.
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::heartbeat::{HeartbeatConfig, HeartbeatResult, HeartbeatScheduler};
+    use crate::status_reporter::StatusReporter;
+    use crate::webui_channel::WebUiChannel;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_full_pipeline_status_to_webui() {
+        // Create WebUI channel with broadcast
+        let (webui, mut receiver) = WebUiChannel::with_capacity(16);
+
+        // Create router with WebUI channel
+        let router = ChannelRouter::new(vec![Box::new(webui)]);
+
+        // Create status reporter
+        let reporter = StatusReporter::with_router(router);
+
+        // Emit a status event
+        let event = AgentStatusEvent::Completed {
+            task_id: "task-42".to_string(),
+            summary: "All tests pass".to_string(),
+        };
+
+        let result = reporter.report(&event);
+        assert!(result.is_some());
+        assert!(result.unwrap().is_ok());
+
+        // Verify WebUI broadcast received the notification
+        let notification = receiver.try_recv().unwrap();
+        assert!(notification.content.contains("All tests pass"));
+    }
+
+    #[test]
+    fn test_heartbeat_e2e_suppression_with_webui() {
+        let (webui, mut receiver) = WebUiChannel::with_capacity(16);
+        let router = ChannelRouter::new(vec![Box::new(webui)]);
+        let reporter = Arc::new(StatusReporter::with_router(router));
+
+        let scheduler = HeartbeatScheduler::new(
+            HeartbeatConfig::default(),
+            reporter,
+            Box::new(|| HeartbeatResult::Ok("All good".to_string())),
+        );
+
+        scheduler.run_check();
+
+        // Should be suppressed -- nothing in the broadcast
+        assert!(
+            receiver.try_recv().is_err(),
+            "Short Ok should be suppressed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_multi_channel_critical_delivery() {
+        use std::sync::{Arc, Mutex};
+
+        let (webui, mut webui_rx) = WebUiChannel::with_capacity(16);
+
+        // Use a mock channel that records sends (SlackChannel's status() check
+        // requires a real Slack webhook URL, so we use a generic mock instead).
+        let mock_sent = Arc::new(Mutex::new(Vec::new()));
+        struct RecordingChannel {
+            sent: Arc<Mutex<Vec<ChannelMessage>>>,
+        }
+        impl CommunicationChannel for RecordingChannel {
+            fn channel_type(&self) -> &str {
+                "mock-slack"
+            }
+            fn capabilities(&self) -> ChannelCapabilities {
+                ChannelCapabilities::default()
+            }
+            fn status(&self) -> ChannelStatus {
+                ChannelStatus::Connected
+            }
+            fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
+                self.sent.lock().unwrap().push(message.clone());
+                Ok(message.id.clone())
+            }
+        }
+
+        let mock_channel = RecordingChannel {
+            sent: Arc::clone(&mock_sent),
+        };
+
+        let router = ChannelRouter::new(vec![Box::new(webui), Box::new(mock_channel)]);
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Server down!".to_string(),
+            urgency: Urgency::Critical,
+            title: Some("Emergency".to_string()),
+            category: None,
+            conversation: None,
+        };
+
+        router.route(&msg).unwrap();
+
+        // Both should receive (Critical goes to all channels)
+        assert!(webui_rx.try_recv().is_ok(), "WebUI should receive critical");
+        assert_eq!(
+            mock_sent.lock().unwrap().len(),
+            1,
+            "Mock Slack should receive critical"
+        );
+    }
+
+    #[test]
+    fn test_conversation_routing_e2e() {
+        let router = ChannelRouter::cli_only();
+
+        // Register a conversation
+        router.conversations().register("conv-123", "task-42");
+
+        // Simulate inbound message with conversation context
+        let inbound = InboundMessage {
+            content: "Yes, approve the merge".to_string(),
+            sender: "user123".to_string(),
+            channel_type: "slack".to_string(),
+            conversation: Some(ConversationContext {
+                conversation_id: "conv-123".to_string(),
+                thread_id: None,
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+            timestamp: 1700000000,
+        };
+
+        let routed = router.route_inbound(inbound);
+        assert!(routed.is_some());
+        let (task_id, _msg) = routed.unwrap();
+        assert_eq!(task_id, "task-42");
+    }
+}

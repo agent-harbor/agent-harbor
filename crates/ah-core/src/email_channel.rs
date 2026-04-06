@@ -16,6 +16,8 @@ pub struct EmailChannel {
     to_addr: String,
     smtp_username: Option<String>,
     smtp_password: Option<String>,
+    use_tls: bool,
+    smtp_port: Option<u16>,
 }
 
 impl EmailChannel {
@@ -26,12 +28,27 @@ impl EmailChannel {
             to_addr,
             smtp_username: None,
             smtp_password: None,
+            use_tls: true,
+            smtp_port: None,
         }
     }
 
     pub fn with_credentials(mut self, username: String, password: String) -> Self {
         self.smtp_username = Some(username);
         self.smtp_password = Some(password);
+        self
+    }
+
+    /// Set whether to use TLS for the SMTP connection.
+    /// When false, uses `SmtpTransport::builder_dangerous()` (plain TCP).
+    pub fn with_tls(mut self, use_tls: bool) -> Self {
+        self.use_tls = use_tls;
+        self
+    }
+
+    /// Set the SMTP port explicitly.
+    pub fn with_smtp_port(mut self, port: u16) -> Self {
+        self.smtp_port = Some(port);
         self
     }
 
@@ -44,6 +61,15 @@ impl EmailChannel {
         if let (Some(user), Some(pass)) = (config.get("smtp_username"), config.get("smtp_password"))
         {
             channel = channel.with_credentials(user.clone(), pass.clone());
+        }
+        if let Some(tls_str) = config.get("tls") {
+            let use_tls = tls_str.to_lowercase() != "false";
+            channel = channel.with_tls(use_tls);
+        }
+        if let Some(port_str) = config.get("smtp_port") {
+            if let Ok(port) = port_str.parse::<u16>() {
+                channel = channel.with_smtp_port(port);
+            }
         }
         Ok(channel)
     }
@@ -110,15 +136,26 @@ impl CommunicationChannel for EmailChannel {
             .body(message.content.clone())
             .map_err(|e| ChannelError::DeliveryFailed(format!("Failed to build email: {e}")))?;
 
-        let mut transport_builder = SmtpTransport::relay(&self.smtp_host)
-            .map_err(|e| ChannelError::ConfigError(format!("SMTP relay error: {e}")))?;
-
-        if let (Some(ref user), Some(ref pass)) = (&self.smtp_username, &self.smtp_password) {
-            transport_builder =
-                transport_builder.credentials(Credentials::new(user.clone(), pass.clone()));
-        }
-
-        let mailer = transport_builder.build();
+        let mailer = if self.use_tls {
+            let mut builder = SmtpTransport::relay(&self.smtp_host)
+                .map_err(|e| ChannelError::ConfigError(format!("SMTP relay error: {e}")))?;
+            if let Some(port) = self.smtp_port {
+                builder = builder.port(port);
+            }
+            if let (Some(ref user), Some(ref pass)) = (&self.smtp_username, &self.smtp_password) {
+                builder = builder.credentials(Credentials::new(user.clone(), pass.clone()));
+            }
+            builder.build()
+        } else {
+            let mut builder = SmtpTransport::builder_dangerous(&self.smtp_host);
+            if let Some(port) = self.smtp_port {
+                builder = builder.port(port);
+            }
+            if let (Some(ref user), Some(ref pass)) = (&self.smtp_username, &self.smtp_password) {
+                builder = builder.credentials(Credentials::new(user.clone(), pass.clone()));
+            }
+            builder.build()
+        };
         mailer
             .send(&email)
             .map_err(|e| ChannelError::DeliveryFailed(format!("SMTP send error: {e}")))?;
@@ -132,6 +169,8 @@ impl std::fmt::Debug for EmailChannel {
             .field("smtp_host", &self.smtp_host)
             .field("from_addr", &self.from_addr)
             .field("to_addr", &self.to_addr)
+            .field("use_tls", &self.use_tls)
+            .field("smtp_port", &self.smtp_port)
             .finish()
     }
 }
@@ -240,5 +279,121 @@ mod tests {
         assert!(caps.threading);
         assert!(caps.file_attachments);
         assert!(!caps.real_time);
+    }
+
+    #[test]
+    fn test_email_tls_defaults_to_true() {
+        let channel = EmailChannel::new(
+            "smtp.example.com".to_string(),
+            "from@example.com".to_string(),
+            "to@example.com".to_string(),
+        );
+        assert!(channel.use_tls);
+        assert!(channel.smtp_port.is_none());
+    }
+
+    #[test]
+    fn test_email_with_tls_false() {
+        let channel = EmailChannel::new(
+            "localhost".to_string(),
+            "from@test.local".to_string(),
+            "to@test.local".to_string(),
+        )
+        .with_tls(false)
+        .with_smtp_port(1025);
+
+        assert!(!channel.use_tls);
+        assert_eq!(channel.smtp_port, Some(1025));
+    }
+
+    #[test]
+    fn test_email_from_config_with_tls_and_port() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "localhost".to_string());
+        config.insert("from".to_string(), "ah@test.local".to_string());
+        config.insert("to".to_string(), "user@test.local".to_string());
+        config.insert("tls".to_string(), "false".to_string());
+        config.insert("smtp_port".to_string(), "1025".to_string());
+
+        let channel = EmailChannel::from_config(&config).unwrap();
+        assert!(!channel.use_tls);
+        assert_eq!(channel.smtp_port, Some(1025));
+    }
+
+    #[test]
+    fn test_email_from_config_tls_defaults_true() {
+        let mut config = HashMap::new();
+        config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
+        config.insert("from".to_string(), "ah@example.com".to_string());
+        config.insert("to".to_string(), "user@example.com".to_string());
+
+        let channel = EmailChannel::from_config(&config).unwrap();
+        assert!(channel.use_tls);
+    }
+}
+
+// E2E tests that require an external SMTP server (Mailpit).
+// Run Mailpit: docker run -p 1025:1025 -p 8025:8025 axllent/mailpit
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use crate::communication::{ChannelMessage, CommunicationChannel, MessageId, Urgency};
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires Mailpit: docker run -p 1025:1025 -p 8025:8025 axllent/mailpit"]
+    async fn test_email_send_e2e_mailpit() {
+        // Clear Mailpit inbox
+        let http = reqwest::Client::new();
+        let _ = http.delete("http://localhost:8025/api/v1/messages").send().await;
+
+        // Send email via EmailChannel with TLS disabled (Mailpit uses plain SMTP)
+        let channel = EmailChannel::new(
+            "localhost".to_string(),
+            "agent@test.local".to_string(),
+            "user@test.local".to_string(),
+        )
+        .with_tls(false)
+        .with_smtp_port(1025);
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Build failed on main branch".to_string(),
+            urgency: Urgency::High,
+            title: Some("CI Alert".to_string()),
+            category: Some("task_failed".to_string()),
+            conversation: None,
+        };
+
+        channel.send(&msg).unwrap();
+
+        // Give Mailpit a moment to process the email
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // Query Mailpit API to verify the email was received
+        let resp: serde_json::Value = http
+            .get("http://localhost:8025/api/v1/messages")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let messages = resp["messages"].as_array().expect("messages should be array");
+        assert!(
+            !messages.is_empty(),
+            "Mailpit should have received the email"
+        );
+
+        let email = &messages[0];
+        let subject = email["Subject"].as_str().unwrap();
+        assert!(
+            subject.contains("[AH: HIGH]"),
+            "Subject should contain urgency: {subject}"
+        );
+        assert!(
+            subject.contains("CI Alert"),
+            "Subject should contain title: {subject}"
+        );
     }
 }
