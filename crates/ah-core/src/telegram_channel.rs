@@ -16,6 +16,7 @@ pub struct TelegramChannel {
     bot_token: String,
     chat_id: String,
     client: reqwest::Client,
+    base_url: String,
     /// Holds the inbound receiver until `subscribe()` is called (taken once).
     inbound_rx: Mutex<Option<mpsc::Receiver<InboundMessage>>>,
     /// Handle to the background polling task, if started.
@@ -28,6 +29,7 @@ impl std::fmt::Debug for TelegramChannel {
         f.debug_struct("TelegramChannel")
             .field("chat_id", &self.chat_id)
             .field("bot_token", &"<redacted>")
+            .field("base_url", &self.base_url)
             .field("has_inbound_rx", &self.inbound_rx.lock().unwrap().is_some())
             .finish()
     }
@@ -40,9 +42,16 @@ impl TelegramChannel {
             bot_token,
             chat_id,
             client: reqwest::Client::new(),
+            base_url: "https://api.telegram.org".to_string(),
             inbound_rx: Mutex::new(None),
             poll_handle: Mutex::new(None),
         }
+    }
+
+    /// Override the base URL (useful for testing with a mock server).
+    pub fn with_base_url(mut self, url: String) -> Self {
+        self.base_url = url;
+        self
     }
 
     /// Create from channel registry config.
@@ -146,14 +155,15 @@ impl TelegramChannel {
     pub fn start_polling(&self) -> (mpsc::Receiver<InboundMessage>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(100);
         let bot_token = self.bot_token.clone();
+        let base_url = self.base_url.clone();
         let client = self.client.clone();
 
         let handle = tokio::spawn(async move {
             let mut offset: i64 = 0;
             loop {
                 let url = format!(
-                    "https://api.telegram.org/bot{}/getUpdates?offset={}&timeout=30",
-                    bot_token, offset
+                    "{}/bot{}/getUpdates?offset={}&timeout=30",
+                    base_url, bot_token, offset
                 );
                 match client.get(&url).send().await {
                     Ok(resp) => {
@@ -219,7 +229,7 @@ impl CommunicationChannel for TelegramChannel {
 
     fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
         let payload = self.format_payload(message);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = format!("{}/bot{}/sendMessage", self.base_url, self.bot_token);
         let client = self.client.clone();
         let msg_id = message.id.clone();
 
@@ -572,5 +582,124 @@ mod tests {
 
         let payload = channel.format_payload(&msg);
         assert!(payload.get("reply_to_message_id").is_none());
+    }
+}
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_telegram_send_e2e_wiremock() {
+        let server = MockServer::start().await;
+
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
+            )
+            .mount(&server)
+            .await;
+
+        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string())
+            .with_base_url(server.uri());
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Hello from test".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: None,
+        };
+
+        let result = channel.send(&msg);
+        assert!(result.is_ok());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+
+        // Verify URL path contains the bot token
+        assert!(requests[0].url.path().contains("test-token"));
+
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["chat_id"].as_str().unwrap(), "12345");
+        assert!(body["text"].as_str().unwrap().contains("Hello from test"));
+        assert_eq!(body["parse_mode"].as_str().unwrap(), "HTML");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_telegram_send_with_reply_e2e() {
+        let server = MockServer::start().await;
+
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "result": {}})),
+            )
+            .mount(&server)
+            .await;
+
+        let channel = TelegramChannel::new("test-token".to_string(), "12345".to_string())
+            .with_base_url(server.uri());
+
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Reply".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "12345".to_string(),
+                thread_id: Some("42".to_string()),
+                channel_type: "telegram".to_string(),
+                reply_to: None,
+            }),
+        };
+
+        channel.send(&msg).unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["reply_to_message_id"].as_i64().unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn test_telegram_get_updates_e2e() {
+        let server = MockServer::start().await;
+
+        let updates_response = serde_json::json!({
+            "ok": true,
+            "result": [{
+                "update_id": 123,
+                "message": {
+                    "message_id": 456,
+                    "date": 1700000000,
+                    "chat": {"id": 789},
+                    "from": {"username": "testuser"},
+                    "text": "Hello bot"
+                }
+            }]
+        });
+
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(updates_response))
+            .mount(&server)
+            .await;
+
+        // Test parse_updates with a real HTTP response
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("{}/bottest-token/getUpdates", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let json: serde_json::Value = resp.json().await.unwrap();
+
+        let messages = TelegramChannel::parse_updates(&json);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "Hello bot");
+        assert_eq!(messages[0].sender, "testuser");
     }
 }

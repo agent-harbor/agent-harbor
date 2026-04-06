@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add wiremock-rs E2E tests for Slack and Telegram channels (M23)
-  :last_updated: 2026-04-06
-  :current_milestone: M23
+  :next_steps: Add E2E tests for Email channel using Mailpit (M24)
+  :last_updated: 2026-04-05
+  :current_milestone: M24
   :status: active
   :END:
 
@@ -1341,7 +1341,7 @@
 
 ** M23: E2E Tests for Slack & Telegram Channels (wiremock-rs)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add in-process E2E tests for Slack and Telegram channels using =wiremock-rs=
@@ -1361,26 +1361,26 @@
     - All tests run in-process, no Docker, no external services.
 
 *** Deliverables
-    - [ ] Add =wiremock= to =ah-core= dev-dependencies
-    - [ ] Add Slack E2E tests: =send()= POST to mock webhook, verify JSON body
-    - [ ] Add Slack thread propagation E2E test: verify =thread_ts= in HTTP body
-    - [ ] Add Telegram E2E tests: =send()= POST to mock Bot API, verify JSON body
-    - [ ] Add Telegram =getUpdates= E2E test: mock returns updates, verify parsing
-    - [ ] Add Telegram reply threading E2E test: verify =reply_to_message_id= in body
-    - [ ] All tests are =tokio::test= (async), no =#[ignore]=
+    - [X] Add =wiremock= to =ah-core= dev-dependencies
+    - [X] Add Slack E2E tests: =send()= POST to mock webhook, verify JSON body
+    - [X] Add Slack thread propagation E2E test: verify =thread_ts= in HTTP body
+    - [X] Add Telegram E2E tests: =send()= POST to mock Bot API, verify JSON body
+    - [X] Add Telegram =getUpdates= E2E test: mock returns updates, verify parsing
+    - [X] Add Telegram reply threading E2E test: verify =reply_to_message_id= in body
+    - [X] All tests are =tokio::test= (async), no =#[ignore]=
 
 *** Verification
     - test_name: test_slack_send_e2e_wiremock
       description: SlackChannel.send() POSTs to wiremock server, verify body contains text and attachments
-      status: pending
+      status: passing
 
     - test_name: test_telegram_send_e2e_wiremock
       description: TelegramChannel.send() POSTs to wiremock server, verify body contains chat_id and text
-      status: pending
+      status: passing
 
     - test_name: test_telegram_get_updates_e2e
       description: Mock getUpdates endpoint returns messages, verify parse_updates produces InboundMessages
-      status: pending
+      status: passing
 
 *** Implementation Details
 

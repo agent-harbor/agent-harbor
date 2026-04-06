@@ -461,3 +461,98 @@ mod tests {
         assert!(payload.get("thread_ts").is_none());
     }
 }
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_slack_send_e2e_wiremock() {
+        let server = MockServer::start().await;
+
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+
+        let channel = SlackChannel::new(server.uri());
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Build succeeded!".to_string(),
+            urgency: Urgency::Normal,
+            title: Some("CI Result".to_string()),
+            category: None,
+            conversation: None,
+        };
+
+        let result = channel.send(&msg);
+        assert!(result.is_ok(), "send() should succeed: {result:?}");
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "Should have received exactly one request"
+        );
+
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(body["text"].as_str().unwrap().contains("Build succeeded!"));
+        assert!(body["text"].as_str().unwrap().contains("*CI Result*"));
+        assert_eq!(body["attachments"][0]["color"].as_str().unwrap(), "#28a745");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_slack_send_thread_e2e() {
+        let server = MockServer::start().await;
+
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .mount(&server)
+            .await;
+
+        let channel = SlackChannel::new(server.uri());
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "Reply in thread".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: Some(ConversationContext {
+                conversation_id: "C1234".to_string(),
+                thread_id: Some("1700000001.000100".to_string()),
+                channel_type: "slack".to_string(),
+                reply_to: None,
+            }),
+        };
+
+        channel.send(&msg).unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["thread_ts"].as_str().unwrap(), "1700000001.000100");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_slack_send_error_on_server_failure() {
+        let server = MockServer::start().await;
+
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
+            .mount(&server)
+            .await;
+
+        let channel = SlackChannel::new(server.uri());
+        let msg = ChannelMessage {
+            id: MessageId::new(),
+            content: "test".to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: None,
+            conversation: None,
+        };
+
+        let result = channel.send(&msg);
+        assert!(result.is_err(), "Should fail on 500 response");
+    }
+}
