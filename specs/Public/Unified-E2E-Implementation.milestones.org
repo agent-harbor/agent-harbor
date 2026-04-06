@@ -1,0 +1,194 @@
+#+TITLE: Unified E2E Test Implementation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Add AH_LOOP_DRIVER_SCRIPT env var override to task_executor.rs (M0)
+  :last_updated: 2026-04-06
+  :current_milestone: M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the full multi-phase unified E2E test where the test orchestrator sends ONE prompt and the production code (access point, loop driver, agents, fleet) handles everything else — mocking only the LLM via the proxy
+  :related_specs: [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]], [[file:CLI.md][CLI.md]]
+  :END:
+
+  The test sends a single prompt via the REST API with =taskExecutor: "agent-harbor"=
+  and =llmProvider= pointing at the LLM API Proxy loaded with a multi-role scenario.
+  The production code then:
+
+  1. Spawns the Manager Agent (via the loop driver under Node.js)
+  2. The proxy feeds the Manager Agent scripted responses that instruct it to
+     select a strategy and launch the implementation phase
+  3. The loop driver creates implementation sessions via REST API
+  4. The access point spawns implementation agents connected to the proxy
+  5. Implementation agents execute real tool calls (file writes, commands)
+  6. The loop driver advances through coordinator → reviewer → supervisor phases
+  7. Status events are delivered through communication channels
+  8. The test verifies: files created, SSE events received, channels notified
+
+  *Key constraint*: The loop driver runs under the system =node= binary (not Electron)
+  in the dev/test environment. In production, it runs under the Electron binary bundled
+  with the Agent Harbor GUI app (=ELECTRON_RUN_AS_NODE=1=). The =NodejsInterpreter::Auto=
+  mode handles this: it tries Electron first, falls back to system =node=.
+
+* Milestones
+
+** M0: Loop Driver Script Path Override
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add =AH_LOOP_DRIVER_SCRIPT= environment variable to =task_executor.rs= so
+   the E2E test can point at =packages/loop-driver/dist/index.js= instead of
+   the production path =lib/loop-driver/index.js=.
+
+*** Deliverables
+    - [ ] Add =AH_LOOP_DRIVER_SCRIPT= env var check in =resolve_loop_driver_path()=
+    - [ ] Fall back to existing =LOOP_DRIVER_SCRIPT= constant when env var is unset
+    - [ ] Add unit test verifying env var override works
+    - [ ] Document the env var in the function's doc comment
+
+*** Verification
+    - test_name: test_loop_driver_script_env_override
+      description: Set AH_LOOP_DRIVER_SCRIPT, verify resolve_loop_driver_path returns it
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/task_executor.rs (resolve_loop_driver_path)
+
+** M1: Forward llmProvider Through Loop Driver
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The loop driver currently does NOT forward =llmProvider= from the original
+   task request to subsequent sessions. This means agents spawned by the loop
+   driver won't use the LLM proxy. Fix this in the TypeScript loop driver.
+
+*** Deliverables
+    - [ ] Read =llmProvider= from the initial task config in the loop driver
+    - [ ] Forward =llmProvider= in all =createTask()= calls (one-off, planning, coordinator, reviewer, supervisor)
+    - [ ] Add loop driver unit test verifying llmProvider is forwarded
+    - [ ] Document the llmProvider forwarding in the loop driver's README or code comments
+
+*** Verification
+    - test_name: test_llm_provider_forwarded
+      description: Create a task with llmProvider, verify loop driver forwards it to subsequent sessions
+      status: pending
+
+*** Key Source Files
+    - packages/loop-driver/src/strategies/one-off.ts (createTaskRequest)
+    - packages/loop-driver/src/strategies/planning.ts (createTaskRequest)
+    - packages/loop-driver/src/driver.ts (config propagation)
+
+** M2: In-Process Server with AgentHarbor Executor Support
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The =AgentHarborExecutor= calls =ensure_server_running()= which spawns a
+   detached subprocess. For the E2E test, we need to use the already-running
+   in-process server. Add a mechanism to skip the subprocess launch when the
+   server is already available.
+
+*** Deliverables
+    - [ ] Add =AH_SERVER_PORT= env var support to =AgentHarborExecutor= to skip =ensure_server_running=
+    - [ ] When =AH_SERVER_PORT= is set, use that port directly without launching a subprocess
+    - [ ] Alternatively: make the executor accept an explicit port via =ExecutorConfig=
+    - [ ] Add unit test verifying the port override works
+
+*** Verification
+    - test_name: test_agent_harbor_executor_port_override
+      description: Set AH_SERVER_PORT, verify executor uses it without spawning subprocess
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/task_executor.rs (AgentHarborExecutor)
+    - crates/ah-core/src/server_lifecycle.rs (ensure_server_running)
+
+** M3: Multi-Role Scenario YAML for Full Loop
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Create the actual multi-role scenario file that drives the entire long-horizon
+   loop through the LLM proxy. Each role has realistic prompts matching what
+   the loop driver's prompt templates produce.
+
+*** Deliverables
+    - [ ] Create =tests/unified-e2e/scenarios/multi-phase-loop.yaml= with roles: manager, implementation, coordinator, reviewer, supervisor
+    - [ ] Manager role: receives initial prompt, responds with ONE_OFF strategy selection
+    - [ ] Implementation role: receives implementation prompt, responds with writeFile + runCmd tool calls
+    - [ ] Coordinator role: responds with reviewer selection
+    - [ ] Reviewer role: responds with approval
+    - [ ] Supervisor role: responds with DEVELOPMENT_COMPLETE
+    - [ ] Each role's prompt patterns match the actual loop driver prompt templates
+    - [ ] Add channel events: inbound Slack message, presence change to Telegram
+    - [ ] Verify the scenario parses correctly with existing tests
+
+*** Verification
+    - test_name: test_multi_phase_scenario_parses
+      description: Load the scenario YAML, verify all 5 roles and timeline events parse correctly
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/scenarios/multi-phase-loop.yaml
+
+** M4: Full Multi-Phase E2E Test
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The culminating test. Starts infrastructure, sends ONE prompt, and verifies
+   the entire production pipeline executes.
+
+*** Deliverables
+    - [ ] Start in-process REST server
+    - [ ] Start LLM API Proxy subprocess with multi-role scenario
+    - [ ] Set =AH_LOOP_DRIVER_SCRIPT= pointing at built loop driver
+    - [ ] Set =AH_SERVER_PORT= pointing at in-process server
+    - [ ] Create task via REST API with =taskExecutor: "agent-harbor"= and =llmProvider= pointing at proxy
+    - [ ] Collect SSE events from all sessions (manager, implementation, coordinator, reviewer, supervisor)
+    - [ ] Verify files created by implementation agent
+    - [ ] Verify SSE events include all expected phases
+    - [ ] Verify channel notifications delivered correctly
+    - [ ] Test runs without =#[ignore]= as part of =just test-rust=
+    - [ ] Test completes in under 30 seconds
+
+*** Verification
+    - test_name: test_full_multi_phase_e2e
+      description: Send ONE prompt, verify loop driver executes all 5 phases through production code
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/tests/full_e2e.rs (extended)
+
+** M5: Update Design Document with Final Architecture
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Update =Unified-E2E-Test-Design.md= to reflect the actual implemented
+   architecture including all clarifications about the loop driver, Electron/Node.js,
+   llmProvider forwarding, and in-process server.
+
+*** Deliverables
+    - [ ] Document the loop driver execution flow (Node.js interpreter resolution, ELECTRON_RUN_AS_NODE)
+    - [ ] Document how llmProvider flows from initial request through loop driver to agent sessions
+    - [ ] Document the in-process server + AH_SERVER_PORT mechanism
+    - [ ] Document the AH_LOOP_DRIVER_SCRIPT override for dev/test
+    - [ ] Add sequence diagram showing the full multi-phase flow
+    - [ ] Remove any remaining references to X-AH-E2E-Role header as primary mechanism
+
+*** Key Source Files
+    - tests/unified-e2e/Unified-E2E-Test-Design.md
+
+* References
+  - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Overall E2E test design
+  - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — Loop driver architecture
+  - [[file:E2E-Long-Horizon-Testing-Design.md][E2E-Long-Horizon-Testing-Design.md]] — Existing E2E test patterns
+  - [[file:../../crates/ah-core/src/task_executor.rs][task_executor.rs]] — AgentHarborExecutor
+  - [[file:../../crates/ah-core/src/nodejs_interpreter.rs][nodejs_interpreter.rs]] — Node.js/Electron resolution
+  - [[file:../../packages/loop-driver/src/index.ts][loop-driver/index.ts]] — TypeScript loop driver entry point
