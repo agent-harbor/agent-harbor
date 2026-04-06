@@ -17,10 +17,11 @@ Index, and Agent Memory.
 1. Start the Agent Harbor server (`ah server`)
 2. Start the `LlmMockServer` with the multi-role scenario file
 3. Enroll 3 fleet executors (`ah executor enroll`)
-4. Seed the workspace with a milestone file, specs, and memory files
-5. Send **one prompt** via `POST /api/v1/tasks` with `taskExecutor: "agent-harbor"`
+4. Verify executor enrollment via `GET /api/v1/executors` (3 executors visible)
+5. Seed the workspace with a milestone file, specs, and memory files
+6. Send **one prompt** via `POST /api/v1/tasks` with `taskExecutor: "agent-harbor"`
    and `llmProvider` pointing at the `LlmMockServer`
-6. Observe and verify everything that happens
+7. Observe and verify everything that happens
 
 ### What production code does (driven by the `LlmMockServer`)
 
@@ -276,6 +277,27 @@ After scenario completes:
 - `src/farewell.py` exists with `farewell()` function
 - `Feature.milestones.org` has M0 and M1 marked `completed`
 - `.ah/memory/` files were accessed (verified via agent logs)
+
+### Layer 4: Executor Registry
+
+After executor enrollment and during/after task execution:
+
+- `GET /api/v1/executors` returns all 3 enrolled executors with correct:
+  - `id` (name matches enrollment `--name` flag)
+  - `os` (matches enrollment `--labels os=linux`)
+  - `status` ("available" or "connected")
+  - `labels` and `tags`
+- `GET /api/v1/executors/summary` returns:
+  - `total: 3`, `available: 3`
+  - `byOs.linux.total: 3`
+- `GET /api/v1/executors/fleet-availability` returns availability consistent
+  with the enrolled executors (not mock data)
+- In multi-tenant mode (future): executors are filtered by tenant — an executor
+  enrolled by team A is not visible to team B
+
+This layer validates that the QUIC executor enrollment state is accurately
+reflected in the REST API, enabling the WebUI to show a real executor dashboard
+with per-OS badge counts and a full executor list popup.
 
 ## Evidence Capture
 

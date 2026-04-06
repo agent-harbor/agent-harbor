@@ -309,16 +309,110 @@
     - [ ] Verify Layer 1: SSE event sequence (manager → impl → coord → review → super × 2)
     - [ ] Verify Layer 2: Channel delivery (Slack pre-switch, Telegram post-switch)
     - [ ] Verify Layer 3: Workspace files (greeting.py, farewell.py, updated milestone)
+    - [ ] Verify Layer 4: Executor listing (GET /api/v1/executors returns all 3 enrolled executors)
     - [ ] Evidence capture to dump directory
     - [ ] Test runs without =#[ignore]= in under 60 seconds
 
 *** Verification
     - test_name: test_ultimate_e2e
-      description: ONE prompt → 18-step production pipeline → all 3 verification layers pass
+      description: ONE prompt → 18-step production pipeline → all 4 verification layers pass
       status: pending
 
 *** Key Source Files
     - tests/unified-e2e/tests/ultimate_e2e.rs
+
+** M11: Wire QUIC Executor Registry into REST API
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The =GET /api/v1/executors= endpoint currently returns hardcoded stub data
+   (a single =local-linux= executor). It does not reflect actually enrolled
+   executors from the QUIC control plane. This milestone wires the real executor
+   registry into the REST API so enrolled executors are visible.
+
+*** Current Reality
+    - =GET /api/v1/executors= returns one hardcoded entry (=capabilities.rs= line 78-93)
+    - =GET /api/v1/executors/fleet-availability= uses =MockHostRegistry= (=fleet_assignment.rs=)
+    - The QUIC executor registry (in =ah-connectivity= / access point code) tracks enrolled
+      executors but this data does NOT flow to the REST API handlers
+    - =HostRegistry= trait exists as the abstraction but only =MockHostRegistry= implements it
+
+*** Goal
+    - =GET /api/v1/executors= returns all currently enrolled executors with real data:
+      id, os, arch, status, labels, tags, snapshot capabilities, last heartbeat
+    - =GET /api/v1/executors/fleet-availability= uses the real registry, not mocks
+    - In multi-tenant mode, executors are filtered by tenant (=TenantContext=)
+    - The WebUI can show an accurate executor dashboard
+
+*** Deliverables
+    - [ ] Implement =QuicHostRegistry= (or =LiveHostRegistry=) that queries the QUIC
+          executor registry for enrolled hosts
+    - [ ] Replace =MockHostRegistry= usage in REST server with the real registry
+    - [ ] Update =list_executors()= in =capabilities.rs= to query the real registry
+    - [ ] Add tenant filtering: when =TenantContext= is present, filter executors by
+          the tenant's team binding (executors enroll with a team/tenant association)
+    - [ ] Add =GET /api/v1/executors/{id}= endpoint for individual executor details
+    - [ ] Update the =ExecutorsListResponse= type to include: labels, tags, last heartbeat,
+          connection state (connected/disconnected), and tenant_id
+    - [ ] Preserve =MockHostRegistry= for unit tests (behind a feature flag or test cfg)
+    - [ ] Add integration test: enroll 3 executors, call =GET /api/v1/executors=, verify all 3
+
+*** Verification
+    - test_name: test_executor_list_reflects_enrolled
+      description: Enroll 3 executors via QUIC, call GET /api/v1/executors, verify response contains all 3 with correct OS/labels
+      status: pending
+
+    - test_name: test_executor_list_tenant_isolation
+      description: In multi-tenant mode, executors from other tenants are not visible
+      status: pending
+
+    - test_name: test_fleet_availability_uses_real_registry
+      description: Enroll executors, call GET /api/v1/executors/fleet-availability, verify counts match enrolled
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/capabilities.rs (list_executors)
+    - crates/ah-rest-server/src/handlers/executors.rs (fleet-availability)
+    - crates/ah-rest-server/src/fleet_assignment.rs (HostRegistry trait, MockHostRegistry)
+    - crates/ah-connectivity/ (QUIC executor enrollment state)
+
+** M12: Executor Dashboard API for WebUI
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extend the executor REST API with aggregation and detail endpoints that the
+   WebUI needs for its executor dashboard: a badge showing enrolled executor
+   counts by OS, and a popup list with full details.
+
+*** Current Reality
+    - WebUI has no executor visibility
+    - The =fleet-availability= endpoint returns per-OS counts but lacks detail for a full list view
+
+*** Goal
+    - WebUI shows a status badge: e.g., "3 executors (2 Linux, 1 macOS)"
+    - Clicking the badge opens a popup with the full list: name, OS, arch, status, labels, last seen
+    - The API behind this is =GET /api/v1/executors= (from M11) plus a summary sub-endpoint
+
+*** Deliverables
+    - [ ] Add =GET /api/v1/executors/summary= endpoint returning per-OS counts, total, and health breakdown
+    - [ ] Response format: ={ total, available, byOs: { linux: { total, available, busy, offline }, ... } }=
+    - [ ] Ensure =GET /api/v1/executors= response is suitable for the popup list
+          (includes name, os, arch, status, labels, tags, lastSeen)
+    - [ ] Add pagination support to =GET /api/v1/executors= (=page=, =perPage= query params)
+    - [ ] Add OpenAPI documentation for all executor endpoints (utoipa annotations)
+    - [ ] Document the executor dashboard API in =REST-Service/API.md=
+
+*** Verification
+    - test_name: test_executor_summary_counts
+      description: Enroll executors across OSes, call GET /api/v1/executors/summary, verify per-OS counts
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/executors.rs (summary endpoint)
+    - crates/ah-rest-api-contract/src/types.rs (ExecutorSummaryResponse)
+    - specs/Public/REST-Service/API.md (documentation)
 
 * References
   - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Overall E2E test design
