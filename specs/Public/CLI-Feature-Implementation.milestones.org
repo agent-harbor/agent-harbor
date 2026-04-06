@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones M1-M22 complete
-  :last_updated: 2026-04-05
-  :current_milestone: M22
-  :status: completed
+  :next_steps: Add wiremock-rs E2E tests for Slack and Telegram channels (M23)
+  :last_updated: 2026-04-06
+  :current_milestone: M23
+  :status: active
   :END:
 
 * Introduction
@@ -1338,6 +1338,213 @@
     - crates/ah-core/src/communication.rs (ConversationContext, ConversationRegistry)
     - crates/ah-core/src/slack_channel.rs (thread_ts support)
     - crates/ah-core/src/telegram_channel.rs (reply_to support)
+
+** M23: E2E Tests for Slack & Telegram Channels (wiremock-rs)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add in-process E2E tests for Slack and Telegram channels using =wiremock-rs=
+   to mock the external HTTP APIs. Tests verify actual =send()= calls produce
+   correct HTTP requests and =parse_updates/parse_event= handle real-world
+   response shapes.
+
+*** Current Reality
+    - Unit tests verify payload formatting and parsing with hardcoded JSON.
+    - No tests exercise the actual HTTP send path (=reqwest= POST to webhook/API).
+    - No mock server validates that the full send pipeline works end-to-end.
+
+*** Goal
+    - =wiremock-rs= mock servers receive actual HTTP requests from =send()=.
+    - Tests verify request URL, headers, body JSON structure.
+    - Telegram =getUpdates= polling tested against mock responses.
+    - All tests run in-process, no Docker, no external services.
+
+*** Deliverables
+    - [ ] Add =wiremock= to =ah-core= dev-dependencies
+    - [ ] Add Slack E2E tests: =send()= POST to mock webhook, verify JSON body
+    - [ ] Add Slack thread propagation E2E test: verify =thread_ts= in HTTP body
+    - [ ] Add Telegram E2E tests: =send()= POST to mock Bot API, verify JSON body
+    - [ ] Add Telegram =getUpdates= E2E test: mock returns updates, verify parsing
+    - [ ] Add Telegram reply threading E2E test: verify =reply_to_message_id= in body
+    - [ ] All tests are =tokio::test= (async), no =#[ignore]=
+
+*** Verification
+    - test_name: test_slack_send_e2e_wiremock
+      description: SlackChannel.send() POSTs to wiremock server, verify body contains text and attachments
+      status: pending
+
+    - test_name: test_telegram_send_e2e_wiremock
+      description: TelegramChannel.send() POSTs to wiremock server, verify body contains chat_id and text
+      status: pending
+
+    - test_name: test_telegram_get_updates_e2e
+      description: Mock getUpdates endpoint returns messages, verify parse_updates produces InboundMessages
+      status: pending
+
+*** Implementation Details
+
+    =wiremock= (crate =wiremock= v0.6+) provides:
+    - =MockServer::start()= — binds a random port, runs in-process
+    - =Mock::given(method("POST")).respond_with(status(200).body("ok"))= — stub endpoints
+    - =server.received_requests()= — inspect what was sent
+
+    For Slack:
+    #+begin_src rust
+    let server = MockServer::start().await;
+    Mock::given(method("POST").and(path("/")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&server)
+        .await;
+
+    let channel = SlackChannel::new(server.uri());
+    let msg = ChannelMessage { ... };
+    channel.send(&msg).unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(body["text"].as_str().unwrap().contains("expected text"));
+    #+end_src
+
+    For Telegram, point the channel at =server.uri()= instead of =api.telegram.org=.
+    This requires the =TelegramChannel= to accept a custom base URL (add a
+    =with_base_url()= builder method).
+
+    *Dependencies*: =wiremock = "0.6"= (dev-dependency only). No new runtime deps.
+
+*** Key Source Files
+    - crates/ah-core/src/slack_channel.rs (tests module)
+    - crates/ah-core/src/telegram_channel.rs (tests module, add base_url support)
+
+** M24: E2E Tests for Email Channel (Mailpit)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add E2E tests for the Email channel using Mailpit as a local SMTP server.
+   Mailpit runs as a Docker sidecar or binary and provides a REST API for
+   querying received emails.
+
+*** Current Reality
+    - Unit tests verify email message construction but never connect to SMTP.
+    - No test verifies that =lettre= actually delivers an email end-to-end.
+
+*** Goal
+    - E2E test sends email through =EmailChannel= to a local Mailpit instance.
+    - Test queries Mailpit REST API to verify email was received with correct
+      subject, from/to addresses, and body content.
+    - Test can run in CI with Mailpit as a service container.
+
+*** Deliverables
+    - [ ] Add E2E test module in =ah-core= (behind a feature flag or =#[ignore]= with reason)
+    - [ ] Test sends email via =EmailChannel= to =localhost:1025= (Mailpit SMTP)
+    - [ ] Test queries =http://localhost:8025/api/v1/messages= to verify receipt
+    - [ ] Verify subject line format =[AH: <urgency>] <title>=
+    - [ ] Verify from/to addresses match config
+    - [ ] Add CI workflow snippet (or Justfile target) showing how to start Mailpit
+    - [ ] Document the test setup in the test file comments
+
+*** Verification
+    - test_name: test_email_send_e2e_mailpit
+      description: Send email via EmailChannel, query Mailpit API, verify received
+      status: pending
+
+*** Implementation Details
+
+    Mailpit provides:
+    - SMTP on port 1025 (no auth required)
+    - REST API on port 8025
+    - =GET /api/v1/messages= returns all received emails as JSON
+    - =DELETE /api/v1/messages= clears the inbox
+
+    #+begin_src rust
+    #[tokio::test]
+    #[ignore = "requires Mailpit running on localhost:1025/8025 (docker run -p 1025:1025 -p 8025:8025 axllent/mailpit)"]
+    async fn test_email_send_e2e_mailpit() {
+        // Clear inbox
+        reqwest::Client::new()
+            .delete("http://localhost:8025/api/v1/messages")
+            .send().await.unwrap();
+
+        // Send email
+        let channel = EmailChannel::new(
+            "localhost:1025".to_string(),  // Mailpit SMTP, no TLS
+            "agent@test.local".to_string(),
+            "user@test.local".to_string(),
+        );
+        let msg = ChannelMessage { ... urgency: Urgency::High, title: Some("Build Failed") ... };
+        channel.send(&msg).unwrap();
+
+        // Query Mailpit
+        let resp: serde_json::Value = reqwest::Client::new()
+            .get("http://localhost:8025/api/v1/messages")
+            .send().await.unwrap()
+            .json().await.unwrap();
+
+        let messages = resp["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0]["Subject"].as_str().unwrap().contains("[AH: HIGH]"));
+    }
+    #+end_src
+
+    This test is =#[ignore]= because it requires Mailpit. CI runs it with:
+    #+begin_src yaml
+    services:
+      mailpit:
+        image: axllent/mailpit
+        ports: ["1025:1025", "8025:8025"]
+    #+end_src
+
+    *Note*: =EmailChannel= currently uses =SmtpTransport::relay()= which requires
+    TLS. For Mailpit (plain SMTP on 1025), we need =SmtpTransport::builder_dangerous()=
+    or a config flag to disable TLS. Add a =tls: bool= field to the channel config.
+
+*** Key Source Files
+    - crates/ah-core/src/email_channel.rs (TLS config, E2E test)
+
+** M25: E2E Tests for WebUI Channel & StatusReporter Integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add E2E tests that exercise the full notification pipeline: StatusReporter
+   emits events, ChannelRouter dispatches to WebUI broadcast, and SSE clients
+   receive notifications. Also test the heartbeat suppression end-to-end.
+
+*** Current Reality
+    - WebUI broadcast tests verify send/receive on the channel.
+    - StatusReporter tests verify suppression logic.
+    - No test exercises the full pipeline: event → reporter → router → channel → receiver.
+
+*** Goal
+    - Full pipeline test: =AgentStatusEvent= → =StatusReporter= → =ChannelRouter= → =WebUiChannel= → =broadcast::Receiver=.
+    - Heartbeat suppression E2E: run heartbeat, verify Ok is suppressed, Alert is delivered.
+    - Multi-channel E2E: route to both WebUI and mock Slack, verify both receive.
+
+*** Deliverables
+    - [ ] Full pipeline test: status event through reporter to WebUI receiver
+    - [ ] Heartbeat E2E test: scheduler runs check, verify suppression/delivery through broadcast
+    - [ ] Multi-channel routing test: Critical event delivered to all channels simultaneously
+    - [ ] Conversation routing E2E: inbound message routed to correct task via ConversationRegistry
+
+*** Verification
+    - test_name: test_full_pipeline_status_to_webui
+      description: Emit AgentStatusEvent, verify WebUI broadcast receiver gets notification
+      status: pending
+
+    - test_name: test_heartbeat_e2e_suppression
+      description: HeartbeatScheduler with Ok check function, verify no broadcast delivery
+      status: pending
+
+    - test_name: test_multi_channel_critical_delivery
+      description: Critical event routed to both WebUI and mock channel, both receive
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/communication.rs (integration tests)
+    - crates/ah-core/src/status_reporter.rs (pipeline tests)
+    - crates/ah-core/src/heartbeat.rs (E2E tests)
 
 * References
   - [[file:CLI.md][CLI.md]] — Target command surface
