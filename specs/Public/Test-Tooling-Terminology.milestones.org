@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Update Glossary with canonical test tooling terms (M0)
-  :last_updated: 2026-04-07
-  :current_milestone: M0
+  :next_steps: Rename llm-api-proxy test-server subcommand to mock (M1)
+  :last_updated: 2026-04-05
+  :current_milestone: M1
   :status: active
   :END:
 
@@ -42,22 +42,22 @@
 
 ** M0: Glossary and Spec Updates (Documentation Only)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Update the Glossary with canonical terms and update all E2E test design
    documents to use the new terminology. No code changes — documentation only.
 
 *** Deliverables
-    - [ ] Add =LlmMockServer= definition to Glossary.md with binary mapping and short form
-    - [ ] Add =AcpScenarioPlaybackAgent= definition to Glossary.md
-    - [ ] Add =TuiScenarioPlayer= definition to Glossary.md
-    - [ ] Update =LlmApiProxy= glossary entry to distinguish proxy vs mock modes
-    - [ ] Deprecate "mock-agent" in Glossary — point to the two specific tools
-    - [ ] Update Unified-E2E-Test-Design.md to use new terms throughout
-    - [ ] Update E2E-Long-Horizon-Testing-Design.md to use new terms
-    - [ ] Update ACP-Scenario-Test-Design.md to use new terms
-    - [ ] Update Scenario-Format.md "Component Architecture" section with new names
+    - [X] Add =LlmMockServer= definition to Glossary.md with binary mapping and short form
+    - [X] Add =AcpScenarioPlaybackAgent= definition to Glossary.md
+    - [X] Add =TuiScenarioPlayer= definition to Glossary.md
+    - [X] Update =LlmApiProxy= glossary entry to distinguish proxy vs mock modes
+    - [X] Deprecate "mock-agent" in Glossary — point to the two specific tools
+    - [X] Update Unified-E2E-Test-Design.md to use new terms throughout
+    - [X] Update E2E-Long-Horizon-Testing-Design.md to use new terms
+    - [X] Update ACP-Scenario-Test-Design.md to use new terms
+    - [X] Update Scenario-Format.md "Component Architecture" section with new names
 
 *** Verification
     - test_name: grep_no_ambiguous_mock_agent_in_e2e_docs

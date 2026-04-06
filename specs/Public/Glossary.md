@@ -294,6 +294,36 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
 - **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentFS.
 
+## Test Tooling
+
+**LlmMockServer**
+
+- **Definition**: A mode of the `llm-api-proxy` binary that returns scripted LLM responses from scenario files instead of forwarding to a real LLM API. Used in E2E tests to make agent behavior deterministic. Invoked via `llm-api-proxy test-server` (to be renamed `llm-api-proxy mock`).
+- **Code**: `llm-api-proxy test-server` subcommand, `ScenarioPlayer` in `crates/llm-api-proxy/src/scenario/mod.rs`.
+- **Short form**: "mock server" (after first reference in a document).
+- **Notes**: Not to be confused with `LlmApiProxy` (proxy mode), which forwards to real LLM APIs. The mock server replays scenario timelines — it does not proxy anything.
+
+**LlmApiProxy**
+
+- **Definition**: A mode of the `llm-api-proxy` binary that forwards LLM API requests to real providers (OpenAI, Anthropic) with optional logging, API translation (OpenAI ↔ Anthropic), and rate limiting. Used in production and for testing with real LLM responses.
+- **Code**: `llm-api-proxy proxy` subcommand, `DynamicRouter` in `crates/llm-api-proxy/src/routing/mod.rs`.
+- **Short form**: "proxy" or "LLM proxy" (after first reference).
+- **Notes**: Distinct from `LlmMockServer`. Both are modes of the same `llm-api-proxy` binary.
+
+**AcpScenarioPlaybackAgent**
+
+- **Definition**: An ACP server that replays scripted tool calls from scenario files while executing real tools on real filesystems. It receives prompts via the ACP protocol, matches them against scenario timelines, and performs actual file writes, shell commands, and other tool operations. Used in E2E tests to make agent decisions deterministic while exercising the full tool execution pipeline.
+- **Code**: `mock-agent` binary in ACP mode, `crates/mock-agent/src/executor.rs`. To be split into a dedicated `acp-scenario-playback-agent` binary.
+- **Short form**: "playback agent" (after first reference).
+- **Notes**: Despite the legacy name "mock-agent", this is a **real agent** that modifies the filesystem — only the LLM decision-making is scripted. Not to be confused with `TuiScenarioPlayer`.
+
+**TuiScenarioPlayer**
+
+- **Definition**: A visual replay tool that streams pre-recorded scenario events through the Agent Harbor TUI or WebUI for demos, UI testing, and development. No ACP protocol, no real tool execution — pure visual playback.
+- **Code**: `mock-agent` binary in simulation mode. To be split into a dedicated `tui-scenario-player` binary.
+- **Short form**: "TUI player" (after first reference).
+- **Notes**: Distinct from `AcpScenarioPlaybackAgent`. Does not modify the filesystem.
+
 ## Usage Guidance
 
 1. Prefer **Tool Invocation**, **Shell Execution**, **Process Execution** in specs and docs.
@@ -306,3 +336,5 @@ refer to the canonical term and include the legacy name in parentheses.
 7. Use **Milestone File** and `.milestones.org` (not “status file” or `.status.org`).
 8. Use **Server** (not “access point”) and **Executor** (not “enrolled agent”) for infrastructure components.
 9. Use **Workspace** when referring to the multi-repo directory scope managed by a Manager Agent.
+10. Use `LlmMockServer` when referring to the mock/test mode of `llm-api-proxy`; use `LlmApiProxy` when referring to the real-provider proxy mode.
+11. Use `AcpScenarioPlaybackAgent` (not "mock-agent") when referring to the ACP playback tool. Use `TuiScenarioPlayer` for the visual replay tool.

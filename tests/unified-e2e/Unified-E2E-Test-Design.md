@@ -21,7 +21,7 @@ The test mocks **only the LLM** — every other component executes for real.
 
 ```
                                        ┌──────────────────────────────────┐
-                                       │       LLM API Proxy              │
+                                       │     LlmMockServer                │
                                        │  (Multi-Role Coordinated Mode)   │
                                        │                                  │
                                        │  Roles:                          │
@@ -71,14 +71,14 @@ The test mocks **only the LLM** — every other component executes for real.
 The existing [Scenario Format](../../specs/Public/Scenario-Format.md) defines a single
 `timeline[]` array of events. The multi-role extension preserves this — there is still
 **one timeline** that reads top-to-bottom like a screenplay. The only addition is an
-optional `role` field on any event, telling the LLM API Proxy which agent session
+optional `role` field on any event, telling the `LlmMockServer` which agent session
 consumes that event.
 
 ### Design Principle: One Timeline, Role-Tagged Events
 
 Events without a `role` field behave exactly as today (test harness actions, user
-inputs, assertions). Events with a `role` field are consumed by the LLM API Proxy
-only when the corresponding agent session makes a request. The proxy maintains a
+inputs, assertions). Events with a `role` field are consumed by the `LlmMockServer`
+only when the corresponding agent session makes a request. The mock server maintains a
 per-role cursor into the shared timeline, advancing past events tagged for other roles.
 
 This means:
@@ -96,7 +96,7 @@ This means:
 #   channelInbound: {...}  New event type for simulated user messages
 #   presenceChange: {...}  New event type for channel switching
 #   fleet: {...}           Top-level fleet shape configuration
-#   server.roles: {...}    Per-role LLM API Proxy configuration
+#   server.roles: {...}    Per-role LlmMockServer configuration
 ```
 
 ### Extended Schema
@@ -119,8 +119,8 @@ fleet:
   mode: coordinated
   workspace_fixture: fixtures/sample-workspace
 
-# Per-role LLM API Proxy configuration.
-# Role identification: proxy extracts role from API key pattern (test-key-<role>)
+# Per-role LlmMockServer configuration.
+# Role identification: mock server extracts role from API key pattern (test-key-<role>)
 # or initial prompt content ("You are an Implementation Agent").
 # No custom headers required — works with unmodified third-party agents.
 server:
@@ -297,76 +297,76 @@ expect:
 | Aspect                    | Change             | Details                                                                    |
 | ------------------------- | ------------------ | -------------------------------------------------------------------------- |
 | `timeline[]` event types  | **Unchanged**      | `llmResponse`, `writeFile`, `runCmd`, `complete`, `assert` — all identical |
-| `role` field on events    | **New (optional)** | Tags an event to a specific agent role for LLM proxy routing               |
+| `role` field on events    | **New (optional)** | Tags an event to a specific agent role for `LlmMockServer` routing         |
 | `channelInbound` event    | **New**            | Simulates a user message arriving on a channel                             |
 | `presenceChange` event    | **New**            | Simulates the user switching their active channel                          |
 | `assert.channel_outbound` | **New**            | Asserts a message was delivered to a specific channel                      |
-| `server.roles`            | **New**            | Per-role LLM API Proxy config (replaces single `server.llmApiStyle`)       |
+| `server.roles`            | **New**            | Per-role `LlmMockServer` config (replaces single `server.llmApiStyle`)     |
 | `fleet`                   | **New**            | Fleet shape for executor provisioning                                      |
 
 The `role` field is the key innovation. It's a single optional string field added to
-any existing timeline event. The LLM API Proxy uses it to route: when the implementation
-agent makes an LLM request, the proxy scans the timeline for the next event tagged
+any existing timeline event. The `LlmMockServer` uses it to route: when the implementation
+agent makes an LLM request, the mock server scans the timeline for the next event tagged
 `role: implementation` and returns that response.
 
-### How the Proxy Consumes the Timeline
+### How the LlmMockServer Consumes the Timeline
 
 ```
 Timeline (single array):
-  [channel_inbound]                    ← harness injects, proxy ignores
-  [role:manager,    llmResponse]       ← proxy serves to manager session
-  [role:manager,    complete]          ← proxy serves to manager session
-  [assert]                             ← harness checks, proxy ignores
-  [role:impl,       llmResponse]       ← proxy serves to implementation session
-  [role:impl,       writeFile]         ← agent executes, proxy ignores (tool use)
-  [role:impl,       llmResponse]       ← proxy serves to implementation session
-  [role:impl,       runCmd]            ← agent executes, proxy ignores (tool use)
-  [role:impl,       llmResponse]       ← proxy serves to implementation session
-  [role:impl,       complete]          ← proxy serves to implementation session
-  [presenceChange]                     ← harness processes, proxy ignores
-  [role:coordinator, llmResponse]      ← proxy serves to coordinator session
+  [channel_inbound]                    ← harness injects, mock server ignores
+  [role:manager,    llmResponse]       ← mock server serves to manager session
+  [role:manager,    complete]          ← mock server serves to manager session
+  [assert]                             ← harness checks, mock server ignores
+  [role:impl,       llmResponse]       ← mock server serves to implementation session
+  [role:impl,       writeFile]         ← agent executes, mock server ignores (tool use)
+  [role:impl,       llmResponse]       ← mock server serves to implementation session
+  [role:impl,       runCmd]            ← agent executes, mock server ignores (tool use)
+  [role:impl,       llmResponse]       ← mock server serves to implementation session
+  [role:impl,       complete]          ← mock server serves to implementation session
+  [presenceChange]                     ← harness processes, mock server ignores
+  [role:coordinator, llmResponse]      ← mock server serves to coordinator session
   ...
 ```
 
 Each role has a cursor. When the manager agent's session makes its first LLM request,
-the proxy scans forward from cursor=0, skips events not tagged `role: manager_agent`,
+the mock server scans forward from cursor=0, skips events not tagged `role: manager_agent`,
 and returns the first matching `llmResponse`. The cursor advances past it. Non-LLM
 events (tool use, assertions, channel events) are consumed by the harness or the
-agent itself — the proxy never sees them.
+agent itself — the mock server never sees them.
 
 This is exactly how the existing single-role `ScenarioPlayer` works, with one
 additional filter: skip events whose `role` doesn't match the requesting session.
 
-### How the Proxy Identifies Roles (No Custom Headers Required)
+### How the LlmMockServer Identifies Roles (No Custom Headers Required)
 
-The proxy must identify which role an LLM request belongs to **without** requiring
+The mock server must identify which role an LLM request belongs to **without** requiring
 the agent (Claude Code, Codex, etc.) to send custom headers. Three mechanisms are
 used, in priority order:
 
 1. **API key pattern** (primary for E2E tests): The agent wrapper script sets
-   `ANTHROPIC_API_KEY=test-key-implementation`. The proxy extracts "implementation"
+   `ANTHROPIC_API_KEY=test-key-implementation`. The mock server extracts "implementation"
    from the key prefix. This works because the REST server passes the API key through
    to the agent process, and the agent includes it in LLM requests.
 
 2. **Initial prompt content** (fallback): The loop driver's prompt templates have
    distinctive role identifiers: "You are an Implementation Agent", "You are a
-   Coordinator Agent", etc. The proxy matches these against the first user message
+   Coordinator Agent", etc. The mock server matches these against the first user message
    to identify the role. This works with any agent without wrapper changes.
 
 3. **Explicit header** (test infrastructure only): `X-AH-E2E-Role` header for
-   direct testing of the proxy without a real agent.
+   direct testing of the mock server without a real agent.
 
 The real execution flow:
 
 ```
 1. Loop driver calls createTask() with labels: {role: "implementation", ...}
 2. REST server spawns agent process with ANTHROPIC_API_KEY=test-key-implementation
-   and ANTHROPIC_BASE_URL pointing to the LLM API Proxy
+   and ANTHROPIC_BASE_URL pointing to the LlmMockServer
 3. Agent (Claude Code) sends LLM request with Authorization: Bearer test-key-implementation
-4. Proxy extracts "implementation" from API key → routes to implementation timeline
-5. Proxy returns the next llmResponse tagged role: implementation
+4. Mock server extracts "implementation" from API key → routes to implementation timeline
+5. Mock server returns the next llmResponse tagged role: implementation
 6. Agent processes response, executes tools, sends next request
-7. Proxy advances the implementation cursor, returns next response
+7. Mock server advances the implementation cursor, returns next response
 ```
 
 This design means:
@@ -388,8 +388,8 @@ The orchestrator manages the complete lifecycle:
 │                                                                                  │
 │  Setup Phase:                                                                    │
 │  ┌───────────────┐  ┌────────────────┐  ┌──────────────┐  ┌────────────────┐  │
-│  │ Parse scenario│→ │ Start LLM      │→ │ Start Server │→ │ Enroll fleet   │  │
-│  │ (multi-stream)│  │ API Proxy      │  │ + channels   │  │ executors      │  │
+│  │ Parse scenario│→ │ Start           │→ │ Start Server │→ │ Enroll fleet   │  │
+│  │ (multi-stream)│  │ LlmMockServer  │  │ + channels   │  │ executors      │  │
 │  │               │  │ (coordinated)  │  │              │  │                │  │
 │  └───────────────┘  └────────────────┘  └──────────────┘  └────────────────┘  │
 │                                                                                  │
@@ -417,7 +417,7 @@ pub struct UnifiedTestOrchestrator {
     scenario: UnifiedScenario,
 
     // Infrastructure
-    proxy_handle: ProxyHandle,           // LLM API Proxy (multi-role mode)
+    proxy_handle: ProxyHandle,           // LlmMockServer (multi-role mode)
     server_handle: ServerHandle,         // Agent Harbor Server (REST + SSE + fleet)
     executors: Vec<ExecutorHandle>,      // Fleet executors
 
@@ -449,14 +449,14 @@ Mock Slack and Telegram run as wiremock servers. The test:
   (simulating what a real Socket Mode/getUpdates listener would do)
 - Verifies outbound messages by inspecting wiremock received requests
 
-**2. Role identification in the LLM API Proxy:**
+**2. Role identification in the `LlmMockServer`:**
 
 When the loop driver spawns agent sessions, agent wrapper scripts set the
-`X-AH-E2E-Role` header (or use role-specific API keys). The proxy's coordinated
+`X-AH-E2E-Role` header (or use role-specific API keys). The mock server's coordinated
 mode routes each request to the correct role's turn sequence:
 
 ```
-Agent Wrapper (role=implementation) → LLM API Proxy → roles.implementation.turns[N]
+Agent Wrapper (role=implementation) → LlmMockServer → roles.implementation.turns[N]
 ```
 
 **3. Fleet execution on real workspaces:**
@@ -532,7 +532,7 @@ Every test run produces a comprehensive dump directory:
 dumps/<timestamp>_unified_e2e/
 ├── test-config.json                # Full test configuration
 ├── scenario.yaml                   # The scenario file used
-├── proxy-logs.jsonl                # LLM API Proxy request/response log
+├── proxy-logs.jsonl                # LlmMockServer request/response log
 ├── server-logs.jsonl               # REST server logs
 ├── loop-driver-logs.jsonl          # TypeScript loop driver logs
 ├── sessions/
@@ -582,15 +582,15 @@ Extend `ah-scenario-format` with the single-timeline role-tag model:
 - Add `assert.channel_outbound` assertion (channel, category, content_contains)
 - Parse and validate the extended format; existing single-role scenarios unchanged
 
-### Phase 2: LLM API Proxy Multi-Role Mode
+### Phase 2: LlmMockServer Multi-Role Mode
 
-Extend the proxy's `ScenarioPlayer` to support role-filtered playback:
+Extend the mock server's `ScenarioPlayer` to support role-filtered playback:
 
 - Load `server.roles` config from the scenario
 - When a request arrives, read the role from `X-AH-E2E-Role` header
 - Maintain a per-role cursor into the shared timeline
 - Skip events tagged for other roles when advancing a cursor
-- Events without a `role` field are ignored by the proxy (harness-only)
+- Events without a `role` field are ignored by the mock server (harness-only)
 
 ### Phase 3: Channel Test Infrastructure
 
@@ -630,7 +630,7 @@ This unified test **builds on** and **reuses** existing infrastructure:
 | Component           | From                                   | Extended How                                  |
 | ------------------- | -------------------------------------- | --------------------------------------------- |
 | Scenario format     | `ah-scenario-format`                   | Add `roles`, `channel_events`, `fleet` blocks |
-| LLM API Proxy       | `llm-api-proxy`                        | Add multi-role coordinated mode               |
+| `LlmMockServer`     | `llm-api-proxy`                        | Add multi-role coordinated mode               |
 | Agent wrappers      | `E2E-Long-Horizon-Testing-Design.md`   | Reuse directly                                |
 | Fleet orchestration | `Fleet-E2E-Test-Design.md`             | Reuse `FleetTestOrchestrator`                 |
 | SSE collection      | `ACP-Scenario-Test-Design.md`          | Reuse `TestHarness` pattern                   |
