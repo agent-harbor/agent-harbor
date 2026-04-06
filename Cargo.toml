@@ -179,6 +179,7 @@ members = [
   "tests/stuck-binaries",
   "tests/tools/mock-tui-dashboard",
   "tests/tools/session-browser",
+  "tests/unified-e2e",
   "tests/vm-enforcement",
 ]
 default-members = ["crates/ah-cli"]

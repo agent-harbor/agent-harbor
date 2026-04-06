@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Build channel test infrastructure (M28)
+  :next_steps: Wire unified orchestrator & full E2E test (M29)
   :last_updated: 2026-04-05
-  :current_milestone: M28
+  :current_milestone: M29
   :status: active
   :END:
 
@@ -1613,7 +1613,7 @@
 
 ** M28: Channel Test Infrastructure
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Build the channel simulation layer for the unified E2E test.

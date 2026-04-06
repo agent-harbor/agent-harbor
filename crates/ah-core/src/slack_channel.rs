@@ -145,10 +145,12 @@ impl CommunicationChannel for SlackChannel {
     }
 
     fn status(&self) -> ChannelStatus {
-        if self.webhook_url.starts_with("https://hooks.slack.com/") {
+        if self.webhook_url.starts_with("http://") || self.webhook_url.starts_with("https://") {
             ChannelStatus::Connected
         } else {
-            ChannelStatus::Error("Invalid webhook URL format".to_string())
+            ChannelStatus::Error(
+                "Invalid webhook URL: must start with http:// or https://".to_string(),
+            )
         }
     }
 
@@ -278,7 +280,7 @@ mod tests {
 
     #[test]
     fn test_slack_status_invalid_url() {
-        let channel = SlackChannel::new("http://not-slack.com/webhook".to_string());
+        let channel = SlackChannel::new("ftp://invalid-protocol/webhook".to_string());
         assert!(matches!(channel.status(), ChannelStatus::Error(_)));
     }
 
