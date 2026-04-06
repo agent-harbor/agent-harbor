@@ -66,291 +66,266 @@ The test mocks **only the LLM** — every other component executes for real.
 └─────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Multi-Stream Scenario Format
+## Scenario Format: Minimal Multi-Role Extension
 
-The existing scenario format defines a single timeline of LLM responses. The unified
-E2E test requires **multiple coordinated streams** — one per agent role — plus
-**channel event streams** and **fleet event expectations**.
+The existing [Scenario Format](../../specs/Public/Scenario-Format.md) already defines a
+rich schema for LLM responses (`llmResponse` with `think`/`assistant`/`error`), tool
+use (`agentToolUse`, `runCmd`, `writeFile`, etc.), user actions (`userInputs`,
+`userEdits`), and assertions (`assert`). Each role's timeline uses **exactly the
+same event types** — the only new concept is multiplexing them by role.
 
-### Extended Scenario Schema
+### Design Principle: Roles Are Just Named Timelines
+
+A multi-role scenario is a map of `role_id → standard timeline[]`. Each role's
+timeline uses the identical event types from `Scenario-Format.md`. The LLM API
+Proxy routes requests to the correct role's timeline based on a role identifier
+in the HTTP request (header or API key pattern).
+
+```yaml
+# The ONLY new top-level keys added to the scenario format:
+#   roles:          Map of role_id → {server, timeline[]}
+#   channel_events: Timeline of simulated user channel interactions
+#   fleet:          Fleet shape for executor provisioning
+#   expected_events: Cross-role event ordering assertions
+```
+
+Everything inside `roles.<id>.timeline[]` is the standard scenario format.
+
+### Extended Schema
 
 ```yaml
 # tests/unified-e2e/scenarios/full-loop-with-fleet-and-channels.yaml
-#
-# Unified E2E scenario: Manager Agent + Fleet + Communication Channels
 
-meta:
-  name: unified-e2e-full-loop
-  description: >
-    Complete long-horizon loop: user sends task via Slack, Manager Agent
-    delegates to implementation, code is executed on a 2-node fleet,
-    reviewer validates, supervisor approves, user switches to Telegram
-    mid-task and receives completion notification there.
-  expected_outcome: development_complete
+name: unified-e2e-full-loop
+tags: ['e2e', 'unified', 'fleet', 'channels']
 
-# ──────────────────────────────────────────────────────────────
-# FLEET CONFIGURATION
-# ──────────────────────────────────────────────────────────────
+# Standard repo seed (unchanged from existing format)
+repo:
+  init: true
+  files:
+    - path: 'README.md'
+      contents: '# Test Project'
+
+# ── NEW: Fleet configuration ──────────────────────────────────
 fleet:
   shape:
-    linux:
-      min: 2
-      max: 2
-  mode: coordinated # leader + follower
-  workspace_fixture: fixtures/sample-workspace # Copied to each executor
+    linux: { min: 2, max: 2 }
+  mode: coordinated
+  workspace_fixture: fixtures/sample-workspace
 
-# ──────────────────────────────────────────────────────────────
-# COMMUNICATION CHANNEL EVENTS
-# ──────────────────────────────────────────────────────────────
+# ── NEW: Communication channel event timeline ─────────────────
 #
-# These define the inbound messages the test framework injects into
-# the ChannelRouter, simulating user interaction across channels.
+# Simulates user interactions across channels. Each entry has an
+# `at` trigger (phase name or relative time) and uses the standard
+# InboundMessage / presence types from ah-core/src/communication.rs.
 #
 channel_events:
-  # Phase 1: User sends task via Slack
   - at: start
     channel: slack
     direction: inbound
-    message:
-      content: 'Implement a hello.py file with a greet() function and run tests on all machines'
-      sender: 'U12345'
-      conversation_id: 'C-PROJ-MAIN'
-      thread_id: '1700000001.000100'
+    content: 'Implement a hello.py file with a greet() function and run tests on all machines'
+    sender: 'U12345'
+    thread_id: '1700000001.000100'
 
-  # Phase 2: User switches to Telegram (changes presence)
-  - at: after_implementation_started
-    channel: telegram
+  - at: after_role:implementation:started
     direction: presence_change
-    user_active_channel: telegram
+    active_channel: telegram
 
-  # Phase 3: User provides feedback when asked (via Telegram now)
   - at: on_feedback_request
     channel: telegram
     direction: inbound
-    message:
-      content: 'Yes, approve the implementation'
-      sender: 'user123'
+    content: 'Yes, approve the implementation'
+    sender: 'user123'
 
-# ──────────────────────────────────────────────────────────────
-# ROLE-SPECIFIC LLM RESPONSE STREAMS
-# ──────────────────────────────────────────────────────────────
-roles:
-  # ── Manager Agent ──────────────────────────────────────────
-  manager_agent:
-    api_style: anthropic
-    role_identification:
-      header: X-AH-E2E-Role
-      value: manager_agent
-    turns:
-      - prompt_contains: 'hello.py'
-        context:
-          # Manager sees the Slack inbound message and Semantic Index results
-          semantic_index_query: 'hello.py greet function'
-          memory_check: true
-        response:
-          content: |
-            Based on the Semantic Index results and project context, this is a
-            straightforward implementation task. I'll delegate to an Implementation
-            Agent with the ONE-OFF strategy.
-          tool_calls: []
-          stop_reason: end_turn
-        structured_output:
-          strategy: ONE_OFF
-          reasoning: 'Simple single-file task with clear requirements'
-          cited_specs:
-            - 'specs/Public/Implementation-Agent.md'
-
-  # ── Implementation Agent ───────────────────────────────────
-  implementation:
-    api_style: anthropic
-    role_identification:
-      header: X-AH-E2E-Role
-      value: implementation
-    turns:
-      # Turn 1: Create the file
-      - prompt_contains: 'Implement'
-        response:
-          content: "I'll create the hello.py file with the greet function."
-          tool_calls:
-            - name: write_file
-              arguments:
-                path: 'src/hello.py'
-                content: |
-                  def greet(name: str) -> str:
-                      return f"Hello, {name}!"
-
-                  if __name__ == "__main__":
-                      print(greet("World"))
-          stop_reason: tool_use
-
-      # Turn 2: Run tests on the fleet
-      - prompt_contains: 'Tool result'
-        response:
-          content: 'File created. Now running tests on all fleet machines.'
-          tool_calls:
-            - name: terminal_create
-              arguments:
-                command: 'python3 -c "from src.hello import greet; assert greet(''Test'') == ''Hello, Test!''"'
-          stop_reason: tool_use
-          # This command executes on the leader and is dispatched to followers
-          fleet_dispatch:
-            selector: all
-            sync_before: true # Mutagen sync-fence before dispatch
-
-      # Turn 3: Complete
-      - prompt_contains: 'Tool result'
-        response:
-          content: 'Tests pass on all machines. Task is complete.'
-          tool_calls: []
-          stop_reason: end_turn
-
-  # ── Coordinator ────────────────────────────────────────────
-  coordinator:
-    api_style: anthropic
-    role_identification:
-      header: X-AH-E2E-Role
-      value: coordinator
-    turns:
-      - prompt_contains: 'Review'
-        response:
-          content: 'Simple implementation. Requesting a basic code quality review.'
-          tool_calls: []
-          stop_reason: end_turn
-        structured_output:
-          outcome: request_reviews
-          reviewers:
-            - type: code_quality
-              priority: low
-
-  # ── Code Quality Reviewer ──────────────────────────────────
-  reviewer_code_quality:
-    api_style: anthropic
-    role_identification:
-      header: X-AH-E2E-Role
-      value: reviewer_code_quality
-    turns:
-      - prompt_contains: 'Review the code'
-        response:
-          content: 'Code is clean, follows conventions. Approved.'
-          tool_calls: []
-          stop_reason: end_turn
-        structured_output:
-          fixes_applied: []
-          blocking_issues: []
-          warnings: []
-          verdict: approved
-
-  # ── Supervisor ─────────────────────────────────────────────
-  supervisor:
-    api_style: anthropic
-    role_identification:
-      header: X-AH-E2E-Role
-      value: supervisor
-    turns:
-      - prompt_contains: 'Evaluate'
-        response:
-          content: 'All deliverables complete. Tests pass on all fleet machines. Approved.'
-          tool_calls: []
-          stop_reason: end_turn
-        structured_output:
-          decision: DEVELOPMENT_COMPLETE
-          reasoning: 'All tests pass across fleet, code quality approved'
-
-# ──────────────────────────────────────────────────────────────
-# EXPECTED EVENTS
-# ──────────────────────────────────────────────────────────────
+# ── NEW: Role-specific timelines ──────────────────────────────
 #
-# Verified against the SSE event stream collected by the test client.
-# Events must appear in this order (with possible interleaving of
-# unrelated events).
+# Each role is a named timeline using EXACTLY the same event types
+# as a standard single-role scenario (llmResponse, agentToolUse,
+# runCmd, writeFile, assert, etc.). The only addition is the
+# `server` block that tells the LLM API Proxy how to identify
+# requests belonging to this role.
+#
+roles:
+  manager_agent:
+    server:
+      llmApiStyle: anthropic
+      # How the proxy identifies requests for this role:
+      matchHeader: { name: X-AH-E2E-Role, value: manager_agent }
+    timeline:
+      # Standard llmResponse — identical to any single-role scenario
+      - llmResponse:
+          - assistant:
+              - - 100
+                - >-
+                  Based on the project context, this is a straightforward task.
+                  I'll delegate with the ONE-OFF strategy.
+      # Structured output is extracted by the loop driver, not the proxy
+      - complete:
+          structured_output:
+            strategy: ONE_OFF
+            reasoning: 'Simple single-file task'
+
+  implementation:
+    server:
+      llmApiStyle: anthropic
+      matchHeader: { name: X-AH-E2E-Role, value: implementation }
+    timeline:
+      # Turn 1: LLM suggests writing a file
+      - llmResponse:
+          - assistant:
+              - - 100
+                - "I'll create the hello.py file with the greet function."
+      - writeFile:
+          path: 'src/hello.py'
+          content: |
+            def greet(name: str) -> str:
+                return f"Hello, {name}!"
+
+            if __name__ == "__main__":
+                print(greet("World"))
+      # Turn 2: LLM suggests running tests (fleet-dispatched)
+      - llmResponse:
+          - assistant:
+              - - 100
+                - 'File created. Running tests on all fleet machines.'
+      - runCmd:
+          cmd: 'python3 -c "from src.hello import greet; assert greet(\"Test\") == \"Hello, Test!\""'
+          cwd: '.'
+          result: ''
+          status: 'ok'
+      # Turn 3: LLM completes
+      - llmResponse:
+          - assistant:
+              - - 100
+                - 'Tests pass on all machines. Task complete.'
+      - complete: {}
+
+  coordinator:
+    server:
+      llmApiStyle: anthropic
+      matchHeader: { name: X-AH-E2E-Role, value: coordinator }
+    timeline:
+      - llmResponse:
+          - assistant:
+              - - 100
+                - 'Simple implementation. Requesting a basic code quality review.'
+      - complete:
+          structured_output:
+            outcome: request_reviews
+            reviewers:
+              - { type: code_quality, priority: low }
+
+  reviewer_code_quality:
+    server:
+      llmApiStyle: anthropic
+      matchHeader: { name: X-AH-E2E-Role, value: reviewer_code_quality }
+    timeline:
+      - llmResponse:
+          - assistant:
+              - - 100
+                - 'Code is clean, follows conventions. Approved.'
+      - complete:
+          structured_output:
+            verdict: approved
+
+  supervisor:
+    server:
+      llmApiStyle: anthropic
+      matchHeader: { name: X-AH-E2E-Role, value: supervisor }
+    timeline:
+      - llmResponse:
+          - assistant:
+              - - 100
+                - 'All deliverables complete. Tests pass across fleet. Approved.'
+      - complete:
+          structured_output:
+            decision: DEVELOPMENT_COMPLETE
+
+# ── Expected cross-role events (verification) ─────────────────
+#
+# Ordered event assertions verified against the SSE stream.
+# Uses the same assert mechanism but at the scenario level.
 #
 expected_events:
-  # ── Channel routing ─────────────────────────────────────────
   - type: channel_inbound
     channel: slack
     content_contains: 'hello.py'
 
-  # ── Manager Agent phase ─────────────────────────────────────
   - type: session_started
     role: manager_agent
-  - type: strategy_selected
-    strategy: ONE_OFF
   - type: session_completed
     role: manager_agent
 
-  # ── Status update delivered to Slack (user's active channel) ─
   - type: channel_outbound
     channel: slack
     category: task_progress
-    content_contains: 'Working'
 
-  # ── Implementation phase ────────────────────────────────────
   - type: session_started
     role: implementation
   - type: tool_use
-    name: write_file
-    path: 'src/hello.py'
-
-  # ── Fleet execution ─────────────────────────────────────────
+    name: writeFile
   - type: tool_use
-    name: terminal_create
-    command_contains: 'python3'
-  - type: fleet_sync_fence
-  - type: fleet_host_started
-    count: 2 # leader + follower
-  - type: fleet_host_exited
-    count: 2
-    all_zero: true # All exit code 0
+    name: runCmd
 
   - type: session_completed
     role: implementation
 
-  # ── User switches to Telegram ───────────────────────────────
   - type: presence_change
-    user_active_channel: telegram
+    active_channel: telegram
 
-  # ── Status update now delivered to Telegram ─────────────────
   - type: channel_outbound
     channel: telegram
-    category: task_progress
 
-  # ── Review phase ────────────────────────────────────────────
   - type: session_started
     role: coordinator
-  - type: reviewers_selected
-    count: 1
-  - type: session_started
-    role: reviewer_code_quality
   - type: session_completed
     role: reviewer_code_quality
-    verdict: approved
 
-  # ── Supervisor phase ────────────────────────────────────────
   - type: session_started
     role: supervisor
   - type: decision
     value: DEVELOPMENT_COMPLETE
 
-  # ── Completion notification to Telegram (current channel) ────
   - type: channel_outbound
     channel: telegram
     category: task_completed
-    content_contains: 'completed'
 
-# ──────────────────────────────────────────────────────────────
-# WORKSPACE ASSERTIONS
-# ──────────────────────────────────────────────────────────────
-#
-# Verified after the scenario completes by inspecting the test workspace.
-#
-workspace_assertions:
-  files_exist:
-    - path: 'src/hello.py'
+# ── Standard workspace assertions (unchanged from existing format) ──
+expect:
+  exitCode: 0
+  artifacts:
+    - type: file
+      path: 'src/hello.py'
       contains: 'def greet'
-  fleet_workspace_sync:
-    # Verify the file was synced to the follower workspace
-    follower_has_file: 'src/hello.py'
 ```
+
+### What's New vs What's Reused
+
+| Aspect                          | Status             | Details                                                                          |
+| ------------------------------- | ------------------ | -------------------------------------------------------------------------------- |
+| `timeline[]` event types        | **Reused exactly** | `llmResponse`, `agentToolUse`, `runCmd`, `writeFile`, `assert`, `complete`, etc. |
+| `server` config per role        | **Reused**         | Same `llmApiStyle`, `coalesceThinkingWithToolUse` fields                         |
+| `repo` seed                     | **Reused**         | Standard repo initialization                                                     |
+| `expect` assertions             | **Reused**         | Standard exit code and artifact checks                                           |
+| `roles` map                     | **New**            | Maps role_id → `{server, timeline[]}`                                            |
+| `roles.<id>.server.matchHeader` | **New**            | How the proxy identifies role ownership of a request                             |
+| `channel_events`                | **New**            | Simulated user channel interactions with trigger conditions                      |
+| `fleet`                         | **New**            | Fleet shape for executor provisioning                                            |
+| `expected_events`               | **New**            | Cross-role ordered event assertions                                              |
+
+The `roles` extension is a **pure multiplexer** — it takes the existing single-timeline
+format and allows N of them to run concurrently, each served by the LLM API Proxy
+based on role identification. No new event types are invented inside the timelines.
+
+### LLM API Proxy: Multi-Role Mode
+
+The proxy already supports per-session scenario playback. The multi-role extension adds:
+
+1. **Role routing**: When a request arrives, check the `X-AH-E2E-Role` header (or API key pattern) to determine which role's timeline to use.
+2. **Per-role session state**: Each role maintains independent turn counters, so the manager agent's timeline advances independently of the implementation agent's.
+3. **Shared scenario file**: One YAML file contains all roles. The proxy loads `roles.*` and creates a `ScenarioPlayer` per role.
+
+This is a thin routing layer on top of the existing `ScenarioPlayer` — no changes to how individual timeline events are processed.
 
 ## Test Orchestrator Architecture
 
