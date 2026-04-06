@@ -1,661 +1,344 @@
-# Unified E2E Test Design: Manager Agent + Fleet + Communication Channels
+# Unified E2E Test Design: The Ultimate Integration Test
 
 ## Overview
 
-This document describes the design for the ultimate end-to-end test that exercises
-**every major Agent Harbor subsystem together** in a single coordinated scenario.
-The test validates that:
+This is the design for an end-to-end test that exercises **every major Agent Harbor
+subsystem** in a single coordinated scenario. The test orchestrator performs only
+infrastructure setup and a single REST API call — everything else is the result of
+**production code** reacting to scripted LLM responses from the `LlmMockServer`.
 
-1. A **Manager Agent** receives a task through a **communication channel** (Slack/Telegram)
-2. The Manager Agent queries the **Semantic Index**, selects a strategy, and delegates to an **Implementation Agent**
-3. The Implementation Agent executes commands on a **fleet** of executors (leader + followers)
-4. A **Coordinator** selects reviewers, **Review Agents** validate the work
-5. A **Supervisor** makes the final decision
-6. **Status events** are delivered to the user's active communication channel
-7. The user **switches channels** mid-task, and subsequent updates are routed to the new channel
-8. All events are verified through the **REST SSE stream** end-to-end
+The `LlmMockServer` is the **only mocked component**. Every other piece of the
+system executes for real: the server, the Manager Agent, the loop driver, the
+`AcpScenarioPlaybackAgent`, fleet executors, communication channels, the Semantic
+Index, and Agent Memory.
 
-The test mocks **only the LLM** — every other component executes for real.
+### What the test orchestrator does
+
+1. Start the Agent Harbor server (`ah server`)
+2. Start the `LlmMockServer` with the multi-role scenario file
+3. Enroll 3 fleet executors (`ah executor enroll`)
+4. Seed the workspace with a milestone file, specs, and memory files
+5. Send **one prompt** via `POST /api/v1/tasks` with `taskExecutor: "agent-harbor"`
+   and `llmProvider` pointing at the `LlmMockServer`
+6. Observe and verify everything that happens
+
+### What production code does (driven by the `LlmMockServer`)
+
+1. The server creates a Manager Agent session
+2. The Manager Agent queries the **Semantic Index** for relevant specs
+3. The Manager Agent loads **Agent Memory** files
+4. The `LlmMockServer` instructs the Manager Agent to select the PLANNING strategy
+5. The Manager Agent launches the **loop driver** (TypeScript, under Node.js)
+6. The loop driver reads the seeded `.milestones.org` file
+7. The loop driver creates an **Implementation Agent** session via REST API
+8. The server spawns the implementation agent, connected to the `LlmMockServer`
+9. The `LlmMockServer` instructs the implementation agent to write files and run
+   commands — including **fleet commands** dispatched to the enrolled executors
+10. The loop driver creates a **Coordinator** session → reviewer selection
+11. The loop driver creates a **Review Agent** session → code review
+12. The loop driver creates a **Supervisor** session → approval decision
+13. The supervisor decides `CONTINUE_DEVELOPMENT` → loop advances to milestone M1
+14. Steps 7-12 repeat for milestone M1
+15. The supervisor decides `DEVELOPMENT_COMPLETE`
+16. **Status events** are delivered through communication channels throughout
+17. The user's **presence changes** mid-task (Slack → Telegram) and notifications
+    follow the user
+18. A **feedback request** is issued and the test verifies it's delivered through
+    the correct channel
 
 ## Architecture
 
 ```
-                                       ┌──────────────────────────────────┐
-                                       │     LlmMockServer                │
-                                       │  (Multi-Role Coordinated Mode)   │
-                                       │                                  │
-                                       │  Roles:                          │
-                                       │   ├─ manager_agent               │
-                                       │   ├─ implementation              │
-                                       │   ├─ coordinator                 │
-                                       │   ├─ reviewer_code_quality       │
-                                       │   └─ supervisor                  │
-                                       └───────────┬──────────────────────┘
-                                                   │
-                     ┌─────────────────────────────┼─────────────────────────────┐
-                     │                             │                             │
-┌────────────────────▼──────┐   ┌─────────────────▼────────┐   ┌───────────────▼──────────┐
-│    Manager Agent Session  │   │ Implementation Session   │   │   Review / Supervisor    │
-│                           │   │                          │   │                          │
-│ • Receives inbound msg    │   │ • Executes on leader     │   │ • Validates work         │
-│ • Queries Semantic Index  │   │ • Dispatches to fleet    │   │ • Makes decision         │
-│ • Selects strategy        │   │ • Updates milestone file │   │ • Routes through loop    │
-│ • Delegates to impl agent │   │ • Real file operations   │   │                          │
-└───────────┬───────────────┘   └──────────┬───────────────┘   └──────────────────────────┘
-            │                              │
-            │                              │
-┌───────────▼───────────────────────────────▼──────────────────────────────────────────────┐
-│                              Agent Harbor Server                                         │
-│                                                                                          │
-│  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐                 │
-│  │ REST API    │  │ Task Manager │  │ Fleet        │  │ Channel      │                 │
-│  │ + SSE       │  │              │  │ Assignment   │  │ Router       │                 │
-│  └──────┬──────┘  └──────────────┘  └──────┬───────┘  └──────┬───────┘                 │
-│         │                                   │                 │                          │
-│         │  ┌────────────────────────────────┤                 │                          │
-│         │  │                                │                 │                          │
-│  ┌──────▼──▼──────┐  ┌─────────────────────▼─┐  ┌───────────▼──────────┐              │
-│  │ SSE Event      │  │ Executor 1 (Leader)    │  │ Mock Slack/Telegram  │              │
-│  │ Collector      │  │ Linux, real workspace  │  │ (wiremock servers)   │              │
-│  │ (test client)  │  │                        │  │                      │              │
-│  └────────────────┘  └────────────────────────┘  └──────────────────────┘              │
-│                       ┌───────────────────────┐                                         │
-│                       │ Executor 2 (Follower) │                                         │
-│                       │ Linux, real workspace │                                         │
-│                       └───────────────────────┘                                         │
-└─────────────────────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        TEST ORCHESTRATOR (setup only)                       │
+│                                                                             │
+│  1. Start server     2. Start LlmMockServer   3. Enroll executors          │
+│  4. Seed workspace   5. POST one prompt        6. Observe & verify         │
+└──────────┬──────────────────┬──────────────────────┬───────────────────────┘
+           │                  │                      │
+           ▼                  ▼                      ▼
+┌────────────────┐  ┌──────────────────┐  ┌──────────────────────────────┐
+│ Agent Harbor   │  │ LlmMockServer    │  │ Fleet Executors (3x)         │
+│ Server         │  │ (llm-api-proxy   │  │                              │
+│                │  │  mock mode)      │  │ Executor 1: Linux (leader)   │
+│ • REST API     │  │                  │  │ Executor 2: Linux (follower) │
+│ • SSE events   │  │ • Multi-role     │  │ Executor 3: Linux (follower) │
+│ • Agent spawn  │  │   scenario       │  │                              │
+│ • Fleet assign │  │ • Role routing   │  │ Connected via QUIC + enrolled│
+│ • Session mgmt │  │   by API key     │  │ Execute real commands        │
+└───────┬────────┘  └────────┬─────────┘  └──────────────────────────────┘
+        │                    │
+        │    LLM requests    │
+        │  ┌─────────────────┘
+        │  │
+┌───────▼──▼─────────────────────────────────────────────────────────────────┐
+│                     PRODUCTION CODE (everything below is real)              │
+│                                                                             │
+│  ┌─────────────────────────────────────────────────────────────────────┐   │
+│  │ Manager Agent Session                                                │   │
+│  │                                                                       │   │
+│  │ 1. CONTEXT RECONSTRUCTION                                            │   │
+│  │    ├─ Load .ah/memory/preferences.md                                 │   │
+│  │    ├─ Load .ah/memory/decisions.md                                   │   │
+│  │    ├─ Query Semantic Index for relevant specs (top-5)                │   │
+│  │    └─ Check pending feedback requests                                │   │
+│  │                                                                       │   │
+│  │ 2. TASK ANALYSIS (LlmMockServer provides responses)                  │   │
+│  │    ├─ LLM reads workspace files (explore environment)                │   │
+│  │    ├─ LLM receives Semantic Index results in context                 │   │
+│  │    └─ LLM selects PLANNING strategy                                  │   │
+│  │                                                                       │   │
+│  │ 3. LOOP DRIVER LAUNCH                                                │   │
+│  │    └─ Node.js spawns loop-driver/dist/index.js                       │   │
+│  └──────────────────────────┬──────────────────────────────────────────┘   │
+│                              │ REST API calls                               │
+│                              ▼                                              │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │ Loop Driver (TypeScript)                                              │  │
+│  │                                                                        │  │
+│  │ FOR EACH MILESTONE (M0, M1):                                          │  │
+│  │                                                                        │  │
+│  │   Step 1: Implementation Session                                      │  │
+│  │   ├─ POST /api/v1/tasks (role: implementation, llmProvider: proxy)    │  │
+│  │   ├─ Agent reads .milestones.org, implements deliverables             │  │
+│  │   ├─ Agent writes files (greeting.py, tests/, etc.)                   │  │
+│  │   ├─ Agent runs fleet commands: ah agent followers run -- pytest      │  │
+│  │   ├─ Fleet dispatches to all 3 executors                              │  │
+│  │   ├─ Agent marks deliverables [x], updates milestone status           │  │
+│  │   └─ SSE events: ToolUse, FileEdit, Status(Completed)                │  │
+│  │                                                                        │  │
+│  │   Step 2: Coordinator Session                                         │  │
+│  │   ├─ POST /api/v1/tasks (role: coordinator)                           │  │
+│  │   ├─ Analyzes changes, selects reviewers                              │  │
+│  │   └─ Output: {outcome: "request_reviews", reviewers: [...]}           │  │
+│  │                                                                        │  │
+│  │   Step 3: Review Session(s)                                           │  │
+│  │   ├─ POST /api/v1/tasks (role: reviewer_code_quality)                 │  │
+│  │   ├─ Reviews implementation, approves or requests fixes               │  │
+│  │   └─ Output: {verdict: "approved", fixes: [], issues: []}             │  │
+│  │                                                                        │  │
+│  │   Step 4: Supervisor Session                                          │  │
+│  │   ├─ POST /api/v1/tasks (role: supervisor)                            │  │
+│  │   ├─ Evaluates review results, decides next action                    │  │
+│  │   ├─ M0: CONTINUE_DEVELOPMENT → loop to Step 1 for M1                │  │
+│  │   └─ M1: DEVELOPMENT_COMPLETE → exit loop                            │  │
+│  └──────────────────────────────────────────────────────────────────────┘  │
+│                                                                             │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │ Communication Channels (throughout execution)                         │  │
+│  │                                                                        │  │
+│  │ • Status events routed to user's active channel                       │  │
+│  │ • User starts on Slack → presence changes to Telegram mid-task        │  │
+│  │ • Pre-switch notifications → Slack (wiremock captures)                │  │
+│  │ • Post-switch notifications → Telegram (wiremock captures)            │  │
+│  │ • Feedback request delivered through active channel                   │  │
+│  │ • Heartbeat check-in suppressed (short "all OK" result)              │  │
+│  └──────────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Scenario Format: Single Timeline with Role Tags
 
-The existing [Scenario Format](../../specs/Public/Scenario-Format.md) defines a single
-`timeline[]` array of events. The multi-role extension preserves this — there is still
-**one timeline** that reads top-to-bottom like a screenplay. The only addition is an
-optional `role` field on any event, telling the `LlmMockServer` which agent session
-consumes that event.
+The scenario uses the standard [Scenario Format](../../specs/Public/Scenario-Format.md)
+with the role-tag extension. There is **one timeline** that reads top-to-bottom.
+Each event optionally carries a `role` field. The `LlmMockServer` routes requests
+to the correct role's events using per-role cursors.
 
-### Design Principle: One Timeline, Role-Tagged Events
+### Role Identification
 
-Events without a `role` field behave exactly as today (test harness actions, user
-inputs, assertions). Events with a `role` field are consumed by the `LlmMockServer`
-only when the corresponding agent session makes a request. The mock server maintains a
-per-role cursor into the shared timeline, advancing past events tagged for other roles.
+The `LlmMockServer` identifies roles through three mechanisms (priority order):
 
-This means:
+1. **API key pattern**: The server sets `ANTHROPIC_API_KEY=test-key-<role>` per
+   session. The `LlmMockServer` extracts the role from the key prefix.
+2. **Initial prompt content**: The loop driver's prompt templates have distinctive
+   prefixes ("You are an Implementation Agent", etc.). The `LlmMockServer` matches
+   these against the first user message.
+3. **Explicit header**: `X-AH-E2E-Role` (fallback for direct testing).
 
-- **Temporal ordering is explicit.** The manager agent's events appear before the
-  implementation agent's events because that's the execution order.
-- **Channel events and role events interleave naturally.** A presence change appears
-  between the implementation phase and the review phase, exactly where it happens.
-- **No parallel timeline synchronization problem.** The orchestrator drives one
-  phase at a time; the single timeline reflects this.
+No custom headers are required from third-party agents. The loop driver controls
+role assignment by setting per-session API keys via `llmProvider` config forwarding
+(implemented in Unified-E2E M1).
 
-```yaml
-# The ONLY new constructs added to the scenario format:
-#   role: <id>             Optional field on any timeline event
-#   channelInbound: {...}  New event type for simulated user messages
-#   presenceChange: {...}  New event type for channel switching
-#   fleet: {...}           Top-level fleet shape configuration
-#   server.roles: {...}    Per-role LlmMockServer configuration
-```
+### Node.js / Electron Interpreter
 
-### Extended Schema
+In production, the loop driver runs under the Electron binary bundled with the
+Agent Harbor GUI app (`ELECTRON_RUN_AS_NODE=1`). In development and testing, it
+runs under the system `node` binary. The `NodejsInterpreter::Auto` mode handles
+this: it tries Electron first, falls back to system `node`.
 
-```yaml
-# tests/unified-e2e/scenarios/full-loop-with-fleet-and-channels.yaml
+The test sets `AH_LOOP_DRIVER_SCRIPT` to point at the dev-built TypeScript output
+(`packages/loop-driver/dist/index.js`) instead of the production path
+(`lib/loop-driver/index.js`).
 
-name: unified-e2e-full-loop
-tags: ['e2e', 'unified', 'fleet', 'channels']
+## Test Infrastructure Setup
 
-repo:
-  init: true
-  files:
-    - path: 'README.md'
-      contents: '# Test Project'
+### Server Launch
 
-fleet:
-  shape:
-    linux: { min: 2, max: 2 }
-  mode: coordinated
-  workspace_fixture: fixtures/sample-workspace
-
-# Per-role LlmMockServer configuration.
-# Role identification: mock server extracts role from API key pattern (test-key-<role>)
-# or initial prompt content ("You are an Implementation Agent").
-# No custom headers required — works with unmodified third-party agents.
-server:
-  mode: mock
-  roles:
-    manager_agent:
-      llmApiStyle: anthropic
-      # Identified by: API key test-key-manager_agent OR prompt "You are the Start-Up Agent"
-    implementation:
-      llmApiStyle: anthropic
-      # Identified by: API key test-key-implementation OR prompt "You are an Implementation Agent"
-    coordinator:
-      llmApiStyle: anthropic
-      # Identified by: API key test-key-coordinator OR prompt "You are a Coordinator Agent"
-    reviewer_code_quality:
-      llmApiStyle: anthropic
-      # Identified by: API key test-key-reviewer_code_quality OR prompt "You are a Review Agent"
-    supervisor:
-      llmApiStyle: anthropic
-      # Identified by: API key test-key-supervisor OR prompt "You are the Supervisor Agent"
-
-# ── Single unified timeline ───────────────────────────────────
-#
-# Reads top-to-bottom like a screenplay. Each event is a standard
-# Scenario-Format event, optionally tagged with `role` to indicate
-# which agent session consumes the LLM response.
-#
-timeline:
-  # ════════════════════════════════════════════════════════════
-  # ACT 1: User sends task via Slack
-  # ════════════════════════════════════════════════════════════
-  - channelInbound:
-      channel: slack
-      content: 'Implement a hello.py file with a greet() function and run tests on all machines'
-      sender: 'U12345'
-      thread_id: '1700000001.000100'
-
-  # ════════════════════════════════════════════════════════════
-  # ACT 2: Manager Agent analyzes and selects strategy
-  # ════════════════════════════════════════════════════════════
-  - role: manager_agent
-    llmResponse:
-      - assistant:
-          - - 100
-            - >-
-              Based on the project context, this is a straightforward task.
-              I'll delegate with the ONE-OFF strategy.
-  - role: manager_agent
-    complete:
-      structured_output:
-        strategy: ONE_OFF
-        reasoning: 'Simple single-file task'
-
-  # Status update goes to Slack (user's current active channel)
-  - assert:
-      channel_outbound:
-        channel: slack
-        category: task_progress
-
-  # ════════════════════════════════════════════════════════════
-  # ACT 3: Implementation Agent creates file and runs fleet tests
-  # ════════════════════════════════════════════════════════════
-  - role: implementation
-    llmResponse:
-      - assistant:
-          - - 100
-            - "I'll create the hello.py file with the greet function."
-  - role: implementation
-    writeFile:
-      path: 'src/hello.py'
-      content: |
-        def greet(name: str) -> str:
-            return f"Hello, {name}!"
-
-        if __name__ == "__main__":
-            print(greet("World"))
-
-  - role: implementation
-    llmResponse:
-      - assistant:
-          - - 100
-            - 'File created. Running tests on all fleet machines.'
-  - role: implementation
-    runCmd:
-      cmd: 'python3 -c "from src.hello import greet; assert greet(\"Test\") == \"Hello, Test!\""'
-      cwd: '.'
-      result: ''
-      status: 'ok'
-
-  - role: implementation
-    llmResponse:
-      - assistant:
-          - - 100
-            - 'Tests pass on all machines. Task complete.'
-  - role: implementation
-    complete: {}
-
-  # ════════════════════════════════════════════════════════════
-  # ACT 4: User switches to Telegram
-  # ════════════════════════════════════════════════════════════
-  - presenceChange:
-      active_channel: telegram
-
-  # ════════════════════════════════════════════════════════════
-  # ACT 5: Coordinator selects reviewers
-  # ════════════════════════════════════════════════════════════
-  - role: coordinator
-    llmResponse:
-      - assistant:
-          - - 100
-            - 'Simple implementation. Requesting a basic code quality review.'
-  - role: coordinator
-    complete:
-      structured_output:
-        outcome: request_reviews
-        reviewers:
-          - { type: code_quality, priority: low }
-
-  # Status update now goes to Telegram (user switched)
-  - assert:
-      channel_outbound:
-        channel: telegram
-        category: task_progress
-
-  # ════════════════════════════════════════════════════════════
-  # ACT 6: Code quality review
-  # ════════════════════════════════════════════════════════════
-  - role: reviewer_code_quality
-    llmResponse:
-      - assistant:
-          - - 100
-            - 'Code is clean, follows conventions. Approved.'
-  - role: reviewer_code_quality
-    complete:
-      structured_output:
-        verdict: approved
-
-  # ════════════════════════════════════════════════════════════
-  # ACT 7: Supervisor approves
-  # ════════════════════════════════════════════════════════════
-  - role: supervisor
-    llmResponse:
-      - assistant:
-          - - 100
-            - 'All deliverables complete. Tests pass across fleet. Approved.'
-  - role: supervisor
-    complete:
-      structured_output:
-        decision: DEVELOPMENT_COMPLETE
-
-  # Completion notification delivered to Telegram
-  - assert:
-      channel_outbound:
-        channel: telegram
-        category: task_completed
-        content_contains: 'completed'
-
-  # ════════════════════════════════════════════════════════════
-  # Final workspace assertions
-  # ════════════════════════════════════════════════════════════
-  - assert:
-      fs:
-        exists: ['src/hello.py']
-      file_contains:
-        path: 'src/hello.py'
-        text: 'def greet'
-
-expect:
-  exitCode: 0
-```
-
-### What Changed vs the Standard Format
-
-| Aspect                    | Change             | Details                                                                    |
-| ------------------------- | ------------------ | -------------------------------------------------------------------------- |
-| `timeline[]` event types  | **Unchanged**      | `llmResponse`, `writeFile`, `runCmd`, `complete`, `assert` — all identical |
-| `role` field on events    | **New (optional)** | Tags an event to a specific agent role for `LlmMockServer` routing         |
-| `channelInbound` event    | **New**            | Simulates a user message arriving on a channel                             |
-| `presenceChange` event    | **New**            | Simulates the user switching their active channel                          |
-| `assert.channel_outbound` | **New**            | Asserts a message was delivered to a specific channel                      |
-| `server.roles`            | **New**            | Per-role `LlmMockServer` config (replaces single `server.llmApiStyle`)     |
-| `fleet`                   | **New**            | Fleet shape for executor provisioning                                      |
-
-The `role` field is the key innovation. It's a single optional string field added to
-any existing timeline event. The `LlmMockServer` uses it to route: when the implementation
-agent makes an LLM request, the mock server scans the timeline for the next event tagged
-`role: implementation` and returns that response.
-
-### How the LlmMockServer Consumes the Timeline
+The test starts the Agent Harbor server as a **real subprocess**:
 
 ```
-Timeline (single array):
-  [channel_inbound]                    ← harness injects, mock server ignores
-  [role:manager,    llmResponse]       ← mock server serves to manager session
-  [role:manager,    complete]          ← mock server serves to manager session
-  [assert]                             ← harness checks, mock server ignores
-  [role:impl,       llmResponse]       ← mock server serves to implementation session
-  [role:impl,       writeFile]         ← agent executes, mock server ignores (tool use)
-  [role:impl,       llmResponse]       ← mock server serves to implementation session
-  [role:impl,       runCmd]            ← agent executes, mock server ignores (tool use)
-  [role:impl,       llmResponse]       ← mock server serves to implementation session
-  [role:impl,       complete]          ← mock server serves to implementation session
-  [presenceChange]                     ← harness processes, mock server ignores
-  [role:coordinator, llmResponse]      ← mock server serves to coordinator session
-  ...
+ah server --bind 127.0.0.1:0 --db /tmp/test-{uuid}.sqlite \
+    --default-llm-provider-url http://127.0.0.1:{proxy_port}
 ```
 
-Each role has a cursor. When the manager agent's session makes its first LLM request,
-the mock server scans forward from cursor=0, skips events not tagged `role: manager_agent`,
-and returns the first matching `llmResponse`. The cursor advances past it. Non-LLM
-events (tool use, assertions, channel events) are consumed by the harness or the
-agent itself — the mock server never sees them.
+The `--default-llm-provider-url` flag forces all spawned agents to use the
+`LlmMockServer`. This eliminates the need for agent wrapper scripts.
 
-This is exactly how the existing single-role `ScenarioPlayer` works, with one
-additional filter: skip events whose `role` doesn't match the requesting session.
-
-### How the LlmMockServer Identifies Roles (No Custom Headers Required)
-
-The mock server must identify which role an LLM request belongs to **without** requiring
-the agent (Claude Code, Codex, etc.) to send custom headers. Three mechanisms are
-used, in priority order:
-
-1. **API key pattern** (primary for E2E tests): The agent wrapper script sets
-   `ANTHROPIC_API_KEY=test-key-implementation`. The mock server extracts "implementation"
-   from the key prefix. This works because the REST server passes the API key through
-   to the agent process, and the agent includes it in LLM requests.
-
-2. **Initial prompt content** (fallback): The loop driver's prompt templates have
-   distinctive role identifiers: "You are an Implementation Agent", "You are a
-   Coordinator Agent", etc. The mock server matches these against the first user message
-   to identify the role. This works with any agent without wrapper changes.
-
-3. **Explicit header** (test infrastructure only): `X-AH-E2E-Role` header for
-   direct testing of the mock server without a real agent.
-
-The real execution flow:
+### `LlmMockServer` Launch
 
 ```
-1. Loop driver calls createTask() with labels: {role: "implementation", ...}
-2. REST server spawns agent process with ANTHROPIC_API_KEY=test-key-implementation
-   and ANTHROPIC_BASE_URL pointing to the LlmMockServer
-3. Agent (Claude Code) sends LLM request with Authorization: Bearer test-key-implementation
-4. Mock server extracts "implementation" from API key → routes to implementation timeline
-5. Mock server returns the next llmResponse tagged role: implementation
-6. Agent processes response, executes tools, sends next request
-7. Mock server advances the implementation cursor, returns next response
+llm-api-proxy test-server --port 0 \
+    --scenario-file scenarios/ultimate-e2e.yaml \
+    --agent-type mock-agent --backend-style anthropic
 ```
 
-This design means:
+The mock server loads the multi-role scenario and serves role-specific responses
+based on the API key pattern or prompt content matching.
 
-- **No changes to third-party agents** — they use standard LLM API auth
-- **No custom headers** — agents don't need to know about roles
-- **Agent wrappers are minimal** — just set API key and base URL
-- **The loop driver controls the flow** — it decides when to create each role's session
+### Fleet Executor Enrollment
 
-## Test Orchestrator Architecture
-
-### UnifiedTestOrchestrator
-
-The orchestrator manages the complete lifecycle:
+Three executors enroll with the server:
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                      UnifiedTestOrchestrator                                     │
-│                                                                                  │
-│  Setup Phase:                                                                    │
-│  ┌───────────────┐  ┌────────────────┐  ┌──────────────┐  ┌────────────────┐  │
-│  │ Parse scenario│→ │ Start           │→ │ Start Server │→ │ Enroll fleet   │  │
-│  │ (multi-stream)│  │ LlmMockServer  │  │ + channels   │  │ executors      │  │
-│  │               │  │ (coordinated)  │  │              │  │                │  │
-│  └───────────────┘  └────────────────┘  └──────────────┘  └────────────────┘  │
-│                                                                                  │
-│  Execution Phase:                                                                │
-│  ┌───────────────┐  ┌────────────────┐  ┌──────────────┐  ┌────────────────┐  │
-│  │ Install agent │→ │ Inject inbound │→ │ Loop driver  │→ │ Collect SSE    │  │
-│  │ wrappers      │  │ channel msgs   │  │ executes     │  │ events         │  │
-│  │               │  │ per timeline   │  │              │  │                │  │
-│  └───────────────┘  └────────────────┘  └──────────────┘  └────────────────┘  │
-│                                                                                  │
-│  Verification Phase:                                                             │
-│  ┌───────────────┐  ┌────────────────┐  ┌──────────────┐  ┌────────────────┐  │
-│  │ Match events  │→ │ Verify channel │→ │ Verify fleet │→ │ Verify         │  │
-│  │ against       │  │ delivery       │  │ workspace    │  │ workspace      │  │
-│  │ expected_events │  │ routing        │  │ sync state   │  │ file state     │  │
-│  └───────────────┘  └────────────────┘  └──────────────┘  └────────────────┘  │
-└─────────────────────────────────────────────────────────────────────────────────┘
+ah executor enroll --remote-server https://127.0.0.1:{server_port} \
+    --identity insecure --name executor-1 --labels os=linux
+ah executor enroll ... --name executor-2 --labels os=linux
+ah executor enroll ... --name executor-3 --labels os=linux
 ```
 
-### Component Wiring
+### Workspace Seeding
 
-```rust
-pub struct UnifiedTestOrchestrator {
-    // Scenario
-    scenario: UnifiedScenario,
+```
+workspace/
+├── .ah/
+│   ├── memory/
+│   │   ├── preferences.md     # "User prefers minimal dependencies"
+│   │   └── decisions.md       # "Use SQLite for storage"
+│   └── semantic-index.db      # Pre-built index of specs + memory
+├── specs/
+│   └── Public/
+│       └── Feature-Spec.md    # Indexed by Semantic Index
+├── Feature.milestones.org     # Two milestones: M0, M1
+├── src/                       # Empty (populated by implementation)
+└── tests/                     # Empty (populated by implementation)
+```
 
-    // Infrastructure
-    proxy_handle: ProxyHandle,           // LlmMockServer (multi-role mode)
-    server_handle: ServerHandle,         // Agent Harbor Server (REST + SSE + fleet)
-    executors: Vec<ExecutorHandle>,      // Fleet executors
+### The ONE Prompt
 
-    // Communication channels
-    mock_slack: wiremock::MockServer,     // Mock Slack webhook + events
-    mock_telegram: wiremock::MockServer,  // Mock Telegram Bot API
-    channel_router: ChannelRouter,        // Routes notifications
-    status_reporter: StatusReporter,      // Maps events to channel messages
-
-    // Test client
-    sse_collector: SseEventCollector,     // Collects SSE events from REST API
-    channel_outbox: Vec<CapturedChannelMessage>,  // Messages sent to channels
-
-    // Workspace
-    workspace_dir: PathBuf,
-    follower_workspaces: Vec<PathBuf>,
+```json
+POST /api/v1/tasks
+{
+  "prompt": "Implement the features described in Feature.milestones.org",
+  "taskExecutor": { "engine": "agent-harbor" },
+  "llmProvider": {
+    "apiStyle": "anthropic",
+    "baseUrl": "http://127.0.0.1:{proxy_port}",
+    "apiKey": "test-key-manager_agent"
+  },
+  "workspace_path": "/tmp/workspace-{uuid}",
+  "fleet": {
+    "shape": { "linux": { "min": 3, "max": 3 } },
+    "mode": "coordinated"
+  }
 }
 ```
 
-### Key Design Decisions
+After this call, the test orchestrator does nothing but **observe**.
 
-**1. Channel simulation without real external services:**
+## Verification: Three Layers
 
-Mock Slack and Telegram run as wiremock servers. The test:
+### Layer 1: SSE Event Stream
 
-- Starts wiremock servers for Slack webhook and Telegram Bot API
-- Creates `SlackChannel` and `TelegramChannel` pointing at the mock servers
-- Injects inbound messages by calling `ChannelRouter::inject_inbound()` directly
-  (simulating what a real Socket Mode/getUpdates listener would do)
-- Verifies outbound messages by inspecting wiremock received requests
+Subscribe to SSE events from all sessions. Verify:
 
-**2. Role identification in the `LlmMockServer`:**
+- Manager Agent session: strategy selection, semantic index query evidence
+- Implementation sessions (M0, M1): file writes, command execution, fleet dispatch
+- Coordinator sessions: reviewer selection output
+- Review sessions: approval verdicts
+- Supervisor sessions: CONTINUE_DEVELOPMENT (M0) then DEVELOPMENT_COMPLETE (M1)
+- At least 8 distinct sessions created (2 milestones × 4 phases)
 
-When the loop driver spawns agent sessions, agent wrapper scripts set the
-`X-AH-E2E-Role` header (or use role-specific API keys). The mock server's coordinated
-mode routes each request to the correct role's turn sequence:
+### Layer 2: Communication Channel Delivery
 
-```
-Agent Wrapper (role=implementation) → LlmMockServer → roles.implementation.turns[N]
-```
+Inspect wiremock captured requests:
 
-**3. Fleet execution on real workspaces:**
+- Pre-presence-change notifications → Slack mock received them
+- Post-presence-change notifications → Telegram mock received them
+- Completion notification → Telegram (final active channel)
+- Message urgency and category fields correct
 
-Executors enroll with the server and operate on real temp directories. Commands
-dispatched by the implementation agent actually execute (`python3 -c "..."` runs).
-The test verifies:
+### Layer 3: Workspace File State
 
-- Command output in SSE events (stdout captured)
-- Files created on leader workspace exist
-- Files synced to follower workspaces
+After scenario completes:
 
-**4. Channel presence tracking:**
-
-The `channel_events` timeline allows the test to simulate user presence changes.
-When the user switches from Slack to Telegram, the `StatusReporter` routes
-subsequent notifications to Telegram. The test verifies that:
-
-- Pre-switch notifications go to Slack (wiremock received requests)
-- Post-switch notifications go to Telegram (wiremock received requests)
-
-## Event Verification Strategy
-
-### Three-Layer Verification
-
-```
-Layer 1: SSE Event Stream
-─────────────────────────
-Collect all events from /api/v1/sessions/{id}/events SSE endpoint.
-Match against expected_events in order, with interleaving tolerance.
-
-Layer 2: Channel Delivery
-─────────────────────────
-Inspect wiremock received_requests() on mock Slack and Telegram.
-Verify:
-  - Correct messages delivered to correct channels at correct times
-  - Thread propagation (thread_ts for Slack, reply_to for Telegram)
-  - Urgency mapping (colors for Slack, emoji for Telegram)
-  - Presence-aware routing (messages follow the user's active channel)
-
-Layer 3: Workspace State
-────────────────────────
-After scenario completes, inspect filesystem:
-  - Files created by implementation agent exist
-  - Content matches expected
-  - Fleet followers have synced copies
-```
-
-### Event Matcher Extensions
-
-The existing `FleetEventMatcher` and `ScenarioMatcher` handle SSE events and
-scenario playback. The unified test adds a `ChannelEventMatcher`:
-
-```rust
-pub struct ChannelEventMatcher {
-    expected_outbound: Vec<ExpectedChannelMessage>,
-}
-
-pub struct ExpectedChannelMessage {
-    pub channel: String,          // "slack", "telegram"
-    pub category: Option<String>, // "task_progress", "task_completed"
-    pub content_contains: Option<String>,
-    pub urgency: Option<Urgency>,
-    pub thread_id: Option<String>,
-}
-```
+- `src/greeting.py` exists with `greet()` function
+- `tests/test_greeting.py` exists
+- `src/farewell.py` exists with `farewell()` function
+- `Feature.milestones.org` has M0 and M1 marked `completed`
+- `.ah/memory/` files were accessed (verified via agent logs)
 
 ## Evidence Capture
 
-Every test run produces a comprehensive dump directory:
-
 ```
-dumps/<timestamp>_unified_e2e/
-├── test-config.json                # Full test configuration
-├── scenario.yaml                   # The scenario file used
-├── proxy-logs.jsonl                # LlmMockServer request/response log
-├── server-logs.jsonl               # REST server logs
-├── loop-driver-logs.jsonl          # TypeScript loop driver logs
+dumps/{timestamp}_unified_e2e/
+├── scenario.yaml
+├── server.log
+├── proxy.log
+├── executor-{1,2,3}.log
+├── loop-driver.log
 ├── sessions/
-│   ├── sess-001-manager/
-│   │   ├── role.txt                # "manager_agent"
-│   │   ├── prompt.txt              # Full prompt including Semantic Index results
-│   │   ├── transcript.jsonl        # ACP message log
-│   │   └── result.json             # Strategy selection result
-│   ├── sess-002-implementation/
-│   │   ├── role.txt
-│   │   ├── transcript.jsonl
-│   │   └── tool-executions.jsonl   # Real command outputs
-│   ├── sess-003-coordinator/
-│   ├── sess-004-reviewer/
-│   └── sess-005-supervisor/
-├── fleet/
-│   ├── assignment.json             # Fleet assignment (leader + followers)
-│   ├── leader-workspace/           # Leader workspace snapshot
-│   ├── follower-0-workspace/       # Follower workspace snapshot
-│   ├── sync-fence-logs.jsonl       # Mutagen sync events
-│   └── host-execution-logs.jsonl   # Per-host command results
+│   ├── {id}-manager/
+│   ├── {id}-implementation-m0/
+│   ├── {id}-coordinator-m0/
+│   ├── {id}-reviewer-m0/
+│   ├── {id}-supervisor-m0/
+│   ├── {id}-implementation-m1/
+│   ├── {id}-coordinator-m1/
+│   ├── {id}-reviewer-m1/
+│   └── {id}-supervisor-m1/
 ├── channels/
-│   ├── slack-outbound.jsonl        # Messages sent to Slack (from wiremock)
-│   ├── telegram-outbound.jsonl     # Messages sent to Telegram (from wiremock)
-│   ├── inbound-timeline.jsonl      # Injected inbound messages
-│   └── presence-changes.jsonl      # Channel switching events
-├── events/
-│   ├── sse-events.jsonl            # All SSE events collected
-│   ├── event-match-results.json    # Expected vs actual event matching
-│   └── channel-match-results.json  # Expected vs actual channel delivery
-├── workspace-before.tar.gz         # Workspace at test start
-├── workspace-after.tar.gz          # Workspace at test end
-└── SUMMARY.md                      # Auto-generated test summary
+│   ├── slack-outbound.jsonl
+│   └── telegram-outbound.jsonl
+├── workspace-before.tar.gz
+├── workspace-after.tar.gz
+└── SUMMARY.md
 ```
 
 ## Implementation Phases
 
-### Phase 1: Scenario Format Extension
+### Phase 1: Server Default LLM Provider Flag
 
-Extend `ah-scenario-format` with the single-timeline role-tag model:
+Add `--default-llm-provider-url` to `ah server`. When set, all agents inherit
+this URL. Eliminates need for agent wrapper scripts.
 
-- Add optional `role: <id>` field to the `TimelineEvent` enum/struct
-- Add `channelInbound` event type (channel, content, sender, thread_id)
-- Add `presenceChange` event type (active_channel)
-- Add `server.roles` config map (role_id → llmApiStyle + matchHeader)
-- Add `fleet` top-level config block (shape, mode, workspace_fixture)
-- Add `assert.channel_outbound` assertion (channel, category, content_contains)
-- Parse and validate the extended format; existing single-role scenarios unchanged
+### Phase 2: Workspace Fixture & Pre-Built Semantic Index
 
-### Phase 2: LlmMockServer Multi-Role Mode
+Create the seeded workspace with specs, memory, milestone file, and pre-built
+Semantic Index database.
 
-Extend the mock server's `ScenarioPlayer` to support role-filtered playback:
+### Phase 3: Complete Multi-Role Scenario YAML
 
-- Load `server.roles` config from the scenario
-- When a request arrives, read the role from `X-AH-E2E-Role` header
-- Maintain a per-role cursor into the shared timeline
-- Skip events tagged for other roles when advancing a cursor
-- Events without a `role` field are ignored by the mock server (harness-only)
+Write the full scenario with realistic prompt patterns matching the loop driver's
+templates for all 5 roles across 2 milestones.
 
-### Phase 3: Channel Test Infrastructure
+### Phase 4: Test Orchestrator — Process Management
 
-Build the channel simulation layer that processes `channelInbound` and
-`presenceChange` events from the timeline:
+Start server + proxy + executors as subprocesses. Follow existing patterns from
+`FleetTestOrchestrator` and `TestOrchestrator`.
 
-- `ChannelTestHarness`: starts wiremock servers for Slack/Telegram, creates
-  channels pointing at them, wires into ChannelRouter
-- `InboundInjector`: processes `channelInbound` events by pushing messages
-  into the ChannelRouter's inbound stream
-- `OutboundCollector`: captures wiremock received_requests as channel outbound
-  evidence for `assert.channel_outbound` verification
-- `PresenceTracker`: processes `presenceChange` events by updating the
-  ChannelRouter's active channel preference
+### Phase 5: Verification & Evidence Capture
 
-### Phase 4: Unified Orchestrator & Full E2E Test
-
-Wire everything together into a running test:
-
-- `UnifiedTestOrchestrator`: lifecycle management (proxy, server, fleet, channels)
-- Fleet setup with real mock executors on temp workspaces
-- Agent wrapper installation with role routing environment variables
-- Loop driver execution collecting SSE events
-- Three-layer verification: SSE events, channel delivery, workspace file state
-- The actual test function that loads the scenario and runs end-to-end
-
-### Phase 5: Evidence Capture & CI Integration
-
-- Dump directory structure for debugging failed tests
-- Auto-generated SUMMARY.md with pass/fail per verification layer
-- Justfile target and CI workflow snippet
-
-## Relationship to Existing Test Infrastructure
-
-This unified test **builds on** and **reuses** existing infrastructure:
-
-| Component           | From                                   | Extended How                                  |
-| ------------------- | -------------------------------------- | --------------------------------------------- |
-| Scenario format     | `ah-scenario-format`                   | Add `roles`, `channel_events`, `fleet` blocks |
-| `LlmMockServer`     | `llm-api-proxy`                        | Add multi-role coordinated mode               |
-| Agent wrappers      | `E2E-Long-Horizon-Testing-Design.md`   | Reuse directly                                |
-| Fleet orchestration | `Fleet-E2E-Test-Design.md`             | Reuse `FleetTestOrchestrator`                 |
-| SSE collection      | `ACP-Scenario-Test-Design.md`          | Reuse `TestHarness` pattern                   |
-| Event matching      | `FleetEventMatcher`, `ScenarioMatcher` | Add `ChannelEventMatcher`                     |
-| Evidence capture    | `E2E-Long-Horizon-Testing-Design.md`   | Extend with channel dumps                     |
-
-The unified test is **not** a replacement for the focused tests. It is the
-**integration test** that validates all subsystems work together. The focused
-tests (ACP scenarios, fleet E2E, long-horizon) continue to test individual
-subsystems in isolation.
+Three-layer verification + dump directory.
 
 ## Test Execution
 
 ```bash
-# Run the unified E2E test (mock fleet mode)
-AH_UNIFIED_E2E=1 just test-rust-single unified_e2e
-
-# Run with container fleet (more realistic)
-AH_UNIFIED_E2E=1 AH_FLEET_E2E_MODE=container \
-  just test-rust-single unified_e2e
-
-# Run with evidence capture
-AH_UNIFIED_E2E=1 AH_E2E_DUMP_DIR=./dumps \
-  just test-rust-single unified_e2e
+just build-loop-driver
+cargo build -p llm-api-proxy -p ah-cli
+just test-unified-e2e
 ```
+
+Target: under 60 seconds, no `#[ignore]`, part of `just test-rust`.
 
 ## License
 
