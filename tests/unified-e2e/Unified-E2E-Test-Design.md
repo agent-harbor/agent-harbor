@@ -21,7 +21,11 @@ Index, and Agent Memory.
 5. Seed the workspace with a milestone file, specs, and memory files
 6. Send **one prompt** via `POST /api/v1/tasks` with `taskExecutor: "agent-harbor"`
    and `llmProvider` pointing at the `LlmMockServer`
-7. Observe and verify everything that happens
+7. **React to feedback requests**: when the supervisor creates a feedback request,
+   the orchestrator responds via `POST /api/v1/tasks/{id}/feedback/{fid}/respond`
+   - First feedback (M0): respond immediately
+   - Second feedback (M1): respond after a 5-second delay
+8. Observe and verify everything that happens
 
 ### What production code does (driven by the `LlmMockServer`)
 
@@ -38,14 +42,25 @@ Index, and Agent Memory.
 10. The loop driver creates a **Coordinator** session → reviewer selection
 11. The loop driver creates a **Review Agent** session → code review
 12. The loop driver creates a **Supervisor** session → approval decision
-13. The supervisor decides `CONTINUE_DEVELOPMENT` → loop advances to milestone M1
-14. Steps 7-12 repeat for milestone M1
-15. The supervisor decides `DEVELOPMENT_COMPLETE`
-16. **Status events** are delivered through communication channels throughout
-17. The user's **presence changes** mid-task (Slack → Telegram) and notifications
-    follow the user
-18. A **feedback request** is issued and the test verifies it's delivered through
-    the correct channel
+13. The supervisor issues a **feedback request** ("Approve the M0 implementation?")
+    via `POST /api/v1/tasks/{id}/feedback` with HTML content directory
+14. The feedback request is **delivered through the active channel** (Slack at this
+    point) — the test verifies the channel received it
+15. The test orchestrator **simulates the user responding** via
+    `POST /api/v1/tasks/{id}/feedback/{fid}/respond` with `{ confirmed: true }`
+16. The loop driver detects the response via SSE `feedback_responded` event
+17. The supervisor incorporates the feedback and decides `CONTINUE_DEVELOPMENT`
+18. Steps 7-12 repeat for milestone M1
+19. The user's **presence changes** mid-task (Slack → Telegram)
+20. During M1's supervisor phase, a **second feedback request** is issued
+21. This time the test orchestrator **delays the response** by several seconds,
+    simulating a late user reply. The test verifies:
+    - The feedback request is delivered to **Telegram** (current active channel)
+    - The loop driver correctly waits/polls for the response
+    - The late response is injected into the supervisor's context
+22. The supervisor decides `DEVELOPMENT_COMPLETE`
+23. **Status events** are delivered through communication channels throughout,
+    following the user's active channel (Slack before switch, Telegram after)
 
 ## Architecture
 
@@ -299,6 +314,48 @@ This layer validates that the QUIC executor enrollment state is accurately
 reflected in the REST API, enabling the WebUI to show a real executor dashboard
 with per-OS badge counts and a full executor list popup.
 
+### Layer 5: Feedback Collection Round-Trip
+
+The test exercises the complete feedback lifecycle twice — once with an immediate
+response and once with a delayed response:
+
+**Feedback request #1 (during M0 supervisor phase, immediate response):**
+
+- Supervisor issues `POST /api/v1/tasks/{task_id}/feedback` with:
+  - `type: "confirmation"`
+  - `question: "Approve the M0 implementation?"`
+  - `contentDir` pointing to HTML content the agent prepared
+- `GET /api/v1/tasks/{task_id}/feedback` lists the pending request
+- Feedback request notification delivered to **Slack** (user's active channel)
+- Test orchestrator responds immediately via
+  `POST /api/v1/tasks/{task_id}/feedback/{fid}/respond` with `{ confirmed: true }`
+- SSE stream includes `feedback_responded` event
+- Supervisor's next session receives the response (via system message or context)
+- Milestone file's Feedback Log section contains the request + response record
+
+**Feedback request #2 (during M1 supervisor phase, delayed response):**
+
+- Supervisor issues another feedback request
+- Feedback notification delivered to **Telegram** (user switched channels)
+- Test orchestrator **waits 5 seconds** before responding (simulating late reply)
+- During the wait: verify the loop driver is polling/waiting, not crashed
+- Late response submitted via REST API
+- Verify: response still delivered correctly despite delay
+- Verify: supervisor incorporates late feedback into decision
+
+**What these two scenarios test together:**
+
+- Feedback request creation via REST API
+- HTML content directory created at `.ah/feedback/{task_id}/{feedback_id}/`
+- `GET /api/v1/tasks/{task_id}/feedback/{fid}/` serves the HTML content
+- Feedback notification routed through the correct channel (presence-aware)
+- Immediate response path (feedback.ask blocking style)
+- Delayed response path (async, loop driver waits)
+- SSE `feedback_responded` event broadcast
+- Response injection into agent session context
+- Milestone file Feedback Log updated with both request and response
+- Feedback audit trail preserved for future sessions
+
 ## Evidence Capture
 
 ```
@@ -321,6 +378,14 @@ dumps/{timestamp}_unified_e2e/
 ├── channels/
 │   ├── slack-outbound.jsonl
 │   └── telegram-outbound.jsonl
+├── feedback/
+│   ├── request-1-m0.json             # Feedback request (confirmation, immediate)
+│   ├── response-1-m0.json            # User response (confirmed: true)
+│   ├── request-2-m1.json             # Feedback request (delayed)
+│   ├── response-2-m1.json            # User response (delayed by 5s)
+│   └── milestone-feedback-log.org    # Extracted feedback log from milestone file
+├── executors/
+│   └── enrolled-executors.json       # GET /api/v1/executors response
 ├── workspace-before.tar.gz
 ├── workspace-after.tar.gz
 └── SUMMARY.md
