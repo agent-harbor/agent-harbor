@@ -261,6 +261,9 @@ impl MockServerDependencies {
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: Some(mock_control_state.clone()),
             starting_point_provider: None,
+            host_registry: Arc::new(
+                crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
+            ),
         };
 
         Ok(Self {
@@ -1439,6 +1442,9 @@ impl RealAgentDependencies {
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,
             starting_point_provider: None,
+            host_registry: Arc::new(
+                crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
+            ),
         };
 
         Ok(Self {

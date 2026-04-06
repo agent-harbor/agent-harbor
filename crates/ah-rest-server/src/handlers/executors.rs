@@ -23,7 +23,7 @@
 //! See: specs/Public/Multi-OS-Testing.md
 
 use crate::error::{ServerError, ServerResult};
-use crate::fleet_assignment::{AvailableHost, HostRegistry, MockHostRegistry, assign_fleet};
+use crate::fleet_assignment::{AvailableHost, HostRegistry, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::OperatingSystem;
 use ah_rest_api_contract::{
@@ -40,15 +40,12 @@ use tracing::debug;
 // Host Registry Provider
 // =============================================================================
 
-/// Get or create a host registry for fleet availability queries.
+/// Get the host registry from AppState for fleet availability queries.
 ///
-/// TODO: Replace with real QUIC connection registry from AppState when available.
-/// The executor registry will track enrolled execution hosts with their OS,
-/// availability status, tags, and capabilities.
-///
-/// For now, we use a mock registry with a standard multi-OS setup.
-fn get_host_registry(_state: &AppState) -> Box<dyn HostRegistry> {
-    Box::new(MockHostRegistry::standard_multi_os())
+/// Returns a reference to the dynamic host registry, which is pre-populated
+/// with standard multi-OS hosts by default and can be updated at runtime.
+fn get_host_registry(state: &AppState) -> &dyn HostRegistry {
+    state.host_registry.as_ref()
 }
 
 // =============================================================================
@@ -263,7 +260,7 @@ pub async fn check_fleet_availability(
     let registry = get_host_registry(&state);
 
     // Attempt fleet assignment
-    match assign_fleet(&request.fleet, &*registry) {
+    match assign_fleet(&request.fleet, registry) {
         Ok(assignment) => {
             debug!(
                 leader = %assignment.leader.name,
@@ -299,6 +296,7 @@ pub async fn check_fleet_availability(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet_assignment::MockHostRegistry;
     use ah_rest_api_contract::{FleetConfig, FleetShape, OsRequirement};
 
     // =========================================================================
@@ -469,5 +467,74 @@ mod tests {
         // Default leader preference is Linux
         assert_eq!(assignment.leader.os, OperatingSystem::Linux);
         assert_eq!(assignment.followers.len(), 2);
+    }
+
+    // =========================================================================
+    // Unit Tests: DynamicHostRegistry with Fleet Availability
+    // =========================================================================
+
+    /// Verifies that aggregate_availability works with DynamicHostRegistry hosts.
+    #[test]
+    fn test_aggregate_availability_dynamic_registry() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+
+        let registry = DynamicHostRegistry::new();
+        registry.register(AvailableHost::new("dyn-linux-01", OperatingSystem::Linux));
+        registry.register(AvailableHost::new("dyn-macos-01", OperatingSystem::Macos));
+
+        let hosts = registry.get_available_hosts();
+        let query = FleetAvailabilityQuery::default();
+        let response = aggregate_availability(&hosts, &query);
+
+        assert_eq!(response.total_hosts, 2);
+        assert_eq!(response.available_hosts, 2);
+        assert_eq!(response.by_os.len(), 2);
+    }
+
+    /// Verifies that fleet check works against DynamicHostRegistry.
+    #[test]
+    fn test_fleet_check_dynamic_registry() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+
+        let registry = DynamicHostRegistry::new();
+        registry.register(AvailableHost::new("dyn-linux-01", OperatingSystem::Linux));
+
+        let config = FleetConfig::multi_os(FleetShape::new().with_linux(OsRequirement::exact(1)));
+
+        let result = assign_fleet(&config, &registry);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().total_hosts(), 1);
+    }
+
+    /// Verifies fleet check fails when DynamicHostRegistry is empty.
+    #[test]
+    fn test_fleet_check_empty_dynamic_registry() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+
+        let registry = DynamicHostRegistry::new();
+
+        let config = FleetConfig::multi_os(FleetShape::new().with_linux(OsRequirement::exact(1)));
+
+        let result = assign_fleet(&config, &registry);
+        assert!(result.is_err());
+    }
+
+    /// Verifies that unregistering a host from DynamicHostRegistry affects availability.
+    #[test]
+    fn test_fleet_availability_after_unregister() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+
+        let registry = DynamicHostRegistry::with_standard_hosts();
+
+        // Remove linux-02
+        assert!(registry.unregister("linux-02"));
+
+        let hosts = registry.get_available_hosts();
+        let query = FleetAvailabilityQuery::default();
+        let response = aggregate_availability(&hosts, &query);
+
+        assert_eq!(response.total_hosts, 3); // Was 4, now 3
+        let linux = response.by_os.iter().find(|os| os.os == OperatingSystem::Linux).unwrap();
+        assert_eq!(linux.total, 1); // Was 2, now 1
     }
 }

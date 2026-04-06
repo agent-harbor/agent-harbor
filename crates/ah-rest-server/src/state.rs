@@ -3,7 +3,10 @@
 
 //! Server state management
 
-use crate::{config::ServerConfig, dependencies::TaskController, models::SessionStore};
+use crate::{
+    config::ServerConfig, dependencies::TaskController, fleet_assignment::DynamicHostRegistry,
+    models::SessionStore,
+};
 use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
 use ah_starting_point::StartingPointProvider;
@@ -38,4 +41,11 @@ pub struct AppState {
     ///
     /// When `None`, the starting-points endpoints return 501 Not Implemented.
     pub starting_point_provider: Option<Arc<dyn StartingPointProvider>>,
+
+    /// Dynamic host registry for executor fleet management.
+    ///
+    /// This registry is shared across all REST handlers and can be updated at
+    /// runtime (e.g., by QUIC executor enrollment or E2E test setup).
+    /// Pre-populated with standard multi-OS hosts for backwards compatibility.
+    pub host_registry: Arc<DynamicHostRegistry>,
 }

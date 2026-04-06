@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Wire QUIC executor registry into REST API (M11)
+  :next_steps: Executor Dashboard API for WebUI (M12)
   :last_updated: 2026-04-05
-  :current_milestone: M11
+  :current_milestone: M12
   :status: active
   :END:
 
@@ -326,7 +326,7 @@
 
 ** M11: Wire QUIC Executor Registry into REST API
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    The =GET /api/v1/executors= endpoint currently returns hardcoded stub data

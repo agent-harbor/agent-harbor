@@ -20,7 +20,7 @@
 
 use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
-use crate::fleet_assignment::{FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet};
+use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
@@ -137,20 +137,13 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
 // Fleet Host Registry
 // =============================================================================
 
-/// Get or create a host registry for fleet assignment.
+/// Get the host registry from AppState for fleet assignment.
 ///
-/// In production, this would query the executor registry service for available
-/// hosts. For now, we use a mock registry that provides a standard multi-OS
-/// setup for testing. This can be replaced with a real registry when the
-/// executor enrollment service is available.
-fn get_host_registry(_state: &AppState) -> Box<dyn HostRegistry> {
-    // TODO: Replace with real executor registry from AppState when available.
-    // The executor registry would track enrolled execution hosts with their
-    // OS, availability status, and capabilities.
-    //
-    // For now, use a mock registry with a standard multi-OS setup.
-    // This allows the fleet assignment code path to be exercised in tests.
-    Box::new(MockHostRegistry::standard_multi_os())
+/// Returns a reference to the dynamic host registry, which is pre-populated
+/// with standard multi-OS hosts by default and can be updated at runtime
+/// via register/unregister calls (e.g., from QUIC enrollment or E2E tests).
+fn get_host_registry(state: &AppState) -> &dyn crate::fleet_assignment::HostRegistry {
+    state.host_registry.as_ref()
 }
 
 // =============================================================================
@@ -244,7 +237,7 @@ pub async fn create_task(
         let registry = get_host_registry(&state);
 
         // Perform fleet assignment
-        let assignment = assign_fleet(fleet_config, &*registry).map_err(|e| {
+        let assignment = assign_fleet(fleet_config, registry).map_err(|e| {
             tracing::warn!(
                 error = %e,
                 fleet_mode = ?fleet_config.mode,

@@ -38,6 +38,7 @@ use ah_rest_api_contract::{
     HostAssignment, LeaderPreference,
 };
 use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 // =============================================================================
@@ -163,6 +164,75 @@ impl HostRegistry for MockHostRegistry {
 
     fn get_host(&self, name: &str) -> Option<AvailableHost> {
         self.hosts.iter().find(|h| h.name == name && h.available).cloned()
+    }
+}
+
+// =============================================================================
+// Dynamic Host Registry
+// =============================================================================
+
+/// A thread-safe host registry that can be updated at runtime.
+///
+/// This replaces the hardcoded `MockHostRegistry` usage in REST handlers,
+/// allowing hosts to be registered/unregistered dynamically. Use cases:
+///
+/// - E2E tests register mock executors programmatically
+/// - Future QUIC enrollment code registers real executors
+/// - The REST API reflects actual registered executor state
+#[derive(Debug, Clone)]
+pub struct DynamicHostRegistry {
+    hosts: Arc<RwLock<Vec<AvailableHost>>>,
+}
+
+impl DynamicHostRegistry {
+    /// Create an empty dynamic registry.
+    pub fn new() -> Self {
+        Self {
+            hosts: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    /// Register a new host.
+    pub fn register(&self, host: AvailableHost) {
+        self.hosts.write().unwrap().push(host);
+    }
+
+    /// Remove a host by name. Returns `true` if the host was found and removed.
+    pub fn unregister(&self, name: &str) -> bool {
+        let mut hosts = self.hosts.write().unwrap();
+        let before = hosts.len();
+        hosts.retain(|h| h.name != name);
+        hosts.len() < before
+    }
+
+    /// Pre-populate with the standard multi-OS hosts (for backwards compatibility).
+    pub fn with_standard_hosts() -> Self {
+        let registry = Self::new();
+        for host in MockHostRegistry::standard_multi_os().get_available_hosts() {
+            registry.register(host);
+        }
+        registry
+    }
+}
+
+impl Default for DynamicHostRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostRegistry for DynamicHostRegistry {
+    fn get_available_hosts(&self) -> Vec<AvailableHost> {
+        self.hosts.read().unwrap().iter().filter(|h| h.available).cloned().collect()
+    }
+
+    fn get_host(&self, name: &str) -> Option<AvailableHost> {
+        self.hosts
+            .read()
+            .unwrap()
+            .iter()
+            .find(|h| h.name == name && h.available)
+            .cloned()
     }
 }
 
@@ -821,5 +891,95 @@ mod tests {
         // Should succeed with just Linux (Windows is optional with min=0)
         assert_eq!(result.total_hosts(), 1);
         assert_eq!(result.leader.os, OperatingSystem::Linux);
+    }
+
+    // =========================================================================
+    // Unit Tests: DynamicHostRegistry
+    // =========================================================================
+
+    /// Verifies that DynamicHostRegistry starts empty.
+    #[test]
+    fn test_dynamic_registry_empty() {
+        let registry = DynamicHostRegistry::new();
+        assert!(registry.get_available_hosts().is_empty());
+        assert!(registry.get_host("nonexistent").is_none());
+    }
+
+    /// Verifies register and get_available_hosts.
+    #[test]
+    fn test_dynamic_registry_register() {
+        let registry = DynamicHostRegistry::new();
+        registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
+        registry.register(AvailableHost::new("macos-01", OperatingSystem::Macos));
+
+        let hosts = registry.get_available_hosts();
+        assert_eq!(hosts.len(), 2);
+        assert!(registry.get_host("linux-01").is_some());
+        assert!(registry.get_host("macos-01").is_some());
+    }
+
+    /// Verifies unregister removes hosts and returns correct bool.
+    #[test]
+    fn test_dynamic_registry_unregister() {
+        let registry = DynamicHostRegistry::new();
+        registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
+        registry.register(AvailableHost::new("macos-01", OperatingSystem::Macos));
+
+        // Unregister existing host
+        assert!(registry.unregister("linux-01"));
+        assert_eq!(registry.get_available_hosts().len(), 1);
+        assert!(registry.get_host("linux-01").is_none());
+
+        // Unregister non-existing host
+        assert!(!registry.unregister("nonexistent"));
+        assert_eq!(registry.get_available_hosts().len(), 1);
+    }
+
+    /// Verifies with_standard_hosts pre-populates correctly.
+    #[test]
+    fn test_dynamic_registry_with_standard_hosts() {
+        let registry = DynamicHostRegistry::with_standard_hosts();
+        let hosts = registry.get_available_hosts();
+
+        // Should match MockHostRegistry::standard_multi_os()
+        assert_eq!(hosts.len(), 4);
+        assert!(registry.get_host("linux-01").is_some());
+        assert!(registry.get_host("linux-02").is_some());
+        assert!(registry.get_host("macos-01").is_some());
+        assert!(registry.get_host("windows-01").is_some());
+    }
+
+    /// Verifies DynamicHostRegistry works with assign_fleet.
+    #[test]
+    fn test_dynamic_registry_with_fleet_assignment() {
+        let registry = DynamicHostRegistry::new();
+        registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
+        registry.register(AvailableHost::new("macos-01", OperatingSystem::Macos));
+
+        let config = FleetConfig::multi_os(
+            FleetShape::new()
+                .with_linux(OsRequirement::exact(1))
+                .with_macos(OsRequirement::exact(1)),
+        );
+
+        let result = assign_fleet(&config, &registry);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().total_hosts(), 2);
+    }
+
+    /// Verifies unavailable hosts are filtered out.
+    #[test]
+    fn test_dynamic_registry_filters_unavailable() {
+        let registry = DynamicHostRegistry::new();
+
+        let mut unavailable = AvailableHost::new("linux-01", OperatingSystem::Linux);
+        unavailable.available = false;
+        registry.register(unavailable);
+        registry.register(AvailableHost::new("linux-02", OperatingSystem::Linux));
+
+        let hosts = registry.get_available_hosts();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "linux-02");
+        assert!(registry.get_host("linux-01").is_none());
     }
 }
