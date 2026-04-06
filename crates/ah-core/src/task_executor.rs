@@ -69,6 +69,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use ah_domain_types::{AgentSoftware, NodejsInterpreter, TaskExecutorEngine};
+use ah_rest_api_contract::types::LlmProviderConfig;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::process::Command;
@@ -166,6 +167,9 @@ pub struct ExecutorConfig {
     /// Optional MCP config file path.
     pub mcp_config_path: Option<PathBuf>,
 
+    /// Optional LLM provider configuration (forwarded to the loop driver).
+    pub llm_provider: Option<LlmProviderConfig>,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -189,6 +193,7 @@ pub struct ExecutorConfigBuilder {
     server_port: Option<u16>,
     config_file: Option<PathBuf>,
     mcp_config_path: Option<PathBuf>,
+    llm_provider: Option<LlmProviderConfig>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -252,6 +257,12 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set the LLM provider configuration.
+    pub fn llm_provider(mut self, llm_provider: LlmProviderConfig) -> Self {
+        self.llm_provider = Some(llm_provider);
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -290,6 +301,7 @@ impl ExecutorConfigBuilder {
             server_port: self.server_port,
             config_file: self.config_file,
             mcp_config_path: self.mcp_config_path,
+            llm_provider: self.llm_provider,
             env_vars: self.env_vars,
         })
     }
@@ -641,7 +653,18 @@ impl TaskExecutor for AgentHarborExecutor {
         );
 
         // Step 1: Ensure the REST server is running
-        let server_port = if let Some(port) = config.server_port.or(self.server_port) {
+        // When AH_SERVER_PORT is set, use that port directly without launching a subprocess.
+        // This supports E2E tests that start an in-process server.
+        let server_port = if let Ok(port_str) = std::env::var("AH_SERVER_PORT") {
+            let port: u16 = port_str.parse().map_err(|e| {
+                TaskExecutorError::ConfigError(format!("Invalid AH_SERVER_PORT: {e}"))
+            })?;
+            info!(
+                port,
+                "Using server port from AH_SERVER_PORT (skipping ensure_server_running)"
+            );
+            port
+        } else if let Some(port) = config.server_port.or(self.server_port) {
             let lifecycle = ServerLifecycle::with_port(port);
             ensure_server_running(Some(&lifecycle))
                 .await
@@ -700,6 +723,16 @@ impl TaskExecutor for AgentHarborExecutor {
         // Add non-interactive flag if set
         if config.non_interactive {
             cmd.arg("--non-interactive");
+        }
+
+        // Add LLM provider configuration if specified
+        if let Some(ref llm) = config.llm_provider {
+            cmd.arg("--llm-base-url").arg(llm.base_url.as_str());
+            cmd.arg("--llm-api-key").arg(&llm.api_key);
+            cmd.arg("--llm-api-style").arg(llm.api_style.as_str());
+            if let Some(ref model) = llm.model {
+                cmd.arg("--llm-model").arg(model);
+            }
         }
 
         // Set working directory

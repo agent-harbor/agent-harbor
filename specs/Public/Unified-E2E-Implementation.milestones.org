@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: In-process server with AgentHarbor executor support (M2)
+  :next_steps: Multi-role scenario YAML for full loop (M3)
   :last_updated: 2026-04-05
-  :current_milestone: M2
+  :current_milestone: M3
   :status: active
   :END:
 
@@ -85,7 +85,7 @@
 
 ** M2: In-Process Server with AgentHarbor Executor Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    The =AgentHarborExecutor= calls =ensure_server_running()= which spawns a
