@@ -414,6 +414,194 @@
     - crates/ah-rest-api-contract/src/types.rs (ExecutorSummaryResponse)
     - specs/Public/REST-Service/API.md (documentation)
 
+** M13: Task Milestone Progress API
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add REST API endpoints for retrieving structured milestone progress from a task's
+   associated =.milestones.org= files. A task may have multiple milestone files
+   (e.g., one for the main feature and one for a sub-initiative). The API parses
+   the Org-mode files and returns JSON suitable for the WebUI's progress bar and
+   detail views.
+
+*** Current Reality
+    - No API endpoint provides parsed milestone progress
+    - The =.milestones.org= files exist on the workspace filesystem but are not exposed via REST
+    - The WebUI has no milestone visibility — task cards show status (Running/Completed) but no progress
+
+*** Goal
+    - =GET /api/v1/tasks/{id}/milestones= returns structured progress for ALL milestone files
+      associated with the task
+    - Each milestone file's progress is parsed: milestones with status, deliverable counts
+      (done/total), current milestone, verification test results
+    - The response is compact enough to render a progress bar on the task card and detailed
+      enough for an expanded view
+
+*** Deliverables
+    - [ ] Define =MilestoneProgressResponse= type in =ah-rest-api-contract=:
+          #+begin_src json
+          {
+            "taskId": "...",
+            "files": [
+              {
+                "path": "Feature.milestones.org",
+                "title": "Feature Milestones",
+                "currentMilestone": "M1",
+                "status": "active",
+                "lastUpdated": "2026-04-07",
+                "milestones": [
+                  {
+                    "id": "M0",
+                    "title": "Setup & Foundation",
+                    "status": "completed",
+                    "deliverables": { "done": 5, "total": 5 },
+                    "verifications": { "passing": 3, "failing": 0, "pending": 0 }
+                  },
+                  {
+                    "id": "M1",
+                    "title": "Core Implementation",
+                    "status": "in_progress",
+                    "deliverables": { "done": 2, "total": 7 },
+                    "verifications": { "passing": 1, "failing": 0, "pending": 2 }
+                  }
+                ],
+                "summary": {
+                  "totalMilestones": 5,
+                  "completedMilestones": 1,
+                  "progressPercent": 20,
+                  "currentMilestoneTitle": "Core Implementation"
+                }
+              }
+            ],
+            "pendingFeedback": [
+              {
+                "feedbackId": "fb-123",
+                "type": "confirmation",
+                "question": "Approve the M0 implementation?",
+                "createdAt": "2026-04-07T10:00:00Z",
+                "status": "pending"
+              }
+            ]
+          }
+          #+end_src
+    - [ ] Implement =GET /api/v1/tasks/{id}/milestones= handler that:
+          1. Reads the task's workspace path from the session/task record
+          2. Discovers all =.milestones.org= files in the workspace
+          3. Parses each file using the =ah-status-lint= parser (or a lightweight parser)
+          4. Extracts: milestone titles, statuses, deliverable checkbox counts, verification statuses
+          5. Computes summary: =progressPercent = completedMilestones / totalMilestones * 100=
+          6. Includes pending feedback requests from the Feedback API
+    - [ ] Add =GET /api/v1/tasks/{id}/milestones/stream= SSE endpoint that pushes
+          updates whenever the milestone file changes (file watcher or session event trigger)
+    - [ ] Add =PendingFeedbackSummary= to the response so the WebUI can show a
+          "Feedback Required" badge alongside the progress bar
+    - [ ] Document in =REST-Service/API.md=
+
+*** Verification
+    - test_name: test_milestone_progress_api
+      description: Create task with seeded workspace containing .milestones.org, call GET /api/v1/tasks/{id}/milestones, verify structured progress with correct counts
+      status: pending
+
+    - test_name: test_milestone_progress_multiple_files
+      description: Workspace with 2 milestone files, verify both returned with independent progress
+      status: pending
+
+    - test_name: test_milestone_progress_includes_feedback
+      description: Create feedback request, verify it appears in pendingFeedback array
+      status: pending
+
+*** Key Source Files
+    - crates/ah-rest-server/src/handlers/milestones.rs (new)
+    - crates/ah-rest-api-contract/src/types.rs (MilestoneProgressResponse)
+    - crates/ah-status-lint/src/ (milestone file parser, reused)
+
+** M14: WebUI Task Progress Bar & Feedback Indicator
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Design and implement the WebUI components for task milestone progress and
+   feedback collection. The task card in the dashboard shows a compact progress
+   bar; the expanded view shows full milestone detail and feedback input.
+
+*** Current Reality
+    - Task cards show: status badge (Running/Completed/Failed), agent name, prompt preview
+    - No milestone progress visibility
+    - Feedback requests are not visible in the WebUI
+
+*** Goal
+    - Task card shows a **progress bar** with: percentage, current milestone name/description
+    - A **"Feedback Required"** badge appears prominently when feedback is pending
+    - Expanded task view shows: full milestone list, deliverable counts, verification status
+    - Feedback response UI: inline form matching the feedback type (confirmation button,
+      option selector, text input)
+    - Real-time updates via SSE (milestone progress and feedback state)
+
+*** Deliverables
+    - [ ] Design the task card progress bar component:
+          - Thin horizontal bar showing =completedMilestones / totalMilestones=
+          - Text below/beside: "M1: Core Implementation (2/7 deliverables)"
+          - Color coding: green (completed), blue (in progress), gray (planned)
+    - [ ] Design the feedback badge:
+          - Amber/orange badge on task card: "⚠ Feedback Required"
+          - Clicking opens the feedback detail panel
+          - Badge shows count if multiple feedback requests pending
+    - [ ] Design the expanded milestone view (task detail panel):
+          - List of all milestones with status icons
+          - Each milestone expandable to show deliverables and verification tests
+          - Progress percentage with visual bar
+    - [ ] Design the feedback response UI:
+          - =confirmation=: "Approve" / "Reject" buttons
+          - =options=: Radio buttons or selectable cards with option labels
+          - =question=: Text area with submit button
+          - =information=: "Acknowledged" button
+          - Link to view rich HTML content (opens in new tab/iframe)
+    - [ ] Implement real-time updates: subscribe to =GET /api/v1/tasks/{id}/milestones/stream=
+          and =GET /api/v1/tasks/{id}/feedback= polling/SSE
+    - [ ] Document UI patterns in the WebUI PRD
+
+*** Key Source Files
+    - webui/app/src/components/TaskCard.tsx (progress bar)
+    - webui/app/src/components/FeedbackBadge.tsx (feedback indicator)
+    - webui/app/src/components/MilestoneProgress.tsx (expanded view)
+    - webui/app/src/components/FeedbackResponse.tsx (inline response form)
+
+** M15: E2E Test Coverage for Milestone Progress & Feedback APIs
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Add verification to the ultimate E2E test for the milestone progress API
+   and feedback round-trip. This is Layer 6 of the verification strategy.
+
+*** Deliverables
+    - [ ] After implementation agent updates milestone M0:
+          call =GET /api/v1/tasks/{id}/milestones=, verify M0 shows =status: completed=
+          with correct deliverable counts
+    - [ ] After supervisor issues feedback request:
+          verify =pendingFeedback= array in milestone progress response is non-empty
+    - [ ] After test orchestrator responds to feedback:
+          verify =pendingFeedback= is cleared and =feedback_responded= SSE event received
+    - [ ] After M1 completes:
+          verify =progressPercent= is 100 and both milestones show =completed=
+    - [ ] Verify =GET /api/v1/tasks/{id}/milestones/stream= SSE delivers real-time updates
+          when the implementation agent modifies the milestone file
+    - [ ] Verify the feedback HTML content is servable:
+          =GET /api/v1/tasks/{id}/feedback/{fid}/= returns HTML with 200
+
+*** Verification
+    - test_name: test_milestone_progress_during_execution
+      description: During the E2E test, call milestones API at multiple points, verify progress advances M0→M1→complete
+      status: pending
+
+    - test_name: test_feedback_html_content_served
+      description: Feedback request has contentDir, GET serves the index.html correctly
+      status: pending
+
+*** Key Source Files
+    - tests/unified-e2e/tests/ultimate_e2e.rs (Layer 6 assertions)
+
 * References
   - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — Overall E2E test design
   - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — Loop driver architecture

@@ -356,6 +356,71 @@ response and once with a delayed response:
 - Milestone file Feedback Log updated with both request and response
 - Feedback audit trail preserved for future sessions
 
+### Layer 6: Milestone Progress API
+
+The test calls `GET /api/v1/tasks/{task_id}/milestones` at multiple points during
+execution and verifies the progress advances correctly:
+
+**After M0 implementation completes:**
+
+- `files[0].milestones[0].status` = `"completed"`
+- `files[0].milestones[0].deliverables.done` = `files[0].milestones[0].deliverables.total`
+- `files[0].summary.completedMilestones` = 1
+- `files[0].summary.progressPercent` ≈ 50 (1 of 2 milestones)
+- `files[0].summary.currentMilestoneTitle` = M1's title
+
+**After M0 supervisor issues feedback:**
+
+- `pendingFeedback` array contains 1 entry with `status: "pending"`
+- `pendingFeedback[0].type` = `"confirmation"`
+
+**After user responds to feedback:**
+
+- `pendingFeedback` is empty (feedback resolved)
+
+**After M1 completes and supervisor approves:**
+
+- `files[0].summary.completedMilestones` = 2
+- `files[0].summary.progressPercent` = 100
+- Both milestones show `status: "completed"`
+
+**Real-time updates:**
+
+- `GET /api/v1/tasks/{task_id}/milestones/stream` SSE endpoint delivers
+  incremental updates when the implementation agent modifies the milestone file
+- Each SSE event contains the updated `MilestoneProgressResponse`
+
+**Milestone detail for hover popup:**
+
+The API response includes per-milestone `implementationDetails` (populated by
+agents as they work) which the WebUI shows in a hover popup. The test verifies
+these fields are non-empty after the implementation agent completes a milestone:
+
+```json
+{
+  "id": "M0",
+  "title": "Greeting Module",
+  "status": "completed",
+  "implementationDetails": "Created src/greeting.py with greet() function...",
+  "keySourceFiles": ["src/greeting.py", "tests/test_greeting.py"],
+  "outstandingTasks": []
+}
+```
+
+### WebUI Integration (design, not tested in E2E)
+
+The task card in the WebUI dashboard shows:
+
+- **Progress bar**: thin horizontal bar (`completedMilestones / totalMilestones`)
+- **Current milestone label**: "M1: Core Implementation (2/7 deliverables)"
+- **Feedback badge**: amber "⚠ Feedback Required" when `pendingFeedback` is non-empty
+- **Hover popup**: mouse-over the progress bar shows a popup with:
+  - List of all milestones with status icons (✅ completed, 🔄 in progress, ⬜ planned)
+  - Current and previous milestones show their `implementationDetails` text
+  - Key source files listed
+  - Outstanding tasks if any
+- **Feedback response UI**: clicking the badge opens inline confirmation/option/text input
+
 ## Evidence Capture
 
 ```
