@@ -1,0 +1,137 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Multi-phase long-horizon loop scenario for the LLM API Proxy.
+#
+# Drives all 5 roles through the full loop:
+#   manager_agent -> implementation -> coordinator -> reviewer -> supervisor
+#
+# Each role's timeline events are served by the proxy when the
+# corresponding agent session makes LLM requests. Role matching
+# uses API key pattern (test-key-<role>) or initial prompt content.
+
+name: multi-phase-loop
+tags: ['e2e', 'unified', 'multi-phase']
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+    implementation:
+      llmApiStyle: anthropic
+    coordinator:
+      llmApiStyle: anthropic
+    reviewer_code_quality:
+      llmApiStyle: anthropic
+    supervisor:
+      llmApiStyle: anthropic
+
+timeline:
+  # =============================================================
+  # Phase 1: Manager Agent (Start-Up Agent) selects strategy
+  # =============================================================
+
+  # The loop driver creates the first session with a startup prompt.
+  # The proxy matches this to the manager role via prompt content
+  # prefix: "You are the Start-Up Agent for Agent Harbor's long-horizon"
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Based on my analysis of the task, this is a straightforward
+              implementation request. I recommend the ONE-OFF strategy.
+
+              Strategy: ONE_OFF
+              Reasoning: Simple single-file task with clear requirements
+  - role: manager_agent
+    complete: true
+
+  # =============================================================
+  # Phase 2: Implementation Agent creates files
+  # =============================================================
+
+  # Prompt prefix: "You are an Implementation Agent"
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll create the greeting.py file with the requested function."
+
+  # The implementation agent makes tool calls to write the file.
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'greeting.py'
+        content: |
+          def greet(name: str) -> str:
+              return f"Hello, {name}!"
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'File created successfully. The implementation is complete.'
+  - role: implementation
+    complete: true
+
+  # =============================================================
+  # Phase 3: Coordinator selects reviewers
+  # =============================================================
+
+  # Prompt prefix: "You are a Coordinator Agent"
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              The implementation is straightforward. I recommend a basic
+              code quality review.
+
+              Outcome: request_reviews
+              Reviewers: [{"type": "code_quality", "priority": "low"}]
+  - role: coordinator
+    complete: true
+
+  # =============================================================
+  # Phase 4: Code quality review
+  # =============================================================
+
+  # Prompt prefix: "You are a Review Agent"
+  - role: reviewer_code_quality
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Code review complete. The implementation follows best practices.
+              No issues found.
+
+              Verdict: approved
+              Fixes: []
+              Blocking issues: []
+  - role: reviewer_code_quality
+    complete: true
+
+  # =============================================================
+  # Phase 5: Supervisor approves
+  # =============================================================
+
+  # Prompt prefix: "You are the Supervisor Agent"
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              All deliverables are complete. Code quality review approved.
+              No blocking issues remain.
+
+              Decision: DEVELOPMENT_COMPLETE
+              Reasoning: Implementation approved by code quality reviewer
+  - role: supervisor
+    complete: true
+
+expect:
+  exitCode: 0

@@ -7,7 +7,7 @@ use ah_scenario_format::Scenario;
 use unified_e2e::channel_harness::ChannelTestHarness;
 use unified_e2e::orchestrator::process_timeline;
 use unified_e2e::presence_tracker::PresenceTracker;
-use unified_e2e::scenario_fixture::UNIFIED_SCENARIO;
+use unified_e2e::scenario_fixture::{MULTI_PHASE_LOOP_SCENARIO, UNIFIED_SCENARIO};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_unified_timeline_processing() {
@@ -187,4 +187,68 @@ async fn test_scenario_timeline_event_count() {
         harness_count, 4,
         "Should have 4 harness events (1 inbound + 1 presence + 2 assert)"
     );
+}
+
+// ── Multi-phase loop scenario tests ──────────────────────────────────
+
+#[test]
+fn test_multi_phase_scenario_parses() {
+    let scenario: Scenario = serde_yaml::from_str(MULTI_PHASE_LOOP_SCENARIO)
+        .expect("Failed to parse multi-phase-loop scenario");
+
+    // All 5 roles must be present in server.roles
+    let server = scenario.server.as_ref().expect("server config should be present");
+    let roles = server.roles.as_ref().expect("roles should be present");
+
+    let expected_roles = [
+        "manager_agent",
+        "implementation",
+        "coordinator",
+        "reviewer_code_quality",
+        "supervisor",
+    ];
+    for role_name in &expected_roles {
+        assert!(
+            roles.contains_key(*role_name),
+            "Missing role in server.roles: {role_name}"
+        );
+    }
+    assert_eq!(roles.len(), 5, "Should have exactly 5 roles");
+
+    // Every role should use anthropic API style
+    for (name, cfg) in roles {
+        assert_eq!(
+            cfg.llm_api_style.as_deref(),
+            Some("anthropic"),
+            "Role {name} should use anthropic API style"
+        );
+    }
+
+    // Timeline should have role-tagged events for all 5 roles
+    let role_tagged: std::collections::HashSet<&str> =
+        scenario.timeline.iter().filter_map(|t| t.role.as_deref()).collect();
+    for role_name in &expected_roles {
+        assert!(
+            role_tagged.contains(role_name),
+            "Timeline missing events for role: {role_name}"
+        );
+    }
+
+    // Each role must have at least one llmResponse event
+    for role_name in &expected_roles {
+        let has_llm = scenario.timeline.iter().any(|t| {
+            t.role.as_deref() == Some(role_name)
+                && matches!(
+                    &t.event,
+                    ah_scenario_format::TimelineEvent::LlmResponse { .. }
+                )
+        });
+        assert!(
+            has_llm,
+            "Role {role_name} should have at least one llmResponse event"
+        );
+    }
+
+    // Expect block should be present
+    assert!(scenario.expect.is_some(), "expect block should be present");
 }

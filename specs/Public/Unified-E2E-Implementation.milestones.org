@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Multi-role scenario YAML for full loop (M3)
+  :next_steps: Full multi-phase E2E test (M4)
   :last_updated: 2026-04-05
-  :current_milestone: M3
+  :current_milestone: M4
   :status: active
   :END:
 
@@ -110,7 +110,7 @@
 
 ** M3: Multi-Role Scenario YAML for Full Loop
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create the actual multi-role scenario file that drives the entire long-horizon

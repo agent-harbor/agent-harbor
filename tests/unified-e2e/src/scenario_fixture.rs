@@ -69,3 +69,7 @@ timeline:
       channelOutbound:
         channel: telegram
 "#;
+
+/// Multi-phase long-horizon loop scenario exercising all 5 roles.
+pub const MULTI_PHASE_LOOP_SCENARIO: &str =
+    include_str!("../../unified-e2e/scenarios/multi-phase-loop.yaml");
