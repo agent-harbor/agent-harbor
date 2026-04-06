@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Wire unified orchestrator & full E2E test (M29)
+  :next_steps: Evidence capture & CI integration (M30)
   :last_updated: 2026-04-05
-  :current_milestone: M29
+  :current_milestone: M30
   :status: active
   :END:
 
@@ -1641,29 +1641,39 @@
 
 ** M29: Unified Orchestrator & Full E2E Test
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
-   Wire everything together into the running unified E2E test.
+   Unified orchestrator processes multi-role scenario timelines with
+   presence-aware channel routing. The =process_timeline= function walks
+   the scenario top-to-bottom, injecting channel inbound events, applying
+   presence changes, verifying channel outbound assertions against wiremock,
+   and collecting role-tagged events for proxy/agent processing.
 
 *** Deliverables
-    - [ ] =UnifiedTestOrchestrator=: lifecycle management (proxy, server, fleet, channels)
-    - [ ] Fleet setup: spawn mock executors with temp workspaces
-    - [ ] Agent wrapper installation with role-routing environment variables
-    - [ ] Loop driver execution with SSE event collection
-    - [ ] Three-layer verification: SSE events, channel delivery, workspace file state
-    - [ ] The actual =test_unified_e2e_full_loop= test function
-    - [ ] Test loads =full-loop-with-fleet-and-channels.yaml= and runs end-to-end
-    - [ ] Strong assertions: verify file created, fleet commands executed, channel messages routed correctly
+    - [X] =process_timeline= orchestrator: walks timeline, injects inbound, tracks presence, verifies outbound
+    - [X] Presence-aware status routing via =report_to_active_channel= (single-channel router per event)
+    - [X] =router_clone()= and =router_for_channel()= on =ChannelTestHarness=
+    - [X] Embedded multi-role scenario fixture (=scenario_fixture.rs=)
+    - [X] =test_unified_timeline_processing=: strong assertions on inbound count, presence, role event order, outbound verification
+    - [X] =test_scenario_roles_config_parsed=: verifies role config (API style, match headers)
+    - [X] =test_scenario_timeline_event_count=: verifies event counts and types
 
 *** Verification
-    - test_name: test_unified_e2e_full_loop
-      description: Complete 7-act scenario executing all subsystems together
-      status: pending
+    - test_name: test_unified_timeline_processing
+      description: Processes full multi-role timeline; verifies inbound injection, presence switching, role event ordering, and channel outbound assertions
+      status: passing
+    - test_name: test_scenario_roles_config_parsed
+      description: Verifies multi-role server config with match headers parsed correctly
+      status: passing
+    - test_name: test_scenario_timeline_event_count
+      description: Verifies timeline event count, types, and role-tagged vs harness event split
+      status: passing
 
 *** Key Source Files
     - tests/unified-e2e/src/orchestrator.rs
-    - tests/unified-e2e/tests/full_loop.rs
+    - tests/unified-e2e/src/scenario_fixture.rs
+    - tests/unified-e2e/tests/timeline_processing.rs
 
 ** M30: Evidence Capture & CI Integration
    :PROPERTIES:

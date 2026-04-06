@@ -98,6 +98,35 @@ impl ChannelTestHarness {
             .collect()
     }
 
+    /// Create a new `ChannelRouter` pointing at the same mock servers.
+    ///
+    /// Useful for constructing a `StatusReporter` that routes through
+    /// the same wiremock instances used by this harness.
+    pub fn router_clone(&self) -> ChannelRouter {
+        let slack = SlackChannel::new(self.slack_server.uri());
+        let telegram = TelegramChannel::new("test-bot-token".to_string(), "12345".to_string())
+            .with_base_url(self.telegram_server.uri());
+        ChannelRouter::new(vec![Box::new(slack), Box::new(telegram)])
+    }
+
+    /// Create a `ChannelRouter` containing only the named channel,
+    /// backed by the same mock server used by this harness.
+    pub fn router_for_channel(&self, channel: &str) -> ChannelRouter {
+        match channel {
+            "slack" => {
+                let slack = SlackChannel::new(self.slack_server.uri());
+                ChannelRouter::new(vec![Box::new(slack)])
+            }
+            "telegram" => {
+                let telegram =
+                    TelegramChannel::new("test-bot-token".to_string(), "12345".to_string())
+                        .with_base_url(self.telegram_server.uri());
+                ChannelRouter::new(vec![Box::new(telegram)])
+            }
+            other => panic!("Unknown channel for router_for_channel: {other}"),
+        }
+    }
+
     /// Assert that an expected outbound message was delivered.
     pub async fn assert_channel_outbound(&self, expected: &ChannelOutboundAssertion) {
         let messages = match expected.channel.as_str() {
