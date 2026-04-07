@@ -36,6 +36,19 @@ fn test_harness_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("test-harness")
 }
 
+/// Build a Command that runs `npx` with the given arguments.
+///
+/// On Windows, bare "npx" resolves to a bash shim that Rust's
+/// `Command` (CreateProcessW) cannot execute directly. Use "npx.cmd" instead.
+fn npx_command(args: &[&str]) -> Command {
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    let mut cmd = Command::new(npx);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent() // crates/
@@ -51,6 +64,8 @@ fn repo_root() -> PathBuf {
 struct CookieTestServer {
     child: Child,
     port: u16,
+    /// Keep stdout pipe open so the server doesn't crash on write() after port report.
+    _stdout: Option<std::process::ChildStdout>,
 }
 
 impl CookieTestServer {
@@ -58,19 +73,29 @@ impl CookieTestServer {
     fn start() -> Self {
         let script = test_harness_dir().join("cookie-test-server.ts");
 
-        let mut child = Command::new("npx")
-            .args(["tsx", script.to_str().unwrap()])
-            .current_dir(repo_root())
+        let mut cmd = npx_command(&["tsx", script.to_str().unwrap()]);
+        cmd.current_dir(repo_root())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // On Windows, create the server in a new process group so that cargo
+        // test / cargo nextest don't wait for it to exit (they track child
+        // processes via Job Objects / handle inheritance).
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+        }
+
+        let mut child = cmd
             .spawn()
             .expect("Failed to start cookie test server. Is Node.js installed?");
 
         let stdout = child.stdout.take().expect("no stdout");
-        let reader = BufReader::new(stdout);
+        let mut reader = BufReader::new(stdout);
 
         let mut port = 0u16;
-        for line in reader.lines() {
+        for line in (&mut reader).lines() {
             let line = line.expect("failed to read server stdout");
             if let Some(port_str) = line.strip_prefix("PORT=") {
                 port = port_str.trim().parse().expect("invalid port from server");
@@ -79,6 +104,9 @@ impl CookieTestServer {
         }
 
         assert!(port > 0, "Server did not report a port");
+
+        // Keep stdout pipe open so the server doesn't crash from EPIPE.
+        let stdout_handle = reader.into_inner();
 
         // Quick health check
         let url = format!("http://127.0.0.1:{port}/health");
@@ -93,7 +121,11 @@ impl CookieTestServer {
             }
         }
 
-        Self { child, port }
+        Self {
+            child,
+            port,
+            _stdout: Some(stdout_handle),
+        }
     }
 
     fn url(&self) -> String {
@@ -103,7 +135,23 @@ impl CookieTestServer {
 
 impl Drop for CookieTestServer {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // On Windows, child.kill() only kills the top-level process (npx.cmd),
+        // leaving grandchild node.exe processes orphaned. Use taskkill /T to
+        // kill the entire process tree. This prevents cargo test from hanging
+        // while waiting for orphaned server processes.
+        #[cfg(windows)]
+        {
+            let pid = self.child.id();
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
     }
 }
@@ -115,20 +163,19 @@ impl Drop for CookieTestServer {
 /// Run the populate-profile.ts script to set cookies in a browser profile.
 fn populate_profile(browser: &str, profile_dir: &Path, server_url: &str) -> bool {
     let script = test_harness_dir().join("populate-profile.ts");
-    let output = Command::new("npx")
-        .args([
-            "tsx",
-            script.to_str().unwrap(),
-            "--browser",
-            browser,
-            "--profile",
-            profile_dir.to_str().unwrap(),
-            "--url",
-            server_url,
-        ])
-        .current_dir(repo_root())
-        .output()
-        .expect("Failed to run populate-profile.ts");
+    let output = npx_command(&[
+        "tsx",
+        script.to_str().unwrap(),
+        "--browser",
+        browser,
+        "--profile",
+        profile_dir.to_str().unwrap(),
+        "--url",
+        server_url,
+    ])
+    .current_dir(repo_root())
+    .output()
+    .expect("Failed to run populate-profile.ts");
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -144,19 +191,18 @@ fn populate_profile(browser: &str, profile_dir: &Path, server_url: &str) -> bool
 /// Run the verify-profile.ts script and parse the JSON output.
 fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option<VerifyResult> {
     let script = test_harness_dir().join("verify-profile.ts");
-    let output = Command::new("npx")
-        .args([
-            "tsx",
-            script.to_str().unwrap(),
-            "--browser",
-            browser,
-            "--profile",
-            profile_dir.to_str().unwrap(),
-            "--url",
-            server_url,
-        ])
-        .current_dir(repo_root())
-        .output()
+    let output = npx_command(&[
+        "tsx",
+        script.to_str().unwrap(),
+        "--browser",
+        browser,
+        "--profile",
+        profile_dir.to_str().unwrap(),
+        "--url",
+        server_url,
+    ])
+    .current_dir(repo_root())
+    .output()
         .expect("Failed to run verify-profile.ts");
 
     if !output.status.success() {

@@ -66,7 +66,14 @@ impl ChromiumCookieStore {
     }
 
     /// Path to the Cookies SQLite database.
+    ///
+    /// Newer Chromium versions (≥ ~128) store cookies under `Network/Cookies`
+    /// instead of the legacy `Cookies` location. Check both paths.
     pub fn cookie_db_path(&self) -> PathBuf {
+        let network_path = self.profile_dir.join("Network").join("Cookies");
+        if network_path.exists() {
+            return network_path;
+        }
         self.profile_dir.join("Cookies")
     }
 
@@ -433,6 +440,12 @@ fn resolve_chromium_data_dir(rel_path: &str) -> Option<PathBuf> {
     }
 }
 
+/// Check if a Chromium profile directory has a Cookies database
+/// (either at legacy `Cookies` or newer `Network/Cookies` location).
+fn has_cookie_db(profile_dir: &Path) -> bool {
+    profile_dir.join("Cookies").exists() || profile_dir.join("Network").join("Cookies").exists()
+}
+
 /// Discover profiles within a Chromium data directory.
 ///
 /// Chromium uses `Default/` for the first profile and `Profile N/` for
@@ -442,7 +455,7 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
 
     // Check for Default profile
     let default_dir = data_dir.join("Default");
-    if default_dir.join("Cookies").exists() {
+    if has_cookie_db(&default_dir) {
         profiles.push(BrowserProfileInfo {
             name: "Default".to_string(),
             path: default_dir,
@@ -454,7 +467,7 @@ fn discover_chromium_profiles(data_dir: &Path) -> Vec<BrowserProfileInfo> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.starts_with("Profile ") && entry.path().join("Cookies").exists() {
+            if name_str.starts_with("Profile ") && has_cookie_db(&entry.path()) {
                 profiles.push(BrowserProfileInfo {
                     name: name_str.to_string(),
                     path: entry.path(),

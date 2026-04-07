@@ -104,12 +104,16 @@ const server = http.createServer((req, res) => {
 
 const requestedPort = parseInt(getArg('--port') ?? '0', 10);
 
-server.listen(requestedPort, '127.0.0.1', () => {
+// Listen on all interfaces (dual-stack IPv4+IPv6) so both 127.0.0.1 and ::1 work.
+// Windows resolves "localhost" to ::1 (IPv6) first, causing ERR_CONNECTION_REFUSED
+// when the server only binds to 127.0.0.1.
+server.listen(requestedPort, '::', () => {
   const addr = server.address() as net.AddressInfo;
-  // Print port for the parent process to parse
+  // Print port for the parent process to parse.
+  // The parent (Rust test) may close the pipe after reading this line,
+  // so ignore EPIPE errors on stdout.
+  process.stdout.on('error', () => {});
   console.log(`PORT=${addr.port}`);
-  // Flush to ensure the parent reads it immediately
-  process.stdout.write('');
 });
 
 // Graceful shutdown
