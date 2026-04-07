@@ -2250,8 +2250,9 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
   });
 
   test('stopGeneration clicks stop button', async () => {
-    // Use a longer response delay so we can test stop during generation
-    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=2000`);
+    // Use a slow word_delay so streaming lasts long enough to test stop.
+    // The default word-by-word mode ignores response_delay; word_delay controls timing.
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&word_delay=500`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter();
@@ -2266,8 +2267,8 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
     expect(sendBtn).not.toBeNull();
     await sendBtn!.click();
 
-    // Wait a tiny bit for streaming to start
-    await page.waitForTimeout(50);
+    // Wait for streaming to start and the stop button to become visible
+    await page.waitForSelector('[data-testid="stop-button"]', { state: 'visible', timeout: 5000 });
 
     // Verify streaming is happening
     const streamingBefore = await adapter.isStreaming(page.mainFrame());
@@ -2292,8 +2293,8 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
   });
 
   test('stopGeneration via ChatSession', async () => {
-    // Use a longer response delay
-    await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=2000`);
+    // Use a slow word_delay so streaming lasts long enough to test stop.
+    await page.goto(`${baseUrl}/chatgpt?logged_in=true&word_delay=500`);
     await page.waitForLoadState('domcontentloaded');
 
     const adapter = new ChatGptAdapter();
@@ -2308,8 +2309,8 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
     expect(sendBtn).not.toBeNull();
     await sendBtn!.click();
 
-    // Wait for streaming to start
-    await page.waitForTimeout(50);
+    // Wait for streaming to start and the stop button to become visible
+    await page.waitForSelector('[data-testid="stop-button"]', { state: 'visible', timeout: 5000 });
 
     // Stop via session
     await session.stopGeneration();
