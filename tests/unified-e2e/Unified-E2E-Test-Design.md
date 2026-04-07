@@ -18,7 +18,8 @@ Index, and Agent Memory.
 2. Start the `LlmMockServer` with the multi-role scenario file
 3. Enroll 3 fleet executors (`ah executor enroll`)
 4. Verify executor enrollment via `GET /api/v1/executors` (3 executors visible)
-5. Seed the workspace with a milestone file, specs, and memory files
+5. Seed the workspace with a milestone file, specs, memory files, and a pre-built
+   Semantic Index database
 6. Send **one prompt** via `POST /api/v1/tasks` with `taskExecutor: "agent-harbor"`
    and `llmProvider` pointing at the `LlmMockServer`
 7. **React to feedback requests**: when the supervisor creates a feedback request,
@@ -27,39 +28,93 @@ Index, and Agent Memory.
    - Second feedback (M1): respond after a 5-second delay
 8. Observe and verify everything that happens
 
+### How Agent Harbor executor mode works
+
+When `taskExecutor: "agent-harbor"` is specified, the server launches the
+**TypeScript Loop Driver** (under Node.js or Electron). The loop driver is the
+orchestration layer that manages the entire multi-phase execution:
+
+```
+POST /api/v1/tasks { taskExecutor: "agent-harbor" }
+  │
+  ▼
+Server launches Loop Driver (TypeScript, via Node.js)
+  │
+  ├─── Loop Driver Startup Phase ──────────────────────────────────────┐
+  │    Creates a "Start-Up Agent" session via REST API                  │
+  │    The agent runs, receives the startup prompt, and the             │
+  │    LlmMockServer feeds it the scenario's manager_agent responses.   │
+  │    The agent's output tells the loop driver which strategy to use.  │
+  └────────────────────────────────────────────────────────────────────┘
+  │
+  ├─── FOR EACH MILESTONE ─────────────────────────────────────────────┐
+  │    Step 1: Loop Driver creates Implementation Agent session         │
+  │            → LlmMockServer serves implementation role responses      │
+  │            → Agent writes files, runs commands on fleet              │
+  │    Step 2: Loop Driver creates Coordinator session                  │
+  │            → LlmMockServer serves coordinator role responses         │
+  │    Step 3: Loop Driver creates Review Agent session(s)              │
+  │            → LlmMockServer serves reviewer role responses            │
+  │    Step 4: Loop Driver creates Supervisor session                   │
+  │            → LlmMockServer serves supervisor role responses          │
+  │            → Supervisor decides: CONTINUE_DEVELOPMENT or COMPLETE   │
+  └────────────────────────────────────────────────────────────────────┘
+```
+
+**Cascading control through the scenario file:**
+
+The test controls ALL agent behavior through a single scenario file loaded into
+the `LlmMockServer`. The control flows transitively:
+
+1. The scenario defines what the **Manager Agent** "thinks" and does (explore
+   workspace, query Semantic Index, select PLANNING strategy)
+2. The Manager Agent's strategy selection determines what the **loop driver** does
+   next (create implementation sessions)
+3. The loop driver's prompt templates produce predictable initial prompts for each
+   role (e.g., "You are an Implementation Agent")
+4. The `LlmMockServer` identifies each new session's role by matching the initial
+   prompt content against the scenario's role-tagged events
+5. Each subsequent agent session is fully controlled by the scenario responses
+
+This means: the test sends ONE prompt, and the entire multi-agent multi-milestone
+pipeline is driven by the scenario file. The test only observes and verifies.
+
 ### What production code does (driven by the `LlmMockServer`)
 
-1. The server creates a Manager Agent session
-2. The Manager Agent queries the **Semantic Index** for relevant specs
-3. The Manager Agent loads **Agent Memory** files
-4. The `LlmMockServer` instructs the Manager Agent to select the PLANNING strategy
-5. The Manager Agent launches the **loop driver** (TypeScript, under Node.js)
-6. The loop driver reads the seeded `.milestones.org` file
-7. The loop driver creates an **Implementation Agent** session via REST API
-8. The server spawns the implementation agent, connected to the `LlmMockServer`
-9. The `LlmMockServer` instructs the implementation agent to write files and run
-   commands — including **fleet commands** dispatched to the enrolled executors
-10. The loop driver creates a **Coordinator** session → reviewer selection
-11. The loop driver creates a **Review Agent** session → code review
-12. The loop driver creates a **Supervisor** session → approval decision
-13. The supervisor issues a **feedback request** ("Approve the M0 implementation?")
+1. The server receives the task with `taskExecutor: "agent-harbor"` and launches
+   the **TypeScript Loop Driver** (under Node.js)
+2. The loop driver creates a **Start-Up Agent** (Manager Agent) session via REST API
+3. The server spawns an ACP agent for this session, connected to the `LlmMockServer`
+4. The Manager Agent queries the **Semantic Index** for relevant specs
+5. The Manager Agent loads **Agent Memory** files
+6. The `LlmMockServer` instructs the Manager Agent to select the PLANNING strategy
+7. The loop driver reads the strategy from the agent's output and begins the
+   PLANNING loop, reading the seeded `.milestones.org` file
+8. The loop driver creates an **Implementation Agent** session via REST API
+9. The server spawns the implementation agent, connected to the `LlmMockServer`
+10. The `LlmMockServer` instructs the implementation agent to write files and run
+    commands — including **fleet commands** dispatched to the enrolled executors
+11. The loop driver creates a **Coordinator** session → reviewer selection
+12. The loop driver creates a **Review Agent** session → code review
+13. The loop driver creates a **Supervisor** session → approval decision
+14. The supervisor issues a **feedback request** ("Approve the M0 implementation?")
     via `POST /api/v1/tasks/{id}/feedback` with HTML content directory
-14. The feedback request is **delivered through the active channel** (Slack at this
+15. The feedback request is **delivered through the active channel** (Slack at this
     point) — the test verifies the channel received it
-15. The test orchestrator **simulates the user responding** via
+16. The test orchestrator **simulates the user responding** via
     `POST /api/v1/tasks/{id}/feedback/{fid}/respond` with `{ confirmed: true }`
-16. The loop driver detects the response via SSE `feedback_responded` event
-17. The supervisor incorporates the feedback and decides `CONTINUE_DEVELOPMENT`
-18. Steps 7-12 repeat for milestone M1
-19. The user's **presence changes** mid-task (Slack → Telegram)
-20. During M1's supervisor phase, a **second feedback request** is issued
-21. This time the test orchestrator **delays the response** by several seconds,
+17. The loop driver detects the response via SSE `feedback_responded` event
+18. The supervisor incorporates the feedback and decides `CONTINUE_DEVELOPMENT`
+19. Steps 8-13 repeat for milestone M1
+20. The user's **presence changes** mid-task (Slack → Telegram)
+21. During M1's supervisor phase, a **second feedback request** is issued
+22. This time the test orchestrator **delays the response** by several seconds,
     simulating a late user reply. The test verifies:
     - The feedback request is delivered to **Telegram** (current active channel)
     - The loop driver correctly waits/polls for the response
     - The late response is injected into the supervisor's context
-22. The supervisor decides `DEVELOPMENT_COMPLETE`
-23. **Status events** are delivered through communication channels throughout,
+23. The supervisor decides `DEVELOPMENT_COMPLETE`
+24. **Status events** are delivered through communication channels throughout,
     following the user's active channel (Slack before switch, Telegram after)
 
 ## Architecture
@@ -458,29 +513,45 @@ dumps/{timestamp}_unified_e2e/
 
 ## Implementation Phases
 
-### Phase 1: Server Default LLM Provider Flag
+### Phase 1: REST API AgentHarbor Executor (CRITICAL)
+
+The REST handler for `taskExecutor: "agent-harbor"` must launch the TypeScript
+Loop Driver. Currently, the handler only creates a session record — it does NOT
+invoke the `AgentHarborExecutor`. This needs to be wired so that `POST /api/v1/tasks`
+with `agent-harbor` engine triggers the full loop driver lifecycle:
+
+1. Launch Node.js with the loop driver script
+2. Pass `--server-port`, `--prompt`, `--workspace`, `--agent`, `--llm-*` flags
+3. The loop driver connects back to the REST API and creates sessions
+
+This is a production feature, not just a test concern — the WebUI and any REST
+client should be able to trigger agent-harbor execution.
+
+### Phase 2: Server Default LLM Provider Flag
 
 Add `--default-llm-provider-url` to `ah server`. When set, all agents inherit
 this URL. Eliminates need for agent wrapper scripts.
 
-### Phase 2: Workspace Fixture & Pre-Built Semantic Index
+### Phase 3: Workspace Fixture & Pre-Built Semantic Index
 
 Create the seeded workspace with specs, memory, milestone file, and pre-built
 Semantic Index database.
 
-### Phase 3: Complete Multi-Role Scenario YAML
+### Phase 4: Complete Multi-Role Scenario YAML
 
 Write the full scenario with realistic prompt patterns matching the loop driver's
-templates for all 5 roles across 2 milestones.
+templates for all 5 roles across 2 milestones. The `LlmMockServer` identifies
+each role by matching the initial prompt content (the loop driver uses distinctive
+prompt template prefixes like "You are an Implementation Agent").
 
-### Phase 4: Test Orchestrator — Process Management
+### Phase 5: Test Orchestrator — Process Management
 
 Start server + proxy + executors as subprocesses. Follow existing patterns from
 `FleetTestOrchestrator` and `TestOrchestrator`.
 
-### Phase 5: Verification & Evidence Capture
+### Phase 6: Verification & Evidence Capture
 
-Three-layer verification + dump directory.
+Six-layer verification + dump directory.
 
 ## Test Execution
 
