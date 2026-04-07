@@ -804,6 +804,10 @@ impl TaskExecutor {
             );
         }
 
+        // REST API sessions are always non-interactive (no user terminal input).
+        // This ensures the agent exits after completing its prompt response.
+        extra_cli_args.push("--non-interactive".to_string());
+
         // Set up command tracing if enabled.
         // The CommandTraceBridge listens on a Unix socket for command execution events
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
