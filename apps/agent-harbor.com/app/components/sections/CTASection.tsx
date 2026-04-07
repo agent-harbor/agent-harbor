@@ -91,6 +91,7 @@ export default function CTASection() {
     <section
       id="early-access"
       className="max-w-5xl mx-auto px-8 py-32 text-center border-t border-outline-variant/20"
+      data-no-matrix-hover
     >
       <h2 className="font-headline text-4xl md:text-6xl font-bold mb-8" data-no-matrix-hover>
         Ready to anchor your agents?
