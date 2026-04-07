@@ -210,6 +210,7 @@ pub fn run(args: Args) -> Result<()> {
             os: args.os,
             tags: args.tags.clone(),
             transports: TransportMethod::preference_order(),
+            workspace_dir: None,
         });
 
     let host = host_from_config(&follower_cfg);
@@ -293,6 +294,7 @@ fn resolve_follower(
                 os: None,
                 tags: Vec::new(),
                 transports: TransportMethod::preference_order(),
+                workspace_dir: None,
             })
             .name = name.clone();
     }
@@ -393,6 +395,7 @@ pub fn host_from_config(cfg: &FollowerConfig) -> FleetHost {
         } else {
             cfg.transports.clone()
         },
+        workspace_dir: cfg.workspace_dir.clone(),
     }
 }
 
@@ -544,7 +547,8 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        };
+        workspace_dir: None,
+};
         let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
 
         let record = enroll(host.clone(), tenant_id.to_string());
@@ -570,7 +574,8 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        };
+        workspace_dir: None,
+};
         let original_tenant = "123e4567-e89b-12d3-a456-426614174000";
         let different_tenant = "987fcdeb-51a2-3b4c-d5e6-789012345678";
 
@@ -595,7 +600,8 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        };
+        workspace_dir: None,
+};
 
         let record = enroll_default_tenant(host);
 
@@ -621,7 +627,8 @@ mod tests {
                 },
             ],
             transports: vec![TransportMethod::Connect, TransportMethod::Relay],
-        };
+        workspace_dir: None,
+};
         let tenant_id = "123e4567-e89b-12d3-a456-426614174000";
 
         let record = enroll(host.clone(), tenant_id.to_string());
@@ -642,7 +649,8 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        };
+        workspace_dir: None,
+};
 
         let before = chrono::Utc::now();
         let record = enroll_default_tenant(host);

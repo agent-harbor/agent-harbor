@@ -330,6 +330,7 @@ mod tests {
                 value: "test".to_string(),
             }],
             transports: TransportMethod::preference_order(),
+            workspace_dir: None,
         }
     }
 

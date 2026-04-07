@@ -87,6 +87,7 @@ fn vm_to_fleet_host(vm: &VmConfig) -> FleetHost {
         os: vm.os,
         tags,
         transports: TransportMethod::preference_order(),
+        workspace_dir: None,
     }
 }
 
@@ -341,13 +342,15 @@ mod tests {
                 os: OperatingSystem::Linux,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-            },
+            workspace_dir: None,
+},
             FleetHost {
                 name: "host2".to_string(),
                 os: OperatingSystem::Macos,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-            },
+            workspace_dir: None,
+},
         ];
 
         let command = vec!["echo".to_string(), "hello".to_string()];
@@ -371,7 +374,8 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        }];
+        workspace_dir: None,
+}];
 
         let selector = TargetSelector {
             hosts: vec![],
@@ -394,13 +398,15 @@ mod tests {
                 os: OperatingSystem::Linux,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-            },
+            workspace_dir: None,
+},
             FleetHost {
                 name: "host2".to_string(),
                 os: OperatingSystem::Macos,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-            },
+            workspace_dir: None,
+},
         ];
 
         let selector = TargetSelector {
@@ -424,7 +430,8 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        }];
+        workspace_dir: None,
+}];
 
         let selector = TargetSelector {
             hosts: vec!["nonexistent".to_string()],

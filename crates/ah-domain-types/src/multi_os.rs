@@ -125,6 +125,13 @@ pub struct FleetHost {
     /// Available transports ordered by preference for this host.
     #[serde(default = "TransportMethod::preference_order")]
     pub transports: Vec<TransportMethod>,
+    /// Local workspace directory for this follower (used in local execution mode).
+    ///
+    /// When set, `execute_real_on_host` will `cd` into this directory before
+    /// running commands. In production, the workspace lives on the remote host
+    /// and is synced via Mutagen; this field simulates that for local testing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<std::path::PathBuf>,
 }
 
 /// Host reference used inside results and fence metadata.
@@ -875,7 +882,8 @@ mod tests {
                     value: "leader".into(),
                 }],
                 transports: TransportMethod::preference_order(),
-            },
+            workspace_dir: None,
+},
             FleetHost {
                 name: "mac-01".into(),
                 os: OperatingSystem::Macos,
@@ -884,7 +892,8 @@ mod tests {
                     value: "macos".into(),
                 }],
                 transports: TransportMethod::preference_order(),
-            },
+            workspace_dir: None,
+},
         ];
 
         let selector = TargetSelector {

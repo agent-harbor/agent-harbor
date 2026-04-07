@@ -1082,6 +1082,7 @@ mod tests {
                 value: "prod".to_string(),
             }],
             transports: vec![TransportMethod::Direct, TransportMethod::Connect],
+            workspace_dir: None,
         };
 
         let info = FollowerInfo::from(host.clone());

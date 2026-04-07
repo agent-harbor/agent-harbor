@@ -951,6 +951,7 @@ fn test_parity_host_from_config() {
             value: "prod".to_string(),
         }],
         transports: vec![TransportMethod::Connect, TransportMethod::Relay],
+        workspace_dir: None,
     };
 
     let host = host_from_config(&config);
@@ -966,6 +967,7 @@ fn test_parity_host_from_config() {
         os: None,
         tags: vec![],
         transports: vec![],
+        workspace_dir: None,
     };
 
     let host = host_from_config(&config);
@@ -991,6 +993,7 @@ fn test_parity_enrollment_record_generation() {
         os: OperatingSystem::Linux,
         tags: vec![],
         transports: TransportMethod::preference_order(),
+        workspace_dir: None,
     };
 
     // Test default tenant enrollment

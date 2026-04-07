@@ -219,6 +219,7 @@ pub fn hosts_from_followers(fleet: &str, followers: &[FleetFollowers]) -> Vec<Fl
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
+            workspace_dir: None,
         });
     }
 
@@ -235,6 +236,7 @@ fn host_from_config(cfg: &FollowerConfig) -> FleetHost {
         } else {
             cfg.transports.clone()
         },
+        workspace_dir: cfg.workspace_dir.clone(),
     }
 }
 

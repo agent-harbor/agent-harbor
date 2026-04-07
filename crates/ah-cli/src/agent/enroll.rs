@@ -330,6 +330,7 @@ impl EnrollArgs {
                     } else {
                         self.transports.clone()
                     },
+                    workspace_dir: None,
                 }
             });
 
@@ -829,6 +830,7 @@ impl EnrollArgs {
                     os: None,
                     tags: Vec::new(),
                     transports: TransportMethod::preference_order(),
+                    workspace_dir: None,
                 })
                 .name = name.clone();
         }
