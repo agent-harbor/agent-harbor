@@ -18,7 +18,9 @@ use std::net::TcpListener as UnixListener;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
-use agentfs_daemon::{AgentFsDaemon, handle_client_connection};
+use agentfs_daemon::AgentFsDaemon;
+#[cfg(unix)]
+use agentfs_daemon::handle_client_connection;
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 use clap::Parser;
 
@@ -145,7 +147,13 @@ fn main() {
             Ok(stream) => {
                 let daemon_clone = daemon.clone();
                 thread::spawn(move || {
+                    #[cfg(unix)]
                     handle_client_connection(stream, daemon_clone);
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (stream, daemon_clone);
+                        error!(component = COMPONENT, "Client connections not supported on this platform");
+                    }
                 });
             }
             Err(e) => {

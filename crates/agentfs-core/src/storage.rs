@@ -951,10 +951,9 @@ impl Backstore for HostFsBackstore {
     }
 
     fn set_mode(&self, relative_path: &Path, mode: u32) -> FsResult<()> {
-        let abs_path = self.root.join(relative_path);
-
         #[cfg(unix)]
         {
+            let abs_path = self.root.join(relative_path);
             use std::os::unix::fs::PermissionsExt;
             let permissions = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(&abs_path, permissions)?;
@@ -963,7 +962,7 @@ impl Backstore for HostFsBackstore {
         #[cfg(not(unix))]
         {
             // On non-Unix systems, we can only set readonly status
-            let _ = mode; // Suppress warning
+            let _ = (relative_path, mode);
             // No-op for now; Windows ACL handling would go here
         }
 

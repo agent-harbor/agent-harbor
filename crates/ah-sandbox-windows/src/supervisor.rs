@@ -16,7 +16,9 @@
 #![allow(clippy::unnecessary_wraps)]
 
 use crate::policy::PolicyStore;
-use ah_sandbox_supervisor_proto::{AccessRequest, AccessResponse, Decision, PIPE_PREFIX};
+use ah_sandbox_supervisor_proto::{
+    AccessRequest, AccessResponse, Decision, PIPE_PREFIX, deserialize_message, serialize_message,
+};
 use std::sync::{Arc, Mutex};
 
 /// Errors that can occur during supervisor operation.

@@ -37,6 +37,43 @@ fn main() {
         "readlink-test" => attr_ops::test_readlink(test_args),
         "metadata-ops" => attr_ops::test_metadata_operations(test_args),
         "namespace-ops" => special::test_namespace_operations(test_args),
+        // Overlay filesystem tests (require populated lower layer)
+        "overlay-read-lower" => overlay_ops::test_overlay_read_lower(test_args),
+        "overlay-copy-up" => overlay_ops::test_overlay_copy_up(test_args),
+        "overlay-whiteout" => overlay_ops::test_overlay_whiteout(test_args),
+        "overlay-readdir-merge" => overlay_ops::test_overlay_readdir_merge(test_args),
+        "overlay-recreate" => overlay_ops::test_overlay_recreate(test_args),
+        "overlay-comprehensive" => overlay_ops::test_overlay_comprehensive(test_args),
+        "overlay-metadata-mutation" => overlay_ops::test_overlay_metadata_mutation(test_args),
+        "dummy" => {
+            // Do nothing, just exit successfully
+            println!("Dummy command executed");
+        }
+        _ => {
+            // Try unix-specific commands first
+            #[cfg(unix)]
+            if handle_unix_command(command, test_args) {
+                return;
+            }
+
+            // macOS-specific commands handled via cfg
+            #[cfg(target_os = "macos")]
+            {
+                if handle_macos_command(command, test_args) {
+                    return;
+                }
+            }
+            eprintln!("Unknown command: {}", command);
+            print_usage(&args[0]);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Handle Unix-specific POSIX filesystem test commands. Returns true if command was handled.
+#[cfg(unix)]
+fn handle_unix_command(command: &str, test_args: &[String]) -> bool {
+    match command {
         "symlink-ops" => special::test_symlink_ops(test_args),
         "rename-ops" => special::test_rename_ops(test_args),
         "unlink-ops" => special::test_unlink_ops(test_args),
@@ -204,31 +241,9 @@ fn main() {
         "chown-noop-ctime-ops" => special::test_chown_noop_ctime_ops(test_args),
         "ftruncate-rdonly-ops" => special::test_ftruncate_rdonly_ops(test_args),
         "sticky-bit-nondir-ops" => special::test_sticky_bit_nondir_ops(test_args),
-        // Overlay filesystem tests (require populated lower layer)
-        "overlay-read-lower" => overlay_ops::test_overlay_read_lower(test_args),
-        "overlay-copy-up" => overlay_ops::test_overlay_copy_up(test_args),
-        "overlay-whiteout" => overlay_ops::test_overlay_whiteout(test_args),
-        "overlay-readdir-merge" => overlay_ops::test_overlay_readdir_merge(test_args),
-        "overlay-recreate" => overlay_ops::test_overlay_recreate(test_args),
-        "overlay-comprehensive" => overlay_ops::test_overlay_comprehensive(test_args),
-        "overlay-metadata-mutation" => overlay_ops::test_overlay_metadata_mutation(test_args),
-        "dummy" => {
-            // Do nothing, just exit successfully
-            println!("Dummy command executed");
-        }
-        // macOS-specific commands handled via cfg
-        _ => {
-            #[cfg(target_os = "macos")]
-            {
-                if handle_macos_command(command, test_args) {
-                    return;
-                }
-            }
-            eprintln!("Unknown command: {}", command);
-            print_usage(&args[0]);
-            std::process::exit(1);
-        }
+        _ => return false,
     }
+    true
 }
 
 fn print_usage(program: &str) {

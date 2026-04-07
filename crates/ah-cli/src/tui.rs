@@ -3033,6 +3033,7 @@ exit 0
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
         ci_skip_tracker::skip_in_ci!("Requires TTY for tmux switch-client path");

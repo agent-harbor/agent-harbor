@@ -8,7 +8,7 @@ experimental = ["setup-scripts"]
 # which sets up cgroup memory limits and worktree-specific tmux sockets.
 # To bypass (e.g. quick single-package iteration), set AH_TEST_RESOURCE_GUARD=1.
 [scripts.setup.resource-guard]
-command = 'scripts/check-test-resource-guard.sh'
+command = ['bash', 'scripts/check-test-resource-guard.sh']
 
 [[profile.default.scripts]]
 filter = 'all()'
