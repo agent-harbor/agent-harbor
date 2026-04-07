@@ -5,14 +5,35 @@
 
 'use client';
 
+import { useState, useEffect } from 'react';
+import Image from 'next/image';
 import { scrollToElement } from '../../lib/utils';
 
 export default function Navbar() {
+  const [scrolled, setScrolled] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 20);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
   return (
-    <nav className="fixed top-0 w-full z-50 bg-transparent backdrop-blur-md border-b border-outline-variant/10">
-      <div className="flex justify-between items-center max-w-7xl mx-auto px-8 py-4">
-        <div className="text-2xl font-black tracking-tighter text-on-surface font-headline">
-          Agent Harbor
+    <nav className="fixed top-0 w-full z-50" data-no-matrix-hover>
+      {/* Background overlay — fades in on scroll */}
+      <div
+        className="absolute inset-0 bg-surface/80 backdrop-blur-md border-b border-outline-variant/10 transition-opacity duration-500"
+        style={{ opacity: scrolled ? 1 : 0 }}
+      />
+      <div className="relative flex justify-between items-center max-w-7xl mx-auto px-8 py-4">
+        <div className="flex items-center gap-2">
+          <Image src="/logo.png" alt="Agent Harbor" width={28} height={28} />
+          <span
+            className={`text-2xl font-black tracking-tighter text-on-surface font-headline transition-opacity duration-500 ease-in-out ${scrolled ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+          >
+            Agent Harbor
+          </span>
         </div>
         <div className="hidden md:flex gap-8 items-center">
           <a
