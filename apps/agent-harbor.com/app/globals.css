@@ -6,27 +6,83 @@
 @import 'tailwindcss';
 
 @theme {
-  /* Brand colors */
-  --color-brand: #00fff7;
-  --color-brand-hover: #00e0d9;
-  --color-brand-light: rgba(0, 255, 247, 0.1);
-  --color-brand-glow: rgba(0, 255, 247, 0.5);
+  /* Material Design 3 color tokens */
+  --color-primary: #8ff5ff;
+  --color-primary-dim: #00deec;
+  --color-primary-fixed: #00eefc;
+  --color-primary-fixed-dim: #00deec;
+  --color-primary-container: #00eefc;
+  --color-on-primary: #005d63;
+  --color-on-primary-container: #005359;
+  --color-on-primary-fixed: #003f43;
+  --color-on-primary-fixed-variant: #005e64;
+  --color-inverse-primary: #006a71;
 
-  /* Custom gray scale */
-  --color-gray-850: #1f2937;
-  --color-gray-900: #111827;
-  --color-gray-950: #030712;
-  --color-gray-975: #0a0f1a;
+  --color-secondary: #ac89ff;
+  --color-secondary-dim: #874cff;
+  --color-secondary-container: #7000ff;
+  --color-secondary-fixed: #dac9ff;
+  --color-secondary-fixed-dim: #ceb9ff;
+  --color-on-secondary: #290067;
+  --color-on-secondary-container: #f8f1ff;
+  --color-on-secondary-fixed: #41009a;
+  --color-on-secondary-fixed-variant: #6300e2;
+
+  --color-tertiary: #65afff;
+  --color-tertiary-dim: #4aa2f9;
+  --color-tertiary-fixed: #72b5ff;
+  --color-tertiary-fixed-dim: #51a7fe;
+  --color-tertiary-container: #4aa2f9;
+  --color-on-tertiary: #002e52;
+  --color-on-tertiary-container: #00213e;
+  --color-on-tertiary-fixed: #001930;
+  --color-on-tertiary-fixed-variant: #003b68;
+
+  --color-error: #ff716c;
+  --color-error-dim: #d7383b;
+  --color-error-container: #9f0519;
+  --color-on-error: #490006;
+  --color-on-error-container: #ffa8a3;
+
+  --color-surface: #05070d;
+  --color-surface-dim: #05070d;
+  --color-surface-bright: #1a2542;
+  --color-surface-variant: #111a2e;
+  --color-surface-tint: #8ff5ff;
+  --color-surface-container: #0a101f;
+  --color-surface-container-low: #080c18;
+  --color-surface-container-high: #0e1629;
+  --color-surface-container-highest: #111a2e;
+  --color-surface-container-lowest: #02040a;
+  --color-on-surface: #f7f5fd;
+  --color-on-surface-variant: #abaab1;
+  --color-inverse-surface: #faf8ff;
+  --color-inverse-on-surface: #54545b;
+
+  --color-outline: #475c85;
+  --color-outline-variant: #2d3a54;
+
+  --color-background: #05070d;
+  --color-on-background: #f7f5fd;
 
   /* Font families */
-  --font-sans: var(--font-manrope), 'Manrope', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: var(--font-jetbrains-mono), 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+  --font-headline: var(--font-space-grotesk), 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --font-body: var(--font-inter), 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-label: var(--font-manrope), 'Manrope', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-inter), 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+
+  /* Border radius - tight, angular design */
+  --radius: 0.125rem;
+  --radius-lg: 0.25rem;
+  --radius-xl: 0.5rem;
+  --radius-2xl: 0.75rem;
 }
 
-/* Global scrollbar styles for main layout */
+/* Global scrollbar styles */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #374151 #030712;
+  scrollbar-color: #2d3a54 #05070d;
 }
 
 *::-webkit-scrollbar {
@@ -35,90 +91,94 @@
 }
 
 *::-webkit-scrollbar-track {
-  background: #030712;
+  background: #05070d;
   border-radius: 5px;
 }
 
 *::-webkit-scrollbar-thumb {
-  background: #374151;
+  background: #2d3a54;
   border-radius: 5px;
-  border: 2px solid #030712;
+  border: 2px solid #05070d;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: #4b5563;
+  background: #475c85;
 }
 
 *::-webkit-scrollbar-thumb:active {
-  background: #00fff7;
+  background: #8ff5ff;
 }
 
-/* Custom scrollbar for code blocks */
-.code-scroll::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+/* Hide scrollbar utility */
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
 }
 
-.code-scroll::-webkit-scrollbar-track {
-  background: #030712;
+.scrollbar-hide {
+  scrollbar-width: none;
 }
 
-.code-scroll::-webkit-scrollbar-thumb {
-  background: #374151;
-  border-radius: 4px;
+/* Dot matrix background pattern */
+.dot-matrix {
+  background-image: radial-gradient(circle, #2d3a54 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, black 20%, transparent 100%);
 }
 
-.code-scroll::-webkit-scrollbar-thumb:hover {
-  background: #4b5563;
+/* Glass card effect */
+.glass-card {
+  background: rgba(14, 22, 41, 0.6);
+  backdrop-filter: blur(24px);
 }
 
-/* Custom scrollbar for dropdowns and small containers */
-.custom-scrollbar::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Hero gradient */
+.hero-gradient {
+  background: linear-gradient(135deg, #8ff5ff 0%, #00eefc 100%);
 }
 
-.custom-scrollbar::-webkit-scrollbar-track {
-  background: #111827;
-  border-radius: 3px;
+/* Material Symbols icon settings */
+.material-symbols-outlined {
+  font-variation-settings:
+    'FILL' 0,
+    'wght' 400,
+    'GRAD' 0,
+    'opsz' 24;
 }
 
-.custom-scrollbar::-webkit-scrollbar-thumb {
-  background: #4b5563;
-  border-radius: 3px;
+/* Infinite scroll animation for carousel */
+@keyframes infinite-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
 }
 
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #6b7280;
+.animate-infinite-scroll {
+  animation: infinite-scroll 40s linear infinite;
 }
 
-.custom-scrollbar::-webkit-scrollbar-thumb:active {
-  background: #00fff7;
+/* Fade-in for capability card transitions */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
-/* Firefox scrollbar for custom-scrollbar */
-.custom-scrollbar {
-  scrollbar-width: thin;
-  scrollbar-color: #4b5563 #111827;
-}
-
-/* Updated Grid for Dark Mode - Cyan dots */
-.bg-grid-pattern {
-  background-image: radial-gradient(#00fff7 1px, transparent 1px);
-  background-size: 30px 30px;
-  opacity: 0.15;
-}
-
-/* Neon Glow Utility */
-.neon-text {
-  text-shadow: 0 0 10px rgba(0, 255, 247, 0.5);
+.animate-fade-in {
+  animation: fade-in 0.35s ease-out;
 }
 
 body {
-  @apply font-sans text-gray-200 antialiased bg-gray-950;
-  font-family: var(--font-manrope), sans-serif;
-}
-
-.font-mono {
-  font-family: var(--font-jetbrains-mono), 'Fira Code', monospace;
+  background-color: #05070d;
+  color: #f7f5fd;
+  font-family: var(--font-inter), 'Inter', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
