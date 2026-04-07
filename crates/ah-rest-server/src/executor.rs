@@ -808,6 +808,13 @@ impl TaskExecutor {
         // This ensures the agent exits after completing its prompt response.
         extra_cli_args.push("--non-interactive".to_string());
 
+        // Disable filesystem snapshots for agents unless specifically configured.
+        // Auto-snapshot attempts can slow down execution significantly.
+        if !extra_cli_args.iter().any(|a| a.contains("fs-snapshots")) {
+            extra_cli_args.push("--fs-snapshots".to_string());
+            extra_cli_args.push("disable".to_string());
+        }
+
         // Set up command tracing if enabled.
         // The CommandTraceBridge listens on a Unix socket for command execution events
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
