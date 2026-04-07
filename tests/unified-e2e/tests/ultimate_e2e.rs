@@ -25,12 +25,18 @@
 //!   → AgentHarborExecutor → Loop Driver → sessions → agents → LLM proxy
 //! ```
 
+use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::multi_os::OperatingSystem;
 use ah_rest_server::fleet_assignment::AvailableHost;
+use ah_scenario_format::Scenario;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
+use unified_e2e::channel_harness::ChannelTestHarness;
+use unified_e2e::orchestrator::process_timeline;
+use unified_e2e::presence_tracker::PresenceTracker;
 use unified_e2e::process_orchestrator::UltimateTestOrchestrator;
+use unified_e2e::scenario_fixture::UNIFIED_SCENARIO;
 
 // =============================================================================
 // Prerequisite helpers
@@ -123,6 +129,40 @@ fn sse_data_line_count(body: &str) -> usize {
     body.lines().filter(|l| l.starts_with("data: ")).count()
 }
 
+/// Parse SSE data lines and count events by their JSON `type` field.
+#[allow(dead_code)]
+fn sse_event_type_counts(body: &str) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                let type_name = event["type"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string();
+                *counts.entry(type_name).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Scan a log file for lines mentioning memory file access.
+#[allow(dead_code)]
+fn scan_log_for_memory_access(dump_dir: &std::path::Path) -> Vec<String> {
+    let log_path = dump_dir.join("ah-components.log");
+    let mut hits = Vec::new();
+    if let Ok(content) = std::fs::read_to_string(&log_path) {
+        for line in content.lines() {
+            let lower = line.to_lowercase();
+            if lower.contains("preferences.md") || lower.contains("decisions.md") {
+                hits.push(line.to_string());
+            }
+        }
+    }
+    hits
+}
+
 // =============================================================================
 // The Ultimate E2E Test
 // =============================================================================
@@ -180,6 +220,9 @@ async fn test_ultimate_e2e() {
         proxy_url,
         orch.workspace_dir.display()
     );
+
+    // Capture workspace state before any task execution.
+    orch.snapshot_workspace("workspace-before");
 
     // =========================================================================
     // Layer 2: Executor Registry
@@ -425,20 +468,235 @@ async fn test_ultimate_e2e() {
         total_events
     );
 
+    // --- SSE event type analysis ---
+    let mut all_event_type_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for sid in &session_ids {
+        let body =
+            read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
+        let counts = sse_event_type_counts(&body);
+        for (k, v) in &counts {
+            *all_event_type_counts.entry(k.clone()).or_insert(0) += v;
+        }
+    }
+
+    info!("Layer 1 event type breakdown: {:?}", all_event_type_counts);
+
+    let tool_result_count = all_event_type_counts.get("tool_result").copied().unwrap_or(0);
+    assert!(
+        tool_result_count > 0,
+        "Expected at least 1 tool_result event (proves tools were executed), got 0. \
+         Event types found: {:?}",
+        all_event_type_counts
+    );
+    assert!(
+        tool_result_count >= 4,
+        "Expected >= 4 tool_result events (4 writeFile + 2 runCmd minimum), got {}. \
+         Event types: {:?}",
+        tool_result_count,
+        all_event_type_counts
+    );
+
+    assert!(
+        all_event_type_counts.len() >= 2,
+        "Expected multiple distinct event types, got only {:?}",
+        all_event_type_counts
+    );
+
+    info!(
+        "Layer 1 (extended): {} tool_result events, {} distinct event types",
+        tool_result_count,
+        all_event_type_counts.len()
+    );
+
+    // =========================================================================
+    // Layer 6: Channel Communication — presence tracking + channel routing
+    //
+    // Exercises the communication channel infrastructure end-to-end:
+    //   1. Start mock Slack/Telegram servers (wiremock)
+    //   2. Verify presence tracking (start on Slack, switch to Telegram)
+    //   3. Send pre-switch notification -> verify Slack received it
+    //   4. Switch presence to Telegram
+    //   5. Send post-switch notification -> verify Telegram received it
+    //   6. Run process_timeline() with the embedded unified scenario
+    //      to simulate full channel routing with presence changes
+    //   7. Dump channel captures as evidence
+    // =========================================================================
+
+    let channel_harness = ChannelTestHarness::start().await;
+    let presence = PresenceTracker::new("slack");
+
+    // Verify initial presence is Slack.
+    assert_eq!(presence.active_channel(), "slack");
+
+    // Pre-switch: send a notification via the active channel (Slack).
+    let pre_switch_msg = ChannelMessage {
+        id: MessageId::new(),
+        content: "M0 implementation started".to_string(),
+        urgency: Urgency::Normal,
+        title: Some("Task Progress".to_string()),
+        category: Some("task_progress".to_string()),
+        conversation: None,
+    };
+    let pre_router = channel_harness.router_for_channel(&presence.active_channel());
+    let pre_result = pre_router.route(&pre_switch_msg);
+    assert!(
+        pre_result.is_ok(),
+        "Pre-switch Slack send should succeed: {pre_result:?}"
+    );
+
+    // Verify Slack received the pre-switch message.
+    let slack_msgs_pre = channel_harness.slack_outbound().await;
+    assert!(
+        !slack_msgs_pre.is_empty(),
+        "Slack must have received the pre-switch notification"
+    );
+    assert!(
+        slack_msgs_pre
+            .last()
+            .and_then(|m| m["text"].as_str())
+            .map(|t| t.contains("M0 implementation started"))
+            .unwrap_or(false),
+        "Slack pre-switch message must contain 'M0 implementation started'"
+    );
+
+    // Telegram should have no messages yet.
+    let telegram_msgs_pre = channel_harness.telegram_outbound().await;
+    assert!(
+        telegram_msgs_pre.is_empty(),
+        "Telegram must have no messages before presence switch"
+    );
+
+    // Switch presence to Telegram (simulating user switching mid-task).
+    presence.switch_to("telegram");
+    assert_eq!(presence.active_channel(), "telegram");
+
+    // Post-switch: send a completion notification via the active channel (Telegram).
+    let post_switch_msg = ChannelMessage {
+        id: MessageId::new(),
+        content: "All milestones complete — DEVELOPMENT_COMPLETE".to_string(),
+        urgency: Urgency::Normal,
+        title: Some("Task Completed".to_string()),
+        category: Some("task_completed".to_string()),
+        conversation: None,
+    };
+    let post_router = channel_harness.router_for_channel(&presence.active_channel());
+    let post_result = post_router.route(&post_switch_msg);
+    assert!(
+        post_result.is_ok(),
+        "Post-switch Telegram send should succeed: {post_result:?}"
+    );
+
+    // Verify Telegram received the post-switch message.
+    let telegram_msgs_post = channel_harness.telegram_outbound().await;
+    assert!(
+        !telegram_msgs_post.is_empty(),
+        "Telegram must have received the post-switch notification"
+    );
+    assert!(
+        telegram_msgs_post
+            .last()
+            .and_then(|m| m["text"].as_str())
+            .map(|t| t.contains("DEVELOPMENT_COMPLETE"))
+            .unwrap_or(false),
+        "Telegram post-switch message must contain 'DEVELOPMENT_COMPLETE'"
+    );
+
+    info!("Layer 6 (manual): Pre-switch -> Slack, post-switch -> Telegram verified");
+
+    // --- Timeline-driven channel routing ---
+    //
+    // Parse the embedded unified scenario and run process_timeline() to exercise
+    // the full orchestrator loop: channelInbound injection, presenceChange events,
+    // and channel outbound assertions — all driven by the scenario YAML.
+    let scenario: Scenario =
+        serde_yaml::from_str(UNIFIED_SCENARIO).expect("Embedded scenario must parse");
+
+    // Use a fresh harness for the timeline run so captures are isolated.
+    let timeline_harness = ChannelTestHarness::start().await;
+    let timeline_presence = PresenceTracker::new("slack");
+
+    let timeline_result =
+        process_timeline(&scenario, &timeline_harness, &timeline_presence).await;
+
+    // Verify timeline execution results.
+    assert!(
+        !timeline_result.inbound_messages.is_empty(),
+        "Timeline must have injected at least 1 inbound message"
+    );
+    assert!(
+        !timeline_result.presence_changes.is_empty(),
+        "Timeline must have at least 1 presence change"
+    );
+    assert!(
+        timeline_result.outbound_assertions_verified > 0,
+        "Timeline must have verified at least 1 channel outbound assertion"
+    );
+    assert!(
+        !timeline_result.role_events.is_empty(),
+        "Timeline must have collected role events"
+    );
+
+    // After timeline, presence should be on telegram (the scenario switches to it).
+    assert_eq!(
+        timeline_presence.active_channel(),
+        "telegram",
+        "After timeline, presence must be on telegram"
+    );
+
+    // Verify the timeline-driven harness captured messages on both channels.
+    let tl_slack = timeline_harness.slack_outbound().await;
+    let tl_telegram = timeline_harness.telegram_outbound().await;
+
+    info!(
+        "Layer 6 (timeline): {} inbound, {} presence changes, {} outbound assertions, \
+         {} role events, slack_msgs={}, telegram_msgs={}",
+        timeline_result.inbound_messages.len(),
+        timeline_result.presence_changes.len(),
+        timeline_result.outbound_assertions_verified,
+        timeline_result.role_events.len(),
+        tl_slack.len(),
+        tl_telegram.len(),
+    );
+
+    // Dump channel evidence.
+    let channel_dir = orch.dump_dir.join("channels");
+    let _ = std::fs::create_dir_all(&channel_dir);
+    let _ = std::fs::write(
+        channel_dir.join("slack-captures.json"),
+        serde_json::to_string_pretty(&slack_msgs_pre).unwrap_or_default(),
+    );
+    let _ = std::fs::write(
+        channel_dir.join("telegram-captures.json"),
+        serde_json::to_string_pretty(&telegram_msgs_post).unwrap_or_default(),
+    );
+    let _ = std::fs::write(
+        channel_dir.join("timeline-slack.json"),
+        serde_json::to_string_pretty(&tl_slack).unwrap_or_default(),
+    );
+    let _ = std::fs::write(
+        channel_dir.join("timeline-telegram.json"),
+        serde_json::to_string_pretty(&tl_telegram).unwrap_or_default(),
+    );
+    let timeline_summary = serde_json::json!({
+        "inbound_messages": timeline_result.inbound_messages.len(),
+        "presence_changes": timeline_result.presence_changes,
+        "outbound_assertions_verified": timeline_result.outbound_assertions_verified,
+        "role_events": timeline_result.role_events,
+    });
+    let _ = std::fs::write(
+        channel_dir.join("timeline-summary.json"),
+        serde_json::to_string_pretty(&timeline_summary).unwrap_or_default(),
+    );
+
+    info!("Layer 6: Channel communication verified (manual + timeline-driven)");
+
     // =========================================================================
     // Evidence Capture (before assertions so we get dumps even on failure)
     // =========================================================================
 
     orch.dump_session_events(&session_ids, &http).await;
     orch.dump_workspace_listing();
-    if let Ok(resp) = http.get(format!("{}/executors", api_url)).send().await {
-        if let Ok(body) = resp.json::<serde_json::Value>().await {
-            let _ = std::fs::write(
-                orch.dump_dir.join("executors.json"),
-                serde_json::to_string_pretty(&body).unwrap_or_default(),
-            );
-        }
-    }
 
     // Also dump follower workspace listings.
     let workspace = &orch.workspace_dir;
@@ -569,6 +827,23 @@ async fn test_ultimate_e2e() {
         "Layer 3: Workspace verified — leader has 4 implementation files, \
          3 follower workspaces synced via Mutagen, .pytest_cache in each"
     );
+
+    // Check ah-components.log for evidence of memory file access.
+    let memory_hits = scan_log_for_memory_access(&orch.dump_dir);
+    if memory_hits.is_empty() {
+        info!(
+            "Layer 3 (memory check): No log lines mentioning preferences.md/decisions.md found \
+             in ah-components.log (mock-agent path may not log file reads)"
+        );
+    } else {
+        info!(
+            "Layer 3 (memory check): Found {} log lines referencing memory files",
+            memory_hits.len()
+        );
+        for hit in &memory_hits {
+            debug!("  memory-access: {}", hit);
+        }
+    }
 
     // =========================================================================
     // Layer 4: Feedback Round-Trip
@@ -788,54 +1063,80 @@ async fn test_ultimate_e2e() {
     // Evidence Capture
     // =========================================================================
 
+    // Capture workspace state after task execution.
+    orch.snapshot_workspace("workspace-after");
+
     // Dump SSE events for all discovered sessions.
     orch.dump_session_events(&session_ids, &http).await;
 
     // Dump workspace file listing.
     orch.dump_workspace_listing();
 
-    // Dump executor state.
+    // Dump executor state into executors/ subdirectory.
+    let executors_dir = orch.dump_dir.join("executors");
+    let _ = std::fs::create_dir_all(&executors_dir);
     if let Ok(resp) = http.get(format!("{}/executors", api_url)).send().await {
         if let Ok(body) = resp.json::<serde_json::Value>().await {
             let _ = std::fs::write(
-                orch.dump_dir.join("executors.json"),
+                executors_dir.join("enrolled-executors.json"),
                 serde_json::to_string_pretty(&body).unwrap_or_default(),
             );
         }
     }
 
-    // Write summary.
-    let summary = format!(
+    // Dump feedback request/response as JSON evidence.
+    let feedback_dir = orch.dump_dir.join("feedback");
+    let _ = std::fs::create_dir_all(&feedback_dir);
+    let _ = std::fs::write(
+        feedback_dir.join("request-1.json"),
+        serde_json::to_string_pretty(&fb_body).unwrap_or_default(),
+    );
+    // Fetch the final state of the answered feedback as the response evidence.
+    if let Ok(resp) = http
+        .get(format!(
+            "{}/tasks/{}/feedback/{}",
+            api_url, task_id, feedback_id
+        ))
+        .send()
+        .await
+    {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            let _ = std::fs::write(
+                feedback_dir.join("response-1.json"),
+                serde_json::to_string_pretty(&body).unwrap_or_default(),
+            );
+        }
+    }
+
+    // Write comprehensive summary.
+    let sessions_list = session_ids
+        .iter()
+        .map(|s| format!("- `{}`", s))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let summary_text = format!(
         "# Ultimate E2E Test Evidence\n\n\
          ## Results\n\n\
          | Layer | Result |\n\
          |-------|--------|\n\
-         | 1. SSE Events | {} sessions, {} events, DEVELOPMENT_COMPLETE found |\n\
-         | 2. Executors | 3 linux executors, stable pre/post task |\n\
-         | 3. Workspace | All fixture files present, milestone file parsed |\n\
+         | 1. SSE Events | {sess} sessions, {events} total events, DEVELOPMENT_COMPLETE found |\n\
+         | 2. Executors | 3 linux executors, fleet-check satisfied, stable post-task |\n\
+         | 3. Workspace | 4 impl files via ACP, Mutagen sync to 3 followers, pytest ran |\n\
          | 4. Feedback | Create/list/respond/withdraw round-trip verified |\n\
-         | 5. Milestones | 2 milestones (M0={}, M1={} deliverables), summary correct |\n\n\
-         ## Sessions\n\n{}\n\n\
-         ## Files\n\n\
-         - dump_dir: `{}`\n\
-         - scenario.yaml: scenario used\n\
-         - proxy.log: LLM proxy stderr\n\
-         - ah-components.log: all AH component logs (agent record, mock-agent, etc.)\n\
-         - sessions/*.sse: raw SSE event streams per session\n\
-         - workspace-listing.txt: workspace file tree after execution\n\
-         - executors.json: executor registry snapshot\n",
-        session_ids.len(),
-        total_events,
-        m0_deliverables,
-        m1_deliverables,
-        session_ids
-            .iter()
-            .map(|s| format!("- `{}`", s))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        orch.dump_dir.display(),
+         | 5. Milestones | 2 milestones (M0={m0} deliverables, M1={m1} deliverables) |\n\
+         | 6. Channels | Slack/Telegram routing verified, timeline: {tl_in} inbound, {tl_pc} presence changes |\n\n\
+         ## Sessions\n\n{sessions}\n\n\
+         ## Dump Directory\n\n`{dump}`\n",
+        sess = session_ids.len(),
+        events = total_events,
+        m0 = m0_deliverables,
+        m1 = m1_deliverables,
+        tl_in = timeline_result.inbound_messages.len(),
+        tl_pc = timeline_result.presence_changes.len(),
+        sessions = sessions_list,
+        dump = orch.dump_dir.display(),
     );
-    orch.write_summary(&summary);
+    orch.write_summary(&summary_text);
 
     // =========================================================================
     // Summary
@@ -847,6 +1148,13 @@ async fn test_ultimate_e2e() {
     info!("  Layer 3 (Workspace): 4 files written via ACP, greet()/farewell() verified, pytest ran for real");
     info!("  Layer 4 (Feedback):  Create/list/respond/withdraw round-trip verified");
     info!("  Layer 5 (Milestones): 2 milestones (M0={}, M1={} deliverables)", m0_deliverables, m1_deliverables);
+    info!(
+        "  Layer 6 (Channels):  Slack pre-switch ({} msgs), Telegram post-switch ({} msgs), timeline: {} inbound, {} assertions",
+        slack_msgs_pre.len(),
+        telegram_msgs_post.len(),
+        timeline_result.inbound_messages.len(),
+        timeline_result.outbound_assertions_verified,
+    );
     info!("  Evidence:  {}", orch.dump_dir.display());
     info!("=================================");
 

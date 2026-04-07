@@ -454,6 +454,44 @@ impl UltimateTestOrchestrator {
         }
     }
 
+    /// Create a tar.gz snapshot of the workspace directory (excluding .git).
+    ///
+    /// The archive is saved as `{name}.tar.gz` in the dump directory.
+    pub fn snapshot_workspace(&self, name: &str) {
+        let archive_path = self.dump_dir.join(format!("{}.tar.gz", name));
+        let result = std::process::Command::new("tar")
+            .arg("czf")
+            .arg(&archive_path)
+            .arg("--exclude=.git")
+            .arg("-C")
+            .arg(self.workspace_dir.parent().unwrap_or(&self.workspace_dir))
+            .arg(
+                self.workspace_dir
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("workspace")),
+            )
+            .output();
+        match result {
+            Ok(output) if output.status.success() => {
+                info!(
+                    "Workspace snapshot '{}' saved to {}",
+                    name,
+                    archive_path.display()
+                );
+            }
+            Ok(output) => {
+                warn!(
+                    "Workspace snapshot '{}' failed: {}",
+                    name,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(e) => {
+                warn!("Workspace snapshot '{}' failed to run tar: {}", name, e);
+            }
+        }
+    }
+
     /// Dump the workspace file listing to the dump directory.
     pub fn dump_workspace_listing(&self) {
         let mut listing = String::new();
