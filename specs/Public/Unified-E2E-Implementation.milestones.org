@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WebUI Task Progress Bar & Feedback Indicator (M14)
+  :next_steps: E2E Test Coverage for Milestone Progress & Feedback APIs (M15)
   :last_updated: 2026-04-07
-  :current_milestone: M14
+  :current_milestone: M15
   :status: active
   :END:
 
@@ -521,7 +521,7 @@
 
 ** M14: WebUI Task Progress Bar & Feedback Indicator
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Design and implement the WebUI components for task milestone progress and
