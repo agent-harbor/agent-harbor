@@ -128,7 +128,7 @@ timeline:
     agentToolUse:
       toolName: runCmd
       args:
-        command: 'python -m pytest tests/test_greeting.py -v'
+        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_greeting.py -v'
 
   - role: implementation
     llmResponse:
@@ -309,7 +309,7 @@ timeline:
     agentToolUse:
       toolName: runCmd
       args:
-        command: 'python -m pytest tests/test_farewell.py -v'
+        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_farewell.py -v'
 
   - role: implementation
     llmResponse:

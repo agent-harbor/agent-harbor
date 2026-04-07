@@ -11,9 +11,11 @@
 //!   LLM provider URL pointing at the proxy), the proxy subprocess, and a seeded
 //!   workspace copied from a fixture directory.
 
+use ah_rest_server::fleet_assignment::DynamicHostRegistry;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -49,10 +51,23 @@ impl ProxyHandle {
     /// --agent-type mock-agent --backend-style anthropic`. Port 0 triggers
     /// dynamic allocation; the actual port is read from stdout.
     pub async fn start(scenario_path: &Path) -> Result<Self> {
+        Self::start_with_log_dir(scenario_path, Path::new("/dev/null")).await
+    }
+
+    /// Start the proxy with stderr redirected to `proxy.log` in `log_dir`.
+    pub async fn start_with_log_dir(scenario_path: &Path, log_dir: &Path) -> Result<Self> {
         let binary = find_proxy_binary()?;
         let port: u16 = 0; // dynamic allocation
 
         info!("Starting proxy: {} test-server", binary.display());
+
+        // Redirect stderr to a log file in the dump directory.
+        let stderr_stdio: std::process::Stdio =
+            if let Ok(f) = std::fs::File::create(log_dir.join("proxy.log")) {
+                f.into()
+            } else {
+                std::process::Stdio::piped()
+            };
 
         let mut cmd = Command::new(&binary);
         cmd.arg("test-server")
@@ -65,7 +80,7 @@ impl ProxyHandle {
             .arg("--backend-style")
             .arg("anthropic")
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(stderr_stdio);
 
         let mut child = cmd
             .spawn()
@@ -226,9 +241,7 @@ fn find_proxy_binary() -> Result<PathBuf> {
 /// 1. An LLM API Proxy subprocess (via `ProxyHandle`) serving scenario responses
 /// 2. An in-process REST server with `default_llm_provider_url` pointing at the proxy
 /// 3. A temporary workspace directory seeded from a fixture and git-initialized
-///
-/// The orchestrator does NOT start real QUIC-enrolled executors; the REST server
-/// uses `MockHostRegistry` internally. Real executor enrollment is tested separately.
+/// 4. A dump directory for evidence capture (logs, SSE events, workspace snapshots)
 pub struct UltimateTestOrchestrator {
     /// Handle to the LLM API Proxy subprocess.
     pub proxy: ProxyHandle,
@@ -238,6 +251,16 @@ pub struct UltimateTestOrchestrator {
     pub server_abort_handles: Vec<AbortHandle>,
     /// Path to the temporary workspace (seeded from fixture, git-initialized).
     pub workspace_dir: PathBuf,
+    /// Dynamic host registry shared with the REST server.
+    ///
+    /// Tests can register/unregister executors here and the REST API
+    /// (e.g. `GET /api/v1/executors`) will reflect the changes immediately.
+    pub host_registry: Arc<DynamicHostRegistry>,
+    /// Evidence capture dump directory.
+    ///
+    /// All subprocess logs, SSE events, and workspace snapshots are written here.
+    /// Set `AH_E2E_DUMP_DIR` to control the path; defaults to `dumps/unified-e2e`.
+    pub dump_dir: PathBuf,
     /// Temp directory handle — kept alive so the directory is not deleted.
     _temp_dir: tempfile::TempDir,
 }
@@ -249,28 +272,137 @@ impl UltimateTestOrchestrator {
     /// 2. Starts an in-process REST server with `default_llm_provider_url` set
     /// 3. Copies the workspace fixture to a temp directory and initializes git
     pub async fn start(scenario_path: &Path, workspace_fixture: &Path) -> Result<Self> {
-        // 1. Start LLM API Proxy
-        let mut proxy = ProxyHandle::start(scenario_path).await?;
+        // 0. Create dump directory for evidence capture
+        let dump_dir = create_dump_dir()?;
+        info!("Dump directory: {}", dump_dir.display());
+
+        // Copy the scenario file into the dump directory for reference.
+        if let Ok(content) = std::fs::read_to_string(scenario_path) {
+            let _ = std::fs::write(dump_dir.join("scenario.yaml"), &content);
+        }
+
+        // Set AH_LOG_FILE so ALL AH subprocesses (agent record, agent start,
+        // mock-agent) write their logs to the dump directory. This env var is
+        // checked by `ah_logging::get_standard_log_path_for_component()`.
+        let ah_log_file = dump_dir.join("ah-components.log");
+        std::env::set_var("AH_LOG_FILE", &ah_log_file);
+
+        // Ensure fleet commands execute for real (not mocked) when agents
+        // invoke `ah agent followers run`. The fleet config in
+        // `.agents/config.toml` defines followers; this env var ensures
+        // commands are dispatched via `bash -lc` on each follower.
+        std::env::set_var("AH_FLEETCTL__MOCK_EXEC", "false");
+
+        // Put the locally-built binaries at the front of PATH so that
+        // `ah agent followers run` (invoked inside PTY subprocesses) uses
+        // the build with `workspace_dir` support for per-follower CWD isolation.
+        // Both `ah` and `mock-agent` must come from the local build.
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+            let target_debug = repo_root.join("target/debug");
+            if target_debug.join("ah").exists() {
+                let current_path = std::env::var("PATH").unwrap_or_default();
+                std::env::set_var(
+                    "PATH",
+                    format!("{}:{}", target_debug.display(), current_path),
+                );
+                info!(
+                    "Prepended {} to PATH for local binaries",
+                    target_debug.display()
+                );
+            }
+        }
+
+        // 1. Start LLM API Proxy (stderr → proxy.log in dump dir)
+        let mut proxy = ProxyHandle::start_with_log_dir(scenario_path, &dump_dir).await?;
         proxy.wait_ready().await?;
         let proxy_url = proxy.url();
         info!("Proxy ready at {}", proxy_url);
 
         // 2. Start in-process REST server with default LLM provider URL
-        let (server_addr, abort_handles) = start_rest_server_with_llm_default(&proxy_url).await?;
+        let (server_addr, abort_handles, host_registry) =
+            start_rest_server_with_llm_default(&proxy_url).await?;
         info!("REST server listening on {}", server_addr);
 
-        // 3. Copy workspace fixture to temp dir and initialize git
+        // 3. Copy workspace fixture to temp dir and initialize git (leader workspace)
         let temp_dir =
             tempfile::TempDir::new().context("Failed to create temp dir for workspace")?;
         let workspace_dir = temp_dir.path().join("workspace");
         copy_workspace_fixture(workspace_fixture, &workspace_dir)?;
-        info!("Workspace seeded at {}", workspace_dir.display());
+        info!("Leader workspace seeded at {}", workspace_dir.display());
+
+        // 4. Create per-follower workspaces, fleet config, and start Mutagen sync.
+        //
+        // Each follower gets its own directory synced from the leader workspace
+        // via Mutagen (local-to-local mode, `one-way-replica`). This is the
+        // same sync mechanism used in production (where beta is a remote SSH
+        // host). The `--fence` flag in `ah agent followers run` triggers
+        // `mutagen project flush` to ensure sync completes before commands run.
+        let follower_names = ["executor-1", "executor-2", "executor-3"];
+        let mut follower_dirs = Vec::new();
+        for name in &follower_names {
+            let dir = temp_dir.path().join(name);
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("Failed to create follower dir: {}", name))?;
+            follower_dirs.push((name.to_string(), dir));
+        }
+
+        // Write .agents/config.toml with per-follower workspace-dir.
+        let agents_dir = workspace_dir.join(".agents");
+        std::fs::create_dir_all(&agents_dir)?;
+        let mut config_toml = String::from(
+            "[fleetctl]\ndefault-fleet = \"default\"\nmock-exec = false\nnon-interactive = true\n\n\
+             [[fleet-followers]]\nfleet = \"default\"\n\n",
+        );
+        for (name, dir) in &follower_dirs {
+            config_toml.push_str(&format!(
+                "  [[fleet-followers.followers]]\n  name = \"{}\"\n  os = \"linux\"\n  workspace-dir = \"{}\"\n\n",
+                name,
+                dir.display()
+            ));
+        }
+        std::fs::write(agents_dir.join("config.toml"), &config_toml)?;
+
+        // Write mutagen.yml in the leader workspace using SSH transport
+        // to localhost — the same sync mechanism used in production with
+        // real remote hosts. Mutagen installs its agent via SSH and uses
+        // the standard rsync-like protocol over the SSH connection.
+        let username = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "root".to_string());
+        let mut mutagen_yml = String::from("sync:\n");
+        for (name, dir) in &follower_dirs {
+            mutagen_yml.push_str(&format!(
+                "  {}:\n    alpha: \".\"\n    beta: \"{}@localhost:{}\"\n    mode: \"one-way-replica\"\n    ignore:\n      paths:\n        - \".git/\"\n        - \".agents/\"\n        - \"__pycache__/\"\n        - \".pytest_cache/\"\n\n",
+                name,
+                username,
+                dir.display()
+            ));
+        }
+        std::fs::write(workspace_dir.join("mutagen.yml"), &mutagen_yml)?;
+
+        // Start Mutagen project to begin syncing leader → followers.
+        let mutagen_start = std::process::Command::new("mutagen")
+            .args(["project", "start", "-f", "mutagen.yml"])
+            .current_dir(&workspace_dir)
+            .output()
+            .context("Failed to start Mutagen project")?;
+        if !mutagen_start.status.success() {
+            let stderr = String::from_utf8_lossy(&mutagen_start.stderr);
+            anyhow::bail!("Mutagen project start failed: {}", stderr);
+        }
+        info!(
+            "Mutagen sync started: leader → {} followers",
+            follower_names.len()
+        );
 
         Ok(Self {
             proxy,
             server_addr,
             server_abort_handles: abort_handles,
             workspace_dir,
+            host_registry,
+            dump_dir,
             _temp_dir: temp_dir,
         })
     }
@@ -285,13 +417,81 @@ impl UltimateTestOrchestrator {
         self.proxy.url()
     }
 
+    /// Dump SSE events from all discovered sessions to the dump directory.
+    pub async fn dump_session_events(
+        &self,
+        session_ids: &[String],
+        http: &reqwest::Client,
+    ) {
+        let sessions_dir = self.dump_dir.join("sessions");
+        let _ = std::fs::create_dir_all(&sessions_dir);
+
+        for sid in session_ids {
+            let events_url = format!(
+                "http://{}/api/v1/sessions/{}/events",
+                self.server_addr, sid
+            );
+            // Read buffered SSE data with a short timeout.
+            let mut body = String::new();
+            if let Ok(Ok(mut resp)) =
+                tokio::time::timeout(Duration::from_secs(2), http.get(&events_url).send()).await
+            {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(Duration::from_millis(200), resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            body.push_str(&String::from_utf8_lossy(&chunk));
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            if !body.is_empty() {
+                let path = sessions_dir.join(format!("{}.sse", sid));
+                let _ = std::fs::write(&path, &body);
+                info!("Dumped {} bytes of SSE events for session {} to {}", body.len(), sid, path.display());
+            }
+        }
+    }
+
+    /// Dump the workspace file listing to the dump directory.
+    pub fn dump_workspace_listing(&self) {
+        let mut listing = String::new();
+        if let Ok(output) = std::process::Command::new("find")
+            .arg(&self.workspace_dir)
+            .arg("-type")
+            .arg("f")
+            .arg("-not")
+            .arg("-path")
+            .arg("*/.git/*")
+            .output()
+        {
+            listing = String::from_utf8_lossy(&output.stdout).to_string();
+        }
+        let path = self.dump_dir.join("workspace-listing.txt");
+        let _ = std::fs::write(&path, &listing);
+        info!("Workspace listing ({} files) written to {}", listing.lines().count(), path.display());
+    }
+
+    /// Write a summary markdown file to the dump directory.
+    pub fn write_summary(&self, content: &str) {
+        let path = self.dump_dir.join("SUMMARY.md");
+        let _ = std::fs::write(&path, content);
+    }
+
     /// Shut down all managed processes and tasks.
     pub async fn cleanup(&mut self) {
+        // Terminate Mutagen project (if running).
+        let _ = std::process::Command::new("mutagen")
+            .args(["project", "terminate"])
+            .current_dir(&self.workspace_dir)
+            .output();
         let _ = self.proxy.kill().await;
         for handle in &self.server_abort_handles {
             handle.abort();
         }
         info!("UltimateTestOrchestrator cleaned up");
+        info!("Evidence dump directory: {}", self.dump_dir.display());
     }
 }
 
@@ -311,7 +511,7 @@ impl Drop for UltimateTestOrchestrator {
 /// LLM calls through the proxy.
 async fn start_rest_server_with_llm_default(
     default_llm_provider_url: &str,
-) -> Result<(SocketAddr, Vec<AbortHandle>)> {
+) -> Result<(SocketAddr, Vec<AbortHandle>, Arc<DynamicHostRegistry>)> {
     use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
 
     let unique_db_path = std::env::temp_dir().join(format!(
@@ -335,12 +535,20 @@ async fn start_rest_server_with_llm_default(
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
+    // Clone the host registry before moving state into the server so we can
+    // return it to the test for programmatic executor registration.
+    let host_registry = state.host_registry.clone();
+
     let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound_server = server.bind().await.context("Failed to bind server")?;
     let bind_addr = bound_server.local_addr();
 
     info!("REST server (with LLM default) bound to {}", bind_addr);
+
+    // Set AH_SERVER_PORT so the AgentHarborExecutor (spawned by the task handler)
+    // knows which port to pass to the loop driver.
+    std::env::set_var("AH_SERVER_PORT", bind_addr.port().to_string());
 
     let server_handle = tokio::spawn(async move {
         if let Err(e) = bound_server.serve().await {
@@ -352,7 +560,23 @@ async fn start_rest_server_with_llm_default(
     // Brief pause for server to accept connections.
     sleep(Duration::from_millis(100)).await;
 
-    Ok((bind_addr, bg_abort_handles))
+    Ok((bind_addr, bg_abort_handles, host_registry))
+}
+
+/// Create a timestamped dump directory for evidence capture.
+///
+/// Uses `AH_E2E_DUMP_DIR` env var as the parent, defaulting to `dumps/`.
+/// Each run gets a unique subdirectory: `{timestamp}_unified_e2e/`.
+fn create_dump_dir() -> Result<PathBuf> {
+    let parent = std::env::var("AH_E2E_DUMP_DIR").unwrap_or_else(|_| "dumps".to_string());
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let dir = PathBuf::from(parent).join(format!("{}_unified_e2e", epoch));
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create dump directory: {}", dir.display()))?;
+    Ok(dir)
 }
 
 /// Copy a workspace fixture directory to a target path and initialize a git repo.

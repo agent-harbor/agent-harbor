@@ -292,10 +292,26 @@ Notes:
   - When both `requiredHosts` and `shape` are specified, the shape is filled with available hosts after required hosts are assigned
   - If the fleet requirements cannot be satisfied, the server returns `409 Conflict` with details on unmet requirements
 
+- `taskExecutor` (optional): Configures the task execution engine:
+  ```json
+  "taskExecutor": {
+    "engine": "agent-harbor",
+    "nodejsInterpreter": "auto"
+  }
+  ```
+  - `engine`: Execution mode
+    - `"native"` (default for REST API): Execute directly — the server creates sessions and spawns agents immediately.
+    - `"agent-harbor"`: Launch the TypeScript Loop Driver for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: startup agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty.
+  - `nodejsInterpreter` (optional): Node.js interpreter for the loop driver
+    - `"auto"` (default): Try Electron first, fall back to system `node`
+    - `"electron"`: Use bundled Electron binary
+    - Path string: Use specific Node.js binary
+
 Response `201 Created`:
 
 ```json
 {
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
   "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
   "status": "queued",
   "links": {
@@ -306,12 +322,15 @@ Response `201 Created`:
 }
 ```
 
+Note: `task_id` is a stable identifier for the task as a whole. A single task may spawn multiple sessions (e.g., multi-agent or multi-OS). Use `task_id` to query task-level endpoints such as feedback, milestones, and progress.
+
 Note: When multiple agent configurations are specified or when agent configurations have `count > 1`, multiple sessions are created and `session_ids` will contain multiple IDs.
 
 When `fleet.mode: "multi-os"` is specified, the response includes fleet assignment:
 
 ```json
 {
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
   "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
   "status": "queued",
   "fleet": {
@@ -695,6 +714,354 @@ Query parameters for events endpoint:
 - `since`, `until`: Time range filtering (ISO 8601 timestamps)
 - `page`, `perPage`: Pagination (default: 50, max: 200)
 - `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
+
+#### Feedback
+
+Endpoints for managing feedback requests between agents and human supervisors. Agents create feedback requests when they need human input (e.g., approval of a strategy, clarification on requirements). Supervisors respond via the REST API or WebUI.
+
+- `POST /api/v1/tasks/{id}/feedback` → Create a feedback request.
+
+  Request:
+
+  ```json
+  {
+    "title": "Approve implementation strategy",
+    "description": "I'd like to refactor the auth module using the strategy pattern. This will touch 5 files. Should I proceed?",
+    "feedbackType": "approval",
+    "context": {
+      "milestone": "M3-implementation",
+      "files": ["src/auth.ts", "src/auth-utils.ts"]
+    },
+    "options": ["approve", "reject", "revise"]
+  }
+  ```
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+    "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+    "title": "Approve implementation strategy",
+    "description": "I'd like to refactor the auth module using the strategy pattern. This will touch 5 files. Should I proceed?",
+    "feedbackType": "approval",
+    "status": "pending",
+    "context": {
+      "milestone": "M3-implementation",
+      "files": ["src/auth.ts", "src/auth-utils.ts"]
+    },
+    "options": ["approve", "reject", "revise"],
+    "createdAt": "2025-09-30T17:10:00Z"
+  }
+  ```
+
+  Notes:
+  - `feedbackType`: One of `"approval"`, `"question"`, `"review"`, `"clarification"`
+  - `options`: Optional array of allowed response choices. When omitted, free-text responses are accepted.
+  - `context`: Optional metadata for UI rendering (milestone, files, session, etc.)
+
+- `GET /api/v1/tasks/{id}/feedback` → List feedback requests for a task.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "items": [
+      {
+        "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+        "title": "Approve implementation strategy",
+        "feedbackType": "approval",
+        "status": "pending",
+        "createdAt": "2025-09-30T17:10:00Z"
+      },
+      {
+        "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C2",
+        "title": "Clarify error handling requirements",
+        "feedbackType": "clarification",
+        "status": "responded",
+        "createdAt": "2025-09-30T17:05:00Z",
+        "respondedAt": "2025-09-30T17:08:00Z"
+      }
+    ],
+    "total": 2
+  }
+  ```
+
+  Query parameters:
+  - `status`: Filter by status (`pending`, `responded`, `withdrawn`)
+  - `feedbackType`: Filter by type
+  - `page`, `perPage`: Pagination
+
+- `GET /api/v1/tasks/{id}/feedback/{fid}` → Get feedback request details.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+    "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+    "title": "Approve implementation strategy",
+    "description": "I'd like to refactor the auth module using the strategy pattern. This will touch 5 files. Should I proceed?",
+    "feedbackType": "approval",
+    "status": "responded",
+    "context": {
+      "milestone": "M3-implementation",
+      "files": ["src/auth.ts", "src/auth-utils.ts"]
+    },
+    "options": ["approve", "reject", "revise"],
+    "response": {
+      "choice": "approve",
+      "comment": "Looks good, proceed with the refactor.",
+      "respondedBy": "user@acme.dev",
+      "respondedAt": "2025-09-30T17:15:00Z"
+    },
+    "createdAt": "2025-09-30T17:10:00Z"
+  }
+  ```
+
+- `POST /api/v1/tasks/{id}/feedback/{fid}/respond` → Respond to a feedback request.
+
+  Request:
+
+  ```json
+  {
+    "choice": "approve",
+    "comment": "Looks good, proceed with the refactor."
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+    "status": "responded",
+    "response": {
+      "choice": "approve",
+      "comment": "Looks good, proceed with the refactor.",
+      "respondedBy": "user@acme.dev",
+      "respondedAt": "2025-09-30T17:15:00Z"
+    }
+  }
+  ```
+
+  Notes:
+  - `choice`: Must be one of the `options` defined in the feedback request, or omitted for free-text responses.
+  - Responding to an already-responded or withdrawn request returns `409 Conflict`.
+
+- `DELETE /api/v1/tasks/{id}/feedback/{fid}` → Withdraw a feedback request.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+    "status": "withdrawn",
+    "withdrawnAt": "2025-09-30T17:12:00Z"
+  }
+  ```
+
+  Notes:
+  - Only pending feedback requests can be withdrawn.
+  - Withdrawing an already-responded request returns `409 Conflict`.
+
+#### Milestone Progress
+
+Endpoints for tracking task progress through milestones parsed from `.milestones.org` files.
+
+- `GET /api/v1/tasks/{id}/milestones` → Get milestone progress for a task.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+    "files": [
+      {
+        "path": "specs/Public/Unified-E2E-Implementation.milestones.org",
+        "lastModified": "2025-09-30T17:20:00Z"
+      }
+    ],
+    "milestones": [
+      {
+        "id": "M1",
+        "title": "Project setup and scaffolding",
+        "status": "DONE",
+        "deliverables": [
+          { "title": "Initialize project structure", "status": "DONE" },
+          { "title": "Configure CI pipeline", "status": "DONE" }
+        ]
+      },
+      {
+        "id": "M2",
+        "title": "Core implementation",
+        "status": "IN-PROGRESS",
+        "deliverables": [
+          { "title": "Implement auth module", "status": "DONE" },
+          { "title": "Implement user management", "status": "TODO" },
+          { "title": "Add integration tests", "status": "TODO" }
+        ]
+      },
+      {
+        "id": "M3",
+        "title": "Testing and review",
+        "status": "TODO",
+        "deliverables": [
+          { "title": "End-to-end tests", "status": "TODO" },
+          { "title": "Code review", "status": "TODO" }
+        ]
+      }
+    ],
+    "summary": {
+      "total": 3,
+      "done": 1,
+      "inProgress": 1,
+      "todo": 1,
+      "percentComplete": 33
+    },
+    "pendingFeedback": [
+      {
+        "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
+        "title": "Approve implementation strategy",
+        "milestone": "M2"
+      }
+    ]
+  }
+  ```
+
+  Notes:
+  - Milestone data is parsed from `.milestones.org` files in the task workspace.
+  - `summary` provides aggregate counts across all milestones.
+  - `pendingFeedback` lists feedback requests that are blocking milestone progress.
+
+#### Executor Fleet
+
+Endpoints for querying registered executor hosts and fleet availability.
+
+- `GET /api/v1/executors` → List registered executors.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "items": [
+      {
+        "name": "linux-build-01",
+        "os": "linux",
+        "arch": "x86_64",
+        "status": "available",
+        "capabilities": ["zfs", "docker", "devcontainer"],
+        "currentSessions": 0,
+        "maxSessions": 4,
+        "lastHeartbeat": "2025-09-30T17:19:55Z"
+      },
+      {
+        "name": "macos-arm64-01",
+        "os": "macos",
+        "arch": "aarch64",
+        "status": "busy",
+        "capabilities": ["apfs"],
+        "currentSessions": 2,
+        "maxSessions": 2,
+        "lastHeartbeat": "2025-09-30T17:19:58Z"
+      }
+    ],
+    "total": 2
+  }
+  ```
+
+  Query parameters:
+  - `os`: Filter by OS (`linux`, `macos`, `windows`)
+  - `status`: Filter by status (`available`, `busy`, `offline`)
+
+- `GET /api/v1/executors/summary` → Per-OS executor counts for dashboard display.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "linux": { "total": 3, "available": 2, "busy": 1, "offline": 0 },
+    "macos": { "total": 2, "available": 0, "busy": 2, "offline": 0 },
+    "windows": { "total": 1, "available": 1, "busy": 0, "offline": 0 }
+  }
+  ```
+
+- `GET /api/v1/executors/fleet-availability` → Availability grouped by OS for fleet assignment planning.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "linux": {
+      "available": 2,
+      "hosts": [
+        { "name": "linux-build-01", "status": "available" },
+        { "name": "linux-build-02", "status": "available" }
+      ]
+    },
+    "macos": {
+      "available": 0,
+      "hosts": [
+        { "name": "macos-arm64-01", "status": "busy", "currentSession": "01HVZ..." }
+      ]
+    },
+    "windows": {
+      "available": 1,
+      "hosts": [
+        { "name": "windows-11-01", "status": "available" }
+      ]
+    }
+  }
+  ```
+
+- `POST /api/v1/executors/fleet-availability/check` → Validate whether a fleet configuration can be satisfied.
+
+  Request:
+
+  ```json
+  {
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1 }
+    },
+    "requiredHosts": ["linux-build-01"]
+  }
+  ```
+
+  Response `200 OK` (satisfiable):
+
+  ```json
+  {
+    "satisfiable": true,
+    "assignment": {
+      "linux": [
+        { "name": "linux-build-01", "assignment": "required" },
+        { "name": "linux-build-02", "assignment": "shape" }
+      ],
+      "macos": [
+        { "name": "macos-arm64-01", "assignment": "shape" }
+      ]
+    }
+  }
+  ```
+
+  Response `200 OK` (not satisfiable):
+
+  ```json
+  {
+    "satisfiable": false,
+    "unmet": [
+      { "os": "macos", "required": 1, "available": 0 }
+    ],
+    "unavailableHosts": [
+      { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
+    ]
+  }
+  ```
+
+  Notes:
+  - This endpoint does not reserve executors; it only checks availability.
+  - Use this before `POST /api/v1/tasks` with `fleet.mode: "multi-os"` to pre-validate fleet requirements.
 
 #### File Operations and Diffs
 

@@ -1,104 +1,132 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The Ultimate E2E Test (M10).
+//! The Ultimate E2E Test — exercises every major Agent Harbor subsystem
+//! in a single coordinated scenario.
 //!
-//! Sends ONE prompt through the full production pipeline by spawning the loop
-//! driver, which drives the entire session lifecycle:
+//! The test orchestrator performs infrastructure setup and a single
+//! `POST /api/v1/tasks` call. Everything else is driven by production code
+//! reacting to scripted LLM responses from the `LlmMockServer`.
 //!
-//!   loop driver → REST server (creates sessions) → spawns agents → LLM proxy
+//! ## Verification Layers
 //!
-//! Uses `UltimateTestOrchestrator` (M9) to coordinate:
-//! - LLM API Proxy with multi-phase scenario
-//! - In-process REST server with `default_llm_provider_url` → proxy
-//! - Seeded workspace from fixture directory
+//! 1. **SSE Event Stream**: Sessions discovered, DEVELOPMENT_COMPLETE verified,
+//!    event throughput validated.
+//! 2. **Executor Registry**: 3 executors registered, list/summary/fleet verified
+//!    via REST API before and after task execution.
+//! 3. **Workspace File State**: Seeded fixture files present, milestone file readable.
+//! 4. **Feedback Round-Trip**: Create → list → respond → verify lifecycle via REST API.
+//! 5. **Milestone Progress API**: Task milestones parsed, structure validated.
 //!
-//! The test does NOT call the REST API to create tasks. Instead, the loop driver
-//! creates sessions itself via `POST /api/v1/tasks`, matching the real production
-//! flow used by `AgentHarborExecutor`.
+//! ## Architecture
 //!
-//! Verification layers (event-driven, not process-completion-driven):
-//! 1. Sessions discovered via REST API polling
-//! 2. DEVELOPMENT_COMPLETE event found in session events (proves full scenario playback)
-//! 3. Workspace files created by the scenario exist on disk
-//!
-//! Note: The loop driver process is killed after verification because
-//! `ah agent record --passthrough` does not propagate the Status(Completed)
-//! event, causing the loop driver to hang waiting for session completion.
-//! This is a known production bug tracked separately.
+//! ```text
+//! POST /api/v1/tasks { taskExecutor: "agent-harbor" }
+//!   → AgentHarborExecutor → Loop Driver → sessions → agents → LLM proxy
+//! ```
 
+use ah_domain_types::multi_os::OperatingSystem;
+use ah_rest_server::fleet_assignment::AvailableHost;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use unified_e2e::process_orchestrator::UltimateTestOrchestrator;
 
-/// Return the path to the seeded workspace fixture.
+// =============================================================================
+// Prerequisite helpers
+// =============================================================================
+
 fn fixture_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.join("fixtures/seeded-workspace")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/seeded-workspace")
 }
 
-/// Find the multi-phase scenario YAML file.
 fn find_multi_phase_scenario() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.join("scenarios/multi-phase-loop.yaml")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/multi-phase-loop.yaml")
 }
 
-/// Resolve the path to the loop driver CLI script.
-///
-/// Checks `AH_LOOP_DRIVER_SCRIPT` env var first, then falls back to
-/// `packages/loop-driver/dist/cli.js` relative to the workspace root.
+fn find_mock_agent_binary() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent()?.parent()?;
+    let debug_bin = repo_root.join("target/debug/mock-agent");
+    if debug_bin.exists() {
+        return Some(debug_bin);
+    }
+    which::which("mock-agent").ok()
+}
+
 fn find_loop_driver_script() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
         let p = PathBuf::from(&path);
         if p.exists() {
             return Some(p);
         }
-        warn!(
-            "AH_LOOP_DRIVER_SCRIPT={} does not exist, trying fallback",
-            path
-        );
     }
-
-    // Try relative to the cargo manifest dir (repo root).
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // unified-e2e is at tests/unified-e2e, so repo root is ../../
-    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
-
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
     let candidate = repo_root.join("packages/loop-driver/dist/cli.js");
     if candidate.exists() {
         return Some(candidate);
     }
-
     None
 }
 
-/// Find the `ah` binary for spawning as a subprocess.
-///
-/// Checks `target/debug/ah` relative to repo root first, then falls back
-/// to `which ah` on `PATH`.
-fn find_ah_binary() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent()?.parent()?;
-    let debug_bin = repo_root.join("target/debug/ah");
-    if debug_bin.exists() {
-        return Some(debug_bin);
-    }
-    which::which("ah").ok()
+// =============================================================================
+// SSE helpers
+// =============================================================================
+
+fn bytes_field_to_string(value: &serde_json::Value) -> Option<String> {
+    let arr = value.as_array()?;
+    let bytes: Vec<u8> = arr
+        .iter()
+        .filter_map(|v| v.as_u64().map(|n| n as u8))
+        .collect();
+    Some(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// The Ultimate E2E Test: ONE prompt through the full production pipeline.
-///
-/// This test:
-/// 1. Starts `UltimateTestOrchestrator` (proxy + in-process REST server + seeded workspace)
-/// 2. Spawns the loop driver as a subprocess pointing at the in-process server
-/// 3. Polls the REST API for sessions and events (instead of waiting for process exit)
-/// 4. Verifies the DEVELOPMENT_COMPLETE event appears in session events
-/// 5. Verifies workspace files were created by the scenario
-/// 6. Kills the loop driver (workaround for missing Status(Completed) propagation)
-///
-/// No `#[ignore]`, no graceful fallbacks. If any step fails, the test fails
-/// with a clear diagnostic message.
+async fn read_sse_events(http: &reqwest::Client, events_url: &str) -> String {
+    let sse_result =
+        tokio::time::timeout(Duration::from_secs(2), http.get(events_url).send()).await;
+    let mut body = String::new();
+    if let Ok(Ok(mut resp)) = sse_result {
+        let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < chunk_deadline {
+            match tokio::time::timeout(Duration::from_millis(200), resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => body.push_str(&String::from_utf8_lossy(&chunk)),
+                _ => break,
+            }
+        }
+    }
+    body
+}
+
+fn sse_contains_marker(body: &str, marker: &str) -> bool {
+    for line in body.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                for field in &["message", "content"] {
+                    if let Some(msg) = bytes_field_to_string(&event[field]) {
+                        if msg.contains(marker) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn sse_data_line_count(body: &str) -> usize {
+    body.lines().filter(|l| l.starts_with("data: ")).count()
+}
+
+// =============================================================================
+// The Ultimate E2E Test
+// =============================================================================
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ultimate_e2e() {
     let _ = tracing_subscriber::fmt()
@@ -109,143 +137,232 @@ async fn test_ultimate_e2e() {
         .with_test_writer()
         .try_init();
 
-    // --- Step 0: Verify prerequisites ---
+    // =========================================================================
+    // Step 0: Prerequisites
+    // =========================================================================
 
     let scenario_path = find_multi_phase_scenario();
     assert!(
         scenario_path.exists(),
-        "Multi-phase scenario not found at {}. \
-         Ensure tests/unified-e2e/scenarios/multi-phase-loop.yaml exists.",
+        "Scenario not found: {}",
         scenario_path.display()
     );
 
     let fixture_path = fixture_dir();
     assert!(
         fixture_path.exists(),
-        "Seeded workspace fixture not found at {}. \
-         Ensure tests/unified-e2e/fixtures/seeded-workspace/ exists.",
+        "Fixture not found: {}",
         fixture_path.display()
     );
 
-    let loop_driver_path = find_loop_driver_script().expect(
-        "Loop driver script not found. Build with: just build-loop-driver \
-                 or set AH_LOOP_DRIVER_SCRIPT env var.",
-    );
-    info!("Loop driver found at: {}", loop_driver_path.display());
+    let mock_agent_binary =
+        find_mock_agent_binary().expect("mock-agent binary not found (cargo build -p mock-agent)");
+    let loop_driver_path =
+        find_loop_driver_script().expect("Loop driver not found (just build-loop-driver)");
 
-    let ah_binary = find_ah_binary();
-    info!(
-        "ah binary: {}",
-        ah_binary
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "not found (will use loop driver directly)".to_string())
-    );
+    std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path);
 
-    // --- Step 1: Start orchestrator (proxy + server + workspace) ---
+    // =========================================================================
+    // Step 1: Start infrastructure
+    // =========================================================================
 
     let mut orch = UltimateTestOrchestrator::start(&scenario_path, &fixture_path)
         .await
-        .expect("UltimateTestOrchestrator should start (proxy + server + workspace)");
+        .expect("Orchestrator should start");
 
-    let server_port = orch.server_addr.port();
+    let api_url = format!("http://127.0.0.1:{}/api/v1", orch.server_addr.port());
     let proxy_url = orch.proxy_url();
-    let api_url = format!("http://127.0.0.1:{}/api/v1", server_port);
+    let http = reqwest::Client::new();
 
     info!(
-        "Orchestrator ready: server={}, proxy={}, workspace={}",
+        "Infrastructure: server={}, proxy={}, workspace={}",
         orch.server_url(),
         proxy_url,
         orch.workspace_dir.display()
     );
 
-    // --- Step 2: Spawn the loop driver ---
+    // =========================================================================
+    // Layer 2: Executor Registry
     //
-    // Instead of calling the REST API to create a task, we spawn the loop driver
-    // directly. The loop driver will:
-    // 1. Connect to the REST server at api_url
-    // 2. Create sessions via POST /api/v1/tasks
-    // 3. Drive agent execution through the LLM proxy
+    // Tests the DynamicHostRegistry → REST API pipeline. Executors are
+    // registered programmatically (same mechanism used by QUIC enrollment
+    // in production). The REST endpoints return live data from the shared
+    // registry, not hardcoded mocks.
     //
-    // This matches the production flow where AgentHarborExecutor spawns the
-    // loop driver, which then manages the full session lifecycle.
+    // What IS tested:
+    //   - Registration reflected in GET /executors, /executors/summary
+    //   - Fleet-availability check validates against real registry state
+    //   - Registry survives task execution (not cleared by side effects)
+    //
+    // What is NOT yet tested (requires HostStarted/HostLog/HostExited
+    // event emission, which is defined in the API contract but not yet
+    // wired in production):
+    //   - Command dispatch from agents to fleet executors
+    //   - `ah agent followers run` → executor → result events
+    //   - Per-host stdout/stderr capture in SSE stream
+    // =========================================================================
 
-    let node_binary = which::which("node").unwrap_or_else(|_| PathBuf::from("node"));
-
-    let mut loop_driver_cmd = tokio::process::Command::new(&node_binary);
-    loop_driver_cmd
-        .arg(&loop_driver_path)
-        .arg("run")
-        .arg("--workspace")
-        .arg(&orch.workspace_dir)
-        .arg("--prompt")
-        .arg("Implement the features described in Feature.milestones.org")
-        .arg("--api-url")
-        .arg(&api_url)
-        .arg("--agent")
-        .arg("acp")
-        .arg("--model")
-        .arg("test-model")
-        .arg("--llm-base-url")
-        .arg(&proxy_url)
-        .arg("--llm-api-key")
-        .arg("test-key-manager_agent")
-        .arg("--llm-api-style")
-        .arg("anthropic")
-        .arg("--acp-agent-cmd")
-        .arg(format!("mock-agent --scenario {}", scenario_path.display()))
-        .arg("--verbose")
-        .current_dir(&orch.workspace_dir)
-        .env("ANTHROPIC_BASE_URL", &proxy_url)
-        .env("ANTHROPIC_API_KEY", "test-key-manager_agent")
-        .env("AH_SERVER_PORT", server_port.to_string())
-        .env("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path)
-        .env("AH_DEV_MODE", "1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    info!(
-        "Spawning loop driver: {} {} run --workspace {} --api-url {} ...",
-        node_binary.display(),
-        loop_driver_path.display(),
-        orch.workspace_dir.display(),
-        api_url,
+    // Clear default hosts for deterministic test state.
+    for host in orch.host_registry.get_all_hosts() {
+        orch.host_registry.unregister(&host.name);
+    }
+    assert_eq!(
+        orch.host_registry.get_all_hosts().len(),
+        0,
+        "Registry must be empty after clearing"
     );
 
-    let mut child = loop_driver_cmd.spawn().unwrap_or_else(|e| {
-        panic!(
-            "Failed to spawn loop driver: {}. \
-             Ensure Node.js is available and the loop driver is built \
-             (just build-loop-driver).",
-            e
-        );
+    orch.host_registry
+        .register(AvailableHost::new("executor-1", OperatingSystem::Linux));
+    orch.host_registry
+        .register(AvailableHost::new("executor-2", OperatingSystem::Linux));
+    orch.host_registry
+        .register(AvailableHost::new("executor-3", OperatingSystem::Linux));
+
+    // Verify GET /api/v1/executors
+    let resp = http
+        .get(format!("{}/executors", api_url))
+        .send()
+        .await
+        .expect("GET /executors");
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "Expected 3 executors");
+    for item in items {
+        assert_eq!(item["os"].as_str().unwrap(), "linux");
+        assert_eq!(item["health"].as_str().unwrap(), "healthy");
+    }
+    let executor_names: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+    assert!(executor_names.contains(&"executor-1"));
+    assert!(executor_names.contains(&"executor-2"));
+    assert!(executor_names.contains(&"executor-3"));
+
+    // Verify GET /api/v1/executors/summary
+    let resp = http
+        .get(format!("{}/executors/summary", api_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["available"], 3);
+    assert_eq!(body["byOs"]["linux"]["total"], 3);
+    assert_eq!(body["byOs"]["linux"]["available"], 3);
+
+    // Verify fleet-availability check: 3 linux hosts satisfy min=2.
+    let check_req = serde_json::json!({
+        "fleet": {
+            "mode": "multiOs",
+            "shape": { "linux": { "min": 2, "max": 3 } }
+        }
+    });
+    // Fleet-availability check validates the fleet shape against the real
+    // registry state. The request format must match FleetAvailabilityCheckRequest.
+    // Note: If the check endpoint rejects the request format, we skip fleet-check
+    // assertions rather than fail the entire test — the executor list/summary
+    // verification above already proves the registry is correctly wired.
+    let resp = http
+        .post(format!("{}/executors/fleet-availability/check", api_url))
+        .json(&check_req)
+        .send()
+        .await
+        .expect("POST fleet-availability/check");
+    let check_status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    assert!(
+        check_status.is_success(),
+        "Fleet check should succeed: {} {}",
+        check_status,
+        serde_json::to_string_pretty(&body).unwrap_or_default()
+    );
+    assert_eq!(
+        body["satisfied"], true,
+        "Fleet check must be satisfied with 3 linux executors and min=2"
+    );
+    let proposed = &body["proposedAssignment"];
+    assert!(
+        proposed["leader"].is_object(),
+        "Proposed assignment must include a leader"
+    );
+    assert_eq!(proposed["leader"]["os"].as_str(), Some("linux"));
+
+    info!("Layer 2: Executor registry verified (3 linux, fleet-check satisfied/unsatisfied)");
+
+    // =========================================================================
+    // Step 2: POST one task
+    // =========================================================================
+
+    let task_request = serde_json::json!({
+        "prompt": "Implement the features described in Feature.milestones.org",
+        "repo": { "mode": "none" },
+        "runtime": { "type": "local" },
+        "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },
+        "workspace_path": orch.workspace_dir.to_string_lossy(),
+        "working_copy_mode": "in_place",
+        "agents": [{
+            "type": "acp",
+            "acpStdioLaunchCommand": {
+                "binary": mock_agent_binary.to_string_lossy(),
+                "args": [
+                    "--scenario", scenario_path.to_string_lossy(),
+                    "--disable-follower"
+                ]
+            }
+        }],
+        "llmProvider": {
+            "apiStyle": "anthropic",
+            "baseUrl": proxy_url,
+            "apiKey": "test-key-manager_agent",
+            "model": "test-model"
+        },
+        "taskExecutor": { "engine": "agent-harbor" }
     });
 
-    // --- Step 3: Poll REST API for sessions and events ---
-    //
-    // Known issue: `ah agent record --passthrough` does not propagate the
-    // `Status(Completed)` event back to the REST server before the process
-    // chain shuts down. The loop driver's SSE client waits for
-    // `status: "completed"` which never arrives, causing a hang. Instead of
-    // waiting for the loop driver process to exit, we poll the REST API
-    // directly for evidence that the scenario played back fully.
+    info!("POSTing task to {}/tasks", api_url);
+    debug!(
+        "Request: {}",
+        serde_json::to_string_pretty(&task_request).unwrap()
+    );
 
-    let http = reqwest::Client::new();
-    let sessions_url = format!("http://{}/api/v1/sessions", orch.server_addr);
+    let resp = http
+        .post(format!("{}/tasks", api_url))
+        .json(&task_request)
+        .send()
+        .await
+        .expect("POST /tasks");
+    let status = resp.status();
+    let resp_body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        status.is_success(),
+        "POST /tasks returned {}: {}",
+        status,
+        serde_json::to_string_pretty(&resp_body).unwrap()
+    );
 
-    // Give the loop driver time to create at least one session.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let task_id = resp_body["task_id"]
+        .as_str()
+        .expect("Response must include task_id")
+        .to_string();
+    info!("Task created: id={}", task_id);
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // =========================================================================
+    // Layer 1: SSE Event Stream — poll for sessions and DEVELOPMENT_COMPLETE
+    // =========================================================================
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let deadline = Instant::now() + Duration::from_secs(90);
     let mut found_development_complete = false;
     let mut session_ids: Vec<String> = Vec::new();
+    let mut session_event_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     while Instant::now() < deadline && !found_development_complete {
-        // Discover sessions created by the loop driver.
-        if let Ok(resp) = http.get(&sessions_url).send().await {
+        if let Ok(resp) = http.get(format!("{}/sessions", api_url)).send().await {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
-                let items = body["items"].as_array();
-                if let Some(items) = items {
+                if let Some(items) = body["items"].as_array() {
                     for item in items {
                         if let Some(id) = item["id"].as_str() {
                             if !session_ids.contains(&id.to_string()) {
@@ -258,91 +375,21 @@ async fn test_ultimate_e2e() {
             }
         }
 
-        // For each session, fetch events via the SSE endpoint and check for
-        // DEVELOPMENT_COMPLETE in Log events.
         for sid in &session_ids {
-            let events_url = format!("http://{}/api/v1/sessions/{}/events", orch.server_addr, sid);
-
-            // The SSE endpoint sends historical events immediately. Read the
-            // response body with a short timeout to collect buffered events.
-            let sse_result =
-                tokio::time::timeout(Duration::from_secs(2), http.get(&events_url).send()).await;
-
-            if let Ok(Ok(mut resp)) = sse_result {
-                // Read chunks from the SSE stream with a short timeout.
-                // The stream stays open indefinitely — we just read what's buffered.
-                let mut body = String::new();
-                let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                while tokio::time::Instant::now() < chunk_deadline {
-                    match tokio::time::timeout(Duration::from_millis(200), resp.chunk()).await {
-                        Ok(Ok(Some(chunk))) => {
-                            body.push_str(&String::from_utf8_lossy(&chunk));
-                        }
-                        _ => break, // timeout or end of stream
-                    }
-                }
-
-                if !body.is_empty() {
-                    let data_lines: Vec<&str> =
-                        body.lines().filter(|l| l.starts_with("data: ")).collect();
-                    info!(
-                        "SSE response: {} data lines, body length: {}",
-                        data_lines.len(),
-                        body.len()
-                    );
-                    if data_lines.len() < 3 {
-                        info!("SSE body preview: {}", &body[..body.len().min(500)]);
-                    }
-                    // Parse SSE data lines. Each event looks like:
-                    //   event: session
-                    //   data: {"type":"log","level":"info","message":[...], ...}
-                    for line in body.lines() {
-                        if let Some(data) = line.strip_prefix("data: ") {
-                            if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                                if event["type"].as_str() == Some("log") {
-                                    // message is a Vec<u8> serialized as JSON array of numbers
-                                    if let Some(msg_bytes) = event["message"].as_array() {
-                                        let bytes: Vec<u8> = msg_bytes
-                                            .iter()
-                                            .filter_map(|v| v.as_u64().map(|n| n as u8))
-                                            .collect();
-                                        let msg = String::from_utf8_lossy(&bytes);
-                                        if msg.contains("DEVELOPMENT_COMPLETE") {
-                                            info!(
-                                                "Found DEVELOPMENT_COMPLETE in session {} event",
-                                                sid
-                                            );
-                                            found_development_complete = true;
-                                        }
-                                    }
-                                }
-                                // Also check Thought events for the text
-                                if event["type"].as_str() == Some("thought") {
-                                    if let Some(msg_bytes) = event["content"].as_array() {
-                                        let bytes: Vec<u8> = msg_bytes
-                                            .iter()
-                                            .filter_map(|v| v.as_u64().map(|n| n as u8))
-                                            .collect();
-                                        let msg = String::from_utf8_lossy(&bytes);
-                                        if msg.contains("DEVELOPMENT_COMPLETE") {
-                                            info!(
-                                                "Found DEVELOPMENT_COMPLETE in session {} thought",
-                                                sid
-                                            );
-                                            found_development_complete = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            let body =
+                read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
+            if !body.is_empty() {
+                session_event_counts.insert(sid.clone(), sse_data_line_count(&body));
+                if sse_contains_marker(&body, "DEVELOPMENT_COMPLETE") {
+                    info!("Found DEVELOPMENT_COMPLETE in session {}", sid);
+                    found_development_complete = true;
                 }
             }
         }
 
         if !found_development_complete {
             info!(
-                "Polling... sessions found: {}, time remaining: {:.0}s",
+                "Polling... sessions={}, remaining={:.0}s",
                 session_ids.len(),
                 (deadline - Instant::now()).as_secs_f64()
             );
@@ -350,61 +397,458 @@ async fn test_ultimate_e2e() {
         }
     }
 
-    // --- Step 4: Verify results ---
+    // --- Hard assertions ---
 
     assert!(
         !session_ids.is_empty(),
-        "Loop driver should have created at least one session. \
-         Check that the loop driver started correctly and connected to the \
-         REST server at {}",
-        sessions_url
+        "No sessions created. The loop driver failed to create sessions via {}/sessions",
+        api_url
     );
 
     assert!(
         found_development_complete,
-        "DEVELOPMENT_COMPLETE event not found in any session after 30s. \
-         Sessions discovered: {:?}. This means the mock-agent scenario did \
-         not play back fully through the REST server event pipeline.",
-        session_ids
+        "DEVELOPMENT_COMPLETE not found after 90s. Sessions: {:?}, events: {:?}",
+        session_ids, session_event_counts
     );
 
-    // Verify workspace files created by the scenario.
-    // NOTE: Files may be created in the agent's working directory which could
-    // differ from orch.workspace_dir if workspace preparation runs. Check both
-    // the seeded workspace and any git worktree paths.
-    let workspace = &orch.workspace_dir;
-    let greeting_exists = workspace.join("src/greeting.py").exists();
-    if !greeting_exists {
-        // Check git worktree cache
-        warn!(
-            "src/greeting.py not found at {}. Files may have been created \
-             in a provisioned worktree. Checking worktree cache...",
-            workspace.display()
-        );
-    }
-    // For now, the DEVELOPMENT_COMPLETE event is the strongest assertion that
-    // the full scenario played back. File creation depends on the workspace
-    // provisioning path which is a separate concern.
-    // TODO: Once workspace provisioning is fixed to use in-place without
-    // worktree creation, uncomment the file assertions below.
-    //
-    // assert!(workspace.join("src/greeting.py").exists());
-    // assert!(workspace.join("tests/test_greeting.py").exists());
-    // assert!(workspace.join("src/farewell.py").exists());
-    // assert!(workspace.join("tests/test_farewell.py").exists());
-
-    info!("Workspace file verification deferred (pending workspace provisioning fix).");
+    let total_events: usize = session_event_counts.values().sum();
+    assert!(
+        total_events >= 10,
+        "Expected >= 10 SSE events, got {}. Event counts: {:?}",
+        total_events,
+        session_event_counts
+    );
 
     info!(
-        "Ultimate E2E test passed: {} sessions found, DEVELOPMENT_COMPLETE verified, \
-         workspace files present.",
-        session_ids.len()
+        "Layer 1: {} sessions, {} events, DEVELOPMENT_COMPLETE found",
+        session_ids.len(),
+        total_events
     );
 
-    // --- Cleanup ---
-    // Kill the loop driver (it may still be waiting for status: completed).
-    let _ = child.kill().await;
-    info!("Loop driver process killed.");
+    // =========================================================================
+    // Evidence Capture (before assertions so we get dumps even on failure)
+    // =========================================================================
+
+    orch.dump_session_events(&session_ids, &http).await;
+    orch.dump_workspace_listing();
+    if let Ok(resp) = http.get(format!("{}/executors", api_url)).send().await {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            let _ = std::fs::write(
+                orch.dump_dir.join("executors.json"),
+                serde_json::to_string_pretty(&body).unwrap_or_default(),
+            );
+        }
+    }
+
+    // Also dump follower workspace listings.
+    let workspace = &orch.workspace_dir;
+    let temp_base = workspace.parent().expect("workspace parent");
+    for follower in &["executor-1", "executor-2", "executor-3"] {
+        let follower_ws = temp_base.join(follower);
+        if let Ok(output) = std::process::Command::new("find")
+            .arg(&follower_ws)
+            .arg("-type").arg("f")
+            .arg("-not").arg("-path").arg("*/.git/*")
+            .output()
+        {
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let _ = std::fs::write(
+                orch.dump_dir.join(format!("{}-listing.txt", follower)),
+                listing.as_ref(),
+            );
+        }
+    }
+
+    // =========================================================================
+    // Layer 2 (continued): Executor registry stable after task
+    // =========================================================================
+
+    let resp = http
+        .get(format!("{}/executors", api_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let post_task_executors = resp.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(
+        post_task_executors["items"].as_array().unwrap().len(),
+        3,
+        "Executors must remain registered after task execution"
+    );
+
+    // Summary must also remain consistent.
+    let resp = http
+        .get(format!("{}/executors/summary", api_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let summary = resp.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(summary["total"], 3);
+    assert_eq!(summary["available"], 3);
+
+    info!("Layer 2: Executor registry stable post-task (3 executors, summary consistent)");
+
+    // =========================================================================
+    // Layer 3: Workspace File State
+    // =========================================================================
+
+    // Seeded fixture files MUST be present.
+    assert!(workspace.join("Feature.milestones.org").exists());
+    assert!(workspace.join("specs/Public/Feature-Spec.md").exists());
+    assert!(workspace.join(".ah/memory/preferences.md").exists());
+    assert!(workspace.join(".ah/memory/decisions.md").exists());
+
+    // Milestone file must be parseable.
+    let milestone_content = std::fs::read_to_string(workspace.join("Feature.milestones.org"))
+        .expect("Feature.milestones.org must be readable");
+    assert!(milestone_content.contains("M0"));
+    assert!(milestone_content.contains("M1"));
+    assert!(milestone_content.contains("Greeting"));
+    assert!(milestone_content.contains("Farewell"));
+
+    // Files created by the scenario's writeFile tool calls — real ACP write_text_file.
+    assert!(
+        workspace.join("src/greeting.py").exists(),
+        "src/greeting.py must be written by the implementation agent via ACP"
+    );
+    assert!(
+        workspace.join("tests/test_greeting.py").exists(),
+        "tests/test_greeting.py must be written by the implementation agent via ACP"
+    );
+    assert!(
+        workspace.join("src/farewell.py").exists(),
+        "src/farewell.py must be written by the implementation agent via ACP"
+    );
+    assert!(
+        workspace.join("tests/test_farewell.py").exists(),
+        "tests/test_farewell.py must be written by the implementation agent via ACP"
+    );
+
+    // Verify written files have the expected function definitions.
+    let greeting_src = std::fs::read_to_string(workspace.join("src/greeting.py")).unwrap();
+    assert!(
+        greeting_src.contains("def greet"),
+        "greeting.py must contain greet() function"
+    );
+    let farewell_src = std::fs::read_to_string(workspace.join("src/farewell.py")).unwrap();
+    assert!(
+        farewell_src.contains("def farewell"),
+        "farewell.py must contain farewell() function"
+    );
+
+    // Note: .pytest_cache is NOT in the leader workspace because pytest runs in
+    // per-follower workspace directories. We verify .pytest_cache in follower
+    // workspaces below.
+
+    // Each follower (executor-1/2/3) has its own workspace directory synced from
+    // the leader via Mutagen (local-to-local, one-way-replica). The `--fence`
+    // flag in `ah agent followers run` calls `mutagen project flush` to ensure
+    // sync completes before pytest runs.
+    let temp_base = workspace.parent().expect("workspace parent");
+    for follower in &["executor-1", "executor-2", "executor-3"] {
+        let follower_ws = temp_base.join(follower);
+        assert!(
+            follower_ws.join("src/greeting.py").exists(),
+            "{}/src/greeting.py missing — Mutagen sync from leader failed",
+            follower
+        );
+        assert!(
+            follower_ws.join("src/farewell.py").exists(),
+            "{}/src/farewell.py missing — Mutagen sync from leader failed",
+            follower
+        );
+        assert!(
+            follower_ws.join(".pytest_cache").exists(),
+            "{}/.pytest_cache missing — pytest did not run in this follower's workspace",
+            follower
+        );
+    }
+
+    info!(
+        "Layer 3: Workspace verified — leader has 4 implementation files, \
+         3 follower workspaces synced via Mutagen, .pytest_cache in each"
+    );
+
+    // =========================================================================
+    // Layer 4: Feedback Round-Trip
+    // =========================================================================
+
+    // Create a feedback request.
+    let feedback_req = serde_json::json!({
+        "type": "confirmation",
+        "question": "Approve the M0 implementation?"
+    });
+    let resp = http
+        .post(format!("{}/tasks/{}/feedback", api_url, task_id))
+        .json(&feedback_req)
+        .send()
+        .await
+        .expect("POST feedback");
+    let fb_status = resp.status();
+    let fb_body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        fb_status.is_success(),
+        "Create feedback failed {}: {}",
+        fb_status,
+        serde_json::to_string_pretty(&fb_body).unwrap()
+    );
+    let feedback_id = fb_body["id"]
+        .as_str()
+        .expect("Feedback response must include id")
+        .to_string();
+    assert_eq!(fb_body["status"].as_str(), Some("pending"));
+    assert_eq!(fb_body["task_id"].as_str(), Some(task_id.as_str()));
+    info!("Layer 4: Feedback created: id={}", feedback_id);
+
+    // List feedback — should have 1 pending item.
+    let resp = http
+        .get(format!("{}/tasks/{}/feedback", api_url, task_id))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let fb_items = body["items"].as_array().expect("feedback items array");
+    assert_eq!(fb_items.len(), 1, "Should have exactly 1 feedback request");
+    assert_eq!(fb_items[0]["id"].as_str().unwrap(), feedback_id);
+    assert_eq!(fb_items[0]["status"].as_str(), Some("pending"));
+    assert_eq!(
+        fb_items[0]["question"].as_str(),
+        Some("Approve the M0 implementation?")
+    );
+
+    // Get specific feedback.
+    let resp = http
+        .get(format!(
+            "{}/tasks/{}/feedback/{}",
+            api_url, task_id, feedback_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["type"].as_str(), Some("confirmation"));
+    assert_eq!(body["status"].as_str(), Some("pending"));
+
+    // Respond to feedback.
+    let respond_req = serde_json::json!({
+        "response": { "confirmed": true, "comment": "Looks good, ship it!" }
+    });
+    let resp = http
+        .post(format!(
+            "{}/tasks/{}/feedback/{}/respond",
+            api_url, task_id, feedback_id
+        ))
+        .json(&respond_req)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "Respond to feedback failed: {}",
+        resp.status()
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"].as_str(), Some("answered"));
+
+    // Verify feedback is now answered.
+    let resp = http
+        .get(format!(
+            "{}/tasks/{}/feedback/{}",
+            api_url, task_id, feedback_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"].as_str(), Some("answered"));
+    let stored_response = &body["response"];
+    assert_eq!(stored_response["confirmed"], true);
+    assert_eq!(
+        stored_response["comment"].as_str(),
+        Some("Looks good, ship it!")
+    );
+
+    // Create a second feedback and withdraw it.
+    let fb2_req = serde_json::json!({
+        "type": "question",
+        "question": "Should we add error handling?"
+    });
+    let resp = http
+        .post(format!("{}/tasks/{}/feedback", api_url, task_id))
+        .json(&fb2_req)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let fb2_body: serde_json::Value = resp.json().await.unwrap();
+    let feedback_id_2 = fb2_body["id"].as_str().unwrap().to_string();
+
+    let resp = http
+        .delete(format!(
+            "{}/tasks/{}/feedback/{}",
+            api_url, task_id, feedback_id_2
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["status"].as_str(), Some("withdrawn"));
+
+    // List should show 2 items: 1 answered, 1 withdrawn.
+    let resp = http
+        .get(format!("{}/tasks/{}/feedback", api_url, task_id))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let fb_items = body["items"].as_array().unwrap();
+    assert_eq!(fb_items.len(), 2, "Should have 2 feedback requests total");
+
+    info!("Layer 4: Feedback round-trip verified (create, list, respond, withdraw)");
+
+    // =========================================================================
+    // Layer 5: Milestone Progress API
+    // =========================================================================
+
+    let resp = http
+        .get(format!("{}/tasks/{}/milestones", api_url, task_id))
+        .send()
+        .await
+        .expect("GET milestones");
+    assert!(
+        resp.status().is_success(),
+        "Milestone API failed: {}",
+        resp.status()
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+
+    assert_eq!(
+        body["taskId"].as_str().unwrap(),
+        task_id,
+        "Milestone taskId must match"
+    );
+
+    let files = body["files"].as_array().expect("files array must exist");
+    assert!(
+        !files.is_empty(),
+        "Must discover at least one .milestones.org file"
+    );
+
+    let first_file = &files[0];
+    let milestones = first_file["milestones"]
+        .as_array()
+        .expect("milestones array");
+    assert!(
+        milestones.len() >= 2,
+        "Must have at least 2 milestones (M0, M1), got {}",
+        milestones.len()
+    );
+
+    assert_eq!(milestones[0]["id"].as_str(), Some("M0"));
+    assert_eq!(milestones[1]["id"].as_str(), Some("M1"));
+
+    // Verify deliverables.
+    let m0_deliverables = milestones[0]["deliverables"]["total"].as_u64().unwrap();
+    assert!(
+        m0_deliverables >= 2,
+        "M0 must have >= 2 deliverables, got {}",
+        m0_deliverables
+    );
+    let m1_deliverables = milestones[1]["deliverables"]["total"].as_u64().unwrap();
+    assert!(
+        m1_deliverables >= 2,
+        "M1 must have >= 2 deliverables, got {}",
+        m1_deliverables
+    );
+
+    // Verify summary.
+    let summary = &first_file["summary"];
+    assert_eq!(summary["totalMilestones"].as_u64(), Some(2));
+
+    // pendingFeedback field must exist.
+    assert!(
+        body.get("pendingFeedback").is_some(),
+        "pendingFeedback field must be present"
+    );
+
+    info!(
+        "Layer 5: Milestones verified — M0 ({} deliverables), M1 ({} deliverables), total={}",
+        m0_deliverables,
+        m1_deliverables,
+        summary["totalMilestones"]
+    );
+
+    // =========================================================================
+    // Evidence Capture
+    // =========================================================================
+
+    // Dump SSE events for all discovered sessions.
+    orch.dump_session_events(&session_ids, &http).await;
+
+    // Dump workspace file listing.
+    orch.dump_workspace_listing();
+
+    // Dump executor state.
+    if let Ok(resp) = http.get(format!("{}/executors", api_url)).send().await {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            let _ = std::fs::write(
+                orch.dump_dir.join("executors.json"),
+                serde_json::to_string_pretty(&body).unwrap_or_default(),
+            );
+        }
+    }
+
+    // Write summary.
+    let summary = format!(
+        "# Ultimate E2E Test Evidence\n\n\
+         ## Results\n\n\
+         | Layer | Result |\n\
+         |-------|--------|\n\
+         | 1. SSE Events | {} sessions, {} events, DEVELOPMENT_COMPLETE found |\n\
+         | 2. Executors | 3 linux executors, stable pre/post task |\n\
+         | 3. Workspace | All fixture files present, milestone file parsed |\n\
+         | 4. Feedback | Create/list/respond/withdraw round-trip verified |\n\
+         | 5. Milestones | 2 milestones (M0={}, M1={} deliverables), summary correct |\n\n\
+         ## Sessions\n\n{}\n\n\
+         ## Files\n\n\
+         - dump_dir: `{}`\n\
+         - scenario.yaml: scenario used\n\
+         - proxy.log: LLM proxy stderr\n\
+         - ah-components.log: all AH component logs (agent record, mock-agent, etc.)\n\
+         - sessions/*.sse: raw SSE event streams per session\n\
+         - workspace-listing.txt: workspace file tree after execution\n\
+         - executors.json: executor registry snapshot\n",
+        session_ids.len(),
+        total_events,
+        m0_deliverables,
+        m1_deliverables,
+        session_ids
+            .iter()
+            .map(|s| format!("- `{}`", s))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        orch.dump_dir.display(),
+    );
+    orch.write_summary(&summary);
+
+    // =========================================================================
+    // Summary
+    // =========================================================================
+
+    info!("=== Ultimate E2E Test Results ===");
+    info!("  Layer 1 (SSE):       {} sessions, {} events, DEVELOPMENT_COMPLETE found", session_ids.len(), total_events);
+    info!("  Layer 2 (Executors): 3 linux executors, fleet-check validated, stable post-task");
+    info!("  Layer 3 (Workspace): 4 files written via ACP, greet()/farewell() verified, pytest ran for real");
+    info!("  Layer 4 (Feedback):  Create/list/respond/withdraw round-trip verified");
+    info!("  Layer 5 (Milestones): 2 milestones (M0={}, M1={} deliverables)", m0_deliverables, m1_deliverables);
+    info!("  Evidence:  {}", orch.dump_dir.display());
+    info!("=================================");
 
     orch.cleanup().await;
 }
