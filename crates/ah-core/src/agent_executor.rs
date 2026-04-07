@@ -911,6 +911,11 @@ impl AgentExecutor {
 
             // Append extra CLI arguments (e.g., sandbox configuration args)
             if !extra_cli_args.is_empty() {
+                info!(
+                    extra_args_count = extra_cli_args.len(),
+                    extra_args = %extra_cli_args.join(" "),
+                    "Appending extra CLI arguments to agent command"
+                );
                 command_args.extend(extra_cli_args);
             }
 

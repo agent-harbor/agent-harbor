@@ -125,6 +125,12 @@ export interface Agent {
   version: string;
   /** Agent-specific settings */
   settings?: Record<string, unknown>;
+  /** Optional explicit ACP stdio launch command. When set, the server uses
+   * this exact command instead of auto-discovering ACP agents. */
+  acpStdioLaunchCommand?: {
+    binary: string;
+    args: string[];
+  };
 }
 
 /**

@@ -180,8 +180,36 @@ fn get_host_registry(state: &AppState) -> &dyn crate::fleet_assignment::HostRegi
 pub async fn create_task(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
-    Json(request): Json<CreateTaskRequest>,
+    body_bytes: axum::body::Bytes,
 ) -> ServerResult<Json<CreateTaskResponse>> {
+    // Debug: log raw request body before deserialization
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    tracing::debug!(
+        raw_body_len = body_str.len(),
+        "Raw task creation request body"
+    );
+    if body_str.contains("acpStdioLaunchCommand") {
+        tracing::info!("Request body contains acpStdioLaunchCommand");
+    } else {
+        tracing::debug!("Request body does NOT contain acpStdioLaunchCommand");
+    }
+    let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
+        tracing::error!(error = %e, body = %body_str.chars().take(500).collect::<String>(), "Failed to deserialize CreateTaskRequest");
+        ServerError::BadRequest(format!("Invalid request body: {e}"))
+    })?;
+    // Debug: log agent details for E2E test debugging
+    for (i, agent) in request.agents.iter().enumerate() {
+        tracing::debug!(
+            agent_idx = i,
+            software = ?agent.agent.software,
+            model = %agent.model,
+            has_acp_cmd = agent.acp_stdio_launch_command.is_some(),
+            acp_cmd = ?agent.acp_stdio_launch_command,
+            agent_json = %serde_json::to_string(agent).unwrap_or_default(),
+            "Task request agent config"
+        );
+    }
+
     // Inject default LLM provider if not specified in request
     let mut request = request;
     if request.llm_provider.is_none() {

@@ -23,6 +23,7 @@
 
 import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
+import { parseAcpCmd } from './utils.js';
 
 // =============================================================================
 // ONE_OFF Strategy Implementation
@@ -223,6 +224,7 @@ export class OneOffStrategy implements ExecutionStrategy {
           settings: {
             model: config.model,
           },
+          ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
         },
       ],
       workspace_path: config.workspace,
@@ -232,7 +234,17 @@ export class OneOffStrategy implements ExecutionStrategy {
         flavor: 'ah' as const,
         nonInteractive: true,
       },
-      ...(config.llmProvider ? { llmProvider: config.llmProvider } : {}),
+      ...(config.llmProvider
+        ? {
+            llmProvider: {
+              ...config.llmProvider,
+              // Override API key with role-specific key for LlmMockServer routing
+              apiKey: config.llmProvider.apiKey.startsWith('test-key-')
+                ? `test-key-implementation`
+                : config.llmProvider.apiKey,
+            },
+          }
+        : {}),
       labels: {
         'loop-driver': 'true',
         'loop-id': state.loopId,
