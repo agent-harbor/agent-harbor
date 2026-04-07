@@ -20,6 +20,13 @@
 use std::process::Command;
 
 fn main() {
+    // Windows default stack size is 1 MB which causes stack overflows in deeply
+    // nested async code paths (access-point, ACP bridge, etc.). Increase to 8 MB
+    // to match the typical Linux default.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg=/STACK:8388608");
+    }
+
     // Re-run if git state changes
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/index");
