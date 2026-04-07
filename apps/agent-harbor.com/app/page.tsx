@@ -6,22 +6,27 @@
 import Navbar from './components/layout/Navbar';
 import Footer from './components/layout/Footer';
 import Hero from './components/sections/Hero';
-import Features from './components/sections/Features';
-import Benefits from './components/sections/Benefits';
-import EarlyAccess from './components/sections/EarlyAccess';
+import Capabilities from './components/sections/Capabilities';
+import CompatibleCarousel from './components/sections/CompatibleCarousel';
+import Workflow from './components/sections/Workflow';
+import CTASection from './components/sections/CTASection';
+import MatrixBackground from './components/MatrixBackground';
 import { ConsentManager } from './components/ui/ConsentManager';
 
 export default function Home() {
   return (
     <>
-      <div className="fixed inset-0 bg-grid-pattern pointer-events-none z-0"></div>
-      <div className="fixed inset-0 bg-gradient-to-b from-gray-950 via-transparent to-gray-950 pointer-events-none z-0"></div>
+      {/* Interactive matrix "+" background */}
+      <MatrixBackground />
 
       <Navbar />
-      <Hero />
-      <Features />
-      <Benefits />
-      <EarlyAccess />
+      <main className="relative z-10">
+        <Hero />
+        <Capabilities />
+        <CompatibleCarousel />
+        <Workflow />
+        <CTASection />
+      </main>
       <Footer />
       <ConsentManager />
     </>

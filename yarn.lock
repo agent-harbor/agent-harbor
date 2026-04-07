@@ -30,6 +30,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@agent-harbor/agent-harbor.com@workspace:apps/agent-harbor.com"
   dependencies:
+    "@chenglou/pretext": "npm:^0.0.4"
     "@next/third-parties": "npm:^16.0.10"
     "@tailwindcss/postcss": "npm:^4"
     "@types/node": "npm:^20"
@@ -737,6 +738,13 @@ __metadata:
   version: 7.1.1
   resolution: "@braintree/sanitize-url@npm:7.1.1"
   checksum: 10c0/fdfc1759c4244e287693ce1e9d42d649423e7c203fdccf27a571f8951ddfe34baa5273b7e6a8dd3007d7676859c7a0a9819be0ab42a3505f8505ad0eefecf7c1
+  languageName: node
+  linkType: hard
+
+"@chenglou/pretext@npm:^0.0.4":
+  version: 0.0.4
+  resolution: "@chenglou/pretext@npm:0.0.4"
+  checksum: 10c0/d878fcc23858f8af66c8e4d75a02bb4124972835659766804040aa2c73794cfde77bec6ac91e17e1975bdc29b5292dda9a07b59be8517166e4c0afcc36f13579
   languageName: node
   linkType: hard
 
