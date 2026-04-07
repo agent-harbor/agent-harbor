@@ -6,9 +6,11 @@
 use crate::ServerResult;
 use crate::fleet_assignment::HostRegistry;
 use crate::state::AppState;
-use ah_rest_api_contract::{AgentCapability, Executor, RuntimeCapability, RuntimeType};
+use ah_rest_api_contract::{
+    AgentCapability, Executor, PaginationQuery, RuntimeCapability, RuntimeType,
+};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use serde::Serialize;
 
 /// Response wrapper for list endpoints to match client expectations.
@@ -28,6 +30,13 @@ pub struct RuntimesListResponse {
 #[derive(Serialize)]
 pub struct ExecutorsListResponse {
     pub items: Vec<Executor>,
+    /// Total number of executors (before pagination).
+    pub total: usize,
+    /// Current page (1-based).
+    pub page: u32,
+    /// Items per page.
+    #[serde(rename = "perPage")]
+    pub per_page: u32,
 }
 
 /// List available agents
@@ -84,9 +93,10 @@ pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
 /// 3. Ensure fleet homogeneity (all fleet members same tenant)
 pub async fn list_executors(
     State(state): State<AppState>,
+    Query(pagination): Query<PaginationQuery>,
 ) -> ServerResult<Json<ExecutorsListResponse>> {
     let hosts = state.host_registry.get_available_hosts();
-    let executors = hosts
+    let all_executors: Vec<Executor> = hosts
         .iter()
         .map(|h| Executor {
             id: h.name.clone(),
@@ -99,5 +109,18 @@ pub async fn list_executors(
         })
         .collect();
 
-    Ok(Json(ExecutorsListResponse { items: executors }))
+    let total = all_executors.len();
+    let page = pagination.page.unwrap_or(1).max(1);
+    let per_page = pagination.per_page.unwrap_or(50).max(1).min(200);
+
+    let start = ((page - 1) as usize) * (per_page as usize);
+    let items: Vec<Executor> =
+        all_executors.into_iter().skip(start).take(per_page as usize).collect();
+
+    Ok(Json(ExecutorsListResponse {
+        items,
+        total,
+        page,
+        per_page,
+    }))
 }

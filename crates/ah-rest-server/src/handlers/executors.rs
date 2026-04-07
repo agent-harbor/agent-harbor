@@ -27,13 +27,14 @@ use crate::fleet_assignment::{AvailableHost, HostRegistry, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::OperatingSystem;
 use ah_rest_api_contract::{
-    FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse, FleetAvailabilityQuery,
-    FleetAvailabilityResponse, OsAvailability,
+    ExecutorSummaryResponse, FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse,
+    FleetAvailabilityQuery, FleetAvailabilityResponse, OsAvailability, OsExecutorCount,
 };
 use axum::{
     Json,
     extract::{Query, State},
 };
+use std::collections::HashMap;
 use tracing::debug;
 
 // =============================================================================
@@ -290,6 +291,64 @@ pub async fn check_fleet_availability(
 }
 
 // =============================================================================
+// Executor Summary Endpoint (M12)
+// =============================================================================
+
+/// Get executor summary for dashboard badge.
+///
+/// GET /api/v1/executors/summary
+///
+/// Returns per-OS counts and totals for the WebUI executor badge.
+/// This endpoint returns all registered hosts (including unavailable ones)
+/// to provide accurate total vs available counts.
+#[utoipa::path(
+    get,
+    path = "/api/v1/executors/summary",
+    responses(
+        (status = 200, description = "Executor summary", body = ExecutorSummaryResponse),
+    )
+)]
+pub async fn get_executor_summary(
+    State(state): State<AppState>,
+) -> ServerResult<Json<ExecutorSummaryResponse>> {
+    let all_hosts = state.host_registry.get_all_hosts();
+
+    let mut total = 0usize;
+    let mut available = 0usize;
+    let mut by_os: HashMap<String, OsExecutorCount> = HashMap::new();
+
+    for host in &all_hosts {
+        total += 1;
+        if host.available {
+            available += 1;
+        }
+
+        let os_key = format!("{:?}", host.os).to_lowercase();
+        let entry = by_os.entry(os_key).or_insert(OsExecutorCount {
+            total: 0,
+            available: 0,
+        });
+        entry.total += 1;
+        if host.available {
+            entry.available += 1;
+        }
+    }
+
+    debug!(
+        total,
+        available,
+        os_count = by_os.len(),
+        "Executor summary computed"
+    );
+
+    Ok(Json(ExecutorSummaryResponse {
+        total,
+        available,
+        by_os,
+    }))
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -536,5 +595,100 @@ mod tests {
         assert_eq!(response.total_hosts, 3); // Was 4, now 3
         let linux = response.by_os.iter().find(|os| os.os == OperatingSystem::Linux).unwrap();
         assert_eq!(linux.total, 1); // Was 2, now 1
+    }
+
+    // =========================================================================
+    // Unit Tests: Executor Summary (M12)
+    // =========================================================================
+
+    /// Helper to build an ExecutorSummaryResponse from a DynamicHostRegistry.
+    fn build_summary(
+        registry: &crate::fleet_assignment::DynamicHostRegistry,
+    ) -> ExecutorSummaryResponse {
+        let all_hosts = registry.get_all_hosts();
+        let mut total = 0usize;
+        let mut available = 0usize;
+        let mut by_os: HashMap<String, OsExecutorCount> = HashMap::new();
+
+        for host in &all_hosts {
+            total += 1;
+            if host.available {
+                available += 1;
+            }
+            let os_key = format!("{:?}", host.os).to_lowercase();
+            let entry = by_os.entry(os_key).or_insert(OsExecutorCount {
+                total: 0,
+                available: 0,
+            });
+            entry.total += 1;
+            if host.available {
+                entry.available += 1;
+            }
+        }
+
+        ExecutorSummaryResponse {
+            total,
+            available,
+            by_os,
+        }
+    }
+
+    /// Verifies summary returns correct per-OS counts with mixed availability.
+    #[test]
+    fn test_executor_summary_counts() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+
+        let registry = DynamicHostRegistry::new();
+        registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
+        registry.register(AvailableHost::new("linux-02", OperatingSystem::Linux));
+        registry.register(AvailableHost::new("macos-01", OperatingSystem::Macos));
+
+        // Make one host unavailable
+        let mut unavailable = AvailableHost::new("windows-01", OperatingSystem::Windows);
+        unavailable.available = false;
+        registry.register(unavailable);
+
+        let summary = build_summary(&registry);
+
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.available, 3);
+        assert_eq!(summary.by_os.len(), 3);
+
+        let linux = summary.by_os.get("linux").unwrap();
+        assert_eq!(linux.total, 2);
+        assert_eq!(linux.available, 2);
+
+        let macos = summary.by_os.get("macos").unwrap();
+        assert_eq!(macos.total, 1);
+        assert_eq!(macos.available, 1);
+
+        let windows = summary.by_os.get("windows").unwrap();
+        assert_eq!(windows.total, 1);
+        assert_eq!(windows.available, 0);
+    }
+
+    /// Verifies summary with empty registry returns zero counts.
+    #[test]
+    fn test_executor_summary_empty_registry() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+
+        let registry = DynamicHostRegistry::new();
+        let summary = build_summary(&registry);
+
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.available, 0);
+        assert!(summary.by_os.is_empty());
+    }
+
+    /// Verifies pagination on executor list (unit-level logic test).
+    #[test]
+    fn test_executor_list_pagination_logic() {
+        // Test the pagination math directly
+        let all: Vec<u32> = (1..=10).collect();
+        let page = 2u32;
+        let per_page = 3u32;
+        let start = ((page - 1) as usize) * (per_page as usize);
+        let items: Vec<u32> = all.into_iter().skip(start).take(per_page as usize).collect();
+        assert_eq!(items, vec![4, 5, 6]);
     }
 }

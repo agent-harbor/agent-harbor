@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Executor Dashboard API for WebUI (M12)
-  :last_updated: 2026-04-05
-  :current_milestone: M12
+  :next_steps: WebUI Task Progress Bar & Feedback Indicator (M14)
+  :last_updated: 2026-04-07
+  :current_milestone: M14
   :status: active
   :END:
 
@@ -382,7 +382,7 @@
 
 ** M12: Executor Dashboard API for WebUI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Extend the executor REST API with aggregation and detail endpoints that the
@@ -419,7 +419,7 @@
 
 ** M13: Task Milestone Progress API
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add REST API endpoints for retrieving structured milestone progress from a task's

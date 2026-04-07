@@ -208,6 +208,11 @@ impl Server {
                 "/tasks/:id/feedback/:fid/content/*path",
                 get(handlers::feedback::serve_feedback_content),
             )
+            // Milestone progress (M13)
+            .route(
+                "/tasks/:id/milestones",
+                get(handlers::milestones::get_task_milestones),
+            )
             // Session management
             // POST /sessions - create a new session within a task
             .route("/sessions", post(handlers::sessions::create_session))
@@ -259,6 +264,11 @@ impl Server {
             .route(
                 "/executors/fleet-availability/check",
                 post(handlers::executors::check_fleet_availability),
+            )
+            // Executor summary (M12: Dashboard Badge API)
+            .route(
+                "/executors/summary",
+                get(handlers::executors::get_executor_summary),
             )
             // Projects and repositories
             .route("/projects", get(handlers::projects::list_projects))

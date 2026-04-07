@@ -9,6 +9,7 @@ pub mod drafts;
 pub mod executors;
 pub mod feedback;
 pub mod health;
+pub mod milestones;
 pub mod onboard;
 pub mod openapi;
 pub mod projects;

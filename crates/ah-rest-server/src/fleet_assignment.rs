@@ -205,6 +205,15 @@ impl DynamicHostRegistry {
         hosts.len() < before
     }
 
+    /// Get all registered hosts (including unavailable ones).
+    ///
+    /// Unlike `get_available_hosts()` from the `HostRegistry` trait, this
+    /// returns every host regardless of availability status. Used by the
+    /// executor summary endpoint to report accurate total counts.
+    pub fn get_all_hosts(&self) -> Vec<AvailableHost> {
+        self.hosts.read().unwrap().clone()
+    }
+
     /// Pre-populate with the standard multi-OS hosts (for backwards compatibility).
     pub fn with_standard_hosts() -> Self {
         let registry = Self::new();

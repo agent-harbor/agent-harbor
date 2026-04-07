@@ -1871,7 +1871,7 @@ pub struct SessionControlRequest {
 }
 
 /// Pagination query parameters
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PaginationQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2946,4 +2946,148 @@ pub struct FleetAvailabilityCheckResponse {
     /// which requirements were unmet and which hosts were unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unmet_requirements: Option<crate::fleet::FleetRequirementsError>,
+}
+
+// =============================================================================
+// Executor Summary (M12: Dashboard Badge API)
+// =============================================================================
+
+/// Compact executor summary for dashboard badge display.
+///
+/// Returned by `GET /api/v1/executors/summary`. Designed to be lightweight
+/// enough that the WebUI can poll it frequently for badge updates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutorSummaryResponse {
+    /// Total number of registered executors.
+    pub total: usize,
+    /// Number of executors currently available for task assignment.
+    pub available: usize,
+    /// Per-OS breakdown of executor counts.
+    pub by_os: HashMap<String, OsExecutorCount>,
+}
+
+/// Per-OS executor count for the summary badge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct OsExecutorCount {
+    /// Total executors registered for this OS.
+    pub total: usize,
+    /// Executors currently available for this OS.
+    pub available: usize,
+}
+
+// =============================================================================
+// Milestone Progress (M13: Task Milestone Progress API)
+// =============================================================================
+
+/// Response for `GET /api/v1/tasks/{id}/milestones`.
+///
+/// Returns structured progress for all `.milestones.org` files associated with
+/// a task's workspace, plus any pending feedback requests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneProgressResponse {
+    /// The task ID this progress belongs to.
+    pub task_id: String,
+    /// Progress parsed from each `.milestones.org` file in the workspace.
+    pub files: Vec<MilestoneFileProgress>,
+    /// Pending feedback requests for this task (for "Feedback Required" badge).
+    pub pending_feedback: Vec<PendingFeedbackSummary>,
+}
+
+/// Parsed progress from a single `.milestones.org` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneFileProgress {
+    /// Relative path of the file within the workspace.
+    pub path: String,
+    /// Document title from `#+TITLE:`.
+    pub title: String,
+    /// Current milestone ID from `:current_milestone:` property.
+    pub current_milestone: Option<String>,
+    /// Document status from `:status:` property.
+    pub status: String,
+    /// Last updated date from `:last_updated:` property.
+    pub last_updated: Option<String>,
+    /// Individual milestone entries parsed from the file.
+    pub milestones: Vec<MilestoneProgress>,
+    /// Aggregated summary across all milestones in this file.
+    pub summary: MilestoneProgressSummary,
+}
+
+/// Progress for a single milestone (e.g., `** M0: Setup & Foundation`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneProgress {
+    /// Milestone identifier (e.g., "M0", "M1").
+    pub id: String,
+    /// Milestone title (e.g., "Setup & Foundation").
+    pub title: String,
+    /// Milestone status (e.g., "completed", "planned", "in_progress").
+    pub status: String,
+    /// Deliverable checkbox counts.
+    pub deliverables: DeliverableCounts,
+    /// Verification test result counts.
+    pub verifications: VerificationCounts,
+}
+
+/// Counts of done vs total deliverables (from `- [x]` / `- [ ]` checkboxes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableCounts {
+    /// Number of completed deliverables (`- [x]` or `- [X]`).
+    pub done: usize,
+    /// Total number of deliverables (done + pending).
+    pub total: usize,
+}
+
+/// Counts of verification test results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationCounts {
+    /// Tests with `status: passing`.
+    pub passing: usize,
+    /// Tests with `status: failing`.
+    pub failing: usize,
+    /// Tests with `status: pending`.
+    pub pending: usize,
+}
+
+/// Aggregated summary for a milestone file's progress.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MilestoneProgressSummary {
+    /// Total number of milestones in the file.
+    pub total_milestones: usize,
+    /// Number of milestones with `status: completed`.
+    pub completed_milestones: usize,
+    /// Overall progress percentage: `completed / total * 100`.
+    pub progress_percent: u8,
+    /// Title of the current milestone (if any).
+    pub current_milestone_title: Option<String>,
+}
+
+/// Summary of a pending feedback request (for the "Feedback Required" badge).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingFeedbackSummary {
+    /// Feedback request ID.
+    pub feedback_id: String,
+    /// Type of feedback (e.g., "confirmation", "options", "question").
+    pub feedback_type: String,
+    /// The question or prompt shown to the user.
+    pub question: String,
+    /// When the feedback was requested (ISO 8601).
+    pub created_at: String,
+    /// Feedback status (e.g., "pending", "responded").
+    pub status: String,
 }
