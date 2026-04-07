@@ -216,13 +216,15 @@ export class OneOffStrategy implements ExecutionStrategy {
       runtime: {
         type: 'local' as const,
       },
-      agent: {
-        type: config.agentType,
-        version: 'latest',
-        settings: {
-          model: config.model,
+      agents: [
+        {
+          type: config.agentType,
+          version: 'latest',
+          settings: {
+            model: config.model,
+          },
         },
-      },
+      ],
       workspace_path: config.workspace,
       working_copy_mode: config.workingCopyMode,
       output: {

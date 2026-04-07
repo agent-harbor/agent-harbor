@@ -315,13 +315,15 @@ export class StartupAgent {
       runtime: {
         type: 'local',
       },
-      agent: {
-        type: this.config.agentType,
-        version: 'latest',
-        settings: {
-          model: this.config.model,
+      agents: [
+        {
+          type: this.config.agentType,
+          version: 'latest',
+          settings: {
+            model: this.config.model,
+          },
         },
-      },
+      ],
       workspace_path: this.config.workspace,
       working_copy_mode: this.config.workingCopyMode,
       output: {

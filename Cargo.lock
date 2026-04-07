@@ -12823,6 +12823,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-local-db",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",

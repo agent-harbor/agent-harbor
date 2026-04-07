@@ -173,8 +173,8 @@ export interface CreateTaskRequest {
   repo: Repository;
   /** Runtime configuration */
   runtime: Runtime;
-  /** Agent configuration */
-  agent: Agent;
+  /** Agent configuration(s) for task execution */
+  agents: Agent[];
   /** Local filesystem path for in-place task execution */
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
