@@ -5,7 +5,7 @@
 
 export default function Footer() {
   return (
-    <footer className="w-full border-t border-outline-variant/20 bg-[#05070d]">
+    <footer className="w-full border-t border-outline-variant/20 bg-[#05070d]" data-no-matrix-hover>
       <div className="flex flex-col md:flex-row justify-between items-center px-8 py-12 max-w-7xl mx-auto gap-8">
         <div className="flex flex-col items-center md:items-start gap-4">
           <div className="text-lg font-bold text-on-surface font-headline tracking-tighter">

@@ -10,22 +10,43 @@ import { prepare, layout } from '@chenglou/pretext';
 
 const FONT = '14px monospace';
 const LINE_HEIGHT = 20;
-const RADIUS = 20 * 16;
-const MAX_DISPLACEMENT = 7.2;
 const BASE_OPACITY = 0.08;
-const LERP_SPEED = 0.08; // slow ease toward target
 
-// Use pretext to measure the "+" character width for accurate grid spacing
+// Cross geometry (in grid cells)
+const ARM_HALF_WIDTH = 3;
+const ARM_LENGTH = 16;
+
+// Bounce physics
+const BOUNCE_IMPULSE = 4.5;
+const BOUNCE_DAMPING = 0.96;
+const RETURN_RATE = 0.82; // direct offset decay per frame — no spring, no overshoot
+const CLICK_IMPULSE = 6.0;
+
+// Click boost
+const MAX_CLICK_STACK = 10;
+const CLICK_BOOST_MULTIPLIER = 0.25;
+const CLICK_DECAY_INTERVAL = 30; // frames between stack decays
+
+// Asymmetric lerp speeds
+const LERP_EXPAND = 0.12;
+const LERP_CONTRACT_CLICK = 0.03;
+const LERP_CONTRACT_NORMAL = 0.08;
+
+// Snap threshold — skip idle symbols
+const SNAP_THRESHOLD = 0.01;
+
 function measureSpacing(): number {
   const prepared = prepare('+', FONT);
   const { height } = layout(prepared, 9999, LINE_HEIGHT);
-  // Use line height as spacing (square grid); height confirms font metrics
   return height > 0 ? LINE_HEIGHT : LINE_HEIGHT;
 }
 
 interface SymbolState {
   offsetX: number;
   offsetY: number;
+  velocityX: number;
+  velocityY: number;
+  bounceEnergy: number;
   opacity: number;
   fontSize: number;
 }
@@ -34,12 +55,86 @@ function lerp(current: number, target: number, speed: number): number {
   return current + (target - current) * speed;
 }
 
+interface CrossResult {
+  inCross: boolean;
+  strength: number;
+  arm: 'h' | 'v';
+  axialDist: number;
+  lateralDist: number;
+}
+
+function crossDistance(
+  dx: number,
+  dy: number,
+  armLength: number,
+  armHalfWidth: number,
+): CrossResult {
+  const absDx = Math.abs(dx);
+  const absDy = Math.abs(dy);
+
+  // Check horizontal arm: |dy| <= armHalfWidth && |dx| <= armLength
+  const inH = absDy <= armHalfWidth && absDx <= armLength;
+  // Check vertical arm: |dx| <= armHalfWidth && |dy| <= armLength
+  const inV = absDx <= armHalfWidth && absDy <= armLength;
+
+  if (!inH && !inV) {
+    return { inCross: false, strength: 0, arm: 'h', axialDist: 0, lateralDist: 0 };
+  }
+
+  // If in both arms (the center overlap), pick the one with higher strength
+  let arm: 'h' | 'v';
+  let axialDist: number;
+  let lateralDist: number;
+
+  if (inH && inV) {
+    // Pick whichever arm gives a higher strength
+    const sH = calcStrength(absDx, absDy, armLength, armHalfWidth);
+    const sV = calcStrength(absDy, absDx, armLength, armHalfWidth);
+    if (sH >= sV) {
+      arm = 'h';
+      axialDist = absDx;
+      lateralDist = absDy;
+    } else {
+      arm = 'v';
+      axialDist = absDy;
+      lateralDist = absDx;
+    }
+  } else if (inH) {
+    arm = 'h';
+    axialDist = absDx;
+    lateralDist = absDy;
+  } else {
+    arm = 'v';
+    axialDist = absDy;
+    lateralDist = absDx;
+  }
+
+  const strength = calcStrength(axialDist, lateralDist, armLength, armHalfWidth);
+
+  return { inCross: true, strength, arm, axialDist, lateralDist };
+}
+
+function calcStrength(
+  axial: number,
+  lateral: number,
+  armLength: number,
+  armHalfWidth: number,
+): number {
+  const axialFalloff = 1 - axial / armLength;
+  const lateralFalloff = 1 - lateral / armHalfWidth;
+  return axialFalloff * axialFalloff * lateralFalloff;
+}
+
 export default function MatrixBackground() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const mouseRef = useRef({ x: -9999, y: -9999 });
+  const prevMouseRef = useRef({ x: -9999, y: -9999 });
   const rafRef = useRef<number>(0);
   const statesRef = useRef<SymbolState[] | null>(null);
   const gridRef = useRef({ cols: 0, rows: 0, spacing: LINE_HEIGHT });
+  const clickBoostRef = useRef(0);
+  const clickDecayTimerRef = useRef(0);
+  const clickPendingRef = useRef(false);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -53,7 +148,6 @@ export default function MatrixBackground() {
     const resize = () => {
       const dpr = window.devicePixelRatio || 1;
       const w = window.innerWidth;
-      // Cover the full document height so pluses scroll with content
       const h = Math.max(document.documentElement.scrollHeight, window.innerHeight);
       canvas.width = w * dpr;
       canvas.height = h * dpr;
@@ -66,7 +160,6 @@ export default function MatrixBackground() {
       gridRef.current.cols = cols;
       gridRef.current.rows = rows;
 
-      // Allocate or resize state array
       const count = cols * rows;
       const prev = statesRef.current;
       const states = new Array<SymbolState>(count);
@@ -74,21 +167,27 @@ export default function MatrixBackground() {
         states[i] =
           prev && i < prev.length
             ? prev[i]
-            : { offsetX: 0, offsetY: 0, opacity: BASE_OPACITY, fontSize: 12 };
+            : {
+                offsetX: 0,
+                offsetY: 0,
+                velocityX: 0,
+                velocityY: 0,
+                bounceEnergy: 0,
+                opacity: BASE_OPACITY,
+                fontSize: 12,
+              };
       }
       statesRef.current = states;
     };
 
     resize();
 
-    // Re-measure document height when content may have changed
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(document.documentElement);
     window.addEventListener('resize', resize);
 
     let lastClientY = -9999;
     const handleMouseMove = (e: MouseEvent) => {
-      // Suppress hover when cursor is over elements with data-no-matrix-hover
       const target = e.target as Element | null;
       if (target?.closest?.('[data-no-matrix-hover]')) {
         mouseRef.current.x = -9999;
@@ -107,6 +206,17 @@ export default function MatrixBackground() {
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
 
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('[data-no-matrix-hover]')) return;
+      if (clickBoostRef.current < MAX_CLICK_STACK) {
+        clickBoostRef.current++;
+      }
+      clickDecayTimerRef.current = 0;
+      clickPendingRef.current = true;
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+
     const draw = () => {
       const states = statesRef.current;
       if (!states) {
@@ -116,6 +226,7 @@ export default function MatrixBackground() {
 
       const { cols, rows, spacing: sp } = gridRef.current;
       const { x: mx, y: my } = mouseRef.current;
+      const { x: pmx, y: pmy } = prevMouseRef.current;
       const scrollY = window.scrollY;
       const viewTop = scrollY;
       const viewBottom = scrollY + window.innerHeight;
@@ -123,13 +234,38 @@ export default function MatrixBackground() {
       const canvasW = canvas.width / dpr;
       const canvasH = canvas.height / dpr;
 
+      // Mouse velocity in grid cells
+      const mouseDx = (mx - pmx) / sp;
+      const mouseDy = (my - pmy) / sp;
+      const mouseSpeed = Math.sqrt(mouseDx * mouseDx + mouseDy * mouseDy);
+      const mouseMoving = mouseSpeed > 0.1 && mx > -9000 && pmx > -9000;
+
+      // Update previous mouse position
+      prevMouseRef.current.x = mx;
+      prevMouseRef.current.y = my;
+
+      // Click boost decay
+      if (clickBoostRef.current > 0) {
+        clickDecayTimerRef.current++;
+        if (clickDecayTimerRef.current >= CLICK_DECAY_INTERVAL) {
+          clickDecayTimerRef.current = 0;
+          clickBoostRef.current--;
+        }
+      }
+
+      const clickMultiplier = 1 + clickBoostRef.current * CLICK_BOOST_MULTIPLIER;
+      const hasClickBoost = clickBoostRef.current > 0;
+      const clickJustFired = clickPendingRef.current;
+      clickPendingRef.current = false;
+
       ctx.clearRect(0, 0, canvasW, canvasH);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
-      // Only draw symbols in/near the viewport for performance
-      const rowStart = Math.max(0, Math.floor((viewTop - RADIUS) / sp));
-      const rowEnd = Math.min(rows, Math.ceil((viewBottom + RADIUS) / sp) + 1);
+      // Viewport culling with arm length margin
+      const armPixels = ARM_LENGTH * sp;
+      const rowStart = Math.max(0, Math.floor((viewTop - armPixels) / sp));
+      const rowEnd = Math.min(rows, Math.ceil((viewBottom + armPixels) / sp) + 1);
 
       for (let r = rowStart; r < rowEnd; r++) {
         for (let c = 0; c < cols; c++) {
@@ -140,35 +276,111 @@ export default function MatrixBackground() {
           const baseX = c * sp;
           const baseY = r * sp;
 
-          const dx = baseX - mx;
-          const dy = baseY - my;
-          const dist = Math.sqrt(dx * dx + dy * dy);
+          // Distance from mouse in grid cells
+          const dxPx = baseX - mx;
+          const dyPx = baseY - my;
+          const dxCells = dxPx / sp;
+          const dyCells = dyPx / sp;
 
-          // Compute targets
-          let targetOffsetX = 0;
-          let targetOffsetY = 0;
+          // Early exit: clearly outside both arms
+          const absDxCells = Math.abs(dxCells);
+          const absDyCells = Math.abs(dyCells);
+          const outsideCross = absDxCells > ARM_LENGTH && absDyCells > ARM_LENGTH;
+
           let targetOpacity = BASE_OPACITY;
           let targetFontSize = 12;
 
-          if (dist < RADIUS && dist > 0) {
-            const strength = 1 - dist / RADIUS;
-            const eased = strength * strength;
+          if (!outsideCross && mx > -9000) {
+            const cross = crossDistance(dxCells, dyCells, ARM_LENGTH, ARM_HALF_WIDTH);
 
-            const nx = dx / dist;
-            const ny = dy / dist;
-            targetOffsetX = nx * eased * MAX_DISPLACEMENT;
-            targetOffsetY = ny * eased * MAX_DISPLACEMENT;
-            targetOpacity = BASE_OPACITY + eased * (1 - BASE_OPACITY);
-            targetFontSize = 12 + eased * 6;
+            if (cross.inCross) {
+              const { strength, arm, lateralDist } = cross;
+
+              targetOpacity = BASE_OPACITY + strength * (1 - BASE_OPACITY);
+              targetFontSize = 12 + strength * 6;
+
+              // Inject bounce impulse when mouse moves
+              if (mouseMoving) {
+                const impulse =
+                  BOUNCE_IMPULSE * strength * Math.min(mouseSpeed, 8) * clickMultiplier;
+
+                if (arm === 'h') {
+                  // Horizontal arm: push along X axis (away from mouse)
+                  const dirX = dxCells > 0 ? 1 : -1;
+                  state.velocityX += dirX * impulse;
+                  // Compression: edge symbols pushed inward toward arm center
+                  const compressionFactor = lateralDist / ARM_HALF_WIDTH;
+                  const inwardDir = dyCells > 0 ? -1 : 1;
+                  state.velocityY += inwardDir * impulse * compressionFactor * 0.3;
+                } else {
+                  // Vertical arm: push along Y axis (away from mouse)
+                  const dirY = dyCells > 0 ? 1 : -1;
+                  state.velocityY += dirY * impulse;
+                  // Compression: edge symbols pushed inward toward arm center
+                  const compressionFactor = lateralDist / ARM_HALF_WIDTH;
+                  const inwardDir = dxCells > 0 ? -1 : 1;
+                  state.velocityX += inwardDir * impulse * compressionFactor * 0.3;
+                }
+
+                state.bounceEnergy = Math.min(state.bounceEnergy + strength * 0.5, 1);
+              }
+
+              // Click burst: radial push away from mouse (messy, organic shapes)
+              if (clickJustFired) {
+                const dist = Math.sqrt(dxCells * dxCells + dyCells * dyCells);
+                if (dist > 0.01) {
+                  const clickImpulse = CLICK_IMPULSE * strength * clickMultiplier;
+                  state.velocityX += (dxCells / dist) * clickImpulse;
+                  state.velocityY += (dyCells / dist) * clickImpulse;
+                }
+                state.bounceEnergy = Math.min(state.bounceEnergy + strength, 1);
+              }
+            }
           }
 
-          // Lerp toward targets for smooth, slow animation
-          state.offsetX = lerp(state.offsetX, targetOffsetX, LERP_SPEED);
-          state.offsetY = lerp(state.offsetY, targetOffsetY, LERP_SPEED);
-          state.opacity = lerp(state.opacity, targetOpacity, LERP_SPEED);
-          state.fontSize = lerp(state.fontSize, targetFontSize, LERP_SPEED);
+          // Damp velocity (no spring force — avoids overshoot)
+          state.velocityX *= BOUNCE_DAMPING;
+          state.velocityY *= BOUNCE_DAMPING;
 
-          // Snap very small values to rest to avoid rendering unnecessary updates
+          // Integrate position
+          state.offsetX += state.velocityX;
+          state.offsetY += state.velocityY;
+
+          // Direct decay toward origin — smooth return, no oscillation
+          state.offsetX *= RETURN_RATE;
+          state.offsetY *= RETURN_RATE;
+
+          // Decay bounce energy
+          state.bounceEnergy *= 0.95;
+
+          // Snap to rest when below threshold
+          if (
+            Math.abs(state.velocityX) < SNAP_THRESHOLD &&
+            Math.abs(state.velocityY) < SNAP_THRESHOLD &&
+            Math.abs(state.offsetX) < SNAP_THRESHOLD &&
+            Math.abs(state.offsetY) < SNAP_THRESHOLD
+          ) {
+            state.velocityX = 0;
+            state.velocityY = 0;
+            state.offsetX = 0;
+            state.offsetY = 0;
+            state.bounceEnergy = 0;
+          }
+
+          // Asymmetric lerp for opacity/fontSize based on click boost
+          const isExpanding = targetOpacity > state.opacity;
+          let lerpSpeed: number;
+          if (isExpanding) {
+            lerpSpeed = LERP_EXPAND;
+          } else if (hasClickBoost) {
+            lerpSpeed = LERP_CONTRACT_CLICK;
+          } else {
+            lerpSpeed = LERP_CONTRACT_NORMAL;
+          }
+
+          state.opacity = lerp(state.opacity, targetOpacity, lerpSpeed);
+          state.fontSize = lerp(state.fontSize, targetFontSize, lerpSpeed);
+
           const drawX = baseX + state.offsetX;
           const drawY = baseY + state.offsetY;
 
@@ -187,6 +399,7 @@ export default function MatrixBackground() {
       cancelAnimationFrame(rafRef.current);
       window.removeEventListener('resize', resize);
       document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('scroll', handleScroll);
       resizeObserver.disconnect();
     };

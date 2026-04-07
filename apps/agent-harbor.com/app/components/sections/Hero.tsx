@@ -13,11 +13,11 @@ export default function Hero() {
       </div>
 
       <h1 className="font-headline text-5xl md:text-7xl font-bold tracking-tight mb-8 text-on-surface max-w-4xl">
-        Deploy Fleets of <span className="text-primary italic">Coding Agents</span>
+        Deploy Fleets of <span className="text-primary">Agents</span>
       </h1>
 
-      <p className="font-body text-xl text-on-surface-variant max-w-2xl mb-8">
-        Deploy, observe, and debug complex engineering workflows in a sandboxed environment 10x more
+      <p className="font-body text-xl text-on-surface-variant max-w-2xl mb-8" data-no-matrix-hover>
+        Deploy, observe, and debug complex engineering workflows in sandboxed environments 10x more
         performant than git worktrees.
       </p>
 
