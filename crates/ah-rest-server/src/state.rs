@@ -48,4 +48,10 @@ pub struct AppState {
     /// runtime (e.g., by QUIC executor enrollment or E2E test setup).
     /// Pre-populated with standard multi-OS hosts for backwards compatibility.
     pub host_registry: Arc<DynamicHostRegistry>,
+
+    /// The port this REST server is listening on, for passing to the loop driver.
+    ///
+    /// Set after binding so that the `AgentHarborExecutor` can tell the loop
+    /// driver where to connect back to the REST API.
+    pub server_port: Option<u16>,
 }

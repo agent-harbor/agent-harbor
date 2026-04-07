@@ -170,6 +170,13 @@ pub struct ExecutorConfig {
     /// Optional LLM provider configuration (forwarded to the loop driver).
     pub llm_provider: Option<LlmProviderConfig>,
 
+    /// Optional ACP agent command for the loop driver's `--acp-agent-cmd`.
+    ///
+    /// When set, the loop driver will use this command to spawn ACP agents
+    /// instead of the default `ah agent record --passthrough`. Used in E2E
+    /// tests to inject the mock-agent.
+    pub acp_agent_cmd: Option<String>,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -194,6 +201,7 @@ pub struct ExecutorConfigBuilder {
     config_file: Option<PathBuf>,
     mcp_config_path: Option<PathBuf>,
     llm_provider: Option<LlmProviderConfig>,
+    acp_agent_cmd: Option<String>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -263,6 +271,12 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set the ACP agent command for `--acp-agent-cmd`.
+    pub fn acp_agent_cmd(mut self, cmd: String) -> Self {
+        self.acp_agent_cmd = Some(cmd);
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -302,6 +316,7 @@ impl ExecutorConfigBuilder {
             config_file: self.config_file,
             mcp_config_path: self.mcp_config_path,
             llm_provider: self.llm_provider,
+            acp_agent_cmd: self.acp_agent_cmd,
             env_vars: self.env_vars,
         })
     }
@@ -694,9 +709,12 @@ impl TaskExecutor for AgentHarborExecutor {
         // Add Node.js interpreter arguments (for ESM support)
         cmd.arg(&loop_driver_path);
 
-        // Add task configuration as command-line arguments
-        // The loop driver expects these in a specific format
-        cmd.arg("--working-dir");
+        // The loop driver requires the `run` subcommand.
+        cmd.arg("run");
+
+        // Add task configuration as command-line arguments.
+        // The loop driver expects `--workspace`, `--prompt`, `--api-url`, etc.
+        cmd.arg("--workspace");
         cmd.arg(&config.working_dir);
 
         cmd.arg("--prompt");
@@ -705,24 +723,14 @@ impl TaskExecutor for AgentHarborExecutor {
         cmd.arg("--agent");
         cmd.arg(config.agent.cli_arg());
 
-        cmd.arg("--server-port");
-        cmd.arg(server_port.to_string());
+        // Tell the loop driver where the REST API is.
+        cmd.arg("--api-url");
+        cmd.arg(format!("http://127.0.0.1:{}/api/v1", server_port));
 
         // Add model if specified
         if let Some(model) = &config.model {
             cmd.arg("--model");
             cmd.arg(model);
-        }
-
-        // Add session ID if specified
-        if let Some(session_id) = &config.session_id {
-            cmd.arg("--session-id");
-            cmd.arg(session_id);
-        }
-
-        // Add non-interactive flag if set
-        if config.non_interactive {
-            cmd.arg("--non-interactive");
         }
 
         // Add LLM provider configuration if specified
@@ -733,6 +741,11 @@ impl TaskExecutor for AgentHarborExecutor {
             if let Some(ref model) = llm.model {
                 cmd.arg("--llm-model").arg(model);
             }
+        }
+
+        // Add ACP agent command if specified
+        if let Some(ref acp_cmd) = config.acp_agent_cmd {
+            cmd.arg("--acp-agent-cmd").arg(acp_cmd);
         }
 
         // Set working directory

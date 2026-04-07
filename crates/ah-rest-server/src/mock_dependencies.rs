@@ -264,6 +264,7 @@ impl MockServerDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
+            server_port: None,
         };
 
         Ok(Self {
@@ -1445,6 +1446,7 @@ impl RealAgentDependencies {
             host_registry: Arc::new(
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
+            server_port: None,
         };
 
         Ok(Self {

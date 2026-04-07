@@ -708,6 +708,7 @@ mod tests {
             let session = sample_session(&id);
             self.sessions.lock().unwrap().insert(id.clone(), session);
             Ok(ah_rest_api_contract::CreateTaskResponse {
+                task_id: uuid::Uuid::new_v4().to_string(),
                 session_ids: vec![id],
                 status: ah_rest_api_contract::SessionStatus::Running,
                 links: ah_rest_api_contract::TaskLinks {

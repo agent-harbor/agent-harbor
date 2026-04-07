@@ -22,7 +22,8 @@ use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
 use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
 use crate::state::AppState;
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_core::task_executor::TaskExecutor as _;
+use ah_domain_types::AgentSoftware;
 use ah_local_db::{
     CreateTaskParams, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
 };
@@ -343,32 +344,71 @@ pub async fn create_task(
             })?
         }
         TaskExecutorEngineConfig::AgentHarbor => {
-            // Agent-harbor executor: Create a single session with the start-up agent.
-            // The start-up agent analyzes the task and selects the execution strategy.
-            // We use an ACP agent type as the startup agent is a TypeScript-based agent
-            // that communicates via ACP.
-            let startup_agent = AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Acp,
-                    version: "latest".to_string(),
-                },
-                model: "startup-agent".to_string(),
-                count: 1,
-                settings: Default::default(),
-                display_name: Some("Startup Agent".to_string()),
-                acp_stdio_launch_command: None, // Loop driver will configure this
-            };
+            // Agent-harbor executor: Spawn the TypeScript loop driver in a background
+            // task. The loop driver will create its own sessions via the REST API, so
+            // we return an empty session_ids list — the client should use the task_id
+            // to discover sessions as they are created.
 
-            // Create a modified request with the startup agent
-            let startup_request = CreateTaskRequest {
-                agents: vec![startup_agent],
-                ..request.clone()
-            };
+            let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
-            state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
-                ServerError::Internal(format!("Failed to create startup session: {}", e))
-            })?
+            // Determine server port: prefer AppState, fall back to AH_SERVER_PORT env var.
+            let server_port: Option<u16> = state
+                .server_port
+                .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+
+            let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
+                .working_dir(PathBuf::from(&workspace_path))
+                .task_prompt(request.prompt.clone())
+                .agent(AgentSoftware::Acp)
+                .non_interactive(true);
+
+            if let Some(port) = server_port {
+                executor_config = executor_config.server_port(port);
+            }
+
+            if let Some(ref llm) = request.llm_provider {
+                executor_config = executor_config.llm_provider(llm.clone());
+            }
+
+            // Forward the ACP agent command from the first agent config, if present.
+            if let Some(acp_cmd) =
+                request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
+            {
+                executor_config = executor_config.acp_agent_cmd(acp_cmd.to_command_string());
+            }
+
+            let executor_config = executor_config.build().map_err(|e| {
+                ServerError::Internal(format!("Failed to build executor config: {e}"))
+            })?;
+
+            let executor = ah_core::task_executor::AgentHarborExecutor::new(
+                &ah_domain_types::NodejsInterpreter::Auto,
+                server_port,
+            )
+            .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
+
+            let task_id_for_bg = task_id.clone();
+            tokio::spawn(async move {
+                match executor.execute(executor_config).await {
+                    Ok(output) => {
+                        tracing::info!(
+                            task_id = %task_id_for_bg,
+                            exit_code = output.exit_code,
+                            "AgentHarbor executor completed"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            task_id = %task_id_for_bg,
+                            error = %e,
+                            "AgentHarbor executor failed"
+                        );
+                    }
+                }
+            });
+
+            // Return empty session_ids — the loop driver will create sessions.
+            vec![]
         }
     };
 
@@ -453,6 +493,7 @@ pub async fn create_task(
     );
 
     Ok(Json(CreateTaskResponse {
+        task_id: task_id.clone(),
         session_ids,
         status: SessionStatus::Queued,
         links: TaskLinks {

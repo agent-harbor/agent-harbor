@@ -683,6 +683,9 @@ pub struct SessionPromptResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateTaskResponse {
+    /// The unique task ID assigned by the server.
+    #[serde(rename = "task_id")]
+    pub task_id: String,
     #[serde(rename = "session_ids")]
     pub session_ids: Vec<String>,
     pub status: SessionStatus,
