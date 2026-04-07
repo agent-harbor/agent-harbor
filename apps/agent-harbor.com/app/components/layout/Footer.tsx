@@ -3,63 +3,37 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import Image from 'next/image';
-import Link from 'next/link';
-import { IconTwitter } from '../icons/Icon';
-import { xUrl } from '../../lib/constants';
-
 export default function Footer() {
   return (
-    <footer className="bg-gray-950 pt-16 pb-12 border-t border-gray-800">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row justify-between items-center gap-8">
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-3">
-            <Image
-              src="/logo.png"
-              alt="Agent Harbor Logo"
-              width={32}
-              height={32}
-              className="object-contain"
-            />
+    <footer className="w-full border-t border-outline-variant/20 bg-[#05070d]">
+      <div className="flex flex-col md:flex-row justify-between items-center px-8 py-12 max-w-7xl mx-auto gap-8">
+        <div className="flex flex-col items-center md:items-start gap-4">
+          <div className="text-lg font-bold text-on-surface font-headline tracking-tighter">
+            Agent Harbor
           </div>
-          <div className="mt-2">
-            <span className="font-mono font-bold block text-white">Agent Harbor</span>
-          </div>
+          <p className="text-on-surface-variant font-label text-xs tracking-widest uppercase">
+            &copy; 2026 Agent Harbor.
+          </p>
         </div>
-
-        <div className="flex items-center gap-6">
-          <Link
-            href="/support"
-            className="text-gray-300 hover:text-white transition-colors text-sm"
-          >
-            Support
-          </Link>
-        </div>
-
-        <div className="flex items-center gap-6">
-          {/* <a
-            href="#"
-            className="text-gray-500 hover:text-brand transition-colors"
-            aria-label="Discord"
-          >
-            <IconDiscord />
-          </a> */}
+        <div className="flex gap-8">
           <a
-            href={xUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-gray-500 hover:text-brand transition-colors"
-            aria-label="X (Twitter)"
-          >
-            <IconTwitter />
-          </a>
-          {/* <a
             href="#"
-            className="text-gray-500 hover:text-brand transition-colors"
-            aria-label="GitHub"
+            className="text-on-surface-variant hover:text-primary-fixed transition-all font-label text-sm"
           >
-            <IconGitHub />
-          </a> */}
+            Privacy
+          </a>
+          <a
+            href="#"
+            className="text-on-surface-variant hover:text-primary-fixed transition-all font-label text-sm"
+          >
+            Terms
+          </a>
+          <a
+            href="#"
+            className="text-on-surface-variant hover:text-primary-fixed transition-all font-label text-sm"
+          >
+            Documentation
+          </a>
         </div>
       </div>
     </footer>

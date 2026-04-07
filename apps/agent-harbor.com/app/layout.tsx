@@ -4,9 +4,21 @@
  */
 
 import type { Metadata } from 'next';
-import { Manrope, JetBrains_Mono } from 'next/font/google';
+import { Space_Grotesk, Inter, Manrope } from 'next/font/google';
 import './globals.css';
 import { siteName, siteUrl, opengraphImageUrl, xUrl } from './lib/constants';
+
+const spaceGrotesk = Space_Grotesk({
+  subsets: ['latin'],
+  variable: '--font-space-grotesk',
+  display: 'swap',
+});
+
+const inter = Inter({
+  subsets: ['latin'],
+  variable: '--font-inter',
+  display: 'swap',
+});
 
 const manrope = Manrope({
   subsets: ['latin'],
@@ -14,16 +26,10 @@ const manrope = Manrope({
   display: 'swap',
 });
 
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ['latin'],
-  variable: '--font-jetbrains-mono',
-  display: 'swap',
-});
-
 export const metadata: Metadata = {
-  title: siteName,
+  title: `${siteName} - The Kinetic Observatory`,
   description:
-    'A powerful YOLO-mode harness for long-horizon vibe engineering, enabling local orchestration of Claude, Gemini, and Codex with advanced sandboxing and instant rollbacks.',
+    'Deploy, observe, and debug complex engineering workflows in a sandboxed environment 10x more performant than git worktrees.',
   openGraph: {
     url: siteUrl,
     images: [
@@ -50,8 +56,17 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`dark ${manrope.variable} ${jetbrainsMono.variable}`}>
-      <body>{children}</body>
+    <html
+      lang="en"
+      className={`dark ${spaceGrotesk.variable} ${inter.variable} ${manrope.variable}`}
+    >
+      <head>
+        <link
+          href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap"
+          rel="stylesheet"
+        />
+      </head>
+      <body className="selection:bg-primary selection:text-on-primary">{children}</body>
     </html>
   );
 }
