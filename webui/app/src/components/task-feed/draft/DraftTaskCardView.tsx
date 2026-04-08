@@ -107,11 +107,11 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       </div>
 
       {/* Execution controls - badge-style layout */}
-      <div class="flex flex-wrap items-center gap-2 text-[10px]">
+      <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
         {/* Repository badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
-            <span class="px-2 py-1 flex items-center gap-1 text-gray-500 border-r border-gray-700">
+          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-gray-500 border-r border-gray-700">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -126,7 +126,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-36 border-0 bg-transparent text-[10px]"
+              class="w-28 border-0 bg-transparent text-[10px]"
               testId="repo-selector"
             />
           </div>
@@ -134,8 +134,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Branch badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
-            <span class="px-2 py-1 flex items-center gap-1 text-brand border-r border-gray-700">
+          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-gray-700">
               <Icon variant="book" size="xs" />
             </span>
             <TomSelectComponent
@@ -155,8 +155,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Model badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
-            <span class="px-2 py-1 flex items-center gap-1 text-purple-400 border-r border-gray-700">
+          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-purple-400 border-r border-gray-700">
               <Icon variant="cpu" size="xs" />
             </span>
             <ModelMultiSelect
@@ -177,7 +177,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           }}
           disabled={Boolean(!props.canSubmit || props.isSubmitting)}
           class={`
-            ml-auto text-[9px] flex items-center gap-1
+            ml-auto self-center text-[9px] flex items-center gap-1
             border rounded px-2 py-1
             transition-colors duration-150 cursor-pointer
             focus-visible:ring-2 focus-visible:ring-cyan-400

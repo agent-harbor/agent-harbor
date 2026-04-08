@@ -392,24 +392,142 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
               {statusDisplay().icon} {props.session.sessionStatus}
             </span>
           </div>
+          {/* Mock diff viewer matching real DiffViewer visual output */}
           <div class="space-y-6">
             <For each={mockModifiedFiles}>
               {file => (
-                <div class="rounded-xl border border-gray-800">
-                  <div class="flex items-center justify-between rounded-t-xl border-b border-gray-800 bg-gray-800 px-4 py-2">
-                    <span class="text-sm font-medium text-gray-300">{file.path}</span>
-                    <span class="text-xs text-gray-400">
-                      +{file.additions} -{file.deletions}
+                <div class="rounded-xl border border-gray-800 overflow-hidden">
+                  <div class="flex items-center justify-between border-b border-gray-800 bg-gray-800/80 px-4 py-2.5">
+                    <span class="text-sm font-mono font-medium text-gray-300">{file.path}</span>
+                    <span class="text-xs font-mono text-gray-500">
+                      <span class="text-green-400">+{file.additions}</span>{' '}
+                      <span class="text-red-400">-{file.deletions}</span>
                     </span>
                   </div>
-                  <div class="p-4 font-mono text-xs">
-                    <div class="text-green-400">
-                      + export const authenticate = async () =&gt; &#123;
+                  <div class="font-mono text-xs leading-relaxed">
+                    {/* Hunk header */}
+                    <div class="flex" style={{ 'background-color': '#1a1f35' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
+                        ...
+                      </div>
+                      <div class="px-3 py-0.5 text-purple-400">@@ -1,8 +1,12 @@</div>
                     </div>
-                    <div class="text-green-400">+ {'  '}// OAuth2 implementation</div>
-                    <div class="text-green-400">+ {'  '}return token;</div>
-                    <div class="text-green-400">+ &#125;</div>
-                    <div class="text-red-400">- // Old auth code</div>
+                    {/* Context line */}
+                    <div class="flex hover:bg-gray-800/30">
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
+                        1
+                      </div>
+                      <div class="px-3 py-0.5 text-gray-400">
+                        <span class="text-purple-400">use</span> std::collections::HashMap;
+                      </div>
+                    </div>
+                    {/* Context line */}
+                    <div class="flex hover:bg-gray-800/30">
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
+                        2
+                      </div>
+                      <div class="px-3 py-0.5 text-gray-400">
+                        <span class="text-purple-400">use</span> serde::Deserialize;
+                      </div>
+                    </div>
+                    {/* Removed line */}
+                    <div class="flex" style={{ 'background-color': '#3c1923' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-red-400/60 select-none border-r border-gray-800/50">
+                        3
+                      </div>
+                      <div class="px-3 py-0.5">
+                        <span class="text-red-400">-</span>
+                        <span class="text-red-300">
+                          {' '}
+                          <span class="text-purple-400">fn</span>{' '}
+                          <span class="text-cyan-300">authenticate</span>() {'{'}
+                        </span>
+                      </div>
+                    </div>
+                    {/* Added lines */}
+                    <div class="flex" style={{ 'background-color': '#193223' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
+                        3
+                      </div>
+                      <div class="px-3 py-0.5">
+                        <span class="text-green-400">+</span>
+                        <span class="text-green-300">
+                          {' '}
+                          <span class="text-purple-400">pub</span>{' '}
+                          <span class="text-purple-400">async</span>{' '}
+                          <span class="text-purple-400">fn</span>{' '}
+                          <span class="text-cyan-300">authenticate</span>(config: &AuthConfig) -
+                          {'>'} Result{'<'}Token, AuthError{'>'} {'{'}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="flex" style={{ 'background-color': '#193223' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
+                        4
+                      </div>
+                      <div class="px-3 py-0.5">
+                        <span class="text-green-400">+</span>
+                        <span class="text-green-300">
+                          {' '}
+                          <span class="text-purple-400">let</span> client = reqwest::Client::new();
+                        </span>
+                      </div>
+                    </div>
+                    <div class="flex" style={{ 'background-color': '#193223' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
+                        5
+                      </div>
+                      <div class="px-3 py-0.5">
+                        <span class="text-green-400">+</span>
+                        <span class="text-green-300">
+                          {' '}
+                          <span class="text-purple-400">let</span> response =
+                          client.post(&config.token_url)
+                        </span>
+                      </div>
+                    </div>
+                    <div class="flex" style={{ 'background-color': '#193223' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
+                        6
+                      </div>
+                      <div class="px-3 py-0.5">
+                        <span class="text-green-400">+</span>
+                        <span class="text-green-300">
+                          {' '}
+                          .json(&serde_json::json!({'{'}{' '}
+                          <span class="text-yellow-300">"grant_type"</span>:{' '}
+                          <span class="text-yellow-300">"client_credentials"</span> {'}'}))
+                        </span>
+                      </div>
+                    </div>
+                    <div class="flex" style={{ 'background-color': '#193223' }}>
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
+                        7
+                      </div>
+                      <div class="px-3 py-0.5">
+                        <span class="text-green-400">+</span>
+                        <span class="text-green-300">
+                          {' '}
+                          .send().<span class="text-purple-400">await</span>?;
+                        </span>
+                      </div>
+                    </div>
+                    {/* Context line */}
+                    <div class="flex hover:bg-gray-800/30">
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
+                        8
+                      </div>
+                      <div class="px-3 py-0.5 text-gray-400">
+                        {'    '}
+                        <span class="text-purple-400">Ok</span>(token)
+                      </div>
+                    </div>
+                    <div class="flex hover:bg-gray-800/30">
+                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
+                        9
+                      </div>
+                      <div class="px-3 py-0.5 text-gray-400">{'}'}</div>
+                    </div>
                   </div>
                 </div>
               )}

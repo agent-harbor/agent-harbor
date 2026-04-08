@@ -80,12 +80,13 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
       },
     });
 
-    // Workaround: prevent dropdown translucency overlapping footer in dark mode
+    // Ensure dropdown opacity and z-index for dark theme
     if (tomSelectInstance.dropdown) {
-      tomSelectInstance.dropdown.style.backgroundColor = '#ffffff';
-      tomSelectInstance.dropdown.style.border = '1px solid #cccccc';
-      tomSelectInstance.dropdown.style.borderRadius = '4px';
-      tomSelectInstance.dropdown.style.boxShadow = '0 2px 8px rgba(0, 0, 0, 0.1)';
+      tomSelectInstance.dropdown.style.backgroundColor = '#1f2937';
+      tomSelectInstance.dropdown.style.border = '1px solid #374151';
+      tomSelectInstance.dropdown.style.borderRadius = '0.5rem';
+      tomSelectInstance.dropdown.style.boxShadow =
+        '0 10px 15px -3px rgba(0, 0, 0, 0.5), 0 0 15px rgba(0, 255, 247, 0.05)';
       tomSelectInstance.dropdown.style.zIndex = '9999';
     }
 
