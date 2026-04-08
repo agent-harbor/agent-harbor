@@ -42,7 +42,11 @@ fi
 
 if mount | grep -q "$FUSE_MOUNT_POINT"; then
   echo "Unmounting FUSE filesystem..."
-  umount "$FUSE_MOUNT_POINT" 2>/dev/null || umount -f "$FUSE_MOUNT_POINT" 2>/dev/null || true
+  fusermount -u "$FUSE_MOUNT_POINT" 2>/dev/null ||
+    fusermount3 -u "$FUSE_MOUNT_POINT" 2>/dev/null ||
+    umount "$FUSE_MOUNT_POINT" 2>/dev/null ||
+    umount -f "$FUSE_MOUNT_POINT" 2>/dev/null ||
+    true
 fi
 
 if [ -d "$FUSE_MOUNT_POINT" ]; then
