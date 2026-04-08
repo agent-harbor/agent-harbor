@@ -6,6 +6,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
+import Icon from '../ui/Icon';
 
 type Phase = 'idle' | 'sent' | 'spawning' | 'ready' | 'result';
 
@@ -47,9 +48,7 @@ export default function Workflow() {
           <div className="w-[300px] h-[600px] bg-[#0e1621] rounded-[3rem] border-[8px] border-surface-container-high shadow-2xl relative overflow-hidden">
             {/* Telegram-style Header */}
             <div className="bg-[#17212b] py-4 px-3 flex items-center gap-2.5 border-b border-white/5">
-              <span className="material-symbols-outlined text-on-surface-variant text-lg">
-                arrow_back
-              </span>
+              <Icon name="arrow_back" className="w-5 h-5 text-on-surface-variant" />
               <div className="w-8 h-8 rounded-full bg-[#5ca0d3] flex items-center justify-center">
                 <span className="text-white text-xs font-bold">AH</span>
               </div>
@@ -57,9 +56,7 @@ export default function Workflow() {
                 <div className="text-[13px] font-medium text-on-surface">Agent Harbor Bot</div>
                 <div className="text-[10px] text-[#5ca0d3]">online</div>
               </div>
-              <span className="material-symbols-outlined text-on-surface-variant text-lg">
-                more_vert
-              </span>
+              <Icon name="more_vert" className="w-5 h-5 text-on-surface-variant" />
             </div>
 
             {/* Chat Body */}
@@ -84,13 +81,9 @@ export default function Workflow() {
                 <div className="bg-[#182533] text-on-surface p-2.5 rounded-xl rounded-tl-sm mr-12 animate-fade-in">
                   <div className="flex items-center gap-2 text-[#5ca0d3] font-bold text-[10px]">
                     {phase === 'spawning' ? (
-                      <span className="animate-spin text-[10px] material-symbols-outlined">
-                        sync
-                      </span>
+                      <Icon name="sync" className="w-3 h-3 animate-spin" />
                     ) : (
-                      <span className="text-[10px] material-symbols-outlined text-emerald-400">
-                        check_circle
-                      </span>
+                      <Icon name="check_circle" className="w-3 h-3 text-emerald-400" />
                     )}
                     SYSTEM: {phase === 'spawning' ? 'SPAWNING SANDBOX' : 'SANDBOX READY'}
                   </div>
@@ -113,7 +106,7 @@ export default function Workflow() {
                     </code>
                   </div>
                   <div className="mt-2 flex items-center gap-1.5 text-emerald-400 text-[10px] font-bold">
-                    <span className="material-symbols-outlined text-[10px]">check</span>
+                    <Icon name="check" className="w-3 h-3" />
                     Pushed to fix/signup-validation
                   </div>
                   <div className="mt-1 text-[10px] text-on-surface-variant/40">
@@ -130,9 +123,10 @@ export default function Workflow() {
             >
               {phase === 'idle' ? (
                 <>
-                  <span className="material-symbols-outlined text-on-surface-variant/40 text-lg shrink-0">
-                    attach_file
-                  </span>
+                  <Icon
+                    name="attach_file"
+                    className="w-5 h-5 text-on-surface-variant/40 shrink-0"
+                  />
                   <span className="text-on-surface text-[11px] truncate flex-1">
                     {USER_MESSAGE}
                     <span className="inline-block w-[2px] h-3 bg-[#5ca0d3] ml-0.5 align-middle animate-pulse" />
@@ -141,18 +135,17 @@ export default function Workflow() {
                     className="shrink-0 w-8 h-8 rounded-full bg-[#5ca0d3]/20 flex items-center justify-center animate-send-ping cursor-pointer"
                     onClick={handleSend}
                   >
-                    <span className="material-symbols-outlined text-[#5ca0d3] text-lg">send</span>
+                    <Icon name="send" className="w-5 h-5 text-[#5ca0d3]" />
                   </button>
                 </>
               ) : (
                 <>
-                  <span className="material-symbols-outlined text-on-surface-variant/40 text-lg shrink-0">
-                    attach_file
-                  </span>
+                  <Icon
+                    name="attach_file"
+                    className="w-5 h-5 text-on-surface-variant/40 shrink-0"
+                  />
                   <span className="text-on-surface-variant/40 text-[11px] flex-1">Message</span>
-                  <span className="material-symbols-outlined text-on-surface-variant/40 text-lg shrink-0">
-                    mic
-                  </span>
+                  <Icon name="mic" className="w-5 h-5 text-on-surface-variant/40 shrink-0" />
                 </>
               )}
             </div>
@@ -166,7 +159,7 @@ export default function Workflow() {
         <div className="space-y-12">
           <div className="flex items-start gap-6 group" data-no-matrix-hover>
             <div className="w-12 h-12 shrink-0 rounded-xl bg-surface-container-high flex items-center justify-center border border-outline-variant/10 group-hover:border-primary/50 transition-colors">
-              <span className="material-symbols-outlined text-primary">cloud_sync</span>
+              <Icon name="cloud_sync" className="w-6 h-6 text-primary" />
             </div>
             <div>
               <h4 className="font-headline text-2xl font-bold mb-2">
@@ -181,7 +174,7 @@ export default function Workflow() {
 
           <div className="flex items-start gap-6 group" data-no-matrix-hover>
             <div className="w-12 h-12 shrink-0 rounded-xl bg-surface-container-high flex items-center justify-center border border-outline-variant/10 group-hover:border-secondary/50 transition-colors">
-              <span className="material-symbols-outlined text-secondary">terminal</span>
+              <Icon name="terminal" className="w-6 h-6 text-secondary" />
             </div>
             <div>
               <h4 className="font-headline text-2xl font-bold mb-2">Instant Remediation</h4>

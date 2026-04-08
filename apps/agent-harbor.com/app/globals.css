@@ -67,9 +67,9 @@
 
   /* Font families */
   --font-headline: var(--font-space-grotesk), 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
-  --font-body: var(--font-inter), 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-body: var(--font-manrope), 'Manrope', ui-sans-serif, system-ui, sans-serif;
   --font-label: var(--font-manrope), 'Manrope', ui-sans-serif, system-ui, sans-serif;
-  --font-sans: var(--font-inter), 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-manrope), 'Manrope', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 
   /* Border radius - tight, angular design */
@@ -136,15 +136,6 @@
   background: linear-gradient(135deg, #8ff5ff 0%, #00eefc 100%);
 }
 
-/* Material Symbols icon settings */
-.material-symbols-outlined {
-  font-variation-settings:
-    'FILL' 0,
-    'wght' 400,
-    'GRAD' 0,
-    'opsz' 24;
-}
-
 /* Infinite scroll animation for carousel */
 @keyframes infinite-scroll {
   from {
@@ -198,7 +189,7 @@
 body {
   background-color: #05070d;
   color: #f7f5fd;
-  font-family: var(--font-inter), 'Inter', sans-serif;
+  font-family: var(--font-manrope), 'Manrope', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
