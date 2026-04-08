@@ -212,7 +212,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 placeholder="Brief summary of your issue"
                 maxLength={200}
                 required
-                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
             </div>
 
@@ -227,7 +227,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                   id="category"
                   value={category()}
                   onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
-                  class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                 >
                   <For each={CATEGORY_OPTIONS}>
                     {option => <option value={option.value}>{option.label}</option>}
@@ -244,7 +244,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                   id="priority"
                   value={priority()}
                   onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
-                  class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                 >
                   <For each={PRIORITY_OPTIONS}>
                     {option => (
@@ -270,7 +270,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 rows={6}
                 required
                 maxLength={10000}
-                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
               <p class="mt-1 text-xs text-gray-500">
                 Include error messages, steps to reproduce, and any other relevant information.
@@ -288,7 +288,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 value={contactEmail()}
                 onInput={e => setContactEmail(e.currentTarget.value)}
                 placeholder="your@email.com"
-                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
               <p class="mt-1 text-xs text-gray-500">
                 Leave empty to use your account email address.
@@ -301,7 +301,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             <button
               type="submit"
               disabled={submitting()}
-              class="inline-flex items-center rounded-md bg-brand px-6 py-3 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
+              class="inline-flex items-center rounded-lg bg-brand px-6 py-3 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
             >
               <Show when={submitting()}>
                 <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />

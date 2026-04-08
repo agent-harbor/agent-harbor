@@ -37,14 +37,17 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
       class={`
-        relative rounded-lg p-3 pt-4
+        relative rounded-xl p-3 pt-4
         bg-[#0d1117] font-mono text-[10px] leading-relaxed
+        shadow-lg
         transition-all duration-200
         group
       `}
       classList={{
-        'border-2 border-brand/50 ring-2 ring-cyan-400/20': props.isSelected,
-        'border border-brand/50 hover:border-brand/70': !props.isSelected,
+        'border-2 border-brand/50 ring-2 ring-cyan-400/20 shadow-[0_0_25px_rgba(0,255,247,0.15)]':
+          props.isSelected,
+        'border border-brand/30 hover:border-brand/50 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]':
+          !props.isSelected,
       }}
     >
       {/* Floating label title - positioned on border like fieldset legend */}

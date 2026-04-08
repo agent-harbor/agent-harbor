@@ -52,7 +52,7 @@ function DocSection(props: {
           href={props.href}
           target="_blank"
           rel="noopener noreferrer"
-          class="block rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm transition-shadow hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]"
+          class="block rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
         >
           {content}
           <div class="mt-3 flex items-center text-sm text-brand">
@@ -72,14 +72,18 @@ function DocSection(props: {
     return (
       <A
         href={props.href}
-        class="block rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm transition-shadow hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]"
+        class="block rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
       >
         {content}
       </A>
     );
   }
 
-  return <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">{content}</div>;
+  return (
+    <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
+      {content}
+    </div>
+  );
 }
 
 /**
@@ -87,7 +91,7 @@ function DocSection(props: {
  */
 function CodeExample(props: { title: string; language: string; code: string }) {
   return (
-    <div class="rounded-lg border border-gray-700 bg-gray-900 shadow-sm">
+    <div class="rounded-xl border border-gray-700 bg-gray-900 shadow-sm">
       <div class="flex items-center justify-between border-b border-gray-700 px-4 py-2">
         <span class="text-sm font-medium text-gray-300">{props.title}</span>
         <span class="rounded bg-gray-700 px-2 py-0.5 text-xs text-gray-400">{props.language}</span>
@@ -138,7 +142,7 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* Quick Start Guide */}
-      <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+      <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
         <h2 class="text-lg font-medium text-white">Quick Start Guide</h2>
         <p class="mt-2 text-sm text-gray-500">
           Get started with the Agent Harbor API in just a few steps.
@@ -147,7 +151,7 @@ export function PortalDocs(props: PortalDocsProps) {
         <div class="mt-6 space-y-6">
           {/* Step 1 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-brand/20 text-sm font-semibold text-brand">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               1
             </div>
             <div class="flex-1">
@@ -164,7 +168,7 @@ export function PortalDocs(props: PortalDocsProps) {
 
           {/* Step 2 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-brand/20 text-sm font-semibold text-brand">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               2
             </div>
             <div class="flex-1">
@@ -184,7 +188,7 @@ export function PortalDocs(props: PortalDocsProps) {
 
           {/* Step 3 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-brand/20 text-sm font-semibold text-brand">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               3
             </div>
             <div class="flex-1">
@@ -207,7 +211,7 @@ export function PortalDocs(props: PortalDocsProps) {
 
           {/* Step 4 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-brand/20 text-sm font-semibold text-brand">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               4
             </div>
             <div class="flex-1">
@@ -231,11 +235,11 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* API Endpoints Overview */}
-      <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+      <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
         <h2 class="text-lg font-medium text-white">API Endpoints Overview</h2>
         <p class="mt-2 text-sm text-gray-500">Key endpoints available for your integration.</p>
 
-        <div class="mt-4 overflow-hidden rounded-lg border border-gray-800">
+        <div class="mt-4 overflow-hidden rounded-xl border border-gray-800">
           <table class="min-w-full divide-y divide-gray-800">
             <thead class="bg-gray-800">
               <tr>
@@ -302,12 +306,12 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* SDKs and Libraries */}
-      <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+      <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
         <h2 class="text-lg font-medium text-white">SDKs and Libraries</h2>
         <p class="mt-2 text-sm text-gray-500">Client libraries to make integration easier.</p>
 
         <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <div class="rounded-lg border border-gray-800 p-4">
+          <div class="rounded-xl border border-gray-800 p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-yellow-900/30">
                 <span class="text-lg font-bold text-yellow-400">JS</span>
@@ -319,7 +323,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
           </div>
 
-          <div class="rounded-lg border border-gray-800 p-4">
+          <div class="rounded-xl border border-gray-800 p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-900/30">
                 <span class="text-lg font-bold text-cyan-400">Py</span>
@@ -331,7 +335,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
           </div>
 
-          <div class="rounded-lg border border-gray-800 p-4">
+          <div class="rounded-xl border border-gray-800 p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-orange-900/30">
                 <span class="text-lg font-bold text-orange-400">Rs</span>

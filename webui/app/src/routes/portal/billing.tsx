@@ -28,7 +28,7 @@ export default function PortalBillingPage() {
         </div>
 
         {/* Coming Soon Card */}
-        <div class="rounded-lg border border-gray-800 bg-gray-900 p-8 shadow-sm">
+        <div class="rounded-xl border border-gray-800/60 bg-gray-900 p-8 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
           <div class="flex flex-col items-center justify-center py-12 text-center">
             {/* Icon */}
             <div class="flex h-20 w-20 items-center justify-center rounded-full bg-brand/20">
@@ -141,7 +141,7 @@ export default function PortalBillingPage() {
         </div>
 
         {/* Current Plan Placeholder */}
-        <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+        <div class="rounded-xl border border-gray-800/60 bg-gray-900 p-6 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
           <h3 class="text-sm font-medium text-white">Current Plan</h3>
           <div class="mt-4 flex items-center justify-between">
             <div>

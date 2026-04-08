@@ -138,7 +138,7 @@ export const Footer = () => {
   return (
     <footer
       class={`
-        flex items-center justify-between border-t border-gray-800 bg-[#0d1117]
+        flex items-center justify-between border-t border-gray-800/60 bg-[#0d1117]
         px-4 py-2 font-mono text-[9px] text-gray-600
       `}
       role="contentinfo"
@@ -149,7 +149,7 @@ export const Footer = () => {
         <button
           onClick={() => void handleNewDraft()}
           class={`
-            cursor-pointer text-gray-400 transition-colors
+            cursor-pointer font-mono text-[9px] text-gray-600 transition-colors
             hover:text-brand
             focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
           `}
@@ -200,7 +200,7 @@ export const Footer = () => {
         <Show when={tokenUsage()}>
           {usage => (
             <span
-              class={`font-bold ${tokenUsageColorClass()}`}
+              class={`font-mono font-bold ${tokenUsageColorClass()}`}
               title={usage().tooltipContent}
               aria-label={`Token usage: ${usage().percentage}% of context window used`}
               data-testid="footer-token-usage"

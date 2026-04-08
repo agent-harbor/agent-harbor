@@ -301,10 +301,29 @@ const TaskFeedContent = (props: {
             </div>
           </Show>
           <Show when={props.drafts.length === 0 && props.sessions.length === 0}>
-            <div class="flex flex-col items-center justify-center py-12 text-center">
-              <h3 class="mb-2 text-lg font-medium text-white">No tasks yet</h3>
-              <p class="text-sm text-gray-400">
-                Create a new draft task to get started with your first agent session.
+            <div class="flex flex-col items-center justify-center py-24 text-center">
+              <div class="mb-6 h-16 w-16 rounded-2xl bg-brand/10 border border-brand/20 flex items-center justify-center">
+                <svg
+                  class="h-8 w-8 text-brand"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="1.5"
+                    d="M12 4v16m8-8H4"
+                  />
+                </svg>
+              </div>
+              <h3 class="mb-2 text-xl font-bold text-white">No tasks yet</h3>
+              <p class="text-sm text-gray-400 max-w-md">
+                Press{' '}
+                <span class="font-mono text-gray-300 bg-gray-800 px-1.5 py-0.5 rounded text-xs">
+                  Ctrl+N
+                </span>{' '}
+                to create your first draft task and start an agent session.
               </p>
             </div>
           </Show>
@@ -331,7 +350,10 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
       <div class="flex h-full">
         <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
           <div class="border-b border-gray-800 p-4">
-            <h3 class="mb-3 text-sm font-medium text-white">Modified Files</h3>
+            <div class="flex items-center gap-2">
+              <div class="h-1.5 w-1.5 rounded-full bg-brand"></div>
+              <h3 class="mb-3 text-sm font-medium text-white">Modified Files</h3>
+            </div>
             <div class="space-y-1">
               <For each={mockModifiedFiles}>
                 {file => (
@@ -346,7 +368,10 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
             </div>
           </div>
           <div class="flex-1 overflow-y-auto p-4">
-            <h3 class="mb-3 text-sm font-medium text-white">Agent Activity</h3>
+            <div class="flex items-center gap-2">
+              <div class="h-1.5 w-1.5 rounded-full bg-brand"></div>
+              <h3 class="mb-3 text-sm font-medium text-white">Agent Activity</h3>
+            </div>
             <div class="space-y-2">
               <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
                 <span class="text-gray-500">10:23:15</span> Analyzing codebase structure...
@@ -354,7 +379,7 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
               <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
                 <span class="text-gray-500">10:23:45</span> Running cargo check
               </div>
-              <div class="rounded bg-brand/10 p-2 text-xs text-brand">
+              <div class="rounded border-l-2 border-brand bg-brand/10 p-2 text-xs text-brand">
                 <span>10:24:12</span> Modified src/auth/oauth2.ts (+25 -3)
               </div>
             </div>
@@ -370,8 +395,8 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
           <div class="space-y-6">
             <For each={mockModifiedFiles}>
               {file => (
-                <div class="rounded-lg border border-gray-800">
-                  <div class="flex items-center justify-between border-b border-gray-800 bg-gray-800 px-4 py-2">
+                <div class="rounded-xl border border-gray-800">
+                  <div class="flex items-center justify-between rounded-t-xl border-b border-gray-800 bg-gray-800 px-4 py-2">
                     <span class="text-sm font-medium text-gray-300">{file.path}</span>
                     <span class="text-xs text-gray-400">
                       +{file.additions} -{file.deletions}
@@ -535,7 +560,7 @@ export const AdminTenantsPage: Story = {
     <AdminPageLayout activeNav="Tenants">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-bold text-white">Tenants</h1>
+          <h1 class="text-2xl font-mono font-bold text-white">Tenants</h1>
           <p class="mt-1 text-sm text-gray-400">
             Manage tenant organizations and their configurations.
           </p>
@@ -552,7 +577,7 @@ export const AdminAuditLogsPage: Story = {
     <AdminPageLayout activeNav="Audit Logs">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-bold text-white">Audit Logs</h1>
+          <h1 class="text-2xl font-mono font-bold text-white">Audit Logs</h1>
           <p class="mt-1 text-sm text-gray-400">
             Review security events, access decisions, and administrative actions.
           </p>

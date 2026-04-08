@@ -66,7 +66,7 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-gray-900 px-4 py-5 shadow-sm sm:p-6">
+    <div class="overflow-hidden rounded-xl bg-gray-900 px-4 py-5 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200 sm:p-6">
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
           <svg class="h-6 w-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -96,7 +96,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-gray-700 bg-gray-900 px-6 py-5 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]"
+      class="group relative flex items-center space-x-3 rounded-xl border border-gray-700 bg-gray-900 px-6 py-5 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)] transition-all duration-200"
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/80 text-black group-hover:bg-brand">
@@ -199,7 +199,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
             {summary => (
               <>
                 {/* Tenant Info Banner */}
-                <div class="rounded-lg border border-brand/30 bg-brand/5 p-4">
+                <div class="rounded-xl border border-brand/30 bg-brand/5 p-4">
                   <div class="flex items-center">
                     <div class="flex h-12 w-12 items-center justify-center rounded-full bg-brand/20 text-xl font-bold text-brand">
                       {summary().tenant.name.charAt(0).toUpperCase()}
@@ -246,7 +246,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                 </div>
 
                 {/* Quota Usage Summary */}
-                <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+                <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
                   <h3 class="mb-4 text-sm font-medium text-white">Quota Usage</h3>
                   <div class="space-y-4">
                     <QuotaProgressBar

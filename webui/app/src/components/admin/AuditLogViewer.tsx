@@ -276,7 +276,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
         <button
           onClick={() => void exportToCsv()}
           disabled={exporting() || entries().length === 0}
-          class="inline-flex items-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:opacity-50"
+          class="inline-flex items-center rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:opacity-50"
         >
           <Show
             when={!exporting()}
@@ -309,7 +309,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 value={tenantFilter()}
                 onInput={e => setTenantFilter(e.currentTarget.value)}
                 placeholder="Filter by tenant..."
-                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
             </div>
           </Show>
@@ -322,7 +322,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               value={sessionFilter()}
               onInput={e => setSessionFilter(e.currentTarget.value)}
               placeholder="Filter by session..."
-              class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -332,7 +332,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
             <select
               value={eventTypeFilter()}
               onChange={e => setEventTypeFilter(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             >
               <option value="">All Types</option>
               <option value="fs_access_decision">FS Access Decision</option>
@@ -351,7 +351,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               value={pathFilter()}
               onInput={e => setPathFilter(e.currentTarget.value)}
               placeholder="Filter by path..."
-              class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -362,7 +362,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               type="datetime-local"
               value={startDate()}
               onInput={e => setStartDate(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -373,7 +373,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               type="datetime-local"
               value={endDate()}
               onInput={e => setEndDate(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -394,13 +394,13 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
           <div class="flex items-end space-x-2">
             <button
               onClick={applyFilters}
-              class="rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover"
+              class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]"
             >
               Apply
             </button>
             <button
               onClick={clearFilters}
-              class="rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
+              class="rounded-lg border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
             >
               Clear
             </button>
@@ -573,7 +573,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Empty State */}
       <Show when={!loading() && entries().length === 0}>
-        <div class="rounded-lg border-2 border-dashed border-gray-700 p-12 text-center">
+        <div class="rounded-lg border-2 border-dashed border-gray-800/60 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-gray-400"
             fill="none"
@@ -601,7 +601,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
             <button
               onClick={prevPage}
               disabled={offset() === 0}
-              class="relative inline-flex items-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative inline-flex items-center rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Previous
             </button>

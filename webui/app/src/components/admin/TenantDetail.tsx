@@ -286,7 +286,7 @@ export function TenantDetail(props: TenantDetailProps) {
         {currentTenant => (
           <div class="space-y-6">
             {/* Header Card */}
-            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
               <div class="flex items-start justify-between">
                 <div class="flex items-center space-x-4">
                   {/* Avatar */}
@@ -304,7 +304,7 @@ export function TenantDetail(props: TenantDetailProps) {
                             type="text"
                             value={editName()}
                             onInput={e => setEditName(e.currentTarget.value)}
-                            class="rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                            class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                             onKeyDown={e => {
                               if (e.key === 'Enter') void saveEdit();
                               if (e.key === 'Escape') cancelEdit();
@@ -313,7 +313,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           <button
                             onClick={() => void saveEdit()}
                             disabled={updating()}
-                            class="rounded bg-brand px-2 py-1 text-sm text-black hover:bg-brand-hover disabled:opacity-50"
+                            class="rounded bg-brand px-2 py-1 text-sm text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] disabled:opacity-50"
                           >
                             Save
                           </button>
@@ -377,7 +377,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           e.currentTarget.value = '';
                         }
                       }}
-                      class="rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-1.5 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
+                      class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-1.5 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
                       aria-label="Change tenant status"
                     >
                       <option value="">Change Status...</option>
@@ -445,7 +445,7 @@ export function TenantDetail(props: TenantDetailProps) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <A
                 href={`/admin/tenants/${props.tenantId}/quotas`}
-                class="group rounded-lg border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]"
+                class="group rounded-xl border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand group-hover:bg-brand/20">
@@ -467,7 +467,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/api-keys`}
-                class="group rounded-lg border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]"
+                class="group rounded-xl border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-green-900/30 text-green-400 group-hover:bg-green-900/50">
@@ -489,7 +489,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/usage`}
-                class="group rounded-lg border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]"
+                class="group rounded-xl border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-900/30 text-purple-400 group-hover:bg-purple-900/50">

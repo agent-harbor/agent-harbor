@@ -70,7 +70,7 @@ export default function AdminLayout(props: RouteSectionProps) {
 
       <div class="flex h-screen bg-gray-950">
         {/* Sidebar */}
-        <aside class="hidden w-64 flex-shrink-0 border-r border-gray-800 bg-gray-900 md:block">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-gray-800/60 bg-[#0d1117] md:block">
           {/* Logo/Header */}
           <div class="flex h-16 items-center border-b border-gray-800 px-6">
             <A href="/" class="flex items-center">
@@ -82,7 +82,7 @@ export default function AdminLayout(props: RouteSectionProps) {
                   d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z"
                 />
               </svg>
-              <span class="ml-2 text-lg font-semibold text-white">Admin</span>
+              <span class="ml-2 text-lg font-mono font-bold text-white">Admin</span>
             </A>
           </div>
 
@@ -93,10 +93,10 @@ export default function AdminLayout(props: RouteSectionProps) {
                 <li>
                   <A
                     href={item.href}
-                    class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
+                    class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
                       isActive(item)
-                        ? 'bg-brand/10 text-brand'
-                        : 'text-gray-400 hover:bg-gray-800 hover:text-white'
+                        ? 'bg-brand/10 text-brand font-semibold border-l-2 border-brand'
+                        : 'text-gray-500 hover:bg-gray-800 hover:text-gray-200'
                     }`}
                   >
                     <svg
@@ -123,7 +123,7 @@ export default function AdminLayout(props: RouteSectionProps) {
 
           {/* Back to main app */}
           <div class="absolute bottom-0 left-0 right-0 border-t border-gray-800 p-4">
-            <A href="/" class="flex items-center text-sm text-gray-500 hover:text-gray-300">
+            <A href="/" class="flex items-center text-sm text-gray-500 hover:text-brand">
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"

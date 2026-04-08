@@ -153,7 +153,7 @@ export function TenantList(props: TenantListProps) {
               placeholder="Search tenants by name or slug..."
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
-              class="w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 py-2 pl-10 pr-4 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 py-2 pl-10 pr-4 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               aria-label="Search tenants"
             />
             <svg
@@ -176,7 +176,7 @@ export function TenantList(props: TenantListProps) {
           <select
             value={statusFilter()}
             onChange={e => setStatusFilter(e.currentTarget.value as TenantStatus | '')}
-            class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+            class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             aria-label="Filter by status"
           >
             <option value="">All Statuses</option>
@@ -189,7 +189,7 @@ export function TenantList(props: TenantListProps) {
         {/* Create Tenant Button */}
         <A
           href="/admin/tenants/new"
-          class="inline-flex items-center justify-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
+          class="inline-flex items-center justify-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
         >
           <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
@@ -314,7 +314,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Empty State */}
       <Show when={!loading() && filteredTenants().length === 0}>
-        <div class="rounded-lg border-2 border-dashed border-gray-700 p-12 text-center">
+        <div class="rounded-lg border-2 border-dashed border-gray-800/60 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-gray-400"
             fill="none"
@@ -338,7 +338,7 @@ export function TenantList(props: TenantListProps) {
             <div class="mt-6">
               <A
                 href="/admin/tenants/new"
-                class="inline-flex items-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover"
+                class="inline-flex items-center rounded-xl bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]"
               >
                 <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
@@ -362,7 +362,7 @@ export function TenantList(props: TenantListProps) {
             <button
               onClick={loadFirstPage}
               disabled={!currentCursor()}
-              class="relative inline-flex items-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative inline-flex items-center rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               First
             </button>
