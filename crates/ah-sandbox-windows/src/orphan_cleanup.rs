@@ -71,8 +71,25 @@ fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // Check if /proc/<pid> exists to determine if the process is running.
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+
+    // On Linux, check /proc/<pid>
+    #[cfg(target_os = "linux")]
+    {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
+
+    // On macOS (and other Unix without /proc), use `kill -0` to check if the
+    // process exists. Signal 0 doesn't send anything — it just validates the PID.
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
 }
 
 /// Clean up resources for a single orphaned session.

@@ -484,7 +484,7 @@ fn webkit_to_chromium_migration() {
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
-    let target_dir = tempfile::tempdir().unwrap();
+    let _target_dir = tempfile::tempdir().unwrap();
 
     // Populate WebKit profile
     if !populate_profile("webkit", source_dir.path(), &server.url()) {

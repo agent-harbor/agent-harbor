@@ -2893,12 +2893,47 @@ mod interpose {
     /// must NOT fall back. For inherited FDs, fallback is acceptable.
     stackable_hooks::hook! {
         unsafe fn fdopendir(fd: c_int) -> *mut libc::DIR => my_fdopendir {
-            log_message(&format!("interposing fdopendir({}) - not yet implemented, failing with ENOSYS (no fallback)", fd));
+            log_message(&format!("interposing fdopendir({})", fd));
 
-            // Per critical requirements: fail rather than fall back
-            // TODO: Implement proper fdopendir support
-            unsafe { set_errno(libc::ENOSYS) };
-            std::ptr::null_mut()
+            // Resolve the FD to a path via the dirfd tracking table
+            let path = resolve_dirfd(fd);
+            match path {
+                Some(p) => {
+                    let path_str = p.to_string_lossy().to_string();
+                    log_message(&format!("fdopendir({}) resolved to path: {}", fd, path_str));
+
+                    let c_path = match std::ffi::CString::new(path_str.as_bytes()) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            log_message(&format!("fdopendir({}) failed to create CString", fd));
+                            unsafe { set_errno(libc::EINVAL) };
+                            return std::ptr::null_mut();
+                        }
+                    };
+
+                    // Use the same dir_open request as opendir
+                    match send_dir_open_request(&c_path) {
+                        Ok(fscore_handle) => {
+                            log_message(&format!("fdopendir({}) got FsCore directory handle {}", fd, fscore_handle));
+                            // Remove the FD from tracking since fdopendir takes ownership of it
+                            with_dirfd_mapping(|mapping| { mapping.remove_path(fd); });
+                            fscore_handle as *mut libc::DIR
+                        }
+                        Err(err) => {
+                            log_message(&format!("fdopendir({}) dir_open failed: {} - failing with errno (no fallback)", fd, err));
+                            let errno = daemon_error_to_errno(&err);
+                            unsafe { set_errno(errno) };
+                            std::ptr::null_mut()
+                        }
+                    }
+                }
+                None => {
+                    // FD not tracked - this may be an inherited FD or one not opened via our hooks.
+                    // Fall back to the real fdopendir via the next hook in the chain.
+                    log_message(&format!("fdopendir({}) - FD not tracked, falling back to real fdopendir", fd));
+                    stackable_hooks::call_real!(fdopendir, fd)
+                }
+            }
         }
     }
 
