@@ -21,7 +21,7 @@ const manrope = Manrope({
 });
 
 export const metadata: Metadata = {
-  title: `${siteName} - The Kinetic Observatory`,
+  title: siteName,
   description:
     'Deploy, observe, and debug complex engineering workflows in a sandboxed environment 10x more performant than git worktrees.',
   openGraph: {
