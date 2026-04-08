@@ -18,7 +18,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { For, Show } from 'solid-js';
+import { For, Show, createSignal } from 'solid-js';
 
 import { StorybookProviders } from './MockProviders';
 import { TaskFeedHeader } from '../components/task-feed/TaskFeedHeader';
@@ -32,8 +32,10 @@ import {
   shouldShowActivity,
   truncatePrompt,
 } from '../viewmodel/session-card-vm';
-import { getStatusDisplay } from '../components/task-feed/session/SessionStatusDisplay';
 import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
+import { ModifiedFiles } from '../components/task-details/ModifiedFiles';
+import { FileDiff } from '../components/task-details/FileDiff';
+import type { ModifiedFile } from '../components/task-details/file-types';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
 // Admin/portal components
@@ -334,206 +336,102 @@ const TaskFeedContent = (props: {
 };
 
 /**
+ * Mock data for the task details story.
+ */
+const mockFiles: ModifiedFile[] = [
+  { id: '1', path: 'src/auth/oauth2.ts', status: 'modified', linesAdded: 25, linesRemoved: 3 },
+  { id: '2', path: 'src/config.ts', status: 'modified', linesAdded: 5, linesRemoved: 1 },
+  { id: '3', path: 'tests/auth.test.ts', status: 'added', linesAdded: 120, linesRemoved: 0 },
+];
+
+// A realistic unified diff string with paired changes for intra-line highlighting
+const mockDiffContent = `@@ -1,8 +1,12 @@
+ use std::collections::HashMap;
+ use serde::Deserialize;
+-fn authenticate() {
++pub async fn authenticate(config: &AuthConfig) -> Result<Token, AuthError> {
++    let client = reqwest::Client::new();
++    let response = client.post(&config.token_url)
++        .json(&serde_json::json!({ "grant_type": "client_credentials" }))
++        .send().await?;
+     Ok(token)
+ }`;
+
+/**
  * Task details content using real presentational components.
+ *
+ * Uses real ModifiedFiles and FileDiff components with mock data.
+ * The AgentActivity section remains styled inline since the real
+ * AgentActivity component requires SSE data.
  */
 const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
-  const mockModifiedFiles = [
-    { path: 'src/auth/oauth2.ts', status: 'modified' as const, additions: 25, deletions: 3 },
-    { path: 'src/config.ts', status: 'modified' as const, additions: 5, deletions: 1 },
-    { path: 'tests/auth.test.ts', status: 'added' as const, additions: 120, deletions: 0 },
-  ];
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
 
-  const statusDisplay = () => getStatusDisplay(props.session.sessionStatus);
+  const filteredFiles = () => {
+    const filter = statusFilter();
+    if (filter === 'all') return mockFiles;
+    return mockFiles.filter(f => f.status === filter);
+  };
 
   return (
-    <div class="min-h-full bg-gray-950" data-testid="task-details">
-      <div class="flex h-full">
-        <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
-          <div class="border-b border-gray-800 p-4">
-            <div class="flex items-center gap-2">
-              <div class="h-1.5 w-1.5 rounded-full bg-brand"></div>
-              <h3 class="mb-3 text-sm font-medium text-white">Modified Files</h3>
-            </div>
-            <div class="space-y-1">
-              <For each={mockModifiedFiles}>
-                {file => (
-                  <div class="flex items-center justify-between rounded px-2 py-1.5 text-sm hover:bg-gray-800 cursor-pointer">
-                    <span class="truncate text-gray-300">{file.path}</span>
-                    <span class="text-xs text-gray-400">
-                      +{file.additions} -{file.deletions}
-                    </span>
-                  </div>
-                )}
-              </For>
-            </div>
+    <div class="flex h-full bg-gray-950" data-testid="task-details">
+      {/* Left sidebar with real ModifiedFiles */}
+      <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
+        <ModifiedFiles
+          files={filteredFiles()}
+          searchQuery={searchQuery()}
+          onSearchChange={setSearchQuery}
+          statusFilter={statusFilter()}
+          onStatusFilterChange={setStatusFilter}
+          onFileSelect={file => {
+            const idx = mockFiles.findIndex(f => f.path === file.path);
+            if (idx >= 0) setSelectedFileIndex(idx);
+          }}
+        />
+        {/* Agent activity section - keep the existing styled version since
+            the real AgentActivity component needs SSE data */}
+        <div class="flex-1 overflow-y-auto p-4">
+          <div class="flex items-center gap-2 mb-3">
+            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
+            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
           </div>
-          <div class="flex-1 overflow-y-auto p-4">
-            <div class="flex items-center gap-2">
-              <div class="h-1.5 w-1.5 rounded-full bg-brand"></div>
-              <h3 class="mb-3 text-sm font-medium text-white">Agent Activity</h3>
+          <div class="space-y-2">
+            <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
+              <span class="text-gray-500">10:23:15</span> Analyzing codebase structure...
             </div>
-            <div class="space-y-2">
-              <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
-                <span class="text-gray-500">10:23:15</span> Analyzing codebase structure...
-              </div>
-              <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
-                <span class="text-gray-500">10:23:45</span> Running cargo check
-              </div>
-              <div class="rounded border-l-2 border-brand bg-brand/10 p-2 text-xs text-brand">
-                <span>10:24:12</span> Modified src/auth/oauth2.ts (+25 -3)
-              </div>
+            <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
+              <span class="text-gray-500">10:23:45</span> Running cargo check
+            </div>
+            <div class="rounded bg-brand/10 p-2 text-xs text-brand border-l-2 border-brand">
+              <span>10:24:12</span> Modified src/auth/oauth2.ts (+25 -3)
             </div>
           </div>
         </div>
-        <div class="flex-1 overflow-y-auto bg-gray-900 p-4">
-          <div class="mb-4 flex items-center justify-between">
+      </div>
+
+      {/* Main content with real FileDiff */}
+      <div class="flex-1 overflow-y-auto">
+        <div class="sticky top-0 z-20 border-b border-gray-800 bg-gray-950 px-4 py-3">
+          <div class="flex items-center justify-between">
             <h2 class="text-lg font-medium text-white">{props.session.prompt}</h2>
-            <span class={`text-sm ${statusDisplay().color}`}>
-              {statusDisplay().icon} {props.session.sessionStatus}
-            </span>
-          </div>
-          {/* Mock diff viewer matching real DiffViewer visual output */}
-          <div class="space-y-6">
-            <For each={mockModifiedFiles}>
-              {file => (
-                <div class="rounded-xl border border-gray-800 overflow-hidden">
-                  <div class="flex items-center justify-between border-b border-gray-800 bg-gray-800/80 px-4 py-2.5">
-                    <span class="text-sm font-mono font-medium text-gray-300">{file.path}</span>
-                    <span class="text-xs font-mono text-gray-500">
-                      <span class="text-green-400">+{file.additions}</span>{' '}
-                      <span class="text-red-400">-{file.deletions}</span>
-                    </span>
-                  </div>
-                  <div class="font-mono text-xs leading-relaxed">
-                    {/* Hunk header */}
-                    <div class="flex" style={{ 'background-color': '#1a1f35' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
-                        ...
-                      </div>
-                      <div class="px-3 py-0.5 text-purple-400">@@ -1,8 +1,12 @@</div>
-                    </div>
-                    {/* Context line */}
-                    <div class="flex hover:bg-gray-800/30">
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
-                        1
-                      </div>
-                      <div class="px-3 py-0.5 text-gray-400">
-                        <span class="text-purple-400">use</span> std::collections::HashMap;
-                      </div>
-                    </div>
-                    {/* Context line */}
-                    <div class="flex hover:bg-gray-800/30">
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
-                        2
-                      </div>
-                      <div class="px-3 py-0.5 text-gray-400">
-                        <span class="text-purple-400">use</span> serde::Deserialize;
-                      </div>
-                    </div>
-                    {/* Removed line */}
-                    <div class="flex" style={{ 'background-color': '#3c1923' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-red-400/60 select-none border-r border-gray-800/50">
-                        3
-                      </div>
-                      <div class="px-3 py-0.5">
-                        <span class="text-red-400">-</span>
-                        <span class="text-red-300">
-                          {' '}
-                          <span class="text-purple-400">fn</span>{' '}
-                          <span class="text-cyan-300">authenticate</span>() {'{'}
-                        </span>
-                      </div>
-                    </div>
-                    {/* Added lines */}
-                    <div class="flex" style={{ 'background-color': '#193223' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
-                        3
-                      </div>
-                      <div class="px-3 py-0.5">
-                        <span class="text-green-400">+</span>
-                        <span class="text-green-300">
-                          {' '}
-                          <span class="text-purple-400">pub</span>{' '}
-                          <span class="text-purple-400">async</span>{' '}
-                          <span class="text-purple-400">fn</span>{' '}
-                          <span class="text-cyan-300">authenticate</span>(config: &AuthConfig) -
-                          {'>'} Result{'<'}Token, AuthError{'>'} {'{'}
-                        </span>
-                      </div>
-                    </div>
-                    <div class="flex" style={{ 'background-color': '#193223' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
-                        4
-                      </div>
-                      <div class="px-3 py-0.5">
-                        <span class="text-green-400">+</span>
-                        <span class="text-green-300">
-                          {' '}
-                          <span class="text-purple-400">let</span> client = reqwest::Client::new();
-                        </span>
-                      </div>
-                    </div>
-                    <div class="flex" style={{ 'background-color': '#193223' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
-                        5
-                      </div>
-                      <div class="px-3 py-0.5">
-                        <span class="text-green-400">+</span>
-                        <span class="text-green-300">
-                          {' '}
-                          <span class="text-purple-400">let</span> response =
-                          client.post(&config.token_url)
-                        </span>
-                      </div>
-                    </div>
-                    <div class="flex" style={{ 'background-color': '#193223' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
-                        6
-                      </div>
-                      <div class="px-3 py-0.5">
-                        <span class="text-green-400">+</span>
-                        <span class="text-green-300">
-                          {' '}
-                          .json(&serde_json::json!({'{'}{' '}
-                          <span class="text-yellow-300">"grant_type"</span>:{' '}
-                          <span class="text-yellow-300">"client_credentials"</span> {'}'}))
-                        </span>
-                      </div>
-                    </div>
-                    <div class="flex" style={{ 'background-color': '#193223' }}>
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-green-400/60 select-none border-r border-gray-800/50">
-                        7
-                      </div>
-                      <div class="px-3 py-0.5">
-                        <span class="text-green-400">+</span>
-                        <span class="text-green-300">
-                          {' '}
-                          .send().<span class="text-purple-400">await</span>?;
-                        </span>
-                      </div>
-                    </div>
-                    {/* Context line */}
-                    <div class="flex hover:bg-gray-800/30">
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
-                        8
-                      </div>
-                      <div class="px-3 py-0.5 text-gray-400">
-                        {'    '}
-                        <span class="text-purple-400">Ok</span>(token)
-                      </div>
-                    </div>
-                    <div class="flex hover:bg-gray-800/30">
-                      <div class="w-16 shrink-0 text-right pr-2 py-0.5 text-gray-600 select-none border-r border-gray-800/50">
-                        9
-                      </div>
-                      <div class="px-3 py-0.5 text-gray-400">{'}'}</div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </For>
+            <span class="text-sm text-orange-400">● running</span>
           </div>
         </div>
+        <FileDiff
+          file={mockFiles[selectedFileIndex()]!}
+          index={selectedFileIndex()}
+          totalFiles={mockFiles.length}
+          onNavigate={(direction, currentIndex) => {
+            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+              setSelectedFileIndex(currentIndex + 1);
+            } else if (direction === 'prev' && currentIndex > 0) {
+              setSelectedFileIndex(currentIndex - 1);
+            }
+          }}
+          diffContent={mockDiffContent}
+        />
       </div>
     </div>
   );
