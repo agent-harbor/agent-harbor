@@ -294,6 +294,15 @@ impl Server {
             .route("/drafts/:id", get(handlers::drafts::get_draft))
             .route("/drafts/:id", put(handlers::drafts::update_draft))
             .route("/drafts/:id", delete(handlers::drafts::delete_draft))
+            // Semantic search (workspace-local documentation index)
+            .route(
+                "/semantic-search",
+                post(handlers::semantic_search::search),
+            )
+            .route(
+                "/semantic-search/status",
+                get(handlers::semantic_search::status),
+            )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)

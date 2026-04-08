@@ -14,6 +14,7 @@ pub mod onboard;
 pub mod openapi;
 pub mod projects;
 pub mod repositories;
+pub mod semantic_search;
 pub mod sessions;
 pub mod starting_points;
 pub mod tasks;

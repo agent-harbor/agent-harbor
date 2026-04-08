@@ -1063,6 +1063,74 @@ Endpoints for querying registered executor hosts and fleet availability.
   - This endpoint does not reserve executors; it only checks availability.
   - Use this before `POST /api/v1/tasks` with `fleet.mode: "multi-os"` to pre-validate fleet requirements.
 
+#### Semantic Search
+
+Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search over project documentation stored in `.ah/semantic-index.db`).
+
+- `POST /api/v1/semantic-search` - Query the workspace's semantic index.
+
+  Request:
+
+  ```json
+  {
+    "workspace_path": "/home/user/my-project",
+    "query": "authentication flow",
+    "doc_types": ["spec", "milestone"],
+    "limit": 5
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "results": [
+      {
+        "document": {
+          "id": "specs/Auth-Flow.md",
+          "source_path": "specs/Auth-Flow.md",
+          "doc_type": "spec",
+          "title": "Authentication Flow",
+          "last_modified": "2025-09-15T10:30:00Z",
+          "tags": ["auth", "security"]
+        },
+        "score": 0.87,
+        "snippet": "The authentication flow begins with...",
+        "match_type": "hybrid"
+      }
+    ],
+    "query": "authentication flow",
+    "document_count": 42
+  }
+  ```
+
+  Notes:
+  - If the index does not exist at the workspace path, returns empty results (not an error).
+  - `doc_types` is optional; valid values: `spec`, `milestone`, `code_doc`, `dependency_doc`, `memory`.
+  - `limit` is optional (default: 10).
+
+- `GET /api/v1/semantic-search/status?workspace_path=/home/user/my-project` - Check whether an index exists.
+
+  Response `200 OK` (index exists):
+
+  ```json
+  {
+    "exists": true,
+    "document_count": 42,
+    "db_path": "/home/user/my-project/.ah/semantic-index.db"
+  }
+  ```
+
+  Response `200 OK` (no index):
+
+  ```json
+  {
+    "exists": false,
+    "document_count": null,
+    "db_path": "/home/user/my-project/.ah/semantic-index.db"
+  }
+  ```
+
 #### File Operations and Diffs
 
 Endpoints for TaskDetails page file browsing and diff viewing:
