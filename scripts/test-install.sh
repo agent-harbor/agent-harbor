@@ -136,7 +136,7 @@ test_daemon_socket_exists() {
   fi
 
   # Check for daemon socket
-  local socket_dir="$HOME/Library/Caches/agent-harbor/run/agentfsd"
+  local socket_dir="/var/run/agent-harbor"
   if [[ -e "$socket_dir" ]]; then
     pass "Daemon socket directory exists: $socket_dir"
     return 0

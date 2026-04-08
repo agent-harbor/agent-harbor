@@ -19,6 +19,8 @@ Branch resolution is determined by path prefix (`/branches/<branch-id>/...`), no
 
 Versioning is handled via a message prefix: `(version, length, ssz_bytes)`. Current version: `1`.
 
+**Mount-before-control requirement:** All transports (FUSE ioctl, FSKit xattr, WinFSP DeviceIoControl) operate through the mounted VFS. The filesystem must be mounted before any control operations can be issued. This is by design — the control pseudo-file (`<MOUNT>/.agentfs/control`) only exists within the mounted filesystem.
+
 ## New: Backstore lifecycle
 
 - `backstore.create_ramdisk { fs: "apfs|zfs|nilfs|btrfs|ext4|refs|ntfs", size_mb: u32, opts?: {...} } -> { mount, supports_native_snapshots }`
@@ -94,17 +96,20 @@ Adapters and clients MUST validate messages against these schemas. Messages are 
 
 #### macOS (FSKit)
 
-- Preferred transport: XPC to the FS extension. Define a narrow XPC interface that carries SSZ-encoded request/response per the schemas above.
-- Fallback: the control file approach identical to FUSE (`<MOUNT>/.agentfs/control`).
+- Transport: xattr-based RPC on `<MOUNT>/.agentfs/control` using the `user.afs.rpc` extended attribute.
+- Client steps:
+  1. `setxattr("<MOUNT>/.agentfs/control", "user.afs.rpc", framed_request, len, 0, 0)` where `framed_request` is `(len: u32_le, ssz_bytes)`.
+  2. `getxattr("<MOUNT>/.agentfs/control", "user.afs.rpc", buffer, size, 0, 0)` to retrieve the framed SSZ response.
 - Server behavior:
-  - XPC endpoint decodes SSZ request, calls `FsCore`, and returns SSZ-encoded response.
+  - The FSKit extension intercepts `setXattr` on the control pseudo-file, calls `af_control_request` FFI to process the SSZ request, and stores the framed response for the subsequent `getxattr`.
+- Note: FSKit extensions are sandboxed and cannot register Mach services, so XPC is not available. The xattr approach reuses the existing VFS control file.
 
 ### Security and Access Control
 
 - Restrict control plane access to trusted principals:
   - Windows: inspect caller token in the Control handler.
   - FUSE: set strict permissions on `.agentfs` (e.g. root:root, 0700) or validate UID/GID at the adapter.
-  - FSKit: enforce entitlement and XPC validation; deny untrusted senders.
+  - FSKit: control file permissions restrict access to the owning user; xattr operations go through the VFS permission model.
 - Validate string sizes and enforce reasonable limits on names and counts.
 
 ### Versioning
@@ -116,4 +121,4 @@ Adapters and clients MUST validate messages against these schemas. Messages are 
 
 - WinFsp: `Control` requires METHOD_BUFFERED and a `0x8000` DeviceType; see `reference_projects/winfsp/inc/winfsp/winfsp.h` for details. Keep SSZ responses small.
 - FUSE: consult `reference_projects/libfuse/example/ioctl.c` for a pattern; ensure the handler only applies to the control file inode. Use SSZ encoding/decoding.
-- FSKit: model XPC after `FSKitSample` structure; route through the extension’s process, not the app UI. Use SSZ encoding/decoding.
+- FSKit: implement xattr handler on the control pseudo-file; route through `af_control_request` FFI. Use SSZ encoding/decoding.

@@ -23,6 +23,9 @@ thiserror = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libsystemd = "0.7"
+
 [target.'cfg(unix)'.dependencies]
 agentfs-core = { workspace = true }
 ah-core = { workspace = true }

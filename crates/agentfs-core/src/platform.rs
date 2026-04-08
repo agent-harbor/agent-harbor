@@ -114,6 +114,14 @@ pub const O_CREAT: u32 = 0o0100; // 64
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const O_CREAT: u32 = 0o0100; // Default to Linux value
 
+/// Error if file exists (with O_CREAT).
+#[cfg(target_os = "macos")]
+pub const O_EXCL: u32 = 0x800; // 2048
+#[cfg(target_os = "linux")]
+pub const O_EXCL: u32 = 0o0200; // 128
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_EXCL: u32 = 0o0200; // Default to Linux value
+
 /// Truncate file to zero length.
 #[cfg(target_os = "macos")]
 pub const O_TRUNC: u32 = 0x400; // 1024
@@ -130,6 +138,14 @@ pub const O_APPEND: u32 = 0o02000; // 1024
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const O_APPEND: u32 = 0o02000; // Default to Linux value
 
+/// Do not follow symbolic links when opening.
+#[cfg(target_os = "macos")]
+pub const O_NOFOLLOW: u32 = 0x0100;
+#[cfg(target_os = "linux")]
+pub const O_NOFOLLOW: u32 = 0o0400000; // 0x20000
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const O_NOFOLLOW: u32 = 0o0400000; // Default to Linux value
+
 // =============================================================================
 // Directory Descriptor Flags (*at functions)
 // =============================================================================
@@ -137,10 +153,20 @@ pub const O_APPEND: u32 = 0o02000; // Default to Linux value
 
 /// Special "file descriptor" representing the current working directory.
 /// Used with *at() functions (openat, fstatat, etc.).
+#[cfg(target_os = "macos")]
+pub const AT_FDCWD: i64 = -2;
+#[cfg(target_os = "linux")]
 pub const AT_FDCWD: i64 = -100;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const AT_FDCWD: i64 = -100; // Default to Linux value
 
 /// Do not follow symbolic links (for *at() functions).
+#[cfg(target_os = "macos")]
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x20;
+#[cfg(target_os = "linux")]
 pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100; // Default to Linux value
 
 // =============================================================================
 // Timestamp Special Values
@@ -148,10 +174,20 @@ pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 // Reference: POSIX.1-2017 <sys/stat.h> (utimensat)
 
 /// Set timestamp to current time (used with utimensat).
+#[cfg(target_os = "macos")]
+pub const UTIME_NOW: i64 = -1;
+#[cfg(target_os = "linux")]
 pub const UTIME_NOW: i64 = 0x3fffffff;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const UTIME_NOW: i64 = 0x3fffffff; // Default to Linux value
 
 /// Do not change this timestamp (used with utimensat).
+#[cfg(target_os = "macos")]
+pub const UTIME_OMIT: i64 = -2;
+#[cfg(target_os = "linux")]
 pub const UTIME_OMIT: i64 = 0x3ffffffe;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const UTIME_OMIT: i64 = 0x3ffffffe; // Default to Linux value
 
 // =============================================================================
 // Helper Functions

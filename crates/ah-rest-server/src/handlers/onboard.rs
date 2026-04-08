@@ -167,6 +167,62 @@ pub struct ImportCredentialsResponse {
     pub imported_from: Option<String>,
 }
 
+/// Browser profile with AI service cookie status
+#[derive(Serialize, ToSchema)]
+pub struct BrowserProfileInfo {
+    /// Browser name (e.g. "Google Chrome", "Firefox")
+    pub browser_name: String,
+    /// Profile name within the browser (e.g. "Default", "Profile 1")
+    pub profile_name: String,
+    /// Path to the profile data directory
+    pub profile_path: String,
+    /// AI services with active cookies in this profile
+    pub services: Vec<ServiceInfo>,
+}
+
+/// Cookie presence status for one AI service
+#[derive(Serialize, ToSchema)]
+pub struct ServiceInfo {
+    /// Service name (e.g. "ChatGPT", "Claude")
+    pub service: String,
+    /// Whether active session cookies were found
+    pub has_cookies: bool,
+}
+
+/// Response for GET /api/onboard/browser-profiles
+#[derive(Serialize, ToSchema)]
+pub struct BrowserProfilesResponse {
+    /// Browser profiles with at least one active AI service session
+    pub profiles: Vec<BrowserProfileInfo>,
+}
+
+/// Request for POST /api/onboard/migrate-cookies
+#[derive(Deserialize, ToSchema)]
+pub struct MigrateCookiesRequest {
+    /// Paths to source browser profiles to migrate cookies from
+    pub profile_paths: Vec<String>,
+}
+
+/// Result of migrating cookies from one profile
+#[derive(Serialize, ToSchema)]
+pub struct MigrationResultInfo {
+    /// Source profile display name
+    pub source: String,
+    /// Number of cookies written
+    pub cookies_written: usize,
+    /// Number of cookies skipped
+    pub cookies_skipped: usize,
+    /// Warning messages
+    pub warnings: Vec<String>,
+}
+
+/// Response for POST /api/onboard/migrate-cookies
+#[derive(Serialize, ToSchema)]
+pub struct MigrateCookiesResponse {
+    /// Migration results for each requested profile
+    pub results: Vec<MigrationResultInfo>,
+}
+
 /// Response for POST /api/onboard/complete
 #[derive(Serialize, ToSchema)]
 pub struct CompleteResponse {
@@ -174,6 +230,20 @@ pub struct CompleteResponse {
     pub success: bool,
     /// Timestamp when onboarding was completed
     pub onboarding_completed_at: String,
+}
+
+/// Response for POST /api/onboard/enable-fskit
+#[derive(Serialize, ToSchema)]
+pub struct EnableFskitResponse {
+    /// Whether the operation succeeded
+    pub success: bool,
+    /// Whether the extension was newly enabled (false if already enabled)
+    pub newly_enabled: bool,
+    /// Whether the extension is now active
+    pub activated: bool,
+    /// Error message if the operation failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// GET /api/onboard/status - Get comprehensive onboarding status
@@ -244,8 +314,7 @@ pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
                 installed: state.daemon_installed,
                 running: false, // TODO: Check if daemon is running
                 plist_path: "/Library/LaunchDaemons/com.agentharbor.daemon.plist".to_string(),
-                socket_path: "~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon"
-                    .to_string(),
+                socket_path: "/var/run/agent-harbor/ah-fs-snapshots-daemon".to_string(),
             }),
             Some(CliSymlinkStatus {
                 exists: state.cli_symlink_exists,
@@ -376,6 +445,82 @@ pub async fn import_credentials(
     }))
 }
 
+/// GET /api/onboard/browser-profiles - Discover browser profiles with AI service cookies
+///
+/// Scans installed browsers for profiles that contain active AI service sessions
+/// (ChatGPT, Claude, Gemini, Grok). Only profiles with at least one active
+/// service are returned.
+#[utoipa::path(
+    get,
+    path = "/api/onboard/browser-profiles",
+    responses(
+        (status = 200, description = "Browser profiles discovered", body = BrowserProfilesResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn get_browser_profiles() -> ServerResult<Json<BrowserProfilesResponse>> {
+    let detected = ah_core::onboard::detect_browser_profiles();
+
+    let profiles = detected
+        .into_iter()
+        .map(|p| BrowserProfileInfo {
+            browser_name: p.browser_name,
+            profile_name: p.profile_name,
+            profile_path: p.profile_path.to_string_lossy().to_string(),
+            services: p
+                .services
+                .into_iter()
+                .map(|s| ServiceInfo {
+                    service: s.service,
+                    has_cookies: s.has_cookies,
+                })
+                .collect(),
+        })
+        .collect();
+
+    Ok(Json(BrowserProfilesResponse { profiles }))
+}
+
+/// POST /api/onboard/migrate-cookies - Migrate browser cookies to agent profile
+///
+/// Copies AI service session cookies from the specified browser profiles into
+/// the agent browser profile for use by coding agents.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/migrate-cookies",
+    request_body = MigrateCookiesRequest,
+    responses(
+        (status = 200, description = "Migration completed", body = MigrateCookiesResponse),
+        (status = 400, description = "Invalid request")
+    ),
+    tag = "onboarding"
+)]
+pub async fn migrate_cookies(
+    Json(req): Json<MigrateCookiesRequest>,
+) -> ServerResult<Json<MigrateCookiesResponse>> {
+    let mut results = Vec::new();
+
+    for path_str in &req.profile_paths {
+        let path = std::path::PathBuf::from(path_str);
+        match ah_core::onboard::migrate_browser_cookies(&path) {
+            Ok(result) => results.push(MigrationResultInfo {
+                source: result.source,
+                cookies_written: result.cookies_written,
+                cookies_skipped: result.cookies_skipped,
+                warnings: result.warnings,
+            }),
+            Err(e) => results.push(MigrationResultInfo {
+                source: path_str.clone(),
+                cookies_written: 0,
+                cookies_skipped: 0,
+                warnings: vec![format!("Migration failed: {e}")],
+            }),
+        }
+    }
+
+    Ok(Json(MigrateCookiesResponse { results }))
+}
+
 /// POST /api/onboard/complete - Mark onboarding as completed
 ///
 /// Records that the onboarding process has been completed successfully.
@@ -394,4 +539,34 @@ pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
         success: true,
         onboarding_completed_at: chrono::Utc::now().to_rfc3339(),
     }))
+}
+
+/// POST /api/onboard/enable-fskit - Enable the FSKit extension
+///
+/// Enables the AgentHarborFS FSKit extension by writing to the enabledModules
+/// plist and signaling fskit_agent. This replaces the broken
+/// OSSystemExtensionManager approach. No admin privileges required.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/enable-fskit",
+    responses(
+        (status = 200, description = "FSKit enablement result", body = EnableFskitResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn enable_fskit() -> ServerResult<Json<EnableFskitResponse>> {
+    match agentfs::modes::enable_fskit_extension() {
+        Ok(newly_enabled) => Ok(Json(EnableFskitResponse {
+            success: true,
+            newly_enabled,
+            activated: agentfs::modes::is_fskit_extension_active(),
+            error: None,
+        })),
+        Err(e) => Ok(Json(EnableFskitResponse {
+            success: false,
+            newly_enabled: false,
+            activated: false,
+            error: Some(e.to_string()),
+        })),
+    }
 }

@@ -143,8 +143,39 @@ fi
 
 echo ""
 
+# Check FUSE/AgentFS status
+echo "FUSE/AgentFS Status:"
+if [ -f "$FUSE_PID_FILE" ]; then
+  FUSE_PID=$(cat "$FUSE_PID_FILE" 2>/dev/null || echo "")
+  if [ -n "$FUSE_PID" ] && kill -0 "$FUSE_PID" 2>/dev/null; then
+    echo "  ✅ FUSE host process running (PID $FUSE_PID)"
+  else
+    echo "  ❌ FUSE host process not running (stale PID file)"
+  fi
+else
+  echo "  ❌ FUSE host PID file missing"
+fi
+
+if mount | grep -q "$FUSE_MOUNT_POINT"; then
+  echo "  ✅ FUSE filesystem mounted at $FUSE_MOUNT_POINT"
+  if [ -w "$FUSE_MOUNT_POINT" ]; then
+    echo "  ✅ Mount point is writable"
+  else
+    echo "  ❌ Mount point is not writable"
+  fi
+  if [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+    echo "  ✅ Control file accessible"
+  else
+    echo "  ❌ Control file not accessible"
+  fi
+else
+  echo "  ❌ FUSE filesystem not mounted"
+fi
+
+echo ""
+
 # Check FSKit/AgentFS status (macOS only)
-echo "FSKit/AgentFS Status:"
+echo "FSKit/AgentFS InMemory Status:"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "  ✅ Running on macOS"
 
@@ -200,11 +231,50 @@ fi
 
 echo ""
 
+# Check FSKit/AgentFS BumpAllocator status (macOS only)
+echo "FSKit/AgentFS BumpAllocator Status:"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [ -f "$FSKIT_BUMP_FILE" ]; then
+    echo "  ✅ BumpAllocator backing file exists ($(du -h "$FSKIT_BUMP_FILE" | cut -f1))"
+  else
+    echo "  ❌ BumpAllocator backing file missing"
+  fi
+
+  if [ -f "$FSKIT_BUMP_DEVICE_FILE" ]; then
+    BUMP_DEVICE=$(cat "$FSKIT_BUMP_DEVICE_FILE" 2>/dev/null || echo "")
+    if [ -n "$BUMP_DEVICE" ] && diskutil info "$BUMP_DEVICE" >/dev/null 2>&1; then
+      echo "  ✅ BumpAllocator disk device $BUMP_DEVICE is attached"
+    else
+      echo "  ❌ BumpAllocator disk device not attached"
+    fi
+  else
+    echo "  ❌ BumpAllocator disk device file missing"
+  fi
+
+  if mount | grep -q "$FSKIT_BUMP_MOUNT_POINT"; then
+    echo "  ✅ BumpAllocator filesystem mounted at $FSKIT_BUMP_MOUNT_POINT"
+
+    if [ -w "$FSKIT_BUMP_MOUNT_POINT" ]; then
+      echo "  ✅ BumpAllocator mount point is writable"
+    else
+      echo "  ❌ BumpAllocator mount point is not writable"
+    fi
+  else
+    echo "  ❌ BumpAllocator filesystem not mounted"
+  fi
+else
+  echo "  ℹ️  FSKit BumpAllocator check skipped (not on macOS)"
+fi
+
+echo ""
+
 # Summary
 ZFS_READY=false
 BTRFS_READY=false
+FUSE_READY=false
 APFS_READY=false
 FSKIT_READY=false
+FSKIT_BUMP_READY=false
 
 if command -v zfs >/dev/null 2>&1 && zpool list "$ZFS_POOL" >/dev/null 2>&1 && zfs list "$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
   ZFS_READY=true
@@ -214,12 +284,20 @@ if command -v mkfs.btrfs >/dev/null 2>&1 && [ -b "$BTRFS_LOOP" ] && mountpoint -
   BTRFS_READY=true
 fi
 
+if [ -f "$FUSE_PID_FILE" ] && mount | grep -q "$FUSE_MOUNT_POINT" && [ -f "$FUSE_MOUNT_POINT/.agentfs/control" ]; then
+  FUSE_READY=true
+fi
+
 if [[ "$(uname -s)" == "Darwin" ]] && [ -f "$APFS_FILE" ] && hdiutil info | grep -q "$APFS_VOLNAME" && [ -d "/Volumes/$APFS_VOLNAME" ] && [ -w "/Volumes/$APFS_VOLNAME" ]; then
   APFS_READY=true
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]] && [ -f "$FSKIT_FILE" ] && [ -f "$FSKIT_DEVICE_FILE" ] && mount | grep -q "$FSKIT_MOUNT_POINT" && [ -w "$FSKIT_MOUNT_POINT" ]; then
   FSKIT_READY=true
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]] && [ -f "$FSKIT_BUMP_FILE" ] && [ -f "$FSKIT_BUMP_DEVICE_FILE" ] && mount | grep -q "$FSKIT_BUMP_MOUNT_POINT" && [ -w "$FSKIT_BUMP_MOUNT_POINT" ]; then
+  FSKIT_BUMP_READY=true
 fi
 
 echo "Summary:"
@@ -235,6 +313,12 @@ else
   echo "  ❌ Btrfs test filesystem not ready"
 fi
 
+if $FUSE_READY; then
+  echo "  ✅ FUSE/AgentFS test filesystem ready"
+else
+  echo "  ❌ FUSE/AgentFS test filesystem not ready"
+fi
+
 if [[ "$(uname -s)" == "Darwin" ]]; then
   if $APFS_READY; then
     echo "  ✅ APFS test filesystem ready"
@@ -243,13 +327,19 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   fi
 
   if $FSKIT_READY; then
-    echo "  ✅ FSKit/AgentFS test filesystem ready"
+    echo "  ✅ FSKit/AgentFS InMemory test filesystem ready"
   else
-    echo "  ❌ FSKit/AgentFS test filesystem not ready"
+    echo "  ❌ FSKit/AgentFS InMemory test filesystem not ready"
+  fi
+
+  if $FSKIT_BUMP_READY; then
+    echo "  ✅ FSKit/AgentFS BumpAllocator test filesystem ready"
+  else
+    echo "  ❌ FSKit/AgentFS BumpAllocator test filesystem not ready"
   fi
 fi
 
-if $ZFS_READY || $BTRFS_READY || $APFS_READY || $FSKIT_READY; then
+if $ZFS_READY || $BTRFS_READY || $FUSE_READY || $APFS_READY || $FSKIT_READY || $FSKIT_BUMP_READY; then
   echo ""
   echo "Test filesystems are ready! You can run ZFS/Btrfs/APFS/FSKit provider tests."
   exit 0

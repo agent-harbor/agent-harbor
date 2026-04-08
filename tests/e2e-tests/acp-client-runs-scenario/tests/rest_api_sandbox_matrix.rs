@@ -208,6 +208,11 @@ use tracing::{debug, info, warn};
 
 /// Initialize tracing for test output.
 fn init_tracing() {
+    // Disable OpenCode's default auth plugin downloads (bun add) which take ~20s
+    // and are unnecessary for test scenarios that use a local LLM proxy.
+    // SAFETY: called before spawning threads; test binary is single-threaded at init.
+    unsafe { std::env::set_var("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true") };
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -286,27 +291,34 @@ fn sandbox_config_with_network() -> SandboxConfig {
 
 /// Check if sandbox mode is available.
 ///
-/// The project uses its own sandbox implementation (sandbox-core) which uses Linux
-/// user namespaces. Since we control the test environment and user namespaces should
-/// be available, this function always returns true.
+/// Check whether the platform's sandbox provider is available.
 ///
-/// Per CLI.md, sandbox defaults to "local" mode which uses namespaces/seccomp on Linux.
-/// The sandbox is built into the project using Linux user namespaces (sandbox-core crate).
+/// Per CLI.md, sandbox defaults to "local" mode:
+/// - Linux: user namespaces / seccomp (sandbox-core crate)
+/// - macOS: Seatbelt profiles
+/// - Windows: Job Objects + interpose DLL (ah-sandbox-windows crate)
+///
+/// This must stay consistent with `TestFilesystemCapabilities::check_user_namespace_support()`
+/// in `test_filesystem_detection.rs`, which is the canonical availability check used by the
+/// sandboxed matrix runner.
 fn is_sandbox_available() -> bool {
-    // The sandbox implementation uses Linux user namespaces which should be available
-    // in our controlled test environment. If user namespaces are not available,
-    // the sandbox will fail at runtime with an appropriate error message.
     #[cfg(target_os = "linux")]
     {
         true
     }
     #[cfg(target_os = "macos")]
     {
-        true // macOS uses Seatbelt profiles
+        // macOS Seatbelt profiles don't support the Linux namespace-based
+        // network isolation tested here (e.g. /proc/net/route checks).
+        false
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
     {
-        false // Other platforms not supported
+        true // Windows Job Objects + interpose DLL
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
     }
 }
 
@@ -508,10 +520,6 @@ fn assert_session_completed(events: &[TestEvent], context: &str) {
 #[tokio::test]
 async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
-
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
     info!("Test workspace: {:?}", temp_dir.path());
@@ -628,9 +636,6 @@ async fn test_rest_api_working_copy_mode_in_place() -> Result<()> {
 #[tokio::test]
 async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
@@ -753,8 +758,10 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
     skip_in_ci_result!("Sandbox network isolation times out in CI runners");
+
     if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
+        warn!("SKIP: Sandbox network isolation test uses Linux-specific route checks");
+        return Ok(());
     }
 
     if !is_sandbox_available() {
@@ -776,11 +783,13 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     // Build harness with network-isolated sandbox via REST API
     // Use in_place working copy mode to avoid expensive workspace provisioning.
     // This test only verifies sandbox network isolation, not filesystem isolation.
-    // Timeout reduced to 15s since the network check is now instant (no external requests).
+    // On Windows, the sandbox path adds process-spawning overhead (ConPTY, ACP session,
+    // Job Object creation), so allow more time for events to arrive.
+    let event_timeout = if cfg!(windows) { 90 } else { 15 };
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
         .working_copy_mode("in_place")
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(event_timeout))
         .prompt("Check network configuration")
         .sandbox_config(sandbox_config_network_isolated())
         .build()
@@ -866,11 +875,13 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 /// making actual HTTP requests. This avoids hanging on DNS resolution or slow network
 /// connections.
 ///
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_tracing();
+
     if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
+        warn!("SKIP: Network check scenario uses Linux-specific route commands");
+        return Ok(());
     }
 
     let temp_dir = TempDir::new()?;
@@ -886,10 +897,13 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 
     // Build harness WITHOUT sandbox (disabled) via REST API
     // Note: Not setting sandbox_config means no sandbox
-    // Timeout reduced to 15s since the network check is now instant (no external requests).
+    // Timeout set to 30s to allow for agent startup, command execution, and shutdown.
+    // Use in_place working copy mode to avoid expensive workspace provisioning.
+    // This test only verifies network availability without sandbox, not filesystem isolation.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(15))
+        .working_copy_mode("in_place")
+        .timeout(Duration::from_secs(30))
         .prompt("Check network configuration")
         .build()
         .await
@@ -971,9 +985,6 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 #[tokio::test]
 async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
 
     if !is_sandbox_available() {
         warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
@@ -1073,9 +1084,6 @@ async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
 #[tokio::test]
 async fn test_rest_api_event_delivery() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
@@ -1164,9 +1172,6 @@ async fn test_rest_api_event_delivery() -> Result<()> {
 #[tokio::test]
 async fn test_report_matrix_capabilities() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server tests not supported on Windows");
-    }
 
     info!("=== REST API Sandbox Matrix Capabilities ===");
     info!("");
@@ -1224,9 +1229,6 @@ async fn test_report_matrix_capabilities() {
 #[tokio::test]
 async fn test_rest_api_configuration_matrix() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
 
     let temp_base = TempDir::new()?;
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
@@ -1669,9 +1671,6 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
 #[tokio::test]
 async fn test_rest_api_fs_verification_comprehensive() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;
@@ -1778,9 +1777,6 @@ async fn test_rest_api_fs_verification_comprehensive() -> Result<()> {
 #[tokio::test]
 async fn test_rest_api_agent_type_discovery() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
 
     // Use comprehensive capability detection
     let caps = TestFilesystemCapabilities::detect();
@@ -1851,9 +1847,6 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
     use tokio::task::LocalSet;
 
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     ci_skip_tracker::skip_if_binary_unavailable!(
         "llm-api-proxy",
         "Requires llm-api-proxy for LLM response simulation"
@@ -2001,9 +1994,6 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
 /// - Scenario file at scenarios/fs_verification/write_marker.yaml
 #[tokio::test]
 async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     use acp_client_runs_scenario::agent_types::AgentType;
 
     init_tracing();
@@ -2041,25 +2031,48 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 
     let mut passed = 0;
     let mut failed = 0;
+    // Track workspaces created on the test filesystem for cleanup
+    let mut test_root_workspaces: Vec<PathBuf> = vec![];
 
     for mode in modes_to_test {
         info!("--- Testing mode: {} ---", mode);
 
-        let temp_dir = TempDir::new()?;
-        init_git_repo(temp_dir.path())?;
+        // For "snapshot" mode, the workspace must be on the test filesystem
+        // (ZFS/Btrfs) because the daemon restricts snapshot operations to
+        // allowed datasets. Regular /tmp is on the host root filesystem.
+        let (temp_dir, working_dir) = if mode == "snapshot" {
+            if let Some(ref root) = caps.test_root {
+                let ws = root.join(format!("mock_agent_snapshot_{}", std::process::id()));
+                std::fs::create_dir_all(&ws)?;
+                test_root_workspaces.push(ws.clone());
+                (None, ws)
+            } else {
+                warn!(
+                    "Mode {}: Skipping - no test filesystem root configured",
+                    mode
+                );
+                continue;
+            }
+        } else {
+            let td = TempDir::new()?;
+            let wd = td.path().to_path_buf();
+            (Some(td), wd)
+        };
+        init_git_repo(&working_dir)?;
 
         // Mock-agent can be specified directly as a command
         let agent_command = format!("mock-agent --scenario {}", scenario_path.display());
 
-        let cleanup_verifier = CleanupVerifier::capture_before(Some(temp_dir.path()), mode);
+        let cleanup_verifier = CleanupVerifier::capture_before(Some(&working_dir), mode);
 
         let harness_result = RestTaskHarnessBuilder::new_real_agent(&agent_command)
-            .working_dir(temp_dir.path().to_path_buf())
+            .working_dir(working_dir.clone())
             .timeout(Duration::from_secs(60))
             .prompt("Create a file named .fs_test_marker with content 'test'")
             .working_copy_mode(mode)
             .build()
             .await;
+        let _temp_dir = temp_dir; // keep alive until after build
 
         let mut harness = match harness_result {
             Ok(h) => h,
@@ -2081,7 +2094,7 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 
                 // Verify isolation for non-in_place modes
                 if mode != "in_place" {
-                    let verifier = FsVerifier::new(temp_dir.path(), temp_dir.path(), mode);
+                    let verifier = FsVerifier::new(&working_dir, &working_dir, mode);
                     if let Err(e) = verifier.verify_write_isolation(".fs_test_marker") {
                         warn!("Mode {}: Isolation verification failed - {}", mode, e);
                     }
@@ -2104,6 +2117,19 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
                 warn!("Mode {}: Failed to send prompt - {}", mode, e);
                 let _ = harness.cleanup().await;
                 failed += 1;
+            }
+        }
+    }
+
+    // Clean up workspaces created on the test filesystem
+    for workspace in &test_root_workspaces {
+        if workspace.exists() {
+            if let Err(e) = std::fs::remove_dir_all(workspace) {
+                warn!(
+                    "Failed to clean up test workspace {}: {}",
+                    workspace.display(),
+                    e
+                );
             }
         }
     }
@@ -2171,9 +2197,6 @@ fn test_real_agents_via_rest_api() {
 }
 
 async fn test_real_agents_via_rest_api_inner() -> Result<()> {
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("REST server tests not supported on Windows");
-    }
     ci_skip_tracker::skip_if_binary_unavailable!(
         "llm-api-proxy",
         "Requires llm-api-proxy for LLM response simulation"

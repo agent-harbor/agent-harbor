@@ -7,34 +7,18 @@ import { test, expect, _electron as electron } from '@playwright/test';
 import { ElectronApplication, Page } from 'playwright';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'node:module';
-import { spawn, ChildProcess } from 'child_process';
+import { resolveElectronExecutable } from './helpers/electron-path';
+import { spawnMockServer, type MockServer } from './helpers/mock-server';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const require = createRequire(import.meta.url);
 
 // Chromium flags needed for headless CI environments (NixOS runners)
 const ciChromiumArgs = process.env.CI
   ? ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-zygote']
   : [];
 
-let mockServer: ChildProcess | null = null;
-
-/**
- * Resolve Electron executable using Node's module resolver (PnP-aware)
- * This matches the approach used in vite.config.ts
- */
-function resolveElectronExecutable(): string | undefined {
-  try {
-    // Electron package exports the binary path as a string
-    const binPath = require('electron') as unknown as string;
-    return binPath;
-  } catch {
-    return undefined;
-  }
-}
-
+let mockServer: MockServer;
 let electronApp: ElectronApplication;
 let page: Page;
 const errors: string[] = [];
@@ -42,33 +26,8 @@ const warnings: string[] = [];
 
 test.beforeAll(async () => {
   console.log('Starting mock server...');
-  // Start mock server using node directly (avoids yarn workspace issues)
-  const mockServerPath = join(__dirname, '../../webui/mock-server');
-  const mockServerScript = join(mockServerPath, 'dist/index.js');
-  mockServer = spawn('node', [mockServerScript], {
-    cwd: mockServerPath,
-    stdio: 'inherit',
-    env: { ...process.env, QUIET_MODE: 'true' },
-  });
-
-  // Wait for mock server to be ready
-  console.log('Waiting for mock server...');
-  const maxRetries = 30;
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      const response = await fetch('http://localhost:3001/health');
-      if (response.ok) {
-        console.log('Mock server is ready!');
-        break;
-      }
-    } catch {
-      // Server not ready yet
-    }
-    await new Promise(resolve => setTimeout(resolve, 100));
-    if (i === maxRetries - 1) {
-      throw new Error('Mock server failed to start after 3 seconds');
-    }
-  }
+  mockServer = await spawnMockServer();
+  console.log(`Mock server is ready on port ${mockServer.port}`);
 
   const electronExecutable = resolveElectronExecutable();
 
@@ -86,7 +45,7 @@ test.beforeAll(async () => {
       ...process.env,
       NODE_ENV: 'test',
       // Point Electron to the mock server instead of trying to start ah webui subprocess
-      WEBUI_URL: 'http://localhost:3001',
+      WEBUI_URL: mockServer.url,
     },
   });
 
@@ -117,12 +76,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await electronApp.close();
-
-  // Stop mock server
-  if (mockServer) {
-    mockServer.kill();
-    mockServer = null;
-  }
+  mockServer.kill();
 });
 
 test('should launch electron app', async () => {

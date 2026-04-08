@@ -49,6 +49,12 @@ pub fn build_branch_list_request() -> agentfs_proto::Request {
 }
 
 #[cfg(feature = "agentfs")]
+/// Build a branch delete request
+pub fn build_branch_delete_request(branch: String, force: bool) -> agentfs_proto::Request {
+    agentfs_proto::Request::branch_delete(branch, force)
+}
+
+#[cfg(feature = "agentfs")]
 /// Build an interpose get request
 pub fn build_interpose_get_request(key: String) -> agentfs_proto::Request {
     agentfs_proto::Request::interpose_setget(key, None)
@@ -65,6 +71,8 @@ pub fn build_interpose_set_request(key: String, value: String) -> agentfs_proto:
 pub enum ControlTransport {
     #[cfg(unix)]
     Fuse { mount_point: PathBuf },
+    #[cfg(target_os = "macos")]
+    FSKit { mount_point: PathBuf },
     #[cfg(windows)]
     WinFsp { volume_path: String },
 }
@@ -90,6 +98,14 @@ impl ControlTransport {
             })
         }
     }
+
+    /// Create an FSKit xattr-based transport (macOS only).
+    /// Uses setxattr/getxattr on `<mount>/.agentfs/control` with the
+    /// `user.afs.rpc` extended attribute for SSZ-encoded RPC.
+    #[cfg(target_os = "macos")]
+    pub fn new_fskit(mount_point: PathBuf) -> Result<Self> {
+        Ok(ControlTransport::FSKit { mount_point })
+    }
 }
 
 /// Send a control request to the AgentFS adapter
@@ -102,6 +118,10 @@ pub async fn send_control_request(
         #[cfg(unix)]
         ControlTransport::Fuse { mount_point } => {
             send_fuse_control_request(mount_point, request).await
+        }
+        #[cfg(target_os = "macos")]
+        ControlTransport::FSKit { mount_point } => {
+            send_fskit_control_request(mount_point, request).await
         }
         #[cfg(windows)]
         ControlTransport::WinFsp { volume_path } => {
@@ -199,6 +219,110 @@ async fn send_fuse_control_request(
         .map_err(|e| anyhow!("Failed to decode SSZ response: {:?}", e))?;
 
     Ok(response)
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+async fn send_fskit_control_request(
+    mount_point: PathBuf,
+    request: Request,
+) -> Result<agentfs_proto::Response> {
+    use std::ffi::CString;
+
+    // Path to the control file
+    let control_path = mount_point.join(".agentfs").join("control");
+
+    if !control_path.exists() {
+        return Err(anyhow!(
+            "AgentFS control file not found at {:?}. \
+             The filesystem must be mounted before issuing control operations.",
+            control_path
+        ));
+    }
+
+    // Encode request to SSZ with 4-byte LE length prefix
+    let request_bytes = request.as_ssz_bytes();
+    let mut buffer = Vec::with_capacity(4 + request_bytes.len());
+    buffer.extend_from_slice(&(request_bytes.len() as u32).to_le_bytes());
+    buffer.extend_from_slice(&request_bytes);
+
+    let c_path = CString::new(
+        control_path
+            .to_str()
+            .ok_or_else(|| anyhow!("control path is not valid UTF-8"))?,
+    )?;
+    let c_xattr_name = CString::new("user.afs.rpc")?;
+
+    // Set the xattr with the request payload
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_xattr_name.as_ptr(),
+            buffer.as_ptr() as *const libc::c_void,
+            buffer.len(),
+            0, // position (macOS-specific, unused)
+            0, // options
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!("setxattr on control file failed: {}", err));
+    }
+
+    // Read back the response via getxattr.
+    // First, query the size by passing a null buffer.
+    let size = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_xattr_name.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0, // position
+            0, // options
+        )
+    };
+    if size < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!(
+            "getxattr size query on control file failed: {}",
+            err
+        ));
+    }
+
+    let size = size as usize;
+    let mut resp_buf = vec![0u8; size];
+    let read = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_xattr_name.as_ptr(),
+            resp_buf.as_mut_ptr() as *mut libc::c_void,
+            size,
+            0, // position
+            0, // options
+        )
+    };
+    if read < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!("getxattr read on control file failed: {}", err));
+    }
+    let read = read as usize;
+    resp_buf.truncate(read);
+
+    // Decode framed response: 4-byte LE length + SSZ
+    if resp_buf.len() < 4 {
+        return Err(anyhow!(
+            "control response truncated ({} bytes)",
+            resp_buf.len()
+        ));
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&resp_buf[..4]);
+    let response_len = u32::from_le_bytes(len_bytes) as usize;
+    if response_len == 0 || 4 + response_len > resp_buf.len() {
+        return Err(anyhow!("invalid response length {}", response_len));
+    }
+
+    Response::from_ssz_bytes(&resp_buf[4..4 + response_len])
+        .map_err(|e| anyhow!("Failed to decode SSZ response: {:?}", e))
 }
 
 #[cfg(all(feature = "agentfs", windows))]

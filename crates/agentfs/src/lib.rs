@@ -67,9 +67,11 @@
 pub mod capability;
 pub mod config;
 pub mod error;
+pub mod hdiutil;
 pub mod mode;
 pub mod modes;
 pub mod output;
+pub mod pool;
 pub mod transport;
 
 // Re-export key types at crate root for convenience

@@ -16,10 +16,10 @@ expression: snapshot
 ║  ╰───────│   Devcontainer Path/Tag     :                            │ ─ Focus variants                      │ ──────╯  ║
 ║──────────│   Allow Egress              : no                         │ T Launch in new tab and focus         │ ator: all║
 ║          │   Allow Containers          : no                         │ S Launch in split view and focus      │          ║
-║          │   Allow VMs                 : no                         │ H Launch in horizontal split and focu │          ║
-║          │   Allow Web Search          : no                         │ V Launch in vertical split and focus  │          ║
-║          │                                                          │                                       │          ║
-║          │ Agent Configuration                                      │                                       │          ║
+║ ╭Task 0──│   Allow VMs                 : no                         │ H Launch in horizontal split and focu │ ───────╮ ║
+║ │        │   Allow Web Search          : no                         │ V Launch in vertical split and focus  │        │ ║
+║ │        │                                                          │                                       │        │ ║
+║ ╰─● Runni│ Agent Configuration                                      │                                       │ ───────╯ ║
 ║          │                                                          │                                       │          ║
 ║          │   Interactive Mode          : yes                        │                                       │          ║
 ║          │   Output Format             : text                       │                                       │          ║

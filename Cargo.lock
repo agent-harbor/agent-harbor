@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
+ "agentfs",
  "ah-agents",
  "ah-cli",
  "ah-config-types",
@@ -40,6 +41,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "shell-escape",
+ "shell-words",
  "stuck-binaries",
  "tempfile",
  "thiserror 1.0.69",
@@ -134,6 +136,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-browser-profiles-utils"
+version = "0.2.0"
+dependencies = [
+ "agent-browser-profiles",
+ "browser-credentials-migration",
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "agent-client-protocol"
 version = "0.4.7"
 source = "git+https://github.com/blocksense-network/acp-rust-sdk?branch=agent-harbor#ec9818e93ec9421709c178bbb8cd0526c96d7d3c"
@@ -198,9 +212,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
+ "dirs 5.0.1",
  "libc",
  "rstest",
  "sandbox-core",
+ "serde",
  "serde_json",
  "serial_test",
  "tempfile",
@@ -277,12 +293,16 @@ dependencies = [
  "anyhow",
  "hex",
  "libc",
+ "memmap2",
  "mockall 0.13.1",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
+ "toml 0.8.23",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -370,6 +390,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -627,6 +648,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-ipc",
  "ah-logging",
  "ah-recorder",
  "ah-repo",
@@ -680,7 +702,9 @@ name = "ah-cli"
 version = "0.2.0"
 dependencies = [
  "agent-browser-profiles",
+ "agent-browser-profiles-utils",
  "agent-client-protocol",
+ "agentfs",
  "agentfs-proto",
  "ah-access-pointd",
  "ah-acp-bridge",
@@ -701,6 +725,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-fs-snapshots-zfs",
  "ah-identity-provider",
+ "ah-ipc",
  "ah-local-db",
  "ah-logging",
  "ah-macos-launcher",
@@ -714,6 +739,7 @@ dependencies = [
  "ah-rest-mock-client",
  "ah-rest-server",
  "ah-sandbox-macos",
+ "ah-sandbox-windows",
  "ah-scenario-format",
  "ah-snapshot-service",
  "ah-ssh-bridge",
@@ -725,6 +751,7 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "atty",
+ "browser-credentials-migration",
  "bytes",
  "chrono",
  "ci-skip-tracker",
@@ -743,6 +770,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "nix 0.30.1",
+ "nucleo-matcher",
  "prost",
  "prost-types",
  "quinn",
@@ -967,6 +995,7 @@ dependencies = [
 name = "ah-core"
 version = "0.2.0"
 dependencies = [
+ "agent-browser-profiles",
  "ah-command-trace-proto",
  "ah-domain-types",
  "ah-fs-snapshots-traits",
@@ -982,6 +1011,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "browser-credentials-migration",
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
@@ -1231,6 +1261,7 @@ dependencies = [
  "futures",
  "hex",
  "libc",
+ "libsystemd",
  "nix 0.29.0",
  "once_cell",
  "serde",
@@ -1467,6 +1498,7 @@ dependencies = [
 name = "ah-mux"
 version = "0.2.0"
 dependencies = [
+ "ah-mux-ah",
  "ah-mux-core",
  "anyhow",
  "async-trait",
@@ -1488,6 +1520,25 @@ dependencies = [
  "tracing-subscriber",
  "vt100",
  "which 7.0.3",
+]
+
+[[package]]
+name = "ah-mux-ah"
+version = "0.2.0"
+dependencies = [
+ "ah-mux-core",
+ "crossterm 0.28.1",
+ "insta",
+ "libc",
+ "nix 0.30.1",
+ "ratatui 0.29.0",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-test",
+ "tracing",
+ "uuid",
+ "vt100",
 ]
 
 [[package]]
@@ -1538,6 +1589,7 @@ version = "0.2.0"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-ipc",
  "anyhow",
  "brotli",
  "byteorder",
@@ -1731,6 +1783,7 @@ name = "ah-rest-server"
 version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
+ "agentfs",
  "ah-access-pointd",
  "ah-acp-bridge",
  "ah-agents",
@@ -1741,6 +1794,7 @@ dependencies = [
  "ah-domain-types",
  "ah-followerd",
  "ah-fs-snapshots",
+ "ah-ipc",
  "ah-local-db",
  "ah-logging",
  "ah-repo",
@@ -1760,6 +1814,7 @@ dependencies = [
  "ci-skip-tracker",
  "clap",
  "dashmap 6.1.0",
+ "dunce",
  "ethereum_ssz",
  "futures",
  "hyper 1.8.1",
@@ -1810,6 +1865,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-sandbox-interpose-shim"
+version = "0.2.0"
+dependencies = [
+ "ah-sandbox-supervisor-proto",
+ "ctor",
+ "detours-rs",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "stackable-hooks",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-sandbox-linux"
 version = "0.2.0"
 dependencies = [
@@ -1831,6 +1900,45 @@ dependencies = [
  "nix 0.30.1",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "ah-sandbox-supervisor-proto"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ah-sandbox-windows"
+version = "0.2.0"
+dependencies = [
+ "ah-proc-contain",
+ "ah-sandbox",
+ "ah-sandbox-supervisor-proto",
+ "async-trait",
+ "detours-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "ah-sandbox-windows-e2e-tests"
+version = "0.2.0"
+dependencies = [
+ "ah-sandbox-supervisor-proto",
+ "ah-sandbox-windows",
+ "detours-rs",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3448,6 +3556,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser-credentials-migration"
+version = "0.2.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "bstr"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3540,6 +3660,7 @@ dependencies = [
  "clap",
  "fs2",
  "glob",
+ "libc",
  "libtest-mimic",
  "predicates",
  "serde",
@@ -4249,6 +4370,7 @@ checksum = "829d955a0bb380ef178a640b91779e3987da38c9aea133b20614cfed8cdea9c6"
 dependencies = [
  "bitflags 2.11.0",
  "crossterm_winapi",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 0.38.44",
@@ -7022,6 +7144,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "libsystemd"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c97a761fc86953c5b885422b22c891dbf5bcb9dcc99d0110d6ce4c052759f0"
+dependencies = [
+ "hmac",
+ "libc",
+ "log",
+ "nix 0.29.0",
+ "nom 8.0.0",
+ "once_cell",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "uuid",
+]
+
+[[package]]
 name = "libtest-mimic"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7222,6 +7362,15 @@ name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
+
+[[package]]
+name = "memmap2"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "714098028fe011992e1c3962653c96b2d578c4b4bce9036e15ff220319b1e0e3"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "memoffset"
@@ -10315,6 +10464,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "session-browser"
+version = "0.2.0"
+dependencies = [
+ "ah-agents",
+ "ah-core",
+ "anyhow",
+ "chrono",
+ "crossterm 0.28.1",
+ "dirs 5.0.1",
+ "ratatui 0.29.0",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
@@ -13503,6 +13672,34 @@ dependencies = [
  "libc",
  "system-deps",
  "zeromq-src",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.0.16+zstd.1.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

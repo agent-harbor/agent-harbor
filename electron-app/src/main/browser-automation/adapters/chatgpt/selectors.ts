@@ -100,9 +100,10 @@ export const chatGptAuthSelectors = {
     'nav[aria-label="Chat history"]',
     'a[href="/deep-research"]',
     '[data-testid="profile-button"]',
+    '[data-testid="accounts-profile-button"]',
     'img[alt*="User"]',
     'button[aria-label="Open profile menu"]',
-    'button[aria-label*="profile"]',
+    '[role="button"][aria-label="Open profile menu"]',
   ],
 
   /**

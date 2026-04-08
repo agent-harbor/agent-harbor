@@ -25,7 +25,7 @@ use ah_domain_types::fs_snapshots::WorkingCopyMode;
 use ah_domain_types::starting_point::{BuildConfig, StartingPointKind};
 use ah_fs_snapshots::ZfsProvider;
 use ah_starting_point::{HostFsStartingPointProvider, StartingPointProvider};
-use fs_snapshots_test_harness::zfs::{ZfsHarnessEnvironment, zfs_available, zfs_is_root};
+use fs_snapshots_test_harness::zfs::{self, zfs_available};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -80,14 +80,17 @@ fn run_git(dir: &Path, args: &[&str]) {
 /// Check runtime ZFS prerequisites and return `true` if the test should
 /// proceed. On skip, prints a reason to stdout so it appears in `--nocapture`.
 fn can_run_zfs_test() -> bool {
-    if !zfs_is_root() {
-        let _ = writeln!(io::stdout(), "Skipping ZFS test: requires root privileges");
-        return false;
-    }
     if !zfs_available() {
         let _ = writeln!(
             io::stdout(),
             "Skipping ZFS test: ZFS tooling (zfs/zpool) not available"
+        );
+        return false;
+    }
+    if zfs::get_zfs_test_mount_point().is_err() {
+        let _ = writeln!(
+            io::stdout(),
+            "Skipping ZFS test: shared test filesystem not available. Run 'just create-test-filesystems'"
         );
         return false;
     }
@@ -105,17 +108,14 @@ async fn test_host_fs_provider_list_zfs() {
         return;
     }
 
-    let mut env = ZfsHarnessEnvironment::new().expect("create ZFS harness");
-    let mount_point = match env.create_zfs_test_pool("sp_zfs_list", 100) {
-        Ok(p) => p,
+    let child = match zfs::TestZfsChildDataset::new("sp_zfs_list") {
+        Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping ZFS test: failed to create test pool: {e}"
-            );
+            let _ = writeln!(io::stdout(), "Skipping ZFS test: {e}");
             return;
         }
     };
+    let mount_point = child.mount_point.clone();
 
     let commit = init_git_repo(&mount_point);
     let repo_url = mount_point.to_str().unwrap();
@@ -141,17 +141,14 @@ async fn test_host_fs_provider_create_clean_clone_zfs() {
         return;
     }
 
-    let mut env = ZfsHarnessEnvironment::new().expect("create ZFS harness");
-    let mount_point = match env.create_zfs_test_pool("sp_zfs_clone", 100) {
-        Ok(p) => p,
+    let child = match zfs::TestZfsChildDataset::new("sp_zfs_clone") {
+        Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping ZFS test: failed to create test pool: {e}"
-            );
+            let _ = writeln!(io::stdout(), "Skipping ZFS test: {e}");
             return;
         }
     };
+    let mount_point = child.mount_point.clone();
 
     let commit = init_git_repo(&mount_point);
     let repo_url = mount_point.to_str().unwrap();
@@ -180,17 +177,14 @@ async fn test_host_fs_provider_create_clean_build_zfs() {
         return;
     }
 
-    let mut env = ZfsHarnessEnvironment::new().expect("create ZFS harness");
-    let mount_point = match env.create_zfs_test_pool("sp_zfs_build", 100) {
-        Ok(p) => p,
+    let child = match zfs::TestZfsChildDataset::new("sp_zfs_build") {
+        Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping ZFS test: failed to create test pool: {e}"
-            );
+            let _ = writeln!(io::stdout(), "Skipping ZFS test: {e}");
             return;
         }
     };
+    let mount_point = child.mount_point.clone();
 
     let commit = init_git_repo(&mount_point);
     let repo_url = mount_point.to_str().unwrap();
@@ -217,17 +211,14 @@ async fn test_host_fs_provider_prepare_workspace_zfs() {
         return;
     }
 
-    let mut env = ZfsHarnessEnvironment::new().expect("create ZFS harness");
-    let mount_point = match env.create_zfs_test_pool("sp_zfs_ws", 100) {
-        Ok(p) => p,
+    let child = match zfs::TestZfsChildDataset::new("sp_zfs_ws") {
+        Ok(c) => c,
         Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping ZFS test: failed to create test pool: {e}"
-            );
+            let _ = writeln!(io::stdout(), "Skipping ZFS test: {e}");
             return;
         }
     };
+    let mount_point = child.mount_point.clone();
 
     let commit = init_git_repo(&mount_point);
     let repo_url = mount_point.to_str().unwrap();

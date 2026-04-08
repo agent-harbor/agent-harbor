@@ -126,6 +126,15 @@ impl DaemonClient {
         })?;
         let mut stream = stream;
 
+        // Set timeouts to avoid hanging indefinitely on unresponsive daemons
+        let timeout = Some(std::time::Duration::from_secs(5));
+        stream.set_read_timeout(timeout).map_err(|e| {
+            DaemonError::ConnectionError(format!("Failed to set read timeout: {}", e))
+        })?;
+        stream.set_write_timeout(timeout).map_err(|e| {
+            DaemonError::ConnectionError(format!("Failed to set write timeout: {}", e))
+        })?;
+
         // Encode request as SSZ bytes and hex
         let request_bytes = request.as_ssz_bytes();
         let request_hex = hex::encode(&request_bytes);

@@ -49,6 +49,9 @@ let package = Package(
                 // Link single unified library to avoid duplicate symbols
                 // See: https://mozilla.github.io/application-services/book/design/swift-package-manager.html
                 .linkedLibrary("agentfs_fskit_unified"),
+                // Use NSExtensionMain as entry point (required for ExtensionKit extensions)
+                // Without this, the extension exits immediately after initialization
+                .unsafeFlags(["-Xlinker", "-e", "-Xlinker", "_NSExtensionMain"]),
             ]
         )
     ]

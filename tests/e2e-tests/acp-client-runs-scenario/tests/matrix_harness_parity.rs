@@ -58,6 +58,11 @@ use tracing::info;
 
 /// Initialize logging for tests
 fn init_logging() {
+    // Disable OpenCode's default auth plugin downloads (bun add) which take ~20s
+    // and are unnecessary for test scenarios that use a local LLM proxy.
+    // SAFETY: called before spawning threads; test binary is single-threaded at init.
+    unsafe { std::env::set_var("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true") };
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -111,9 +116,6 @@ fn scenarios_dir() -> PathBuf {
 /// 3. Event parity check passes across all successful harnesses
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_simple_text() -> Result<()> {
-    if cfg!(windows) {
-        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
-    }
     init_logging();
     info!("Test: matrix_harness_parity_simple_text");
 
@@ -229,9 +231,6 @@ async fn matrix_harness_parity_simple_text() -> Result<()> {
 /// 4. All harnesses report the same tool calls in the same order
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_tool_call() -> Result<()> {
-    if cfg!(windows) {
-        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
-    }
     init_logging();
     info!("Test: matrix_harness_parity_tool_call");
 
@@ -737,9 +736,6 @@ fn check_event_parity(
 /// - Tool execution should produce same side-effects
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
-    if cfg!(windows) {
-        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
-    }
     init_logging();
     info!("Test: matrix_harness_parity_with_tool_execution (M5)");
 
@@ -844,9 +840,6 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
 /// - Both harnesses should produce identical files
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_terminal_execution() -> Result<()> {
-    if cfg!(windows) {
-        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
-    }
     init_logging();
     info!("Test: matrix_harness_parity_terminal_execution (M5)");
 

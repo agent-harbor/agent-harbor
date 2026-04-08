@@ -6,21 +6,25 @@
 use super::HealthFormatter;
 use super::guidance::{get_kitty_configuration_guidance, get_zellij_version_guidance};
 use crate::health::types::{
-    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+    AgentHealthStatus, BrowserProfilesHealth, FsSnapshotHealthStatus, ShellInfo,
+    TerminalEnvironmentInfo,
 };
 use std::collections::HashMap;
 
 /// Human-readable formatter for console output
-pub struct HumanReadableFormatter;
+#[allow(dead_code)]
+pub(crate) struct HumanReadableFormatter;
 
 impl HumanReadableFormatter {
     /// Format the complete health check report with header
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn format_full_report(
         &self,
         shell: Option<&ShellInfo>,
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
+        browser_profiles: Option<&BrowserProfilesHealth>,
         fs_snapshot: Option<&FsSnapshotHealthStatus>,
         with_credentials: bool,
     ) -> String {
@@ -31,6 +35,11 @@ impl HumanReadableFormatter {
 
         output.push_str(&self.format_terminal_info(shell, environments, multiplexers));
         output.push_str(&self.format_agents_summary(agents, with_credentials));
+
+        // Add browser profiles status if available
+        if let Some(bp_health) = browser_profiles {
+            output.push_str(&self.format_browser_profiles(bp_health));
+        }
 
         // Add FS snapshot status if available
         if let Some(fs_status) = fs_snapshot {
@@ -286,6 +295,72 @@ impl HealthFormatter for HumanReadableFormatter {
                     // Convert snake_case keys to human-readable labels
                     let label = key.replace('_', " ");
                     output.push_str(&format!("    {}: {}\n", label, value));
+                }
+            }
+        }
+
+        output.push('\n');
+        output
+    }
+
+    fn format_browser_profiles(&self, health: &BrowserProfilesHealth) -> String {
+        let mut output = String::new();
+
+        output.push_str(&format!("{:-<40}\n", ""));
+        output.push_str("🌐 Browser Profiles\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        if let Some(error) = &health.error {
+            output.push_str(&format!("❌ {}\n", error));
+            output.push('\n');
+            return output;
+        }
+
+        output.push_str(&format!("Base directory: {}\n", health.base_dir.display()));
+
+        if health.profiles.is_empty() {
+            output.push_str("❌ No browser profiles found\n");
+            output.push_str("  💡 Create one with: ah browser-profiles create default\n");
+            output.push('\n');
+            return output;
+        }
+
+        for profile in &health.profiles {
+            output.push_str(&format!("\nProfile: {}\n", profile.name));
+
+            if let Some(error) = &profile.error {
+                output.push_str(&format!("  ❌ Error: {}\n", error));
+                continue;
+            }
+
+            if profile.services.is_empty() {
+                output.push_str("  (no login expectations configured)\n");
+                continue;
+            }
+
+            for svc in &profile.services {
+                use crate::health::cookie_check::CookieVerification;
+
+                match &svc.cookie_status {
+                    CookieVerification::Verified => {
+                        if let Some(username) = &svc.username {
+                            output.push_str(&format!("  ✅ {} ({})\n", svc.service, username));
+                        } else {
+                            output.push_str(&format!("  ✅ {}\n", svc.service));
+                        }
+                    }
+                    CookieVerification::NoSessionCookies => {
+                        output.push_str(&format!(
+                            "  ⚠️  {} — no session cookies, login needed\n",
+                            svc.service
+                        ));
+                    }
+                    CookieVerification::NoCookieDb => {
+                        output.push_str(&format!("  ⚠️  {} — profile not yet used\n", svc.service));
+                    }
+                    CookieVerification::CookieDbError(msg) => {
+                        output.push_str(&format!("  ⚠️  {} — {}\n", svc.service, msg));
+                    }
                 }
             }
         }

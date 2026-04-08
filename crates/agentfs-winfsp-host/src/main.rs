@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use std::path::PathBuf;
 
 #[cfg(target_os = "windows")]
 use {
@@ -16,7 +17,7 @@ use {
     ssz::{Decode, Encode},
     std::{
         ffi::c_void,
-        path::{Component, Path, PathBuf},
+        path::{Component, Path},
         sync::{Arc, Mutex},
     },
     tracing::{error, info},
@@ -51,6 +52,10 @@ use windows_sys::Win32::{
 struct Args {
     /// Drive letter to mount (e.g. X:)
     mount_point: String,
+    /// Path to a JSON config file (agentfs_core::FsConfig).
+    /// When omitted, built-in defaults are used.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[cfg(target_os = "windows")]
@@ -67,6 +72,7 @@ enum ResolvedPath {
     BranchPath(BranchId, PathBuf),
     ControlDir,
     ControlFile,
+    WorkspacePath(PathBuf),
     NotFound,
 }
 
@@ -168,7 +174,16 @@ fn resolve_winfsp_path(path: &Path) -> ResolvedPath {
         return ResolvedPath::NotFound;
     }
 
-    ResolvedPath::NotFound
+    // Paths outside branches/ and .agentfs/ live in the default workspace.
+    let mut ws_path = PathBuf::from("/");
+    for component in &components[start..] {
+        if let Component::Normal(s) = component {
+            ws_path.push(s);
+        } else {
+            return ResolvedPath::NotFound;
+        }
+    }
+    ResolvedPath::WorkspacePath(ws_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -176,7 +191,7 @@ impl AgentFsWinFsp {
     fn new(core: Arc<FsCore>) -> Self {
         Self {
             core,
-            volume_label: Mutex::new("AgentFS".to_string()),
+            volume_label: Mutex::new("AgentHarborFS".to_string()),
         }
     }
 
@@ -204,7 +219,7 @@ impl AgentFsWinFsp {
 
     fn get_client_pid(&self) -> PID {
         let pid = std::process::id();
-        self.core.register_process(pid, pid, 0, 0)
+        self.core.register_process_identity_simple(pid, 0, 0)
     }
 
     fn convert_open_options(
@@ -435,34 +450,83 @@ impl AgentFsWinFsp {
         }
     }
 
-    fn list_virtual_root(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_virtual_root(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
+        // Fixed virtual entries in sorted order.  When `marker` contains a
+        // name, skip all entries up to and including it (WinFSP resumes
+        // *after* the marker).
+        let virtual_entries: &[&str] = &[".agentfs", "branches"];
+        let start = Self::skip_past_marker(virtual_entries, marker);
 
-        let mut branches = DirInfo::<255>::new();
-        branches.set_name("branches")?;
-        branches.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-        if !branches.append_to_buffer(buffer, &mut cursor) {
-            return Ok(cursor);
+        for &name in &virtual_entries[start..] {
+            let mut entry = DirInfo::<255>::new();
+            entry.set_name(name)?;
+            entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
+            if !entry.append_to_buffer(buffer, &mut cursor) {
+                return Ok(cursor);
+            }
         }
 
-        let mut control = DirInfo::<255>::new();
-        control.set_name(".agentfs")?;
-        control.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
-        if !control.append_to_buffer(buffer, &mut cursor) {
-            return Ok(cursor);
+        // Also enumerate workspace root entries from FsCore.
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
+        let pid = self.get_client_pid();
+        if let Ok(dir_handle) = self.core.opendir(&pid, Path::new("/")) {
+            loop {
+                match self.core.readdir(&pid, dir_handle) {
+                    Ok(Some(ws_entry)) => {
+                        // Skip entries that duplicate virtual names.
+                        if ws_entry.name == ".agentfs" || ws_entry.name == "branches" {
+                            continue;
+                        }
+                        // Respect the marker: skip entries <= marker.
+                        if let Some(ref m) = marker_str {
+                            if ws_entry.name.as_str() <= m.as_ref() as &str {
+                                continue;
+                            }
+                        }
+                        let mut entry = DirInfo::<255>::new();
+                        if entry.set_name(&ws_entry.name).is_err() {
+                            continue;
+                        }
+                        let f = entry.file_info_mut();
+                        f.file_attributes = if ws_entry.is_dir {
+                            FILE_ATTRIBUTE_DIRECTORY
+                        } else {
+                            FILE_ATTRIBUTE_ARCHIVE
+                        };
+                        f.file_size = ws_entry.len;
+                        f.allocation_size = ws_entry.len;
+                        if !entry.append_to_buffer(buffer, &mut cursor) {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            let _ = self.core.close(&pid, dir_handle);
         }
 
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
     }
 
-    fn list_branches(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_branches(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
         let branches = self.core.branch_list();
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
 
+        let mut past_marker = marker.is_none();
         for branch in branches {
+            let name = format!("{:016x}", branch.id.0);
+            if !past_marker {
+                if marker_str.as_deref() == Some(&name) {
+                    past_marker = true;
+                }
+                continue;
+            }
             let mut entry = DirInfo::<255>::new();
-            entry.set_name(format!("{:016x}", branch.id.0))?;
+            entry.set_name(name)?;
             entry.file_info_mut().file_attributes = FILE_ATTRIBUTE_DIRECTORY;
             if !entry.append_to_buffer(buffer, &mut cursor) {
                 break;
@@ -473,23 +537,59 @@ impl AgentFsWinFsp {
         Ok(cursor)
     }
 
-    fn list_control_dir(&self, buffer: &mut [u8]) -> WinFspResult<u32> {
+    fn list_control_dir(&self, marker: &DirMarker, buffer: &mut [u8]) -> WinFspResult<u32> {
         let mut cursor = 0;
-        let mut control = DirInfo::<255>::new();
-        control.set_name("control")?;
-        control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
-        let _ = control.append_to_buffer(buffer, &mut cursor);
+        // Only one entry: "control".  If the marker already points at it,
+        // we have exhausted the directory.
+        if marker.is_none() {
+            let mut control = DirInfo::<255>::new();
+            control.set_name("control")?;
+            control.file_info_mut().file_attributes = FILE_ATTRIBUTE_ARCHIVE;
+            let _ = control.append_to_buffer(buffer, &mut cursor);
+        }
         let _ = DirInfo::<255>::finalize_buffer(buffer, &mut cursor);
         Ok(cursor)
     }
 
-    fn list_branch_path(&self, handle: HandleId, buffer: &mut [u8]) -> WinFspResult<u32> {
+    /// Given a sorted list of entry names and a DirMarker, return the index
+    /// of the first entry *after* the marker.  Entries whose name is
+    /// lexicographically <= the marker are skipped.  This handles both exact
+    /// matches and markers that refer to entries outside the virtual list
+    /// (e.g. workspace files that sort after "branches").
+    fn skip_past_marker(entries: &[&str], marker: &DirMarker) -> usize {
+        let name = match marker.inner_as_cstr() {
+            Some(m) => m.to_string_lossy(),
+            None => return 0,
+        };
+        let mut start = 0;
+        for (i, entry) in entries.iter().enumerate() {
+            if *entry <= &*name {
+                start = i + 1;
+            }
+        }
+        start
+    }
+
+    fn list_branch_path(
+        &self,
+        handle: HandleId,
+        marker: &DirMarker,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u32> {
         let mut cursor = 0;
         let pid = self.get_client_pid();
+        let marker_str = marker.inner_as_cstr().map(|m| m.to_string_lossy());
 
         loop {
             match self.core.readdir(&pid, handle).map_err(Self::map_fs_error)? {
                 Some(entry) => {
+                    // Skip entries up to and including the marker so WinFSP
+                    // resumes after the last entry it already returned.
+                    if let Some(ref m) = marker_str {
+                        if entry.name.as_str() <= m.as_ref() as &str {
+                            continue;
+                        }
+                    }
                     let mut dir_info = DirInfo::<255>::new();
                     dir_info.set_name(entry.name)?;
                     let f = dir_info.file_info_mut();
@@ -558,6 +658,20 @@ impl FileSystemContext for AgentFsWinFsp {
                 sz_security_descriptor: 0,
                 attributes: FILE_ATTRIBUTE_ARCHIVE,
             }),
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
+                Ok(FileSecurity {
+                    reparse: false,
+                    sz_security_descriptor: 0,
+                    attributes: if attrs.is_dir {
+                        FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        FILE_ATTRIBUTE_ARCHIVE
+                    },
+                })
+            }
             ResolvedPath::NotFound => Self::fs_not_found(),
         }
     }
@@ -631,6 +745,26 @@ impl FileSystemContext for AgentFsWinFsp {
                     pending_delete: Mutex::new(false),
                 })
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                let handle_id = if attrs.is_dir {
+                    self.core.opendir(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?
+                } else {
+                    let opts = self.convert_open_options(create_options, granted_access);
+                    self.core.open(&pid, &ws_path, &opts).map_err(AgentFsWinFsp::map_fs_error)?
+                };
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                })
+            }
             ResolvedPath::NotFound => Self::fs_not_found(),
         }
     }
@@ -682,6 +816,28 @@ impl FileSystemContext for AgentFsWinFsp {
                     pending_delete: Mutex::new(false),
                 })
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let handle_id = if is_dir_create {
+                    self.core.mkdir(&pid, &ws_path, 0o755).map_err(AgentFsWinFsp::map_fs_error)?;
+                    self.core.opendir(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?
+                } else {
+                    let mut opts = self.convert_open_options(create_options, granted_access);
+                    opts.create = true;
+                    self.core.create(&pid, &ws_path, &opts).map_err(AgentFsWinFsp::map_fs_error)?
+                };
+
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
+                *file_info.as_mut() = self.convert_file_info(&attrs);
+
+                Ok(FileContext {
+                    handle_id: Some(handle_id),
+                    path: file_name.to_string_lossy(),
+                    is_dir: attrs.is_dir,
+                    pending_delete: Mutex::new(false),
+                })
+            }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
     }
@@ -713,17 +869,30 @@ impl FileSystemContext for AgentFsWinFsp {
             format!("\\{}", context.path)
         });
 
-        if let ResolvedPath::BranchPath(branch_id, branch_path) = resolve_winfsp_path(&virtual_path)
-        {
-            let pid = self.get_client_pid();
-            let result = if context.is_dir {
-                self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
-            } else {
-                self.core.unlink_in_branch(branch_id, &pid, &branch_path)
-            };
-            if let Err(err) = result {
-                error!(?err, "delete-on-close failed");
+        match resolve_winfsp_path(&virtual_path) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
+                } else {
+                    self.core.unlink_in_branch(branch_id, &pid, &branch_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir(&pid, &ws_path)
+                } else {
+                    self.core.unlink(&pid, &ws_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
+            }
+            _ => {}
         }
     }
 
@@ -779,6 +948,13 @@ impl FileSystemContext for AgentFsWinFsp {
                 *file_info = self.convert_file_info(&attrs);
                 Ok(())
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
+                *file_info = self.convert_file_info(&attrs);
+                Ok(())
+            }
             ResolvedPath::NotFound => Self::fs_not_found(),
         }
     }
@@ -824,9 +1000,6 @@ impl FileSystemContext for AgentFsWinFsp {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
-        // We currently ignore marker semantics and serve from current iterator state.
-        let _ = marker;
-
         let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
             context.path.clone()
         } else {
@@ -834,13 +1007,18 @@ impl FileSystemContext for AgentFsWinFsp {
         });
 
         match resolve_winfsp_path(&virtual_path) {
-            ResolvedPath::Root => self.list_virtual_root(buffer),
-            ResolvedPath::BranchesContainer => self.list_branches(buffer),
-            ResolvedPath::ControlDir => self.list_control_dir(buffer),
+            ResolvedPath::Root => self.list_virtual_root(&marker, buffer),
+            ResolvedPath::BranchesContainer => self.list_branches(&marker, buffer),
+            ResolvedPath::ControlDir => self.list_control_dir(&marker, buffer),
             ResolvedPath::BranchRoot(_) | ResolvedPath::BranchPath(_, _) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-                self.list_branch_path(handle, buffer)
+                self.list_branch_path(handle, &marker, buffer)
+            }
+            ResolvedPath::WorkspacePath(_) => {
+                let handle =
+                    context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                self.list_branch_path(handle, &marker, buffer)
             }
             _ => Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY)),
         }
@@ -898,6 +1076,10 @@ impl FileSystemContext for AgentFsWinFsp {
                     .rename_in_branch(old_branch, &pid, &old_rel, &new_rel)
                     .map_err(AgentFsWinFsp::map_fs_error)
             }
+            (ResolvedPath::WorkspacePath(old_ws), ResolvedPath::WorkspacePath(new_ws)) => {
+                let pid = self.get_client_pid();
+                self.core.rename(&pid, &old_ws, &new_ws).map_err(AgentFsWinFsp::map_fs_error)
+            }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
     }
@@ -930,6 +1112,13 @@ impl FileSystemContext for AgentFsWinFsp {
                 *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
                 Ok(())
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let attrs =
+                    self.core.getattr(&pid, &ws_path).map_err(AgentFsWinFsp::map_fs_error)?;
+                *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
+                Ok(())
+            }
             ResolvedPath::NotFound => Self::fs_not_found(),
         }
     }
@@ -945,7 +1134,7 @@ impl FileSystemContext for AgentFsWinFsp {
             .volume_label
             .lock()
             .map(|l| l.clone())
-            .unwrap_or_else(|_| "AgentFS".to_string());
+            .unwrap_or_else(|_| "AgentHarborFS".to_string());
         out_volume_info.set_volume_label(label);
         Ok(())
     }
@@ -1035,29 +1224,34 @@ fn main() -> Result<()> {
 
         let _init = winfsp_init()?;
 
-        let config = agentfs_core::FsConfig {
-            case_sensitivity: agentfs_core::CaseSensitivity::InsensitivePreserving,
-            memory: agentfs_core::MemoryPolicy {
-                max_bytes_in_memory: Some(512 * 1024 * 1024),
-                spill_directory: None,
-            },
-            limits: agentfs_core::FsLimits {
-                max_open_handles: 65536,
-                max_branches: 256,
-                max_snapshots: 4096,
-            },
-            cache: agentfs_core::CachePolicy {
-                attr_ttl_ms: 1000,
-                entry_ttl_ms: 1000,
-                negative_ttl_ms: 1000,
-                enable_readdir_plus: true,
-                auto_cache: true,
-                writeback_cache: false,
-            },
-            enable_xattrs: true,
-            enable_ads: true,
-            track_events: true,
-            ..Default::default()
+        let config = if let Some(ref config_path) = args.config {
+            let data = std::fs::read_to_string(config_path)?;
+            serde_json::from_str::<agentfs_core::FsConfig>(&data)?
+        } else {
+            agentfs_core::FsConfig {
+                case_sensitivity: agentfs_core::CaseSensitivity::InsensitivePreserving,
+                memory: agentfs_core::MemoryPolicy {
+                    max_bytes_in_memory: Some(512 * 1024 * 1024),
+                    spill_directory: None,
+                },
+                limits: agentfs_core::FsLimits {
+                    max_open_handles: 65536,
+                    max_branches: 256,
+                    max_snapshots: 4096,
+                },
+                cache: agentfs_core::CachePolicy {
+                    attr_ttl_ms: 1000,
+                    entry_ttl_ms: 1000,
+                    negative_ttl_ms: 1000,
+                    enable_readdir_plus: true,
+                    auto_cache: true,
+                    writeback_cache: false,
+                },
+                enable_xattrs: true,
+                enable_ads: true,
+                track_events: true,
+                ..Default::default()
+            }
         };
 
         let core = Arc::new(FsCore::new(config)?);
@@ -1065,9 +1259,9 @@ fn main() -> Result<()> {
 
         let mut volume_params = VolumeParams::new();
         volume_params
-            .filesystem_name("AgentFS")
+            .filesystem_name("AgentHarborFS")
             .case_preserved_names(true)
-            .case_sensitive_search(false)
+            .case_sensitive_search(true)
             .unicode_on_disk(true)
             .persistent_acls(false)
             .reparse_points(false)

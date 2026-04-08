@@ -156,6 +156,10 @@ pub struct RotationBackoff {
 
     /// Current sleep duration (grows on failure, resets on success).
     current: Duration,
+
+    /// Simple PRNG state to ensure different jitter on consecutive calls,
+    /// even when they happen within the same clock tick.
+    rng_state: u64,
 }
 
 impl RotationBackoff {
@@ -167,10 +171,16 @@ impl RotationBackoff {
 
     /// Create a new backoff with the given base and cap.
     pub fn new(base: Duration, cap: Duration) -> Self {
+        // Seed the PRNG from the current time.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as u64;
         Self {
             base,
             cap,
             current: base,
+            rng_state: seed,
         }
     }
 
@@ -189,16 +199,17 @@ impl RotationBackoff {
         let base_ms = self.base.as_millis() as u64;
         let cap_ms = self.cap.as_millis() as u64;
 
-        // Simple PRNG: use the current time's nanoseconds for jitter.
+        // Advance the internal xorshift64 PRNG to get jitter.
         // This is intentionally not cryptographically secure -- jitter
         // only needs to decorrelate retries, not resist adversaries.
-        let jitter_seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos() as u64;
+        // Using internal state avoids flakiness from clock granularity
+        // when calls happen within the same nanosecond tick.
+        self.rng_state ^= self.rng_state << 13;
+        self.rng_state ^= self.rng_state >> 7;
+        self.rng_state ^= self.rng_state << 17;
 
         let range = upper.saturating_sub(base_ms).max(1);
-        let jittered = base_ms + (jitter_seed % range);
+        let jittered = base_ms + (self.rng_state % range);
         let clamped = jittered.min(cap_ms);
 
         self.current = Duration::from_millis(clamped);

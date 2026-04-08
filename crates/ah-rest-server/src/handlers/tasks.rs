@@ -85,23 +85,20 @@ fn normalize_workspace_path(workspace_path: &str) -> Result<String, String> {
     }
 
     // Resolve the path to handle .. and . components
-    // Note: We use canonicalize only if the path exists, otherwise normalize manually
+    // Note: We use canonicalize only if the path exists, otherwise normalize manually.
+    // On WinFSP / user-mode filesystem mounts, canonicalize can fail with OS error
+    // 1005 (ERROR_UNRECOGNIZED_VOLUME) because GetFinalPathNameByHandleW is not
+    // supported.  In that case fall back to manual normalization.
     let normalized = if path.exists() {
-        path.canonicalize()
-            .map_err(|e| format!("Failed to canonicalize path '{}': {}", workspace_path, e))?
+        dunce::canonicalize(path).unwrap_or_else(|_| {
+            normalize_path_components(path).unwrap_or_else(|_| path.to_path_buf())
+        })
     } else {
         // For non-existent paths, manually normalize
         normalize_path_components(path)?
     };
 
-    let result = normalized.to_string_lossy().to_string();
-    // On Windows, canonicalize() produces a verbatim UNC path (\\?\C:\...).
-    // Strip this prefix so the result can be compared against user-supplied
-    // prefix strings which won't carry the \\?\ prefix.
-    #[cfg(windows)]
-    let result = result.strip_prefix(r"\\?\").unwrap_or(&result).to_string();
-
-    Ok(result)
+    Ok(normalized.to_string_lossy().to_string())
 }
 
 /// Manually normalize path components when the path doesn't exist.

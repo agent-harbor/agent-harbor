@@ -3196,7 +3196,7 @@
 
     - test_name: test_daemon_socket_exists
       file: scripts/test-install.sh
-      description: Verify daemon socket at ~/Library/Caches/agent-harbor/run/agentfsd/
+      description: Verify daemon socket at /var/run/agent-harbor/
       status: passing
 
 *** Implementation Details

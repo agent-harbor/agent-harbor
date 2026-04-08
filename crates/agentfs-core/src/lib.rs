@@ -20,7 +20,10 @@ pub use error::FsError;
 pub use types::*;
 
 // Core implementation modules
+pub mod archive;
+pub mod bump_allocator;
 pub mod overlay;
+pub mod path_classify;
 pub mod storage;
 pub mod vfs;
 

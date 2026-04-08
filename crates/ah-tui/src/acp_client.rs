@@ -1550,9 +1550,19 @@ async fn spawn_task_event_forwarder(
 ) -> Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
 
+    tracing::debug!(
+        path = %socket_path,
+        session_id = %session_id,
+        "task-event forwarder: attempting connection"
+    );
+
     tokio::spawn(async move {
         match ipc_connect(std::path::Path::new(&socket_path)).await {
             Ok(stream) => {
+                tracing::debug!(
+                    path = %socket_path,
+                    "task-event forwarder: connected to task manager socket"
+                );
                 let (mut reader, mut writer) = tokio::io::split(stream);
                 let len = session_id.len() as u32;
                 if writer.write_all(&len.to_le_bytes()).await.is_err()

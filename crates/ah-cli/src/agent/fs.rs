@@ -266,29 +266,10 @@ impl AgentFsCommands {
         }
     }
 
-    /// Get the default AgentFS mount point.
-    ///
-    /// Uses `$XDG_RUNTIME_DIR/agentfs` if available (typically `/run/user/<uid>/agentfs`),
-    /// otherwise falls back to `/tmp/agentfs`.
-    ///
-    /// We prefer XDG_RUNTIME_DIR because:
-    /// 1. It's the XDG standard for runtime files
-    /// 2. It's per-user and secure (mode 0700)
-    /// 3. It's outside `/tmp`, so sandbox `/tmp` isolation won't hide the FUSE mount
-    #[allow(dead_code)]
-    fn default_mount_point() -> PathBuf {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            PathBuf::from(runtime_dir).join("agentfs")
-        } else {
-            // Fallback for systems without XDG_RUNTIME_DIR
-            PathBuf::from("/tmp/agentfs")
-        }
-    }
-
     /// Get the mount point from an optional override or use the default
     #[allow(dead_code)]
     fn get_mount_point(mount: Option<PathBuf>) -> PathBuf {
-        mount.unwrap_or_else(Self::default_mount_point)
+        super::agentfs_helpers::get_mount_point(mount)
     }
 
     async fn status(opts: StatusOptions) -> Result<()> {

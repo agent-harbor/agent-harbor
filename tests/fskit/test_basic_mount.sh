@@ -60,7 +60,7 @@ echo "" | tee -a "$TEST_LOG"
 
 # Configuration
 DUMMY_IMAGE="/tmp/agentfs_test_$(date +%s).dmg"
-MOUNT_POINT="/tmp/AgentFS_Test_$(date +%s)"
+MOUNT_POINT="/tmp/AgentHarborFS_Test_$(date +%s)"
 IMAGE_SIZE="50m"        # 50MB test image
 FS_TYPE="AgentHarborFS" # Must match the FSShortName in Info.plist
 
@@ -122,7 +122,7 @@ else
 
   echo "" | tee -a "$TEST_LOG"
   echo "Checking system logs for errors:" | tee -a "$TEST_LOG"
-  log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 1m 2>&1 | tee -a "$TEST_LOG" || true
+  log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 1m 2>&1 | tee -a "$TEST_LOG" || true
 
   exit 1
 fi

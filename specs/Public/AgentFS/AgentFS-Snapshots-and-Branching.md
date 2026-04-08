@@ -460,7 +460,7 @@ Apple’s FSKit (available from macOS 14/15) allows implementing a user-space fi
       └── control             # Control plane endpoint
   ```
 
-  APFS has native snapshots (for Time Machine), but our snapshots are separate and do not integrate with APFS's snapshot system. The FSKit adapter exposes an XPC service (`com.agentfs.AgentFSKitExtension.control`) for control operations including `snapshot.create`, `snapshot.list`, `branch.create`, and `branch.list`. The `ah agent fs` CLI connects to this XPC service to perform control operations. See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) for message schemas.
+  APFS has native snapshots (for Time Machine), but our snapshots are separate and do not integrate with APFS's snapshot system. The FSKit adapter exposes an XPC service (`com.agentharbor.AgentHarborFS.control`) for control operations including `snapshot.create`, `snapshot.list`, `branch.create`, and `branch.list`. The `ah agent fs` CLI connects to this XPC service to perform control operations. See [AgentFS-Control-Messages.md](AgentFS-Control-Messages.md) for message schemas.
 
 - **Stability and Performance:** Must ensure the extension doesn’t hang (macOS will kill if unresponsive). Keep operations quick and possibly implement any required callbacks like init and stop.
 

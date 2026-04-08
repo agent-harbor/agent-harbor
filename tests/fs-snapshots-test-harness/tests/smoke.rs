@@ -468,7 +468,53 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
     scenarios::btrfs_snapshot_scenario()
 }
 
+/// Shared validation logic for AgentFS provider-matrix subprocess results.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+fn validate_agentfs_matrix_result(
+    result: fs_snapshots_test_harness::SubprocessResult,
+    label: &str,
+) -> anyhow::Result<()> {
+    if result.timed_out {
+        anyhow::bail!(
+            "AgentFS {label} provider-matrix subprocess timed out.\n\
+             This may indicate the daemon is not responding or the test is hanging.\n\
+             STDOUT:\n{}\n\
+             STDERR:\n{}",
+            result.stdout,
+            result.stderr
+        );
+    }
+
+    let status = result
+        .status
+        .ok_or_else(|| anyhow::anyhow!("subprocess did not produce an exit status"))?;
+
+    if !status.success() {
+        anyhow::bail!(
+            "AgentFS {label} provider-matrix failed with exit code {:?}.\n\
+             STDOUT:\n{}\n\
+             STDERR:\n{}",
+            status.code(),
+            result.stdout,
+            result.stderr
+        );
+    }
+
+    assert!(
+        result.stdout.contains("provider matrix completed successfully"),
+        "expected matrix success message in {label} stdout, got:\n{}",
+        result.stdout
+    );
+
+    Ok(())
+}
+
 /// Tests AgentFS interpose provider against the full provider-matrix suite on macOS.
+///
+/// The interpose shim is injected via `DYLD_INSERT_LIBRARIES` **only** in this
+/// subprocess.  The FSKit transport gets its own test
+/// (`agentfs_fskit_provider_matrix_runs_successfully`) which launches a separate
+/// subprocess **without** the shim so that FSKit syscalls are not intercepted.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 #[serial_test::file_serial(agentfs)]
 #[test]
@@ -523,51 +569,60 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("agentfs")
+        // Force interpose transport so the driver doesn't auto-select FSKit on
+        // macOS 15.4+.  FSKit gets its own test without the shim.
+        .env("AGENTFS_TRANSPORT", "interpose")
         .env("DYLD_INSERT_LIBRARIES", &shim_path);
     let _socket_dir = configure_agentfs_env(&mut command, driver.as_path());
 
     // Use internal timeout shorter than nextest's per-test timeout (240s via slow-timeout override)
     // to ensure we capture and print output before being killed externally.
     // AgentFS interpose mode has significant IPC overhead so needs a longer timeout.
-    let result =
-        run_subprocess_with_timeout(command, Duration::from_secs(180), "AgentFS provider-matrix")?;
+    let result = run_subprocess_with_timeout(
+        command,
+        Duration::from_secs(180),
+        "AgentFS interpose provider-matrix",
+    )?;
 
-    // Check for timeout
-    if result.timed_out {
-        anyhow::bail!(
-            "AgentFS provider-matrix subprocess timed out.\n\
-             This may indicate the daemon is not responding or the test is hanging.\n\
-             STDOUT:\n{}\n\
-             STDERR:\n{}",
-            result.stdout,
-            result.stderr
-        );
+    validate_agentfs_matrix_result(result, "interpose")
+}
+
+/// Tests AgentFS FSKit provider against the full provider-matrix suite on macOS.
+///
+/// This test spawns the driver binary **without** `DYLD_INSERT_LIBRARIES` so
+/// that FSKit setup syscalls are not intercepted by the interpose shim.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[serial_test::file_serial(agentfs)]
+#[test]
+fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
+    use fs_snapshots_test_harness::agentfs;
+    use fs_snapshots_test_harness::run_subprocess_with_timeout;
+    use std::time::Duration;
+
+    if !agentfs::is_fskit_extension_active() {
+        info!("Skipping AgentFS FSKit provider matrix: FSKit extension not active");
+        return Ok(());
     }
 
-    // Check exit status
-    let status = result
-        .status
-        .ok_or_else(|| anyhow::anyhow!("subprocess did not produce an exit status"))?;
+    let driver = assert_driver_exists()?;
+    let mut command = StdCommand::new(&driver);
+    command
+        .arg("provider-matrix")
+        .arg("--provider")
+        .arg("agentfs")
+        .env("AGENTFS_TRANSPORT", "fskit")
+        .env("AH_ENABLE_AGENTFS_PROVIDER", "1");
+    // Explicitly remove DYLD_INSERT_LIBRARIES to ensure the interpose shim is
+    // NOT loaded — FSKit must operate with native syscalls.
+    command.env_remove("DYLD_INSERT_LIBRARIES");
 
-    if !status.success() {
-        anyhow::bail!(
-            "AgentFS provider-matrix failed with exit code {:?}.\n\
-             STDOUT:\n{}\n\
-             STDERR:\n{}",
-            status.code(),
-            result.stdout,
-            result.stderr
-        );
-    }
+    let result = run_subprocess_with_timeout(
+        command,
+        Duration::from_secs(180),
+        "AgentFS FSKit provider-matrix",
+    )?;
 
-    // Verify expected success message
-    assert!(
-        result.stdout.contains("AgentFS provider matrix completed successfully"),
-        "expected matrix success message in stdout, got:\n{}",
-        result.stdout
-    );
-
-    Ok(())
+    validate_agentfs_matrix_result(result, "FSKit")
 }
 
 /// Verifies AgentFS provider matrix exits successfully on Linux.

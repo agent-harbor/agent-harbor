@@ -40,59 +40,46 @@ targets:
         Release:
           SWIFT_OPTIMIZATION_LEVEL: -O
           SWIFT_COMPILATION_MODE: wholemodule
-    postCompileScripts:
-      - script: |
-          # Copy the pre-built FSKit extension to the expected location
-          # FSKit extensions must be in Contents/Extensions/, not Contents/PlugIns/
+    dependencies:
+      - target: AgentFSKitExtension
+        embed: true
+        codeSign: false
 
-          # Use PROJECT_DIR to find extension from Xcode project location
-          REPO_ROOT="${PROJECT_DIR}/../.."
-          EXTENSION_PATH="${REPO_ROOT}/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex"
-
-          echo "Looking for extension at: $EXTENSION_PATH"
-
-          if [ -d "$EXTENSION_PATH" ]; then
-            mkdir -p "${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/Extensions/"
-            cp -R "$EXTENSION_PATH" "${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/Extensions/"
-            echo "✅ Copied FSKit extension to Contents/Extensions/"
-          else
-            echo "❌ Error: Extension not found at $EXTENSION_PATH"
-            echo "PROJECT_DIR = ${PROJECT_DIR}"
-            echo "REPO_ROOT = ${REPO_ROOT}"
-            exit 1
-          fi
-        name: Copy FSKit Extension to App Bundle
-      - script: |
-          # Sign the copied extension bundle with the same identity as the host app
-          EXTENSION_BUNDLE="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents/Extensions/AgentFSKitExtension.appex"
-          REPO_ROOT="${PROJECT_DIR}/../.."
-          ENTITLEMENTS_PATH="${REPO_ROOT}/adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements"
-
-          if [ -d "$EXTENSION_BUNDLE" ]; then
-            echo "Signing extension bundle at: $EXTENSION_BUNDLE"
-            echo "Using identity: ${CODE_SIGN_IDENTITY}"
-
-            # Sign the extension
-            codesign --force --sign "${CODE_SIGN_IDENTITY}" \
-              --entitlements "$ENTITLEMENTS_PATH" \
-              --timestamp \
-              --options runtime \
-              --deep \
-              "$EXTENSION_BUNDLE"
-
-            # Verify signature
-            codesign -vvv "$EXTENSION_BUNDLE" && echo "✅ Extension signature verified" || echo "❌ Extension signature failed"
-          else
-            echo "❌ Error: Extension bundle not found for signing at $EXTENSION_BUNDLE"
-            exit 1
-          fi
-        name: Sign FSKit Extension Bundle
+  AgentFSKitExtension:
+    type: extensionkit-extension
+    platform: macOS
+    sources:
+      - path: ../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension
+        excludes:
+          - Info.plist
+          - '*.entitlements'
+          - '*.h'
+          - '*.modulemap'
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.agentharbor.AgentHarbor.AgentHarborFS
+        CODE_SIGN_ENTITLEMENTS: ../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements
+        LIBRARY_SEARCH_PATHS:
+          ['$(PROJECT_DIR)/../../../adapters/macos/xcode/AgentFSKitExtension/libs']
+        MACOSX_DEPLOYMENT_TARGET: 15.4
+        ENABLE_HARDENED_RUNTIME: true
+        SWIFT_OBJC_INTEROP_MODE: objcxx
+        SWIFT_INCLUDE_PATHS:
+          ['$(PROJECT_DIR)/../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension']
+        OTHER_LDFLAGS: ['-lagentfs_fskit_unified']
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: 22N368X833
+        INFOPLIST_FILE: ../../../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/Info.plist
+    dependencies:
+      - framework: FSKit.framework
+        embed: false
 
 schemes:
   AgentHarbor:
     build:
       targets:
         AgentHarbor: all
+        AgentFSKitExtension: all
     run:
       config: Debug
     archive:

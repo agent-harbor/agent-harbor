@@ -230,7 +230,7 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 
 **macOS:**
 
-- Daemon socket: `~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon`
+- Daemon socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
 - Interpose socket: `$XDG_RUNTIME_DIR/agentfs-interpose/agentfs.sock` (or temp dir)
 - FUSE mount: `/tmp/agentfs-fuse`
 
@@ -249,7 +249,7 @@ During development, different git worktrees may contain incompatible modificatio
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
 - Linux mount: `/run/user/{uid}/agentfs-{workspace-id}`
-- macOS socket: `~/Library/Caches/agent-harbor/run/agentfsd/{workspace-id}/ah-fs-snapshots-daemon`
+- macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentfs-fuse-{workspace-id}`
 
 This ensures tests and CLI commands only interact with their worktree's daemon.

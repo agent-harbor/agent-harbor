@@ -576,7 +576,13 @@ fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<S
     let mut result = std::collections::HashMap::new();
 
     // Extract headers that are relevant for session lookup and authentication
-    let relevant_headers = ["authorization", "api-key", "x-api-key", "anthropic-version"];
+    let relevant_headers = [
+        "authorization",
+        "api-key",
+        "x-api-key",
+        "anthropic-version",
+        "user-agent",
+    ];
 
     for header_name in relevant_headers {
         if let Some(value) = headers.get(header_name) {

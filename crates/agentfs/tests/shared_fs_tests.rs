@@ -26,9 +26,10 @@
 use agentfs::config::{BackstoreSpec, ModeConfig};
 use agentfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 use agentfs::{AgentFsError, AgentFsMode};
+use ci_skip_tracker::skip_void;
 use rstest::rstest;
-use serial_test::serial;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Transport type for test parametrization.
@@ -49,6 +50,13 @@ impl std::fmt::Display for Transport {
             Transport::WinFsp => write!(f, "winfsp"),
         }
     }
+}
+
+/// Backstore configuration for FSKit-specific tests.
+#[derive(Debug, Clone, Copy)]
+enum BackstoreConfig {
+    InMemory,
+    BumpAllocator,
 }
 
 /// Find the agentfs-e2e-test-helper binary path.
@@ -75,6 +83,176 @@ fn find_test_helper_path() -> Result<PathBuf, String> {
         "agentfs-e2e-test-helper binary not found at {}. Build with: cargo build -p agentfs-e2e-tests",
         helper_path.display()
     ))
+}
+
+/// Check that the test helper binary exists, skip if not.
+/// Must be called before expensive setup (mount creation).
+macro_rules! require_test_helper {
+    () => {
+        if find_test_helper_path().is_err() {
+            skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
+        }
+    };
+}
+
+/// Counter for generating unique test subdirectory names within a pre-existing mount.
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Well-known path for the pre-existing FUSE test filesystem.
+/// Created by `just create-test-filesystems` (persistent agentfs-fuse-host process).
+const PREEXISTING_FUSE_MOUNT: &str = ".cache/agent-harbor/fuse_mount";
+
+/// Well-known path for the pre-existing FSKit InMemory test filesystem.
+/// Created by `just create-test-filesystems` and persisted across test runs.
+const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
+
+/// Well-known path for the pre-existing FSKit BumpAllocator test filesystem.
+/// Created by `just create-test-filesystems` with kernel-assisted I/O enabled.
+const PREEXISTING_FSKIT_BUMP_MOUNT: &str = ".cache/agent-harbor/fskit_bump_mount";
+
+/// Check if a pre-existing mount is available at the given relative path under `$HOME`.
+///
+/// Returns the mount point path if `~/<relative_path>` exists and is an actual
+/// mount (verified via the `mount` command output).
+fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let mount_point = home.join(relative_path);
+    if !mount_point.exists() {
+        return None;
+    }
+
+    // Verify it's actually mounted (not just an empty directory)
+    let output = std::process::Command::new("mount").output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mount_str = mount_point.to_str()?;
+    if stdout.contains(mount_str) {
+        Some(mount_point)
+    } else {
+        None
+    }
+}
+
+/// Create an isolated subdirectory within the pre-existing mount for a test.
+///
+/// Each test gets its own subdirectory (e.g., `test_42/`) to avoid interference
+/// when tests run in parallel or leave artifacts.
+fn create_test_subdir(mount_point: &std::path::Path) -> Result<PathBuf, AgentFsError> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let subdir = mount_point.join(format!("test_{}_{}", pid, id));
+    std::fs::create_dir_all(&subdir).map_err(AgentFsError::Io)?;
+    Ok(subdir)
+}
+
+/// Unified test setup that handles all transports, with pre-existing mount optimization for FUSE and FSKit.
+///
+/// Encapsulates the working directory and optional mode, providing a uniform interface
+/// for running test commands and tearing down regardless of whether we're using a
+/// fresh mount or a pre-existing one.
+struct TestSetup {
+    working_dir: PathBuf,
+    /// None when reusing a pre-existing mount (FUSE or FSKit).
+    mode: Option<Box<dyn AgentFsMode>>,
+    /// True if working_dir is a subdirectory we created inside a pre-existing mount.
+    is_subdir: bool,
+}
+
+impl TestSetup {
+    /// Set up a test environment for the given transport.
+    ///
+    /// For FUSE and FSKit, prefers the pre-existing mount from `just create-test-filesystems`
+    /// (~0ms) over creating a fresh mount (~5-10s per mount).
+    async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
+        // For FUSE and FSKit, require the pre-existing mount from `just create-test-filesystems`.
+        // Creating fresh mounts per-test is too slow (~5-10s each) and leaks macFUSE devices
+        // on test failure (teardown is skipped on panic), exhausting the 64-slot limit.
+        let preexisting_path = match (&transport, &backstore) {
+            (Transport::Fuse, BackstoreConfig::InMemory) => Some(PREEXISTING_FUSE_MOUNT),
+            (Transport::FSKit, BackstoreConfig::InMemory) => Some(PREEXISTING_FSKIT_MOUNT),
+            (Transport::FSKit, BackstoreConfig::BumpAllocator) => {
+                Some(PREEXISTING_FSKIT_BUMP_MOUNT)
+            }
+            _ => None,
+        };
+        if let Some(mount_path) = preexisting_path {
+            if let Some(mount_point) = try_preexisting_mount_at(mount_path) {
+                let subdir = create_test_subdir(&mount_point)?;
+                return Ok(Self {
+                    working_dir: subdir,
+                    mode: None,
+                    is_subdir: true,
+                });
+            }
+            return Err(AgentFsError::CommandFailed(format!(
+                "pre-existing {} mount not found at ~/{mount_path}. \
+                 Run `just create-test-filesystems` to set up test mounts",
+                transport,
+            )));
+        }
+
+        let mode = create_mode(transport);
+        let working_dir = setup_mode_with_backstore(mode.as_ref(), backstore).await?;
+        Ok(Self {
+            working_dir,
+            mode: Some(mode),
+            is_subdir: false,
+        })
+    }
+
+    /// Run a test command against this setup.
+    async fn run_command(&self, test_name: &str, args: &[&str]) -> Result<(), AgentFsError> {
+        if let Some(ref mode) = self.mode {
+            run_test_command(mode.as_ref(), &self.working_dir, test_name, args).await
+        } else {
+            // Pre-existing mount: run the helper binary directly
+            Self::run_command_direct(&self.working_dir, test_name, args).await
+        }
+    }
+
+    /// Run a test command directly without going through a mode.
+    async fn run_command_direct(
+        working_dir: &std::path::Path,
+        test_name: &str,
+        args: &[&str],
+    ) -> Result<(), AgentFsError> {
+        let helper_path = find_test_helper_path().map_err(AgentFsError::CommandFailed)?;
+
+        let mut full_args = vec![test_name];
+        full_args.extend_from_slice(args);
+
+        let output = tokio::process::Command::new(helper_path.to_str().unwrap())
+            .args(&full_args)
+            .current_dir(working_dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| {
+                AgentFsError::CommandFailed(format!("Failed to execute test helper: {}", e))
+            })?;
+
+        if !output.status.success() {
+            return Err(AgentFsError::CommandFailed(format!(
+                "Test command '{}' failed with exit code {}\nstdout: {}\nstderr: {}",
+                test_name,
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Clean up the test environment.
+    async fn teardown(self) {
+        if self.is_subdir {
+            let _ = std::fs::remove_dir_all(&self.working_dir);
+        }
+        if let Some(mode) = self.mode {
+            let _ = mode.teardown().await;
+        }
+    }
 }
 
 /// Create an AgentFsMode instance for the given transport.
@@ -153,14 +331,11 @@ async fn run_test_command(
     Ok(())
 }
 
-/// Setup a mode and return the working directory.
-///
-/// Both modes operate as overlay filesystems:
-/// - `base_dir` (a temp directory) becomes the lower layer (read-only base)
-/// - `backstore` (InMemory) becomes the upper layer (where writes go)
-///
-/// This allows test commands to create files that are stored in the upper layer.
-async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
+/// Setup a mode with a specific backstore configuration and return the working directory.
+async fn setup_mode_with_backstore(
+    mode: &dyn AgentFsMode,
+    backstore: BackstoreConfig,
+) -> Result<PathBuf, AgentFsError> {
     // Create a temporary directory to use as the lower layer (base_dir).
     // This provides the initial filesystem state that the test commands see.
     let temp_dir = tempfile::Builder::new()
@@ -170,16 +345,28 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 
     let base_dir = temp_dir.path().to_path_buf();
 
-    let config = ModeConfig {
-        // Upper layer: InMemory backstore for test writes
-        backstore: BackstoreSpec::InMemory,
-        // Lower layer: the temp directory (overlay base)
-        base_dir: Some(base_dir),
-        // Use 30s timeout to ensure graceful skip before nextest's 60s timeout
-        timeout: Duration::from_secs(30),
-        label: Some("shared-fs-test".to_string()),
-        fuse_standalone: true,
-        ..Default::default()
+    let config = match backstore {
+        BackstoreConfig::InMemory => ModeConfig {
+            // Upper layer: InMemory backstore for test writes
+            backstore: BackstoreSpec::InMemory,
+            // Lower layer: the temp directory (overlay base)
+            base_dir: Some(base_dir),
+            // Use 30s timeout to ensure graceful skip before nextest's 60s timeout
+            timeout: Duration::from_secs(30),
+            label: Some("shared-fs-test".to_string()),
+            fuse_standalone: true,
+            ..Default::default()
+        },
+        BackstoreConfig::BumpAllocator => ModeConfig {
+            backstore: BackstoreSpec::InMemory,
+            base_dir: Some(base_dir),
+            timeout: Duration::from_secs(30),
+            label: Some("shared-fs-test-bump".to_string()),
+            fuse_standalone: true,
+            use_bump_allocator: true,
+            sparse_device_size_mb: 50,
+            ..Default::default()
+        },
     };
 
     let result = mode.setup(&config).await?;
@@ -195,221 +382,475 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 // Shared filesystem tests
 // =============================================================================
 //
-// Each test is parametrized over Transport::{Interpose, Fuse, FSKit} using rstest.
-// Tests are serialized to avoid concurrent FUSE mount conflicts.
+// Each test is parametrized over Transport::{Interpose, Fuse, FSKit, WinFsp} using rstest.
+//
+// FUSE and FSKit tests reuse the pre-existing mount from `just create-test-filesystems`,
+// with each test getting its own subdirectory. These run in parallel via nextest.
+//
+// Interpose tests are serialized via nextest test-groups because they create fresh
+// mounts through the daemon and could contend on daemon resources.
 
-/// Test basic file open/read/write operations.
-/// The test command creates its own files using libc calls (interposed on interpose mode).
+/// Generate a standard filesystem test that runs a named test-helper command against
+/// all transport/backstore combinations. The command name is derived from the function
+/// name by stripping the `test_` prefix and replacing `_` with `-`.
+macro_rules! fs_test {
+    ($test_fn:ident, $cmd:expr) => {
+        #[rstest]
+        #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+        #[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+        #[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+        #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+        #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+        #[tokio::test]
+        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+            if !transport_available(transport) {
+                skip_void!(&format!(
+                    "{} for {} transport ({:?} backstore): infrastructure not available",
+                    stringify!($test_fn),
+                    transport,
+                    backstore
+                ));
+            }
+            require_test_helper!();
+            let setup = match TestSetup::new(transport, backstore).await {
+                Ok(s) => s,
+                Err(e) => {
+                    skip_void!(&format!(
+                        "{} for {} transport ({:?} backstore): setup failed: {}",
+                        stringify!($test_fn),
+                        transport,
+                        backstore,
+                        e
+                    ));
+                }
+            };
+            let result = setup.run_command($cmd, &[setup.working_dir.to_str().unwrap()]).await;
+            setup.teardown().await;
+            result.unwrap_or_else(|e| {
+                panic!(
+                    "{} failed for {} transport ({:?} backstore): {}",
+                    $cmd, transport, backstore, e
+                )
+            });
+        }
+    };
+}
+
+/// Like `fs_test!` but skips FSKit cases due to known Apple FSKit dispatch bugs.
 ///
-/// This test gracefully skips if the required infrastructure (FUSE/interpose binaries)
-/// is not available, allowing it to run as part of the regular test suite.
+/// FSKit on macOS 15.4 has confirmed bugs where fskitd never dispatches certain
+/// VFS operations to the extension (Apple Feedback FB17207156):
+/// - `removeItem` (unlink/rmdir): the kernel returns success but never calls the extension
+/// - `renameItem` with overwrite (overItem non-nil): the kernel returns ENOENT
+/// - `mkfifo`/`mknod` for FIFOs: the kernel returns ENOTSUP without calling createItem
+///
+/// Tests affected by these bugs are skipped for FSKit transport to avoid false failures.
+macro_rules! fs_test_known_fskit_bug {
+    ($test_fn:ident, $cmd:expr, $reason:expr) => {
+        #[rstest]
+        #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+        #[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+        #[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+        #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+        #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+        #[tokio::test]
+        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+            if !transport_available(transport) {
+                skip_void!(&format!(
+                    "{} for {} transport ({:?} backstore): infrastructure not available",
+                    stringify!($test_fn),
+                    transport,
+                    backstore
+                ));
+            }
+            if transport == Transport::FSKit {
+                skip_void!(&format!(
+                    "{} for {} transport ({:?} backstore): known FSKit bug — {}",
+                    stringify!($test_fn),
+                    transport,
+                    backstore,
+                    $reason
+                ));
+            }
+            require_test_helper!();
+            let setup = match TestSetup::new(transport, backstore).await {
+                Ok(s) => s,
+                Err(e) => {
+                    skip_void!(&format!(
+                        "{} for {} transport ({:?} backstore): setup failed: {}",
+                        stringify!($test_fn),
+                        transport,
+                        backstore,
+                        e
+                    ));
+                }
+            };
+            let result = setup.run_command($cmd, &[setup.working_dir.to_str().unwrap()]).await;
+            setup.teardown().await;
+            result.unwrap_or_else(|e| {
+                panic!(
+                    "{} failed for {} transport ({:?} backstore): {}",
+                    $cmd, transport, backstore, e
+                )
+            });
+        }
+    };
+}
+
+/// Test basic file open/read/write operations (non-standard: passes file path, not dir).
 #[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
+#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
+#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
+#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
+#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
 #[tokio::test]
-#[serial(agentfs_shared)]
-async fn test_basic_open(#[case] transport: Transport) {
+async fn test_basic_open(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_basic_open for {} transport: infrastructure not available",
-            transport
-        );
-        return;
+        skip_void!(&format!(
+            "test_basic_open for {} transport ({:?} backstore): infrastructure not available",
+            transport, backstore
+        ));
     }
 
-    let mode = create_mode(transport);
-    let working_dir = match setup_mode(mode.as_ref()).await {
-        Ok(dir) => dir,
+    require_test_helper!();
+
+    let setup = match TestSetup::new(transport, backstore).await {
+        Ok(s) => s,
         Err(e) => {
-            eprintln!(
-                "Skipping test_basic_open for {} transport: setup failed: {}",
-                transport, e
-            );
-            return;
+            skip_void!(&format!(
+                "test_basic_open for {} transport ({:?} backstore): setup failed: {}",
+                transport, backstore, e
+            ));
         }
     };
 
-    // The test command creates its own test file using libc::open
-    let test_file = working_dir.join("basic_open_test.txt");
+    let test_file = setup.working_dir.join("basic_open_test.txt");
+    let result = setup.run_command("basic-open", &[test_file.to_str().unwrap()]).await;
+    setup.teardown().await;
 
-    let result = run_test_command(
-        mode.as_ref(),
-        &working_dir,
-        "basic-open",
-        &[test_file.to_str().unwrap()],
-    )
-    .await;
-
-    // Cleanup
-    let _ = mode.teardown().await;
-
-    result.unwrap_or_else(|e| panic!("basic-open test failed for {} transport: {}", transport, e));
+    result.unwrap_or_else(|e| {
+        panic!(
+            "basic-open test failed for {} transport ({:?} backstore): {}",
+            transport, backstore, e
+        )
+    });
 }
 
 // Note: test_large_file and test_multiple_files are excluded because they require
 // pre-existing files in the working directory, which isn't compatible with the
 // interpose mode where files must be created through the interposed syscalls.
-// These tests are better suited for scenarios where the test environment is
-// pre-populated with test data.
 
-/// Test directory operations.
-/// The test command creates its own directories using libc calls.
+fs_test!(test_directory_ops, "directory-ops");
+fs_test!(test_metadata_ops, "metadata-ops");
+fs_test!(test_namespace_ops, "namespace-ops");
+fs_test!(test_symlink_ops, "symlink-ops");
+fs_test!(test_rename_ops, "rename-ops");
+fs_test!(test_unlink_ops, "unlink-ops");
+fs_test!(test_truncate_ops, "truncate-ops");
+fs_test!(test_chmod_ops, "chmod-ops");
+fs_test!(test_time_ops, "time-ops");
+fs_test!(test_statfs_ops, "statfs-ops");
+fs_test!(test_chown_ops, "chown-ops");
+fs_test!(test_open_modes_ops, "open-modes-ops");
+fs_test!(test_ftruncate_ops, "ftruncate-ops");
+fs_test!(test_rmdir_ops, "rmdir-ops");
+fs_test!(test_mkdir_ops, "mkdir-ops");
+fs_test!(test_link_ops, "link-ops");
+fs_test!(test_write_read_ops, "write-read-ops");
+fs_test!(test_rename_cross_dir_ops, "rename-cross-dir-ops");
+fs_test!(test_deep_tree_ops, "deep-tree-ops");
+fs_test!(test_fd_ops, "fd-ops");
+fs_test!(test_append_ops, "append-ops");
+fs_test!(test_readlink_ops, "readlink-ops");
+fs_test!(test_unlink_open_fd_ops, "unlink-open-fd-ops");
+fs_test!(test_error_path_ops, "error-path-ops");
+fs_test!(test_fd_lifecycle_ops, "fd-lifecycle-ops");
+fs_test!(test_sparse_file_ops, "sparse-file-ops");
+fs_test!(test_chmod_perm_ops, "chmod-perm-ops");
+fs_test!(test_large_dir_ops, "large-dir-ops");
+fs_test!(test_atomic_rename_ops, "atomic-rename-ops");
+fs_test!(test_symlink_edge_ops, "symlink-edge-ops");
+fs_test!(test_open_flags_ops, "open-flags-ops");
+fs_test!(test_timestamp_ops, "timestamp-ops");
+fs_test!(test_nlink_count_ops, "nlink-count-ops");
+fs_test!(test_access_check_ops, "access-check-ops");
+fs_test!(test_scatter_gather_ops, "scatter-gather-ops");
+fs_test!(test_rename_edge_ops, "rename-edge-ops");
+fs_test!(test_eloop_ops, "eloop-ops");
+fs_test!(test_enametoolong_ops, "enametoolong-ops");
+fs_test!(test_path_resolution_ops, "path-resolution-ops");
+fs_test!(test_posix_fallocate_ops, "posix-fallocate-ops");
+fs_test!(test_mmap_consistency_ops, "mmap-consistency-ops");
+fs_test!(test_eisdir_ops, "eisdir-ops");
+fs_test!(test_sticky_bit_ops, "sticky-bit-ops");
+fs_test!(test_lseek_ops, "lseek-ops");
+fs_test!(test_fcntl_lock_ops, "fcntl-lock-ops");
+fs_test!(test_readdir_ops, "readdir-ops");
+fs_test!(test_multi_open_ops, "multi-open-ops");
+fs_test!(test_concurrent_fd_ops, "concurrent-fd-ops");
+fs_test!(test_file_type_ops, "file-type-ops");
+fs_test!(test_utimensat_ops, "utimensat-ops");
+fs_test!(test_dup_ops, "dup-ops");
+fs_test!(test_suid_sgid_clear_ops, "suid-sgid-clear-ops");
+fs_test!(test_umask_ops, "umask-ops");
+fs_test!(test_rename_self_ops, "rename-self-ops");
+fs_test!(test_write_after_unlink_ops, "write-after-unlink-ops");
+fs_test!(test_readdir_complete_ops, "readdir-complete-ops");
+fs_test!(test_dir_nlink_ops, "dir-nlink-ops");
+fs_test!(test_nofollow_ops, "nofollow-ops");
+fs_test!(test_truncate_error_ops, "truncate-error-ops");
+fs_test!(test_unlink_error_ops, "unlink-error-ops");
+fs_test!(test_link_error_ops, "link-error-ops");
+fs_test!(test_large_file_ops2, "large-file-ops2");
+fs_test!(test_enotempty_ops, "enotempty-ops");
+fs_test!(test_open_creat_ops, "open-creat-ops");
+fs_test!(test_rename_overwrite_ops, "rename-overwrite-ops");
+fs_test!(test_ftruncate_error_ops, "ftruncate-error-ops");
+fs_test!(test_chown_suid_clear_ops, "chown-suid-clear-ops");
+fs_test!(test_mkdir_error_ops, "mkdir-error-ops");
+fs_test!(test_symlink_error_ops, "symlink-error-ops");
+fs_test!(test_stat_symlink_ops, "stat-symlink-ops");
+fs_test!(test_open_dir_error_ops, "open-dir-error-ops");
+fs_test!(test_rename_notempty_ops, "rename-notempty-ops");
+fs_test!(test_fchmod_fd_ops, "fchmod-fd-ops");
+fs_test!(test_dup2_replace_ops, "dup2-replace-ops");
+fs_test!(test_pread_error_ops, "pread-error-ops");
+fs_test!(test_o_directory_ops, "o-directory-ops");
+fs_test!(test_close_reuse_ops, "close-reuse-ops");
+fs_test!(test_hardlink_unlink_ops, "hardlink-unlink-ops");
+fs_test!(test_link_nofollow_ops, "link-nofollow-ops");
+fs_test!(test_unlink_eisdir_ops, "unlink-eisdir-ops");
+fs_test!(test_write_boundary_ops, "write-boundary-ops");
+fs_test!(test_truncate_follow_ops, "truncate-follow-ops");
+fs_test!(test_fstat_types_ops, "fstat-types-ops");
+fs_test!(test_cross_dev_ops, "cross-dev-ops");
+fs_test!(test_truncate_perm_ops, "truncate-perm-ops");
+fs_test!(test_open_many_ops, "open-many-ops");
+fs_test!(test_mtime_update_ops, "mtime-update-ops");
+fs_test!(test_chmod_error_ops, "chmod-error-ops");
+fs_test!(test_creat_semantics_ops, "creat-semantics-ops");
+fs_test!(test_lchown_ops, "lchown-ops");
+fs_test!(test_file_hole_ops, "file-hole-ops");
+fs_test_known_fskit_bug!(
+    test_mkfifo_ops,
+    "mkfifo-ops",
+    "FSKit kernel does not route mkfifo to createItem"
+);
+fs_test!(test_flock_ops, "flock-ops");
+fs_test!(test_fsync_ops, "fsync-ops");
+fs_test!(test_open_path_edge_ops, "open-path-edge-ops");
+fs_test!(test_dir_perm_enforce_ops, "dir-perm-enforce-ops");
+fs_test!(test_pwrite_pread_ops, "pwrite-pread-ops");
+fs_test!(test_open_excl_ops, "open-excl-ops");
+fs_test!(test_ctime_update_ops, "ctime-update-ops");
+fs_test!(test_rename_open_fd_ops, "rename-open-fd-ops");
+fs_test!(test_nlink_rename_ops, "nlink-rename-ops");
+fs_test!(test_writev_readv_ops, "writev-readv-ops");
+fs_test!(test_rename_dir_ops, "rename-dir-ops");
+fs_test!(test_chmod_symlink_ops, "chmod-symlink-ops");
+fs_test!(test_stat_nlink_file_ops, "stat-nlink-file-ops");
+fs_test!(test_open_trunc_append_ops, "open-trunc-append-ops");
+fs_test!(test_rename_file_over_file_ops, "rename-file-over-file-ops");
+fs_test!(test_unlink_nlink_zero_ops, "unlink-nlink-zero-ops");
+fs_test!(test_mkdir_nlink_ops, "mkdir-nlink-ops");
+fs_test!(test_open_rdonly_write_ops, "open-rdonly-write-ops");
+fs_test!(test_stat_dev_ino_ops, "stat-dev-ino-ops");
+fs_test!(test_openat_ops, "openat-ops");
+fs_test!(test_unlinkat_ops, "unlinkat-ops");
+fs_test!(test_at_family_ops, "at-family-ops");
+fs_test!(test_fcntl_flags_ops, "fcntl-flags-ops");
+fs_test!(test_fcntl_dupfd_ops, "fcntl-dupfd-ops");
+fs_test!(test_fstatat_ops, "fstatat-ops");
+fs_test!(test_fchown_fd_ops, "fchown-fd-ops");
+fs_test!(test_rename_file_over_dir_ops, "rename-file-over-dir-ops");
+fs_test!(test_multi_fd_seek_ops, "multi-fd-seek-ops");
+fs_test!(test_truncate_extend_ops, "truncate-extend-ops");
+fs_test!(test_rmdir_error_ops, "rmdir-error-ops");
+fs_test!(test_mmap_rw_ops, "mmap-rw-ops");
+fs_test!(test_link_perm_error_ops, "link-perm-error-ops");
+fs_test!(test_symlink_target_ops, "symlink-target-ops");
+fs_test!(test_chdir_getcwd_ops, "chdir-getcwd-ops");
+fs_test!(test_enotdir_matrix_ops, "enotdir-matrix-ops");
+fs_test!(test_enametoolong_matrix_ops, "enametoolong-matrix-ops");
+fs_test!(test_eloop_matrix_ops, "eloop-matrix-ops");
+fs_test!(test_eacces_search_prefix_ops, "eacces-search-prefix-ops");
+fs_test!(test_eacces_write_parent_ops, "eacces-write-parent-ops");
+fs_test!(
+    test_eperm_non_owner_matrix_ops,
+    "eperm-non-owner-matrix-ops"
+);
+fs_test!(test_sticky_bit_matrix_ops, "sticky-bit-matrix-ops");
+fs_test!(test_rename_einval_parent_ops, "rename-einval-parent-ops");
+fs_test!(test_rename_dotdot_update_ops, "rename-dotdot-update-ops");
+fs_test!(test_rename_hardlink_dest_ops, "rename-hardlink-dest-ops");
+fs_test!(test_rename_ctime_ops, "rename-ctime-ops");
+fs_test!(test_rename_eisdir_ops, "rename-eisdir-ops");
+fs_test!(test_open_trunc_eacces_ops, "open-trunc-eacces-ops");
+fs_test!(
+    test_open_creat_eacces_parent_ops,
+    "open-creat-eacces-parent-ops"
+);
+fs_test!(test_open_fifo_nonblock_ops, "open-fifo-nonblock-ops");
+fs_test!(test_large_file_2gb_ops, "large-file-2gb-ops");
+fs_test!(
+    test_utimensat_symlink_follow_ops,
+    "utimensat-symlink-follow-ops"
+);
+fs_test!(test_timestamp_ordering_ops, "timestamp-ordering-ops");
+fs_test!(test_timestamp_subsecond_ops, "timestamp-subsecond-ops");
+fs_test!(test_timestamp_y2038_ops, "timestamp-y2038-ops");
+fs_test!(
+    test_ctime_no_update_on_failure_ops,
+    "ctime-no-update-on-failure-ops"
+);
+fs_test!(test_link_to_dir_eperm_ops, "link-to-dir-eperm-ops");
+fs_test!(test_link_exdev_ops, "link-exdev-ops");
+fs_test!(test_link_emlink_ops, "link-emlink-ops");
+fs_test!(test_mkfifo_error_matrix_ops, "mkfifo-error-matrix-ops");
+fs_test!(test_rmdir_dot_dotdot_ops, "rmdir-dot-dotdot-ops");
+fs_test!(
+    test_rmdir_ebusy_mountpoint_ops,
+    "rmdir-ebusy-mountpoint-ops"
+);
+fs_test!(test_unlink_dir_eperm_ops, "unlink-dir-eperm-ops");
+fs_test!(test_unlink_eacces_parent_ops, "unlink-eacces-parent-ops");
+fs_test!(test_suid_sgid_write_clear_ops, "suid-sgid-write-clear-ops");
+fs_test!(
+    test_suid_sgid_truncate_clear_ops,
+    "suid-sgid-truncate-clear-ops"
+);
+fs_test!(test_suid_sgid_chown_clear_ops, "suid-sgid-chown-clear-ops");
+fs_test!(test_parent_dir_timestamp_ops, "parent-dir-timestamp-ops");
+fs_test!(test_ctime_comprehensive_ops, "ctime-comprehensive-ops");
+fs_test!(test_chown_enoent_ops, "chown-enoent-ops");
+fs_test!(test_open_perm_eacces_ops, "open-perm-eacces-ops");
+fs_test!(
+    test_truncate_timestamp_perm_ops,
+    "truncate-timestamp-perm-ops"
+);
+fs_test!(test_symlink_as_target_ops, "symlink-as-target-ops");
+fs_test!(test_eisdir_write_ops, "eisdir-write-ops");
+fs_test!(test_fifo_link_attr_ops, "fifo-link-attr-ops");
+fs_test!(test_mkfifo_umask_ops, "mkfifo-umask-ops");
+fs_test!(test_chown_noop_ctime_ops, "chown-noop-ctime-ops");
+fs_test!(test_ftruncate_rdonly_ops, "ftruncate-rdonly-ops");
+fs_test!(test_sticky_bit_nondir_ops, "sticky-bit-nondir-ops");
+
+// =============================================================================
+// Overlay filesystem tests
+// =============================================================================
+//
+// These tests exercise copy-on-write overlay semantics: reading from the lower
+// layer, copy-up on write, whiteouts on delete, readdir merging, and re-creation.
+//
+// Overlay tests require a populated lower layer (base_dir), which is only possible
+// with fresh mounts. Pre-existing FUSE/FSKit mounts have no overlay configured,
+// so these tests are limited to transports that create fresh mounts (interpose).
+
+/// Set up a fresh mount with a populated lower layer for overlay testing.
 ///
-/// This test gracefully skips if the required infrastructure is not available.
-#[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
-#[tokio::test]
-#[serial(agentfs_shared)]
-async fn test_directory_ops(#[case] transport: Transport) {
-    if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_directory_ops for {} transport: infrastructure not available",
-            transport
-        );
-        return;
-    }
+/// Creates known files in the base_dir before mounting, so the overlay layer
+/// can see them as lower-layer content.
+async fn setup_overlay_test(
+    mode: &dyn AgentFsMode,
+    backstore: BackstoreConfig,
+) -> Result<PathBuf, AgentFsError> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix("agentfs-overlay-test-")
+        .tempdir()
+        .map_err(AgentFsError::Io)?;
 
-    let mode = create_mode(transport);
-    let working_dir = match setup_mode(mode.as_ref()).await {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!(
-                "Skipping test_directory_ops for {} transport: setup failed: {}",
-                transport, e
-            );
-            return;
-        }
+    let base_dir = temp_dir.path().to_path_buf();
+
+    // Populate the lower layer with known files matching overlay_ops expectations
+    std::fs::write(base_dir.join("lower_file.txt"), b"LOWER_CONTENT").map_err(AgentFsError::Io)?;
+    std::fs::write(base_dir.join("lower_only.txt"), b"DELETE_ME").map_err(AgentFsError::Io)?;
+    std::fs::create_dir(base_dir.join("lower_dir")).map_err(AgentFsError::Io)?;
+    std::fs::write(base_dir.join("lower_dir/nested.txt"), b"NESTED_LOWER")
+        .map_err(AgentFsError::Io)?;
+    std::fs::create_dir(base_dir.join("lower_dir_only")).map_err(AgentFsError::Io)?;
+
+    let config = match backstore {
+        BackstoreConfig::InMemory => ModeConfig {
+            backstore: BackstoreSpec::InMemory,
+            base_dir: Some(base_dir),
+            timeout: Duration::from_secs(30),
+            label: Some("overlay-test".to_string()),
+            fuse_standalone: true,
+            ..Default::default()
+        },
+        BackstoreConfig::BumpAllocator => ModeConfig {
+            backstore: BackstoreSpec::InMemory,
+            base_dir: Some(base_dir),
+            timeout: Duration::from_secs(30),
+            label: Some("overlay-test-bump".to_string()),
+            fuse_standalone: true,
+            use_bump_allocator: true,
+            sparse_device_size_mb: 50,
+            ..Default::default()
+        },
     };
 
-    // Pass the working directory - test command creates its own subdirectories
-    let result = run_test_command(
-        mode.as_ref(),
-        &working_dir,
-        "directory-ops",
-        &[working_dir.to_str().unwrap()],
-    )
-    .await;
-
-    let _ = mode.teardown().await;
-
-    result.unwrap_or_else(|e| {
-        panic!(
-            "directory-ops test failed for {} transport: {}",
-            transport, e
-        )
-    });
+    let result = mode.setup(&config).await?;
+    std::mem::forget(temp_dir);
+    Ok(result.working_dir)
 }
 
-/// Test metadata operations.
-/// The test command creates its own files using libc calls.
+/// Generate an overlay filesystem test that runs against fresh-mount transports only.
 ///
-/// This test gracefully skips if the required infrastructure is not available.
-#[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
-#[tokio::test]
-#[serial(agentfs_shared)]
-async fn test_metadata_ops(#[case] transport: Transport) {
-    if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_metadata_ops for {} transport: infrastructure not available",
-            transport
-        );
-        return;
-    }
-
-    let mode = create_mode(transport);
-    let working_dir = match setup_mode(mode.as_ref()).await {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!(
-                "Skipping test_metadata_ops for {} transport: setup failed: {}",
-                transport, e
-            );
-            return;
+/// Overlay tests need a populated lower layer, so they can't use pre-existing mounts.
+/// Currently only interpose creates fresh mounts; FUSE/FSKit require pre-existing mounts.
+macro_rules! overlay_fs_test {
+    ($test_fn:ident, $cmd:expr) => {
+        #[rstest]
+        #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
+        #[tokio::test]
+        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+            if !transport_available(transport) {
+                skip_void!(&format!(
+                    "{} for {} transport ({:?} backstore): infrastructure not available",
+                    stringify!($test_fn),
+                    transport,
+                    backstore
+                ));
+            }
+            require_test_helper!();
+            let mode = create_mode(transport);
+            let working_dir = match setup_overlay_test(mode.as_ref(), backstore).await {
+                Ok(dir) => dir,
+                Err(e) => {
+                    skip_void!(&format!(
+                        "{} for {} transport ({:?} backstore): overlay setup failed: {}",
+                        stringify!($test_fn),
+                        transport,
+                        backstore,
+                        e
+                    ));
+                }
+            };
+            let result = run_test_command(
+                mode.as_ref(),
+                &working_dir,
+                $cmd,
+                &[working_dir.to_str().unwrap()],
+            )
+            .await;
+            let _ = mode.teardown().await;
+            result.unwrap_or_else(|e| {
+                panic!(
+                    "{} failed for {} transport ({:?} backstore): {}",
+                    $cmd, transport, backstore, e
+                )
+            });
         }
     };
-
-    // Pass the working directory - test command creates its own files
-    let result = run_test_command(
-        mode.as_ref(),
-        &working_dir,
-        "metadata-ops",
-        &[working_dir.to_str().unwrap()],
-    )
-    .await;
-
-    let _ = mode.teardown().await;
-
-    result.unwrap_or_else(|e| {
-        panic!(
-            "metadata-ops test failed for {} transport: {}",
-            transport, e
-        )
-    });
 }
 
-/// Test namespace operations (link, symlink, rename, unlink).
-/// The test command creates its own files and directories using libc calls.
-///
-/// This test gracefully skips if the required infrastructure is not available.
-#[rstest]
-#[case::interpose(Transport::Interpose)]
-#[case::fuse(Transport::Fuse)]
-#[case::fskit(Transport::FSKit)]
-#[case::winfsp(Transport::WinFsp)]
-#[tokio::test]
-#[serial(agentfs_shared)]
-async fn test_namespace_ops(#[case] transport: Transport) {
-    if !transport_available(transport) {
-        eprintln!(
-            "Skipping test_namespace_ops for {} transport: infrastructure not available",
-            transport
-        );
-        return;
-    }
-
-    let mode = create_mode(transport);
-    let working_dir = match setup_mode(mode.as_ref()).await {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!(
-                "Skipping test_namespace_ops for {} transport: setup failed: {}",
-                transport, e
-            );
-            return;
-        }
-    };
-
-    // Pass the working directory - test command creates its own files
-    let result = run_test_command(
-        mode.as_ref(),
-        &working_dir,
-        "namespace-ops",
-        &[working_dir.to_str().unwrap()],
-    )
-    .await;
-
-    let _ = mode.teardown().await;
-
-    result.unwrap_or_else(|e| {
-        panic!(
-            "namespace-ops test failed for {} transport: {}",
-            transport, e
-        )
-    });
-}
-
-// Note: test_fopen is excluded because the interpose shim does not yet implement
-// fopen() interposition (it returns ENOSYS).
-
-// Note: test_inode64 and test_readlink are excluded because they require
-// pre-existing files or have other dependencies that aren't met in a clean
-// working directory setup.
+overlay_fs_test!(test_overlay_read_lower, "overlay-read-lower");
+overlay_fs_test!(test_overlay_copy_up, "overlay-copy-up");
+overlay_fs_test!(test_overlay_whiteout, "overlay-whiteout");
+overlay_fs_test!(test_overlay_readdir_merge, "overlay-readdir-merge");
+overlay_fs_test!(test_overlay_recreate, "overlay-recreate");
+overlay_fs_test!(test_overlay_comprehensive, "overlay-comprehensive");
+overlay_fs_test!(test_overlay_metadata_mutation, "overlay-metadata-mutation");

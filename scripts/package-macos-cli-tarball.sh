@@ -39,40 +39,6 @@ require_macos_tools() {
   }
 }
 
-rewrite_system_libiconv() {
-  local binary="$1"
-  local install_name_tool_bin="${AH_MACOS_INSTALL_NAME_TOOL_BIN:-/usr/bin/install_name_tool}"
-  local codesign_bin="${AH_MACOS_CODESIGN_BIN:-/usr/bin/codesign}"
-  local needs_resign=false
-  local dep
-
-  while IFS= read -r dep; do
-    [[ -n "$dep" ]] || continue
-
-    case "$dep" in
-    /nix/store/*/lib/libiconv.2.dylib)
-      "$install_name_tool_bin" -change "$dep" /usr/lib/libiconv.2.dylib "$binary"
-      needs_resign=true
-      ;;
-    esac
-  done < <(list_nix_store_dylibs "$binary")
-
-  if [[ "$needs_resign" == "true" ]]; then
-    "$codesign_bin" --force --sign - "$binary"
-  fi
-}
-
-verify_binary_is_portable() {
-  local binary="$1"
-  local remaining
-
-  remaining="$(list_nix_store_dylibs "$binary")"
-  if [[ -n "$remaining" ]]; then
-    printf 'Found unexpected /nix/store dylibs in %s:\n%s\n' "$binary" "$remaining" >&2
-    return 1
-  fi
-}
-
 main() {
   local triple=""
   local arch_name=""
@@ -129,8 +95,8 @@ main() {
   for binary in ah ah-fs-snapshots-daemon; do
     cp "${build_dir}/${binary}" "${out_dir}/${binary}"
     chmod u+w "${out_dir}/${binary}"
-    rewrite_system_libiconv "${out_dir}/${binary}"
-    verify_binary_is_portable "${out_dir}/${binary}"
+    rewrite_nix_refs_to_system "${out_dir}/${binary}"
+    verify_no_nix_refs "${out_dir}/${binary}"
   done
 
   tar czf "${out_dir}.tar.gz" "$out_dir"

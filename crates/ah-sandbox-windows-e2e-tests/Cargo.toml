@@ -1,0 +1,46 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-sandbox-windows-e2e-tests"
+description = "End-to-end smoke tests for the Windows sandbox (Job Objects, DLL injection, hooks)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+# Library for test utilities
+
+[[bin]]
+name = "sandbox_test_helper"
+path = "src/bin/sandbox_test_helper.rs"
+
+[dependencies]
+ah-sandbox-supervisor-proto = { workspace = true }
+ah-sandbox-windows = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+detours-rs = "0.2.0"
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Isolation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_Networking_WinSock",
+  "Win32_System_Registry",
+] }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+tempfile = { workspace = true }

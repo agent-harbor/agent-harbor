@@ -146,7 +146,7 @@ if ([string]::IsNullOrWhiteSpace($windowsSdkVersion)) {
   throw "WINDOWS_SDK_VERSION is missing from toolchain-versions.env."
 }
 
-$requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools")
+$requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
 if ($TargetArch -eq "arm64") {
   $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
 } else {

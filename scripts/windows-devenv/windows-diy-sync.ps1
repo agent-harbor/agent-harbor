@@ -9,11 +9,15 @@ if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
   $InstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
 }
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
-  $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-  if ([string]::IsNullOrWhiteSpace($localAppData)) {
-    throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
+  if (Test-Path "D:\") {
+    $InstallRoot = "D:\blocksense-dev-deps"
+  } else {
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if ([string]::IsNullOrWhiteSpace($localAppData)) {
+      throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
+    }
+    $InstallRoot = (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
   }
-  $InstallRoot = (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
 }
 
 function Get-Versions {
@@ -703,6 +707,38 @@ if (-not (Test-Path $prekExe)) {
   throw "prek.exe not found at $prekExe after prek sync."
 }
 
+# ── WinFsp driver (required for AgentFS WinFsp host) ─────────────────────
+$winfspVersion = $versions["DIY_WINFSP_VERSION"]
+if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
+  # WinFsp installs to "Program Files (x86)\WinFsp" on x64 and "Program Files\WinFsp" on ARM64.
+  $winfspInstalled = $false
+  foreach ($candidate in @(
+    (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "WinFsp"),
+    (Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) "WinFsp")
+  )) {
+    if (Test-Path (Join-Path $candidate "bin")) {
+      $winfspInstalled = $true
+      break
+    }
+  }
+
+  if ($Force -or -not $winfspInstalled) {
+    $winfspMsiName = "winfsp-$winfspVersion.msi"
+    $winfspMsi = Join-Path $tempDir ("winfsp-" + [Guid]::NewGuid().ToString("N") + ".msi")
+    $winfspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.1/$winfspMsiName"
+    Download-File -Url $winfspUrl -OutFile $winfspMsi
+    $winfspSha = Get-RequiredSha256 -Versions $versions -Key "WINFSP_SHA256_MSI"
+    Assert-FileSha256 -Path $winfspMsi -Expected $winfspSha -Label $winfspMsiName
+    Write-Host "Installing WinFsp $winfspVersion (requires elevation)..."
+    $msiArgs = "/i `"$winfspMsi`" /qn /norestart"
+    $proc = Start-Process msiexec -ArgumentList $msiArgs -Wait -PassThru -Verb RunAs
+    if ($proc.ExitCode -ne 0) {
+      throw "WinFsp MSI installation failed with exit code $($proc.ExitCode)"
+    }
+    Write-Host "WinFsp $winfspVersion installed."
+  }
+}
+
 $neovimTarget = if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "nvim-win-arm64.zip" } else { "nvim-win64.zip" }
 $neovimExe = Get-ChildItem -Path $neovimDir -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($Force -or -not $neovimExe) {
@@ -776,3 +812,6 @@ Write-Host "Windows SDK: $windowsSdkVersion"
 Write-Host "Node hooks: cspell=$cspellVersion markdownlint-cli2=$markdownlintCli2Version prettier=$prettierVersion"
 Write-Host "Rust hooks: cargo-sort=$cargoSortVersion taplo-cli=$taploCliVersion nixpkgs-fmt-rnix=$nixpkgsFmtRnixVersion"
 Write-Host "Standalone hooks: shfmt=$shfmtVersion addlicense=$addlicenseVersion"
+if (-not [string]::IsNullOrWhiteSpace($winfspVersion)) {
+  Write-Host "WinFsp: $winfspVersion"
+}

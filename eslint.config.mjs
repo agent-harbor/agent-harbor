@@ -52,6 +52,7 @@ export default defineConfig(
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',
+            'crates/*/test-harness/*.ts',
           ],
         },
       },

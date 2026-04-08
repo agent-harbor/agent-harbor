@@ -34,6 +34,12 @@ async fn main() -> Result<()> {
         Commands::Tui(_) => true,
         Commands::Health(_) => true,
         Commands::Onboard(_) => true,
+        // ask/research use Electron+Playwright under the hood and produce
+        // noisy debug output that should go to a log file, not the terminal.
+        Commands::Ask(_) => true,
+        Commands::Research(_) => true,
+        // browser-profiles reads cookie databases which produces debug output
+        Commands::BrowserProfiles(_) => true,
         Commands::Agent { subcommand } => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
@@ -41,26 +47,23 @@ async fn main() -> Result<()> {
                 | AgentCommands::Replay(_)
                 | AgentCommands::BranchPoints(_)
                 | AgentCommands::Workspace(_)
+                | AgentCommands::AskExpert(_)
         ),
         _ => false,
     };
 
     // Determine if we should force log-to-file (ACP access point needs clean stdout)
-    #[allow(unused_mut)]
     let mut is_access_point = matches!(
         cli.command,
         Commands::Acp(ref args)
             if args.daemon_child
                 || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
     );
-    #[cfg(unix)]
-    {
-        is_access_point = is_access_point
-            || matches!(
-                cli.command,
-                Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
-            );
-    }
+    is_access_point = is_access_point
+        || matches!(
+            cli.command,
+            Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+        );
 
     // Set up centralized logging using the merged configuration, with ACP override for log file.
     let default_level = if cfg!(debug_assertions) {
@@ -100,7 +103,7 @@ async fn main() -> Result<()> {
                 None,
                 None,
                 None,
-                cli.fs_snapshots.clone(),
+                cli.fs_snapshots,
                 cli.experimental_features.clone(),
                 config.repositories().cloned(),
                 config.tui().clone(),
@@ -117,10 +120,11 @@ async fn main() -> Result<()> {
         }
         Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
         Commands::Task { subcommand } => {
-            let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
+            let fs_snapshots = cli.fs_snapshots.unwrap_or_default();
             subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
         }
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
+            AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
             AgentCommands::Fs {
                 subcommand: ref cmd,
             } => cmd.clone().run().await,
@@ -128,7 +132,6 @@ async fn main() -> Result<()> {
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
-            #[cfg(unix)]
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
@@ -184,6 +187,8 @@ async fn main() -> Result<()> {
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
         },
+        Commands::Ask(args) => args.run(&config_result.config).await,
+        Commands::Research(args) => args.run(&config_result.config).await,
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
             args.run(
@@ -197,6 +202,7 @@ async fn main() -> Result<()> {
         Commands::Health(args) => args.run(cli.fs_snapshots).await,
         Commands::Onboard(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
+        Commands::BrowserProfiles(args) => args.run().await,
         Commands::Webui(args) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
@@ -205,6 +211,7 @@ async fn main() -> Result<()> {
         Commands::Executor(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
         Commands::StartingPoints(args) => args.run().await,
+        Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),
     }
 }

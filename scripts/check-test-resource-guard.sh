@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Nextest setup script — fails fast if tests are not run through
+# scripts/run-test-suite.sh, which sets up cgroup memory limits and
+# worktree-specific tmux sockets.
+
+if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
+  exit 0
+fi
+
+echo ""
+echo "=========================================================================="
+echo "ERROR: Tests must be run through scripts/run-test-suite.sh"
+echo ""
+echo "  This wrapper sets up cgroup memory limits (prevents OOM) and"
+echo "  worktree-specific tmux sockets (prevents cross-fire)."
+echo ""
+echo "  Use:  just test-rust"
+echo "  Or:   scripts/run-test-suite.sh cargo nextest run ..."
+echo ""
+echo "  To bypass (at your own risk):"
+echo "    AH_TEST_RESOURCE_GUARD=1 cargo nextest run ..."
+echo "=========================================================================="
+echo ""
+exit 1

@@ -19,13 +19,7 @@ func agentfs_bridge_core_destroy(_ core: UnsafeMutableRawPointer?)
 @available(macOS 15.4, *)
 final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
-    private let logger = Logger(subsystem: "com.agentfs.AgentFSKitExtension", category: "AgentFsUnary")
-
-    // AgentFS core handle from Rust
-    private var coreHandle: UnsafeMutableRawPointer?
-
-    // XPC control service
-    private var xpcService: AgentFSControlService?
+    private let logger = Logger(subsystem: "com.agentharbor.AgentHarborFS", category: "AgentFsUnary")
 
     func probeResource(
         resource: FSResource,
@@ -33,18 +27,13 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     ) {
         logger.debug("probeResource: \(resource, privacy: .public)")
 
-        // AgentFS can work with any resource as backing store
-        // For now, we accept any resource and treat it as usable
-        // In a full implementation, we might check for existing AgentFS metadata
-        // or validate the resource characteristics
-
-        logger.debug("Probing resource: \(resource)")
-
-        // For AgentFS, we can work with any resource type
+        // Each mount gets a unique container ID so FSKit treats separate
+        // backing devices as independent containers.  This allows multiple
+        // simultaneous mounts (e.g. InMemory + BumpAllocator).
         replyHandler(
             FSProbeResult.usable(
-                name: "AgentFS",
-                containerID: FSContainerIdentifier(uuid: Constants.containerIdentifier)
+                name: "AgentHarborFS",
+                containerID: FSContainerIdentifier(uuid: UUID())
             ),
             nil
         )
@@ -58,23 +47,26 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         containerStatus = .ready
         logger.debug("loadResource: \(resource, privacy: .public)")
 
-        // Initialize AgentFS core instance
-        self.coreHandle = agentfs_bridge_core_create()
+        // Each mount gets its own FsCore instance.  The volume takes
+        // ownership of the handle and destroys it in deinit.
+        let coreHandle = agentfs_bridge_core_create()
 
-        if self.coreHandle == nil {
+        if coreHandle == nil {
             logger.error("Failed to create AgentFS core instance")
-            replyHandler(nil, NSError(domain: "AgentFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize filesystem core"]))
+            replyHandler(nil, NSError(domain: "AgentHarborFS", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize filesystem core"]))
             return
         }
 
         logger.info("AgentFS core initialized successfully")
 
-        // Initialize XPC control service
-        self.xpcService = AgentFSControlService(coreHandle: coreHandle)
-        logger.info("XPC control service initialized")
-
-        // Create volume (synchronous for now)
-        let volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
+        // Always use user-space I/O volume for now.
+        // Kernel-offloaded I/O (AgentFsVolumeOffloaded) requires the BumpAllocator
+        // backstore, but the extension doesn't know which backstore mode is active.
+        // TODO: Query backstore mode via FFI and use AgentFsVolumeOffloaded when
+        // BumpAllocator is confirmed.
+        let volume: AgentFsVolume
+        logger.info("Using user-space I/O volume")
+        volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
         replyHandler(volume, nil)
     }
 
@@ -84,23 +76,8 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         logger.debug("unloadResource: \(resource, privacy: .public)")
-
-        // Cleanup XPC service first
-        self.xpcService = nil
-        logger.info("XPC control service cleaned up")
-
-        // Cleanup AgentFS core instance
-        if let handle = coreHandle {
-            agentfs_bridge_core_destroy(handle)
-            coreHandle = nil
-            logger.info("AgentFS core cleaned up")
-        } else {
-            logger.warning("unloadResource: no core handle to cleanup")
-        }
-
-        // Container status is managed automatically by FSKit
+        // Core handle cleanup is handled by AgentFsVolume.deinit
         logger.info("Container marked as unloaded")
-
         reply(nil)
     }
 

@@ -188,6 +188,25 @@ fn check_requirement(requirement: &str) -> Result<(), String> {
                 Err("agentfs-daemon requirement is unsupported on non-Unix platforms".to_string())
             }
         }
+        "chroot" => {
+            // On macOS, chroot requires root privileges (SIP enforces this).
+            // Without root, test scripts hang waiting for chroot to succeed,
+            // causing timeouts instead of graceful skips.
+            #[cfg(target_os = "macos")]
+            {
+                // Safety: geteuid() is a trivial syscall with no unsafe invariants.
+                if unsafe { libc::geteuid() } != 0 {
+                    return Err("chroot requires root on macOS (SIP)".to_string());
+                }
+            }
+
+            // On Linux, chroot can work via user namespaces without root,
+            // so we only check that the binary exists.
+            if !command_exists("chroot") {
+                return Err("required command 'chroot' not found in PATH".to_string());
+            }
+            Ok(())
+        }
         other => {
             if command_exists(other) {
                 Ok(())
@@ -267,11 +286,17 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
                         break;
                     }
                 }
-                // "chroot" requirement: the test scripts (e.g. test-agentfs-sandbox.sh)
-                // already handle missing namespace/chroot privileges gracefully by
-                // recording individual assertions as "skip" via is_namespace_failure().
-                // No pre-check needed here — fall through to the default arm.
-                "chroot" => {}
+                "chroot" => {
+                    // On macOS, chroot requires root (SIP). Skip early to avoid
+                    // test timeouts from scripts that hang on unprivileged chroot.
+                    #[cfg(target_os = "macos")]
+                    {
+                        if unsafe { libc::geteuid() } != 0 {
+                            ignore_reason = Some("chroot requires root on macOS".to_string());
+                            break;
+                        }
+                    }
+                }
                 _ => {
                     // Unknown requirements are treated as satisfied for now.
                     // This keeps the harness backwards-compatible while we

@@ -26,7 +26,9 @@ use ah_domain_types::fs_snapshots::WorkingCopyMode;
 use ah_domain_types::starting_point::{BuildConfig, StartingPointKind};
 use ah_fs_snapshots::BtrfsProvider;
 use ah_starting_point::{HostFsStartingPointProvider, StartingPointProvider};
-use fs_snapshots_test_harness::btrfs::{BtrfsHarnessEnvironment, btrfs_available, btrfs_is_root};
+use fs_snapshots_test_harness::btrfs::{
+    TestBtrfsChildSubvol, btrfs_available, btrfs_is_root, get_btrfs_test_mount_point,
+};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -91,7 +93,14 @@ fn can_run_btrfs_test() -> bool {
     if !btrfs_available() {
         let _ = writeln!(
             io::stdout(),
-            "Skipping Btrfs test: Btrfs tooling (btrfs/mkfs.btrfs/losetup/mount) not available"
+            "Skipping Btrfs test: Btrfs tooling not available"
+        );
+        return false;
+    }
+    if get_btrfs_test_mount_point().is_err() {
+        let _ = writeln!(
+            io::stdout(),
+            "Skipping Btrfs test: test filesystem not available (run 'just create-test-filesystems')"
         );
         return false;
     }
@@ -110,20 +119,10 @@ async fn test_host_fs_provider_list_btrfs() {
         return;
     }
 
-    let mut env = BtrfsHarnessEnvironment::new().expect("create Btrfs harness");
-    let subvolume = match env.create_btrfs_test_subvolume("sp_btrfs_list", 100) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping Btrfs test: failed to create test subvolume: {e}"
-            );
-            return;
-        }
-    };
+    let child = TestBtrfsChildSubvol::new("sp_btrfs_list").expect("create Btrfs child subvolume");
 
-    let commit = init_git_repo(&subvolume);
-    let repo_url = subvolume.to_str().unwrap();
+    let commit = init_git_repo(&child.path);
+    let repo_url = child.path.to_str().unwrap();
 
     let provider = HostFsStartingPointProvider::new(Box::new(BtrfsProvider::new()));
 
@@ -146,20 +145,10 @@ async fn test_host_fs_provider_create_clean_clone_btrfs() {
         return;
     }
 
-    let mut env = BtrfsHarnessEnvironment::new().expect("create Btrfs harness");
-    let subvolume = match env.create_btrfs_test_subvolume("sp_btrfs_clone", 100) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping Btrfs test: failed to create test subvolume: {e}"
-            );
-            return;
-        }
-    };
+    let child = TestBtrfsChildSubvol::new("sp_btrfs_clone").expect("create Btrfs child subvolume");
 
-    let commit = init_git_repo(&subvolume);
-    let repo_url = subvolume.to_str().unwrap();
+    let commit = init_git_repo(&child.path);
+    let repo_url = child.path.to_str().unwrap();
 
     let provider = HostFsStartingPointProvider::new(Box::new(BtrfsProvider::new()));
 
@@ -185,20 +174,10 @@ async fn test_host_fs_provider_create_clean_build_btrfs() {
         return;
     }
 
-    let mut env = BtrfsHarnessEnvironment::new().expect("create Btrfs harness");
-    let subvolume = match env.create_btrfs_test_subvolume("sp_btrfs_build", 100) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping Btrfs test: failed to create test subvolume: {e}"
-            );
-            return;
-        }
-    };
+    let child = TestBtrfsChildSubvol::new("sp_btrfs_build").expect("create Btrfs child subvolume");
 
-    let commit = init_git_repo(&subvolume);
-    let repo_url = subvolume.to_str().unwrap();
+    let commit = init_git_repo(&child.path);
+    let repo_url = child.path.to_str().unwrap();
 
     let provider = HostFsStartingPointProvider::new(Box::new(BtrfsProvider::new()));
 
@@ -222,20 +201,10 @@ async fn test_host_fs_provider_prepare_workspace_btrfs() {
         return;
     }
 
-    let mut env = BtrfsHarnessEnvironment::new().expect("create Btrfs harness");
-    let subvolume = match env.create_btrfs_test_subvolume("sp_btrfs_ws", 100) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping Btrfs test: failed to create test subvolume: {e}"
-            );
-            return;
-        }
-    };
+    let child = TestBtrfsChildSubvol::new("sp_btrfs_ws").expect("create Btrfs child subvolume");
 
-    let commit = init_git_repo(&subvolume);
-    let repo_url = subvolume.to_str().unwrap();
+    let commit = init_git_repo(&child.path);
+    let repo_url = child.path.to_str().unwrap();
 
     let provider = HostFsStartingPointProvider::new(Box::new(BtrfsProvider::new()));
 

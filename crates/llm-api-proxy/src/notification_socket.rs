@@ -715,6 +715,10 @@ mod tests {
             .await
             .expect("Failed to bind first server");
         server1.shutdown();
+        // On Windows, named pipes are released when all handles are closed (on
+        // drop), not when the socket file is deleted like on Unix.  Explicitly
+        // drop the first server so the pipe name becomes available again.
+        drop(server1);
 
         // Creating second server should succeed (replaces stale socket)
         let server2 = NotificationSocketServer::bind(&socket_path)

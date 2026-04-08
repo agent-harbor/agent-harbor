@@ -1,6 +1,19 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+experimental = ["setup-scripts"]
+
+# ── Resource guard ────────────────────────────────────────────────────────
+# Fail early if tests are launched without the run-test-suite.sh wrapper,
+# which sets up cgroup memory limits and worktree-specific tmux sockets.
+# To bypass (e.g. quick single-package iteration), set AH_TEST_RESOURCE_GUARD=1.
+[scripts.setup.resource-guard]
+command = 'scripts/check-test-resource-guard.sh'
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'resource-guard'
+
 [profile.default]
 fail-fast = false
 
@@ -13,9 +26,9 @@ final-status-level = "skip"
 # Mark tests "slow" after 30s and kill them after 2 periods (60s),
 # with a 10s grace period before SIGKILL (Unix).
 slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
-# Increased from 5m to 15m to accommodate matrix tests that run across multiple agents
-# Matrix tests run 4 agents sequentially, each needing ~2min for scenarios
-global-timeout = "15m"
+# Increased from 15m to 45m to accommodate serialized FSKit tests (~12s each × 171 tests)
+# plus matrix tests that run across multiple agents (4 agents × ~2min each)
+global-timeout = "45m"
 
 # Emit JUnit XML report for every nextest run.
 # Output lands in target/nextest/default/junit.xml (already gitignored).
@@ -33,7 +46,12 @@ store-failure-output = true
 #
 # Filter syntax: https://nexte.st/book/filter-expressions
 [test-groups]
-agentfs = { max-threads = 1 }
+# Serialize tests that contend on the AgentFS daemon (interpose mode creates fresh
+# mounts through the daemon).
+agentfs-daemon = { max-threads = 1 }
+# Cap parallelism for FUSE/FSKit tests sharing a pre-existing mount.
+# Each test gets its own subdirectory so there's no data conflict.
+agentfs-shared-mount = { max-threads = 8 }
 # Serialize tests that spawn access-point daemons to prevent resource contention
 # under high parallel test load. These tests create UDS sockets and spawn child
 # processes that can conflict when running concurrently.
@@ -52,16 +70,25 @@ command-trace-e2e-serial = { max-threads = 1 }
 # and running 3 VMs in parallel would consume 6GB+ memory, potentially causing OOM
 # on CI runners or slower systems. VM tests also contend for KVM resources.
 vm-tests = { max-threads = 1 }
+# Serialize Windows sandbox E2E tests. These tests create named pipes and
+# AppContainer profiles that the residue scanner checks for after each test.
+# Running them concurrently causes the scanner to see pipes from in-flight tests.
+windows-sandbox-e2e = { max-threads = 1 }
 
 [[profile.default.overrides]]
-# Match all tests that use AgentFS daemon infrastructure:
-# - Tests with "agentfs" in the name (covers shared_fs_tests, smoke tests, etc.)
-# - Tests with "interpose" in the name (covers interpose end-to-end and case_1_interpose variants)
-# - Provider core behavior tests for AgentFS
-# - Snapshot tests that use auto-detection (may detect AgentFS)
-# - External YAML tests for AgentFS sandbox integration (ext::agentfs_*)
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
-test-group = 'agentfs'
+# FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
+# subdirectories. Cap parallelism to avoid stale-page issues under heavy I/O.
+filter = 'package(agentfs) & test(/case_[2345]_/)'
+test-group = 'agentfs-shared-mount'
+
+[[profile.default.overrides]]
+# Serialize tests that contend on the AgentFS daemon. This covers:
+# - Interpose tests (case_1_interpose) which create fresh mounts through the daemon
+# - Tests with "agentfs" in the name in other packages (smoke tests, etc.)
+# - Tests with "winfsp" in the name (covers case_4_winfsp variants that mount drive letters)
+# - Provider core behavior tests, snapshot tests, external YAML tests
+filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+test-group = 'agentfs-daemon'
 
 [[profile.default.overrides]]
 # Match tests that spawn access-point daemons and ACP proxies.
@@ -147,7 +174,7 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # - Nix build: up to 165s (worst case)
 # - VM boot + SSH: up to 120s (enrollment VM with cloud-init)
 # - Safety margin: 75s
-filter = 'package(ah-harness-vm)'
+filter = 'package(ah-harness-vm) | package(ah-vm) & (test(test_lima_) | test(test_qemu_) | test(test_hyperv_) | test(test_vm_macos_) | test(test_vm_linux_) | test(test_vm_windows_))'
 test-group = 'vm-tests'
 # Increased timeout to 360s (6 periods) to accommodate enrollment VM with ah-followerd
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
@@ -182,6 +209,13 @@ package(mock-agent) & test(run_smoke_via_just)
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+[[profile.single.scripts]]
+filter = 'all()'
+setup = 'resource-guard'
+
+# NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
+# is shared across all profiles.
+
 [profile.single]
 status-level = "fail"
 final-status-level = "fail"
@@ -205,8 +239,12 @@ store-failure-output = true
 
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
-filter = 'test(agentfs) | test(interpose) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
-test-group = 'agentfs'
+filter = 'package(agentfs) & test(/case_[2345]_/)'
+test-group = 'agentfs-shared-mount'
+
+[[profile.single.overrides]]
+filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
+test-group = 'agentfs-daemon'
 
 [[profile.single.overrides]]
 filter = '''
@@ -258,8 +296,8 @@ test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.single.overrides]]
-# Match all VM tests in ah-harness-vm package (same as default profile).
-filter = 'package(ah-harness-vm)'
+# Match all VM tests in ah-harness-vm and ah-vm packages (same as default profile).
+filter = 'package(ah-harness-vm) | package(ah-vm) & (test(test_lima_) | test(test_qemu_) | test(test_hyperv_) | test(test_vm_macos_) | test(test_vm_linux_) | test(test_vm_windows_))'
 test-group = 'vm-tests'
 # Increased timeout for VM tests in single profile (360s total)
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
@@ -269,7 +307,7 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 # Native TUI tests spawn an LLM API Proxy and an agent process, then wait for session
 # file creation and event collection. Total can exceed the default 60s.
 [[profile.default.overrides]]
-filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^test_real_agents_/) | test(/harness_parity/) | binary(/native_tui/))'
+filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 
 # Override for ah-core repository catalog proptests. These tests can exceed
@@ -290,3 +328,9 @@ package(ah-tui) & test(/^fuzz_/)
 | package(agentfs-concurrency-stress-tests)
 '''
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+# Serialize all Windows sandbox E2E tests so the residue scanner doesn't see
+# named pipes / AppContainer profiles from concurrently-running sandbox tests.
+[[profile.default.overrides]]
+filter = 'package(ah-sandbox-windows-e2e-tests)'
+test-group = 'windows-sandbox-e2e'

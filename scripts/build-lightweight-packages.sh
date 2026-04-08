@@ -151,6 +151,10 @@ collect_binaries() {
   local agentfs_portable
   agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link)
 
+  # LLM API proxy
+  local llm_api_proxy_portable
+  llm_api_proxy_portable=$(nix build .#llm-api-proxy-portable --print-out-paths --no-link)
+
   # AI coding tools
   local ai_tools_portable
   ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link)
@@ -159,6 +163,7 @@ collect_binaries() {
   cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
   cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
   cp "${agentfs_portable}/bin/agentfs-fuse" "${staging_dir}/bin/"
+  cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
 
   # Copy AI tools (ELF binaries)
   cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"

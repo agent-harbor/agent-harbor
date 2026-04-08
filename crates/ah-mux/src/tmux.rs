@@ -2283,9 +2283,9 @@ mod tests {
             .as_millis();
         let session_name = format!("test-ss-exist-{}", ts);
 
-        // Pre-create the session.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
-        let create = Command::new("tmux")
+        // Pre-create the session on the isolated test socket.
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        let create = tmux_command()
             .args(["new-session", "-d", "-s", &session_name])
             .output()
             .expect("tmux new-session should succeed");
@@ -2298,7 +2298,7 @@ mod tests {
         // Count how many sessions match our name.
         let count_sessions = || -> usize {
             let name = session_name.clone();
-            Command::new("tmux")
+            tmux_command()
                 .args(["list-sessions", "-F", "#{session_name}"])
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| *l == name).count())
@@ -2325,7 +2325,7 @@ mod tests {
         );
 
         // Clean up.
-        let _ = Command::new("tmux").args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
         let _ = handle.join();
     }
 

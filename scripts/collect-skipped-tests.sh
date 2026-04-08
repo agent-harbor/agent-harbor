@@ -132,12 +132,16 @@ generate_output() {
     echo "_See [docs/contributors/how-to-skip-tests-in-CI.md](docs/contributors/how-to-skip-tests-in-CI.md) for information about CI-skipped tests._"
     ;;
   text)
-    echo "=== Skipped Tests Report ==="
-    echo "Total: ${SKIP_COUNT} test(s) skipped"
-    echo ""
-    echo "Test Name | Reason"
-    echo "----------|-------"
-    echo "${COMBINED}"
+    local report_file="${ROOT_DIR}/.ci-skipped-tests/report.txt"
+    {
+      echo "=== Skipped Tests Report ==="
+      echo "Total: ${SKIP_COUNT} test(s) skipped"
+      echo ""
+      echo "Test Name | Reason"
+      echo "----------|-------"
+      echo "${COMBINED}"
+    } >"${report_file}"
+    echo "${SKIP_COUNT} test(s) skipped. Full list: ${report_file}"
     ;;
   json)
     echo "{"

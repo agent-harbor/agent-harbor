@@ -122,8 +122,8 @@ type ConnectionStream = ();
 
 // AgentFS core imports
 use agentfs_core::{
-    BranchId, FsCore, HandleId, OpenOptions, PID, SnapshotId,
-    config::{FsConfig, InterposeConfig},
+    BranchId, FsCore, HandleId, PID, SnapshotId,
+    config::{FsConfig, InterposeConfig, SecurityPolicy},
     error::FsResult,
 };
 
@@ -166,8 +166,6 @@ use agentfs_proto::messages::{
     FilesystemQuery, FilesystemState, FsStats, SnapshotInfo as ProtoSnapshotInfo,
 };
 
-// Use handshake types and functions from this crate
-use crate::handshake::*;
 use crate::{WatchService, WatchServiceEventSink, decode_ssz_message, encode_ssz_message};
 
 #[cfg(target_os = "macos")]
@@ -181,10 +179,92 @@ use crate::macos::kqueue::SInt32;
 const COMPONENT: &str = "agentfs-daemon";
 
 /// Helper function to get PID for client operations (avoids nested locking issues)
-#[allow(dead_code)]
 fn get_client_pid_helper(daemon: &Arc<Mutex<AgentFsDaemon>>, client_pid: u32) -> PID {
     let daemon_guard = daemon.lock().unwrap();
     daemon_guard.registered_pid(client_pid).unwrap_or_else(|| PID::new(client_pid))
+}
+
+/// Map FsError variants to proper errno values for the interpose shim.
+///
+/// The shim's `daemon_error_to_errno` does string matching on the error message,
+/// but this function ensures the correct errno code is sent in the Response so
+/// the shim can also use the numeric code directly.
+#[cfg(unix)]
+fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
+    use agentfs_core::error::FsError;
+    match e {
+        FsError::NotFound => libc::ENOENT as u32,
+        FsError::AlreadyExists => libc::EEXIST as u32,
+        FsError::AccessDenied => libc::EACCES as u32,
+        FsError::OperationNotPermitted => libc::EPERM as u32,
+        FsError::InvalidArgument => libc::EINVAL as u32,
+        FsError::InvalidName => libc::EINVAL as u32,
+        FsError::NotADirectory => libc::ENOTDIR as u32,
+        FsError::IsADirectory => libc::EISDIR as u32,
+        FsError::Busy => libc::EBUSY as u32,
+        FsError::DirectoryNotEmpty => libc::ENOTEMPTY as u32,
+        FsError::TooManyOpenFiles => libc::EMFILE as u32,
+        FsError::BadFileDescriptor => libc::EBADF as u32,
+        FsError::NoSpace => libc::ENOSPC as u32,
+        FsError::Unsupported => libc::ENOTSUP as u32,
+        FsError::NotImplemented => libc::ENOSYS as u32,
+        FsError::PathOutsideWorkspace => libc::EACCES as u32,
+        FsError::ReadOnlyFilesystem => libc::EROFS as u32,
+        FsError::TooManySymlinks => libc::ELOOP as u32,
+        FsError::NameTooLong => libc::ENAMETOOLONG as u32,
+        FsError::CrossDeviceLink => libc::EXDEV as u32,
+        FsError::Io(_) => libc::EIO as u32,
+    }
+}
+
+/// Map a string-based error (from fd_open) to an errno value.
+#[cfg(unix)]
+fn string_error_to_errno(msg: &str) -> u32 {
+    if msg.contains("File exists") {
+        libc::EEXIST as u32
+    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file")
+    {
+        libc::ENOENT as u32
+    } else if msg.contains("Permission denied")
+        || msg.contains("Access denied")
+        || msg.contains("access denied")
+        || msg.contains("AccessDenied")
+        || msg.contains("PathOutsideWorkspace")
+    {
+        libc::EACCES as u32
+    } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
+        libc::EROFS as u32
+    } else if msg.contains("not a directory")
+        || msg.contains("NotADirectory")
+        || msg.contains("Parent is not a directory")
+    {
+        libc::ENOTDIR as u32
+    } else if msg.contains("name too long")
+        || msg.contains("File name too long")
+        || msg.contains("NameTooLong")
+    {
+        libc::ENAMETOOLONG as u32
+    } else if msg.contains("cross-device") || msg.contains("CrossDeviceLink") {
+        libc::EXDEV as u32
+    } else if msg.contains("already exists")
+        || msg.contains("AlreadyExists")
+        || msg.contains("File exists")
+    {
+        libc::EEXIST as u32
+    } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
+        libc::EISDIR as u32
+    } else if msg.contains("Not empty")
+        || msg.contains("NotEmpty")
+        || msg.contains("Directory not empty")
+    {
+        libc::ENOTEMPTY as u32
+    } else if msg.contains("TooManySymlinks") || msg.contains("too many levels of symbolic links") {
+        libc::ELOOP as u32
+    } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
+        libc::EINVAL as u32
+    } else {
+        libc::EIO as u32
+    }
 }
 
 fn decode_string(bytes: &[u8]) -> Result<String, String> {
@@ -237,6 +317,40 @@ pub struct AgentFsDaemon {
 }
 
 impl AgentFsDaemon {
+    /// Get the effective UID of the current process.
+    fn effective_uid() -> u32 {
+        #[cfg(unix)]
+        {
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    /// Get the effective GID of the current process.
+    fn effective_gid() -> u32 {
+        #[cfg(unix)]
+        {
+            unsafe { libc::getegid() }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    /// Get the uid/gid of the owner of a filesystem path.
+    /// When the daemon runs as root, the VFS root should be owned by the
+    /// workspace owner (not root) so that the user can write to the overlay.
+    #[cfg(unix)]
+    fn path_owner(path: &Path) -> Option<(u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.uid(), meta.gid()))
+    }
+
     /// Create a new daemon instance
     pub fn new() -> FsResult<Self> {
         Self::new_with_overlay(None, None, None)
@@ -256,12 +370,28 @@ impl AgentFsDaemon {
                 lower_dir = %lower.display(),
                 "configuring AgentFS overlay"
             );
+
+            // Use the workspace directory's owner for VFS root ownership.
+            // This is critical when the daemon runs as root: the VFS root
+            // must be owned by the workspace owner so they can write to it.
+            #[cfg(unix)]
+            let (owner_uid, owner_gid) =
+                Self::path_owner(&lower).unwrap_or((Self::effective_uid(), Self::effective_gid()));
+            #[cfg(not(unix))]
+            let (owner_uid, owner_gid) = (Self::effective_uid(), Self::effective_gid());
+
             FsConfig {
                 interpose: InterposeConfig {
                     enabled: true,
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: owner_uid,
+                    default_gid: owner_gid,
+                    ..Default::default()
                 },
                 overlay: agentfs_core::config::OverlayConfig {
                     enabled: true,
@@ -288,6 +418,12 @@ impl AgentFsDaemon {
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: Self::effective_uid(),
+                    default_gid: Self::effective_gid(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }
@@ -347,6 +483,9 @@ impl AgentFsDaemon {
         backstore_mode: agentfs_core::config::BackstoreMode,
         owner_override: Option<(u32, u32)>,
     ) -> FsResult<Self> {
+        let (owner_uid, owner_gid) =
+            owner_override.unwrap_or_else(|| (Self::effective_uid(), Self::effective_gid()));
+
         // Configure FsCore based on overlay and backstore settings
         let config = if let Some(lower) = lower_dir {
             debug!(
@@ -360,6 +499,12 @@ impl AgentFsDaemon {
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: owner_uid,
+                    default_gid: owner_gid,
+                    ..Default::default()
                 },
                 overlay: agentfs_core::config::OverlayConfig {
                     enabled: true,
@@ -386,6 +531,12 @@ impl AgentFsDaemon {
                     max_copy_bytes: 64 * 1024 * 1024, // 64MB
                     require_reflink: false,
                     allow_windows_reparse: false,
+                },
+                security: SecurityPolicy {
+                    enforce_posix_permissions: true,
+                    default_uid: owner_uid,
+                    default_gid: owner_gid,
+                    ..Default::default()
                 },
                 backstore: backstore_mode,
                 ..Default::default()
@@ -1797,38 +1948,22 @@ fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io:
     Ok(())
 }
 
-#[allow(dead_code)]
+/// Handle a complete client connection: handshake, registration, and request dispatch.
+///
+/// This is the canonical entry point for serving a single client. Both the
+/// standalone binary and the library use this single implementation to ensure
+/// all request types are handled consistently.
+///
+/// The caller is responsible only for accepting the raw `UnixStream` from the
+/// listener — everything else (handshake, process registration, request dispatch,
+/// cleanup) is handled here.
 #[cfg(unix)]
-fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, client_pid: u32) {
-    // Register the process with the daemon
-    {
-        let mut daemon = daemon.lock().unwrap();
-        if let Err(err) = daemon.register_process(client_pid, 0, 0, 0) {
-            trace!(
-                component = COMPONENT,
-                "AgentFsDaemon: register_process failed for pid {}: {}", client_pid, err
-            );
-            return;
-        }
-        // Register the connection for sending unsolicited messages
-        daemon.register_connection(
-            client_pid,
-            stream.try_clone().expect("Failed to clone stream"),
-        );
-    }
+pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>) {
+    use crate::HandshakeMessage;
 
-    // Ensure cleanup happens when function exits
-    let cleanup = || {
-        let mut daemon = daemon.lock().unwrap();
-        daemon.unregister_connection(client_pid);
-        // Clean up all watch registrations for this process
-        daemon.cleanup_process_watches(client_pid, "unused-session");
-    };
-
-    // Handle handshake
+    // --- Handshake phase ---
     let mut len_buf = [0u8; 4];
     if stream.read_exact(&mut len_buf).is_err() {
-        cleanup();
         return;
     }
 
@@ -1836,20 +1971,67 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
     let mut msg_buf = vec![0u8; msg_len];
 
     if stream.read_exact(&mut msg_buf).is_err() {
-        cleanup();
         return;
     }
 
-    if let Ok(_handshake) = decode_ssz_message::<HandshakeMessage>(&msg_buf) {
-        // Send back a simple text acknowledgment
-        let ack = b"OK\n";
-        let _ = stream.write_all(ack);
-        let _ = stream.flush();
-    } else {
-        cleanup();
+    let handshake = match decode_ssz_message::<HandshakeMessage>(&msg_buf) {
+        Ok(HandshakeMessage::Handshake(data)) => data,
+        _ => return,
+    };
+
+    let client_pid = handshake.process.pid;
+    let session_id = String::from_utf8_lossy(&handshake.session_id).to_string();
+
+    info!(
+        component = COMPONENT,
+        "handle_client_connection: pid={}, session_id={}", client_pid, session_id
+    );
+
+    // Send handshake acknowledgment
+    if stream.write_all(b"OK\n").is_err() || stream.flush().is_err() {
         return;
     }
 
+    // --- Registration phase ---
+    {
+        let mut daemon = daemon.lock().unwrap();
+        if let Err(err) = daemon.register_process(
+            client_pid,
+            handshake.process.ppid,
+            handshake.process.uid,
+            handshake.process.gid,
+        ) {
+            error!(
+                component = COMPONENT,
+                "AgentFsDaemon: register_process failed for pid {}: {}", client_pid, err
+            );
+            return;
+        }
+        daemon.register_connection(
+            client_pid,
+            stream.try_clone().expect("Failed to clone stream"),
+        );
+    }
+
+    // Ensure cleanup happens when function exits
+    let daemon_clone = daemon.clone();
+    let session_id_clone = session_id.clone();
+    let cleanup = move || {
+        let mut daemon = daemon_clone.lock().unwrap();
+        daemon.unregister_connection(client_pid);
+        daemon.cleanup_process_watches(client_pid, &session_id_clone);
+    };
+
+    // Per-connection tracking for interpose fd→path mapping.
+    // When fd_open succeeds, we assign a monotonic handle token and store the path.
+    // The token is sent in the fd_open response. The shim sends this token back
+    // for fd-based operations (fstat, fchmod, fchown, ftruncate), allowing the
+    // daemon to resolve the path and use path-based VFS operations.
+    let mut interpose_handle_counter: u32 = 0;
+    let mut interpose_handle_paths: HashMap<u32, String> = HashMap::new();
+    let mut interpose_handle_flags: HashMap<u32, u32> = HashMap::new();
+
+    // --- Request dispatch loop ---
     loop {
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf) {
@@ -2006,17 +2188,26 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                         let path = String::from_utf8_lossy(&fd_open_req.path).to_string();
                         let mut daemon = daemon.lock().unwrap();
                         match daemon.handle_fd_open(
-                            path,
+                            path.clone(),
                             fd_open_req.flags,
                             fd_open_req.mode,
                             client_pid,
                             "unused-session",
                         ) {
                             Ok(fd) => {
-                                // Send the fd via SCM_RIGHTS along with the response
-                                let response = Response::fd_open(fd as u32);
+                                // Assign a monotonic handle token and store the path.
+                                // The shim will send this token back for fd-based ops.
+                                interpose_handle_counter += 1;
+                                let handle_token = interpose_handle_counter;
+                                interpose_handle_paths.insert(handle_token, path);
+                                interpose_handle_flags.insert(handle_token, fd_open_req.flags);
+
+                                // Send the fd via SCM_RIGHTS, with handle_token in the response
+                                let response = Response::fd_open(handle_token);
                                 if let Err(e) = send_fd_response(&stream, &response, fd) {
                                     tracing::warn!("send_fd_response failed: {}", e);
+                                    interpose_handle_paths.remove(&handle_token);
+                                    interpose_handle_flags.remove(&handle_token);
                                     let error_response = Response::error(
                                         format!("fd_open failed to send fd: {}", e),
                                         Some(libc::EIO as u32),
@@ -2029,8 +2220,9 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 }
                             }
                             Err(e) => {
+                                let errno = string_error_to_errno(&e);
                                 let response =
-                                    Response::error(format!("fd_open failed: {}", e), Some(2));
+                                    Response::error(format!("fd_open failed: {}", e), Some(errno));
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2044,8 +2236,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("dir_open failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("dir_open failed: {}", e),
+                                    Some(string_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2103,8 +2297,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                     error = %e,
                                     "readlink failed"
                                 );
-                                let response =
-                                    Response::error(format!("readlink failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("readlink failed: {}", e),
+                                    Some(string_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2185,8 +2381,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                     error = %e,
                                     "fd_dup failed"
                                 );
-                                let response =
-                                    Response::error(format!("fd_dup failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fd_dup failed: {}", e),
+                                    Some(libc::EIO as u32),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2269,8 +2467,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("stat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("stat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2285,23 +2485,36 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("lstat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("lstat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
                     }
                     Request::Fstat((_version, fstat_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let handle_id = HandleId(fstat_req.fd as u64);
-                        match daemon.lock().unwrap().core.lock().unwrap().fstat(&pid, handle_id) {
+                        let interpose_path = interpose_handle_paths.get(&fstat_req.fd).cloned();
+                        let result = {
+                            let daemon_guard = daemon.lock().unwrap();
+                            let core = daemon_guard.core.lock().unwrap();
+                            if let Some(ref path) = interpose_path {
+                                core.stat(&pid, path.as_ref())
+                            } else {
+                                core.fstat(&pid, HandleId(fstat_req.fd as u64))
+                            }
+                        };
+                        match result {
                             Ok(stat_data) => {
                                 let response = Response::fstat(stat_data);
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fstat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fstat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2319,8 +2532,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fstatat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fstatat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2338,27 +2553,36 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("chmod failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("chmod failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
                     }
                     Request::Fchmod((_version, fchmod_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let handle_id = HandleId(fchmod_req.fd as u64);
-                        match daemon.lock().unwrap().core.lock().unwrap().fchmod(
-                            &pid,
-                            handle_id,
-                            fchmod_req.mode,
-                        ) {
+                        let interpose_path = interpose_handle_paths.get(&fchmod_req.fd).cloned();
+                        let result = {
+                            let daemon_guard = daemon.lock().unwrap();
+                            let core = daemon_guard.core.lock().unwrap();
+                            if let Some(ref path) = interpose_path {
+                                core.set_mode(&pid, path.as_ref(), fchmod_req.mode)
+                            } else {
+                                core.fchmod(&pid, HandleId(fchmod_req.fd as u64), fchmod_req.mode)
+                            }
+                        };
+                        match result {
                             Ok(()) => {
                                 let response = Response::fchmod();
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fchmod failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fchmod failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2377,8 +2601,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fchmodat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fchmodat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2397,8 +2623,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("chown failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("chown failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2418,28 +2646,41 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("lchown failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("lchown failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
                     }
                     Request::Fchown((_version, fchown_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let handle_id = HandleId(fchown_req.fd as u64);
-                        match daemon.lock().unwrap().core.lock().unwrap().fchown(
-                            &pid,
-                            handle_id,
-                            fchown_req.uid,
-                            fchown_req.gid,
-                        ) {
+                        let interpose_path = interpose_handle_paths.get(&fchown_req.fd).cloned();
+                        let result = {
+                            let daemon_guard = daemon.lock().unwrap();
+                            let core = daemon_guard.core.lock().unwrap();
+                            if let Some(ref path) = interpose_path {
+                                core.set_owner(&pid, path.as_ref(), fchown_req.uid, fchown_req.gid)
+                            } else {
+                                core.fchown(
+                                    &pid,
+                                    HandleId(fchown_req.fd as u64),
+                                    fchown_req.uid,
+                                    fchown_req.gid,
+                                )
+                            }
+                        };
+                        match result {
                             Ok(()) => {
                                 let response = Response::fchown();
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fchown failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fchown failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2459,8 +2700,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fchownat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fchownat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2468,63 +2711,21 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                     Request::Utimes((_version, utimes_req)) => {
                         let path = String::from_utf8_lossy(&utimes_req.path).to_string();
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        // For path-based utimes, we need to open the file first
-                        match daemon.lock().unwrap().core.lock().unwrap().create(
+                        let times = utimes_req.times.map(|t| (t.0, t.1));
+                        match daemon.lock().unwrap().core.lock().unwrap().utimensat(
                             &pid,
                             path.as_ref(),
-                            &OpenOptions {
-                                read: true,
-                                write: false,
-                                create: false,
-                                truncate: false,
-                                append: false,
-                                share: vec![],
-                                stream: None,
-                            },
+                            times,
+                            0,
                         ) {
-                            Ok(handle) => {
-                                let times = utimes_req.times.map(|t| (t.0, t.1));
-                                match daemon
-                                    .lock()
-                                    .unwrap()
-                                    .core
-                                    .lock()
-                                    .unwrap()
-                                    .futimes(&pid, handle, times)
-                                {
-                                    Ok(()) => {
-                                        daemon
-                                            .lock()
-                                            .unwrap()
-                                            .core
-                                            .lock()
-                                            .unwrap()
-                                            .close(&pid, handle)
-                                            .ok();
-                                        let response = Response::utimes();
-                                        send_response(&mut stream, &response);
-                                    }
-                                    Err(e) => {
-                                        daemon
-                                            .lock()
-                                            .unwrap()
-                                            .core
-                                            .lock()
-                                            .unwrap()
-                                            .close(&pid, handle)
-                                            .ok();
-                                        let response = Response::error(
-                                            format!("utimes failed: {}", e),
-                                            Some(2),
-                                        );
-                                        send_response(&mut stream, &response);
-                                    }
-                                }
+                            Ok(()) => {
+                                let response = Response::utimes();
+                                send_response(&mut stream, &response);
                             }
                             Err(e) => {
                                 let response = Response::error(
-                                    format!("utimes failed to open file: {}", e),
-                                    Some(2),
+                                    format!("utimes failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -2532,23 +2733,27 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                     }
                     Request::Futimes((_version, futimes_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let handle_id = HandleId(futimes_req.fd as u64);
+                        let interpose_path = interpose_handle_paths.get(&futimes_req.fd).cloned();
                         let times = futimes_req.times.map(|t| (t.0, t.1));
-                        match daemon
-                            .lock()
-                            .unwrap()
-                            .core
-                            .lock()
-                            .unwrap()
-                            .futimes(&pid, handle_id, times)
-                        {
+                        let result = {
+                            let daemon_guard = daemon.lock().unwrap();
+                            let core = daemon_guard.core.lock().unwrap();
+                            if let Some(ref path) = interpose_path {
+                                core.utimensat(&pid, path.as_ref(), times, 0)
+                            } else {
+                                core.futimes(&pid, HandleId(futimes_req.fd as u64), times)
+                            }
+                        };
+                        match result {
                             Ok(()) => {
                                 let response = Response::futimes();
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("futimes failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("futimes failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2567,8 +2772,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("utimensat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("utimensat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2588,8 +2795,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("linkat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("linkat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2608,8 +2817,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("symlinkat failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("symlinkat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2631,8 +2842,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("unlink failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("unlink failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2640,21 +2853,45 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                     Request::Remove((_version, remove_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let path = String::from_utf8_lossy(&remove_req.path).to_string();
-                        match daemon
-                            .lock()
-                            .unwrap()
-                            .core
-                            .lock()
-                            .unwrap()
-                            .remove(&pid, path.as_ref())
-                        {
+                        // POSIX remove(): unlink for files, rmdir for directories
+                        let result = {
+                            let daemon_guard = daemon.lock().unwrap();
+                            let core = daemon_guard.core.lock().unwrap();
+                            match core.unlink(&pid, path.as_ref()) {
+                                Err(agentfs_core::error::FsError::IsADirectory) => {
+                                    core.rmdir(&pid, path.as_ref())
+                                }
+                                other => other,
+                            }
+                        };
+                        match result {
                             Ok(()) => {
                                 let response = Response::remove();
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("remove failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("remove failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Rmdir((_version, rmdir_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&rmdir_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().rmdir(&pid, path.as_ref())
+                        {
+                            Ok(()) => {
+                                let response = Response::rmdir();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response = Response::error(
+                                    format!("rmdir failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2672,8 +2909,52 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("mkdir failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("mkdir failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkfifo((_version, mkfifo_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkfifo_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkfifo(
+                            &pid,
+                            path.as_ref(),
+                            mkfifo_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkfifo();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response = Response::error(
+                                    format!("mkfifo failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
+                                send_response(&mut stream, &response);
+                            }
+                        }
+                    }
+                    Request::Mkfifoat((_version, mkfifoat_req)) => {
+                        let pid = get_client_pid_helper(&daemon, client_pid);
+                        let path = String::from_utf8_lossy(&mkfifoat_req.path).to_string();
+                        match daemon.lock().unwrap().core.lock().unwrap().mkfifo(
+                            &pid,
+                            path.as_ref(),
+                            mkfifoat_req.mode,
+                        ) {
+                            Ok(()) => {
+                                let response = Response::mkfifoat();
+                                send_response(&mut stream, &response);
+                            }
+                            Err(e) => {
+                                let response = Response::error(
+                                    format!("mkfifoat failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2682,6 +2963,27 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                         let pid = get_client_pid_helper(&daemon, client_pid);
                         let old_path = String::from_utf8_lossy(&rename_req.old_path).to_string();
                         let new_path = String::from_utf8_lossy(&rename_req.new_path).to_string();
+
+                        // Check raw path strings for "." or ".." final components
+                        // before Path normalization strips them away.
+                        let reject_dot = |p: &str| -> bool {
+                            let trimmed = p.trim_end_matches('/');
+                            if let Some(last_sep) = trimmed.rfind('/') {
+                                let last = &trimmed[last_sep + 1..];
+                                last == "." || last == ".."
+                            } else {
+                                trimmed == "." || trimmed == ".."
+                            }
+                        };
+                        if reject_dot(&old_path) || reject_dot(&new_path) {
+                            let response = Response::error(
+                                "rename failed: Invalid argument".to_string(),
+                                Some(libc::EINVAL as u32),
+                            );
+                            send_response(&mut stream, &response);
+                            continue;
+                        }
+
                         match daemon.lock().unwrap().core.lock().unwrap().rename(
                             &pid,
                             old_path.as_ref(),
@@ -2692,8 +2994,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("rename failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("rename failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2712,8 +3016,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("link failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("link failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2732,112 +3038,200 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("symlink failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("symlink failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
                     }
                     Request::Futimens((_version, futimens_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let handle_id = HandleId(futimens_req.fd as u64);
+                        let interpose_path = interpose_handle_paths.get(&futimens_req.fd).cloned();
                         let times = futimens_req.times.map(|t| (t.0, t.1));
-                        match daemon
-                            .lock()
-                            .unwrap()
-                            .core
-                            .lock()
-                            .unwrap()
-                            .futimens(&pid, handle_id, times)
-                        {
+                        let result = {
+                            let daemon_guard = daemon.lock().unwrap();
+                            let core = daemon_guard.core.lock().unwrap();
+                            if let Some(ref path) = interpose_path {
+                                core.utimensat(&pid, path.as_ref(), times, 0)
+                            } else {
+                                core.futimens(&pid, HandleId(futimens_req.fd as u64), times)
+                            }
+                        };
+                        match result {
                             Ok(()) => {
                                 let response = Response::futimens();
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("futimens failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("futimens failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
                     }
                     Request::Truncate((_version, truncate_req)) => {
                         let path = String::from_utf8_lossy(&truncate_req.path).to_string();
-                        let pid = get_client_pid_helper(&daemon, client_pid);
-                        // For path-based truncate, we need to open the file first
-                        match daemon.lock().unwrap().core.lock().unwrap().create(
-                            &pid,
-                            path.as_ref(),
-                            &OpenOptions {
-                                read: true,
-                                write: true,
-                                create: false,
-                                truncate: false,
-                                append: false,
-                                share: vec![],
-                                stream: None,
-                            },
-                        ) {
-                            Ok(handle) => {
-                                match daemon.lock().unwrap().core.lock().unwrap().ftruncate(
-                                    &pid,
-                                    handle,
-                                    truncate_req.length,
-                                ) {
-                                    Ok(()) => {
-                                        daemon
-                                            .lock()
-                                            .unwrap()
-                                            .core
-                                            .lock()
-                                            .unwrap()
-                                            .close(&pid, handle)
-                                            .ok();
-                                        let response = Response::truncate();
-                                        send_response(&mut stream, &response);
-                                    }
-                                    Err(e) => {
-                                        daemon
-                                            .lock()
-                                            .unwrap()
-                                            .core
-                                            .lock()
-                                            .unwrap()
-                                            .close(&pid, handle)
-                                            .ok();
-                                        let response = Response::error(
-                                            format!("truncate failed: {}", e),
-                                            Some(2),
-                                        );
-                                        send_response(&mut stream, &response);
+                        // Open via fd_open to resolve path to the backstore file,
+                        // then truncate the real fd and close it.
+                        let result: Result<(), String> = {
+                            let mut daemon_guard = daemon.lock().unwrap();
+                            match daemon_guard.handle_fd_open(
+                                path.clone(),
+                                agentfs_core::platform::O_WRONLY,
+                                0o644,
+                                client_pid,
+                                "truncate",
+                            ) {
+                                Ok(fd) => {
+                                    let truncate_result =
+                                        unsafe { libc::ftruncate(fd, truncate_req.length as i64) };
+                                    unsafe { libc::close(fd) };
+                                    if truncate_result == 0 {
+                                        Ok(())
+                                    } else {
+                                        Err(format!(
+                                            "truncate failed: {}",
+                                            std::io::Error::last_os_error()
+                                        ))
                                     }
                                 }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match result {
+                            Ok(()) => {
+                                // Also update VFS metadata so stat() returns correct size
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                if let Err(e) =
+                                    daemon.lock().unwrap().core.lock().unwrap().truncate(
+                                        &pid,
+                                        std::path::Path::new(&path),
+                                        truncate_req.length,
+                                    )
+                                {
+                                    warn!(
+                                        component = COMPONENT,
+                                        operation = "truncate",
+                                        path = %path,
+                                        error = %e,
+                                        "VFS metadata update failed for truncate"
+                                    );
+                                }
+                                let response = Response::truncate();
+                                send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response = Response::error(
-                                    format!("truncate failed to open file: {}", e),
-                                    Some(2),
-                                );
+                                let errno = string_error_to_errno(&e);
+                                let response =
+                                    Response::error(format!("truncate failed: {}", e), Some(errno));
                                 send_response(&mut stream, &response);
                             }
                         }
                     }
                     Request::Ftruncate((_version, ftruncate_req)) => {
                         let pid = get_client_pid_helper(&daemon, client_pid);
-                        let handle_id = HandleId(ftruncate_req.fd as u64);
-                        match daemon.lock().unwrap().core.lock().unwrap().ftruncate(
-                            &pid,
-                            handle_id,
-                            ftruncate_req.length,
-                        ) {
-                            Ok(()) => {
-                                let response = Response::ftruncate();
+                        let interpose_path = interpose_handle_paths.get(&ftruncate_req.fd).cloned();
+                        if let Some(ref path) = interpose_path {
+                            // Check the original open mode - ftruncate requires write access
+                            let original_flags =
+                                interpose_handle_flags.get(&ftruncate_req.fd).copied().unwrap_or(0);
+                            let has_write =
+                                (original_flags & agentfs_core::platform::O_WRONLY) != 0;
+                            let has_rdwr = (original_flags & agentfs_core::platform::O_RDWR) != 0;
+                            if !has_write && !has_rdwr {
+                                // Opened read-only: ftruncate should fail with EBADF
+                                let response = Response::error(
+                                    "ftruncate failed: bad file descriptor".to_string(),
+                                    Some(libc::EBADF as u32),
+                                );
                                 send_response(&mut stream, &response);
+                                continue;
                             }
-                            Err(e) => {
-                                let response =
-                                    Response::error(format!("ftruncate failed: {}", e), Some(2));
-                                send_response(&mut stream, &response);
+                            // Interpose mode: open via fd_open to resolve path to
+                            // the backstore file, then ftruncate the real fd and close it.
+                            let result: Result<(), String> = {
+                                let mut daemon_guard = daemon.lock().unwrap();
+                                match daemon_guard.handle_fd_open(
+                                    path.clone(),
+                                    agentfs_core::platform::O_WRONLY,
+                                    0o644,
+                                    client_pid,
+                                    "ftruncate",
+                                ) {
+                                    Ok(fd) => {
+                                        let truncate_result = unsafe {
+                                            libc::ftruncate(fd, ftruncate_req.length as i64)
+                                        };
+                                        unsafe { libc::close(fd) };
+                                        if truncate_result == 0 {
+                                            Ok(())
+                                        } else {
+                                            Err(format!(
+                                                "ftruncate failed: {}",
+                                                std::io::Error::last_os_error()
+                                            ))
+                                        }
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            };
+                            match result {
+                                Ok(()) => {
+                                    // Also update VFS metadata so fstat() returns correct size
+                                    if let Err(e) =
+                                        daemon.lock().unwrap().core.lock().unwrap().truncate(
+                                            &pid,
+                                            std::path::Path::new(path),
+                                            ftruncate_req.length,
+                                        )
+                                    {
+                                        warn!(
+                                            component = COMPONENT,
+                                            operation = "ftruncate",
+                                            path = %path,
+                                            error = %e,
+                                            "VFS metadata update failed for ftruncate"
+                                        );
+                                    }
+                                    let response = Response::ftruncate();
+                                    send_response(&mut stream, &response);
+                                }
+                                Err(e) => {
+                                    let errno = string_error_to_errno(&e);
+                                    let response = Response::error(
+                                        format!("ftruncate failed: {}", e),
+                                        Some(errno),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
+                            }
+                        } else {
+                            // Non-interpose: use VFS handle
+                            let result = {
+                                let daemon_guard = daemon.lock().unwrap();
+                                let core = daemon_guard.core.lock().unwrap();
+                                core.ftruncate(
+                                    &pid,
+                                    HandleId(ftruncate_req.fd as u64),
+                                    ftruncate_req.length,
+                                )
+                            };
+                            match result {
+                                Ok(()) => {
+                                    let response = Response::ftruncate();
+                                    send_response(&mut stream, &response);
+                                }
+                                Err(e) => {
+                                    let response = Response::error(
+                                        format!("ftruncate failed: {}", e),
+                                        Some(fs_error_to_errno(&e)),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
                             }
                         }
                     }
@@ -2857,8 +3251,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("statfs failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("statfs failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2872,8 +3268,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("fstatfs failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("fstatfs failed: {}", e),
+                                    Some(fs_error_to_errno(&e)),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2893,7 +3291,7 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_open_dir failed: {}", e),
-                                    Some(2),
+                                    Some(libc::EIO as u32),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -2912,7 +3310,7 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_close_fd failed: {}", e),
-                                    Some(2),
+                                    Some(libc::EIO as u32),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -2930,8 +3328,10 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                                 send_response(&mut stream, &response);
                             }
                             Err(e) => {
-                                let response =
-                                    Response::error(format!("dirfd_dup_fd failed: {}", e), Some(2));
+                                let response = Response::error(
+                                    format!("dirfd_dup_fd failed: {}", e),
+                                    Some(libc::EIO as u32),
+                                );
                                 send_response(&mut stream, &response);
                             }
                         }
@@ -2947,7 +3347,7 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_set_cwd failed: {}", e),
-                                    Some(2),
+                                    Some(libc::EIO as u32),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -2970,7 +3370,7 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_resolve_path failed: {}", e),
-                                    Some(2),
+                                    Some(libc::EIO as u32),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -3008,6 +3408,18 @@ fn handle_client(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>, clie
                         {
                             let response = Response::watch_register_fsevents_port();
                             send_response(&mut stream, &response);
+                        }
+                    }
+                    Request::SnapshotList(_version) => {
+                        match daemon.lock().unwrap().handle_snapshot_list() {
+                            Ok(snapshots) => {
+                                let response = Response::snapshot_list(snapshots);
+                                send_response(&mut stream, &response);
+                            }
+                            Err(err) => {
+                                let response = Response::error(err, Some(5));
+                                send_response(&mut stream, &response);
+                            }
                         }
                     }
                     Request::BranchCreate((_version, branch_req)) => {

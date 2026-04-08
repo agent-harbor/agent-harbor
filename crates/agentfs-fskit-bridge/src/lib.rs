@@ -291,6 +291,7 @@ pub enum BridgeError {
 pub type Result<T> = std::result::Result<T, BridgeError>;
 
 /// Safe wrapper around FsCore handle
+#[repr(C)]
 pub struct FsCore {
     handle: u64, // AfFs from agentfs-ffi
 }

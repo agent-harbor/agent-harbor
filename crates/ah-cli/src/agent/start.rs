@@ -610,6 +610,13 @@ impl AgentStartArgs {
         // Validate command-line arguments
         self.validate_args()?;
 
+        // Detect whether the task-manager-socket was inherited via env var
+        // (set by the outer `ah agent record` process).  When it was, we
+        // skip the direct-connection path because the recorder already has
+        // a connection and the ACP-client forwarder will create another.
+        let socket_from_recorder_env = self.task_manager_socket.is_some()
+            && std::env::var_os("AH_TASK_MANAGER_SOCKET").is_some();
+
         scrub_internal_env_vars();
 
         // Get the agent executor from the abstraction layer
@@ -644,13 +651,17 @@ impl AgentStartArgs {
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
         //
-        // IMPORTANT: When sandbox mode is enabled, we should NOT use the socket forwarding
-        // path because it bypasses sandbox isolation. The outer `ah agent record` process
-        // handles socket forwarding in this case, and we should use the sandbox exec path
-        // which properly isolates the agent in Linux namespaces.
+        // IMPORTANT: When sandbox mode is enabled, or when running inside `ah agent
+        // record` (which sets AH_TASK_MANAGER_SOCKET as an env var), we should NOT use
+        // the socket forwarding path.  In both cases the outer recorder already owns a
+        // connection to the task manager socket, and the ACP-client forwarder
+        // (spawn_task_event_forwarder) will create the second connection for detailed
+        // events.  Using the direct path here would create a redundant third connection
+        // that interferes with event flow and can exhaust Windows named-pipe instances.
         let is_acp_with_socket = agent_software == AgentSoftware::Acp
             && self.task_manager_socket.is_some()
-            && !self.sandbox;
+            && !self.sandbox
+            && !socket_from_recorder_env;
 
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
@@ -688,7 +699,8 @@ impl AgentStartArgs {
                 config
             };
 
-            let result = self.run_acp_with_socket_forwarding(config).await;
+            let result =
+                self.run_acp_with_socket_forwarding(config, prepared_workspace.as_ref()).await;
             if let Err(ref e) = result {
                 tracing::error!("ACP socket forwarding failed: {:?}", e);
             }
@@ -1017,7 +1029,102 @@ impl AgentStartArgs {
                 Ok(())
             }
 
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(target_os = "windows")]
+            {
+                // Windows sandbox: run the agent inside a Job Object container.
+                // This mirrors the macOS/Linux paths by using prepare_launch() to
+                // obtain the full command and environment, then delegating to the
+                // Windows sandbox launcher instead of exec'ing directly.
+
+                tracing::debug!("Windows sandbox: preparing agent launch command");
+                let cmd = agent.prepare_launch(config.clone()).await?;
+
+                // Extract program and args
+                let program = cmd.as_std().get_program().to_string_lossy().to_string();
+                let args: Vec<String> =
+                    cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+                let mut full_cmd = vec![program.clone()];
+                full_cmd.extend(args.clone());
+                tracing::info!(
+                    "Windows sandbox: prepared command: {} {}",
+                    program,
+                    args.join(" ")
+                );
+
+                // Build environment block: start from current process env, then
+                // overlay any env vars set by prepare_launch().
+                let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
+                for (key, val) in cmd.as_std().get_envs() {
+                    let key_str = key.to_string_lossy().to_string();
+                    if let Some(val_str) = val {
+                        // Remove any existing entry with the same key (case-insensitive on Windows)
+                        env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case(&key_str));
+                        env_vars.push((key_str, val_str.to_string_lossy().to_string()));
+                    } else {
+                        // Variable was explicitly removed
+                        env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case(&key_str));
+                    }
+                }
+
+                // Propagate critical internal env vars from parent (same as Linux path).
+                // These may have been scrubbed from the process env earlier by
+                // scrub_internal_env_vars(), so read from the clap-captured fields.
+                if let Some(ref socket_path) = self.task_manager_socket {
+                    let socket_str = socket_path.to_string_lossy().to_string();
+                    tracing::info!(
+                        socket_path = %socket_str,
+                        "Windows sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
+                    );
+                    env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case("AH_TASK_MANAGER_SOCKET"));
+                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_str));
+                }
+                if let Some(ref session_id) = self.session_id {
+                    env_vars.retain(|(k, _)| !k.eq_ignore_ascii_case("AH_SESSION_ID"));
+                    env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
+                }
+
+                tracing::info!(
+                    "Windows sandbox: starting sandboxed process execution (working_dir={:?})",
+                    config.working_dir
+                );
+
+                let exit_code = ah_sandbox_windows::run_in_job_object(
+                    &full_cmd,
+                    &config.working_dir,
+                    &env_vars,
+                )
+                .map_err(|e| anyhow::anyhow!("Windows sandbox failed: {e}"))?;
+
+                // Clean up the prepared workspace after sandbox execution completes
+                if let Some(workspace) = prepared_workspace {
+                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
+                        tracing::info!(
+                            "Cleaning up workspace: {} (token: {})",
+                            workspace.exec_path.display(),
+                            workspace.cleanup_token
+                        );
+                        if let Ok(provider) = ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                            if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+                                tracing::warn!(
+                                    cleanup_token = %workspace.cleanup_token,
+                                    error = %err,
+                                    "Failed to cleanup workspace"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if exit_code != 0 {
+                    anyhow::bail!("Sandboxed agent exited with code {}", exit_code);
+                }
+
+                tracing::info!("Windows sandbox: agent completed successfully");
+                Ok(())
+            }
+
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             {
                 tracing::warn!(
                     "Sandboxing is not supported on this platform. Running without sandbox."
@@ -1026,6 +1133,16 @@ impl AgentStartArgs {
                 unreachable!("exec() should replace the current process")
             }
         } else {
+            // When running inside a recorder (socket inherited via env var),
+            // re-inject the session ID so the ACP-client forwarder registers
+            // with the correct session.  scrub_internal_env_vars() removed it
+            // earlier to prevent leakage to grandchildren, but exec() replaces
+            // this process so the var only reaches the immediate child.
+            if self.task_manager_socket.is_some() {
+                if let Some(ref session_id) = self.session_id {
+                    std::env::set_var("AH_SESSION_ID", session_id);
+                }
+            }
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")
         }
@@ -1612,6 +1729,7 @@ impl AgentStartArgs {
     async fn run_acp_with_socket_forwarding(
         &self,
         config: AgentLaunchConfig,
+        prepared_workspace: Option<&ah_fs_snapshots_traits::PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         use ah_agents::AcpSessionConfig;
         use ah_core::task_manager::SessionEvent;
@@ -1674,7 +1792,7 @@ impl AgentStartArgs {
         let session_config = AcpSessionConfig {
             agent_command: acp_command,
             workspace_dir: Some(config.working_dir.clone()),
-            session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
+            session_socket_dir: ah_agents::default_session_socket_dir(),
             sandbox_config,
             initial_prompt: config.prompt.clone(),
             protocol_version: 1,
@@ -1733,6 +1851,31 @@ impl AgentStartArgs {
             fn on_session_ended(&mut self, _session_id: &str, _exit_code: Option<i32>) {
                 // Channel will be dropped when sink is dropped
             }
+        }
+
+        // If workspace was provisioned by the agent, emit WorkspacePrepared so
+        // the REST executor (and test harness) learns the actual branch path.
+        if let Some(ws) = prepared_workspace {
+            let working_copy = match ws.working_copy {
+                ah_domain_types::WorkingCopyMode::CowOverlay => "overlay",
+                ah_domain_types::WorkingCopyMode::Worktree => "worktree",
+                ah_domain_types::WorkingCopyMode::InPlace => "in_place",
+                ah_domain_types::WorkingCopyMode::Auto => "auto",
+            };
+            let provider = format!("{:?}", ws.provider).to_lowercase();
+            let _ = event_tx.send((
+                session_id.clone(),
+                SessionEvent::WorkspacePrepared {
+                    working_dir: ws.exec_path.clone(),
+                    working_copy: working_copy.to_string(),
+                    provider,
+                    ts: chrono::Utc::now(),
+                },
+            ));
+            info!(
+                "Emitted WorkspacePrepared event for branch path: {}",
+                ws.exec_path.display()
+            );
         }
 
         // Attach the forwarding sink
@@ -2789,7 +2932,17 @@ fn task_event_to_session_event(
         // status transitions (e.g. marking a session as Failed when a content block merely
         // contains the word "failed" as data).
         CoreSessionEvent::RawAcpMessage { .. } => None,
-        CoreSessionEvent::WorkspacePrepared { .. } => None,
+        CoreSessionEvent::WorkspacePrepared {
+            working_dir,
+            working_copy,
+            provider,
+            ts,
+        } => Some(ApiSessionEvent::workspace_ready(
+            &working_dir.to_string_lossy(),
+            working_copy,
+            provider,
+            ts.timestamp_millis() as u64,
+        )),
         // Fine-grained command trace events are not forwarded to REST API
         CoreSessionEvent::CommandStart { .. }
         | CoreSessionEvent::CommandChunk { .. }

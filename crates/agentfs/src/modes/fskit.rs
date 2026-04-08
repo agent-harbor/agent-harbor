@@ -71,12 +71,14 @@ pub(crate) mod fskit_impl {
     use tokio::time::{Duration, sleep};
     use tracing::{debug, info, warn};
 
-    /// Size of the sparse backing image in megabytes.
+    /// Default size of the sparse backing image in megabytes.
     ///
     /// FSKit requires a raw disk image as a backing store. 50 MB is sufficient
     /// for typical AgentFS operations and matches the size used in the reference
     /// shell test (`tests/fskit/test_basic_mount.sh`).
-    const BACKING_IMAGE_SIZE_MB: u32 = 50;
+    ///
+    /// This default is used when `ModeConfig::sparse_device_size_mb` is not set.
+    const DEFAULT_BACKING_IMAGE_SIZE_MB: u32 = 50;
 
     /// Maximum number of retries when verifying the mount succeeded.
     const MOUNT_VERIFY_RETRIES: u32 = 20;
@@ -164,122 +166,111 @@ pub(crate) mod fskit_impl {
         is_macos_15_4_or_later() && is_fskit_extension_active()
     }
 
-    /// Create a sparse backing disk image using `mkfile`.
+    /// Enable the AgentHarborFS FSKit extension by writing to the
+    /// `enabledModules.plist` and signaling `fskit_agent` to reload.
     ///
-    /// The image is created inside the given temporary directory. `mkfile -n`
-    /// creates a sparse file that doesn't actually consume disk space until
-    /// written to, which is efficient for testing.
-    fn create_backing_image(temp_dir: &std::path::Path) -> Result<PathBuf, AgentFsError> {
-        let image_path = temp_dir.join("backing.dmg");
-        let size_arg = format!("{}m", BACKING_IMAGE_SIZE_MB);
+    /// macOS 15.4's System Settings FSKit UI is broken for third-party
+    /// extensions (team ID filtering bug in fskitd). This function
+    /// enables the extension directly by modifying the user-writable
+    /// plist that fskit_agent reads on SIGHUP.
+    ///
+    /// # Returns
+    ///
+    /// - `Ok(true)` if the extension was newly enabled
+    /// - `Ok(false)` if it was already enabled (no changes made)
+    /// - `Err` on I/O or plist manipulation failure
+    pub fn enable_fskit_extension() -> Result<bool, std::io::Error> {
+        use std::io;
 
-        debug!(
-            "Creating {}MB sparse backing image at {}",
-            BACKING_IMAGE_SIZE_MB,
-            image_path.display()
-        );
+        let home = dirs::home_dir().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "cannot determine home directory")
+        })?;
+        let plist_path = home
+            .join("Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist");
+        let bundle_id = FSKIT_EXTENSION_ID;
 
-        let output = std::process::Command::new("mkfile")
-            .args(["-n", &size_arg, image_path.to_str().unwrap()])
-            .output()
-            .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mkfile: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentFsError::MountFailed(format!(
-                "mkfile failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr
-            )));
+        // Ensure the Group Container directory exists
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
 
+        // Check if already enabled
+        if plist_path.exists() {
+            let output = std::process::Command::new("plutil")
+                .args(["-convert", "json", "-o", "-"])
+                .arg(&plist_path)
+                .output()?;
+            if output.status.success() {
+                if let Ok(modules) = serde_json::from_slice::<Vec<String>>(&output.stdout) {
+                    if modules.contains(&bundle_id.to_string()) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+
+        // Create the plist if it doesn't exist
+        if !plist_path.exists() {
+            let status = std::process::Command::new("plutil")
+                .args(["-create", "array"])
+                .arg(&plist_path)
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("plutil -create array failed"));
+            }
+        }
+
+        // Insert the bundle ID at index 0
+        let status = std::process::Command::new("plutil")
+            .args(["-insert", "0", "-string", bundle_id])
+            .arg(&plist_path)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("plutil -insert failed"));
+        }
+
+        // Signal fskit_agent to reload its configuration
+        let pgrep = std::process::Command::new("pgrep").arg("fskit_agent").output()?;
+        if pgrep.status.success() {
+            let pid_str = String::from_utf8_lossy(&pgrep.stdout).trim().to_string();
+            if let Ok(pid) = pid_str.parse::<i32>() {
+                // SAFETY: Sending SIGHUP to an existing process is safe.
+                unsafe {
+                    libc::kill(pid, libc::SIGHUP);
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Create a sparse backing disk image using the shared hdiutil utility.
+    ///
+    /// The image is created inside the given temporary directory with the
+    /// specified size in megabytes.
+    async fn create_backing_image(
+        temp_dir: &std::path::Path,
+        size_mb: u32,
+    ) -> Result<PathBuf, AgentFsError> {
+        let image_path = temp_dir.join("backing.dmg");
+        crate::hdiutil::create_backing_image(&image_path, size_mb)
+            .await
+            .map_err(AgentFsError::MountFailed)?;
         Ok(image_path)
     }
 
-    /// Attach a raw disk image using `hdiutil` and return the device path.
-    ///
-    /// Runs `hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount <path>`
-    /// which attaches the image as a raw block device without mounting it.
-    /// The output is parsed to extract the `/dev/diskN` device path.
-    ///
-    /// # Output Format
-    ///
-    /// `hdiutil attach` outputs lines like:
-    /// ```text
-    /// /dev/disk8              Apple_partition_scheme
-    /// ```
-    /// We extract the first whitespace-delimited token that starts with `/dev/disk`.
-    fn attach_device(image_path: &std::path::Path) -> Result<String, AgentFsError> {
-        debug!("Attaching raw disk image: {}", image_path.display());
-
-        let output = std::process::Command::new("hdiutil")
-            .args([
-                "attach",
-                "-imagekey",
-                "diskimage-class=CRawDiskImage",
-                "-nomount",
-                image_path.to_str().unwrap(),
-            ])
-            .output()
-            .map_err(|e| {
-                AgentFsError::MountFailed(format!("Failed to run hdiutil attach: {}", e))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AgentFsError::MountFailed(format!(
-                "hdiutil attach failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        debug!("hdiutil attach output: {}", stdout.trim());
-
-        // Parse the device path from output. Each line may contain a device
-        // path as the first token. We look for `/dev/diskN` pattern.
-        for line in stdout.lines() {
-            let token = line.split_whitespace().next().unwrap_or("");
-            if token.starts_with("/dev/disk") {
-                info!("Attached device: {}", token);
-                return Ok(token.to_string());
-            }
-        }
-
-        Err(AgentFsError::MountFailed(format!(
-            "Could not parse device path from hdiutil output: {}",
-            stdout.trim()
-        )))
+    /// Attach a raw disk image using the shared hdiutil utility.
+    /// Returns the device path (e.g., `/dev/disk8`).
+    async fn attach_device(image_path: &std::path::Path) -> Result<String, AgentFsError> {
+        crate::hdiutil::attach_raw_device(image_path)
+            .await
+            .map_err(AgentFsError::MountFailed)
     }
 
-    /// Detach a device using `hdiutil detach`.
-    ///
-    /// This is the reverse of `attach_device`. On failure, a force detach
-    /// is attempted as a fallback.
+    /// Detach a device using the shared hdiutil utility.
     async fn detach_device(device_path: &str) {
-        debug!("Detaching device: {}", device_path);
-
-        let result = Command::new("hdiutil").args(["detach", device_path]).output().await;
-
-        match result {
-            Ok(output) if output.status.success() => {
-                debug!("Device {} detached successfully", device_path);
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!(
-                    "hdiutil detach failed for {}, trying force: {}",
-                    device_path,
-                    stderr.trim()
-                );
-                // Force detach as fallback
-                let _ =
-                    Command::new("hdiutil").args(["detach", "-force", device_path]).output().await;
-            }
-            Err(e) => {
-                warn!("Failed to run hdiutil detach for {}: {}", device_path, e);
-            }
+        if let Err(e) = crate::hdiutil::detach_device(device_path).await {
+            warn!("Failed to detach device {}: {}", device_path, e);
         }
     }
 
@@ -422,6 +413,53 @@ pub(crate) mod fskit_impl {
         Err(AgentFsError::SetupTimeout(timeout_duration))
     }
 
+    /// Configure the BumpAllocator backstore on an active FSKit mount.
+    ///
+    /// Writes the `user.afs.backstore` extended attribute on the mount root,
+    /// which the Swift FSKit extension intercepts and uses to call
+    /// `af_set_backstore_create()` FFI, creating a temp-file-backed bump
+    /// allocator. Uses "capacity" mode because the FSKit extension sandbox
+    /// prevents opening raw device paths directly.
+    async fn configure_backstore_xattr(
+        mount_point: &std::path::Path,
+        _device_path: &str,
+    ) -> Result<(), AgentFsError> {
+        // Use capacity mode: Rust creates a temp file internally.
+        // 2GB capacity — the backing file is sparse so actual disk usage is much less.
+        // The bump allocator never reclaims space, so we need generous headroom.
+        let capacity_bytes: u64 = 2 * 1024 * 1024 * 1024;
+        let json = format!(r#"{{"capacity":{},"block_size":4096}}"#, capacity_bytes);
+        debug!(
+            "Setting backstore xattr on {}: {}",
+            mount_point.display(),
+            json
+        );
+
+        let output = Command::new("xattr")
+            .arg("-w")
+            .arg("user.afs.backstore")
+            .arg(&json)
+            .arg(mount_point.as_os_str())
+            .output()
+            .await
+            .map_err(|e| {
+                AgentFsError::MountFailed(format!(
+                    "Failed to run xattr to configure backstore: {}",
+                    e
+                ))
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentFsError::MountFailed(format!(
+                "Failed to set backstore xattr: {}",
+                stderr
+            )));
+        }
+
+        Ok(())
+    }
+
     /// FSKit-based AgentFS mode for macOS 15.4+.
     ///
     /// Manages the full mount lifecycle:
@@ -441,6 +479,15 @@ pub(crate) mod fskit_impl {
             Self {
                 state: Arc::new(Mutex::new(None)),
             }
+        }
+
+        /// Returns the device path and backing image path if the mount is active.
+        ///
+        /// This is used by the resource pool to save device info when returning
+        /// an owned mount to the pool instead of tearing it down.
+        pub fn device_info(&self) -> Option<(String, PathBuf)> {
+            let guard = self.state.lock().unwrap();
+            guard.as_ref().map(|s| (s.device_path.clone(), s.backing_image.clone()))
         }
     }
 
@@ -479,10 +526,15 @@ pub(crate) mod fskit_impl {
             debug!("Created temp directory: {}", temp_dir.path().display());
 
             // Step 3: Create the sparse backing disk image.
-            let backing_image = create_backing_image(temp_dir.path())?;
+            let image_size_mb = if config.sparse_device_size_mb > 0 {
+                config.sparse_device_size_mb
+            } else {
+                DEFAULT_BACKING_IMAGE_SIZE_MB
+            };
+            let backing_image = create_backing_image(temp_dir.path(), image_size_mb).await?;
 
             // Step 4: Attach the image as a raw block device.
-            let device_path = attach_device(&backing_image)?;
+            let device_path = attach_device(&backing_image).await?;
 
             // Step 5: Create the mount point directory inside the temp dir.
             let mount_point = temp_dir.path().join("mount");
@@ -522,7 +574,21 @@ pub(crate) mod fskit_impl {
                 device_path
             );
 
-            // Step 9: Store state for teardown.
+            // Step 9: Configure BumpAllocator backstore if requested.
+            // This sets the `user.afs.backstore` xattr on the mount root, which
+            // the Swift extension handles by calling af_set_backstore() FFI to
+            // switch the FsCore from InMemory to BumpAllocator mode.
+            if config.use_bump_allocator {
+                if let Err(e) = configure_backstore_xattr(&mount_point, &device_path).await {
+                    warn!("Failed to configure BumpAllocator backstore: {}", e);
+                    unmount(&mount_point).await;
+                    detach_device(&device_path).await;
+                    return Err(e);
+                }
+                info!("BumpAllocator backstore configured on {}", device_path);
+            }
+
+            // Step 10: Store state for teardown.
             let result_path = mount_point.clone();
             *self.state.lock().unwrap() = Some(FSKitState {
                 mount_point,
@@ -531,7 +597,7 @@ pub(crate) mod fskit_impl {
                 _temp_dir: temp_dir,
             });
 
-            // Step 10: Return the mount point as the working directory.
+            // Step 11: Return the mount point as the working directory.
             Ok(SetupResult::new(result_path))
         }
 
@@ -639,6 +705,11 @@ mod fskit_impl {
         pub fn new() -> Self {
             Self
         }
+
+        /// Stub: always returns `None` on non-macOS platforms.
+        pub fn device_info(&self) -> Option<(String, std::path::PathBuf)> {
+            None
+        }
     }
 
     impl Default for FSKitMode {
@@ -716,6 +787,21 @@ pub use fskit_impl::supports_fskit;
 #[cfg(not(target_os = "macos"))]
 pub fn supports_fskit() -> bool {
     false
+}
+
+/// Enable the AgentHarborFS FSKit extension via plist modification.
+///
+/// On macOS, writes to the `enabledModules.plist` and signals `fskit_agent`.
+/// On other platforms, returns an error since FSKit is macOS-only.
+#[cfg(target_os = "macos")]
+pub use fskit_impl::enable_fskit_extension;
+
+#[cfg(not(target_os = "macos"))]
+pub fn enable_fskit_extension() -> Result<bool, std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "FSKit is only available on macOS",
+    ))
 }
 
 #[cfg(test)]

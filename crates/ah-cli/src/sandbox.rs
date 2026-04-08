@@ -503,6 +503,9 @@ impl SandboxRunArgs {
             ..
         } = self;
 
+        // Auto-detect branch ID from environment (set by `ah agent branch enter`)
+        let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
+
         if sandbox_type != "local" {
             return Err(anyhow::anyhow!(
                 "Only 'local' sandbox type is currently supported"
@@ -556,10 +559,11 @@ impl SandboxRunArgs {
             "Sandbox effective configuration"
         );
 
-        // On non-Linux targets, these variables are unused; mark them as used to silence warnings
+        // On non-Linux/non-Windows targets, these variables are unused
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = &allow_network;
         #[cfg(not(target_os = "linux"))]
         let _ = (
-            &allow_network,
             &allow_containers,
             &allow_kvm,
             &seccomp,
@@ -580,7 +584,7 @@ impl SandboxRunArgs {
 
         let prepared_workspace = prepare_workspace_with_fallback(
             &workspace_path,
-            fs_snapshots.clone(),
+            fs_snapshots,
             agentfs_socket.as_deref(),
             branch_id.as_deref(),
         )
@@ -1233,11 +1237,44 @@ impl SandboxRunArgs {
             result
         };
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        let result: Result<()> = {
+            let exec_dir = prepared_workspace.exec_path.clone();
+            let sandbox_working_dir = if workspace_path != exec_dir {
+                workspace_path.clone()
+            } else {
+                exec_dir.clone()
+            };
+
+            tracing::info!(
+                workspace_path = %sandbox_working_dir.display(),
+                command = ?command,
+                allow_network = allow_network,
+                "Running command inside Windows Job Object sandbox"
+            );
+
+            let exit_code =
+                ah_sandbox_windows::run_in_job_object(&command, &sandbox_working_dir, &env_vars)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+
+            if exit_code == 0 {
+                tracing::info!("Windows sandbox command completed successfully");
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "Sandboxed command exited with code {}",
+                    exit_code
+                ))
+            }
+        };
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let result: Result<()> = {
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
             Err(anyhow::anyhow!(
-                "Sandbox functionality is only available on Linux and macOS"
+                "Sandbox functionality is only available on Linux, macOS, and Windows"
             ))
         };
 
@@ -3904,6 +3941,7 @@ mod tests {
 
         // Test 1: Basic sandbox command parsing and execution attempt
         let mut cmd = Command::new(&binary_path);
+        cmd.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         cmd.args([
             "agent",
             "sandbox",
@@ -3960,6 +3998,7 @@ mod tests {
 
         // Test 2: Invalid sandbox type rejection
         let mut cmd_invalid = Command::new(&binary_path);
+        cmd_invalid.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         cmd_invalid.args([
             "agent",
             "sandbox",

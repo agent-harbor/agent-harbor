@@ -48,6 +48,13 @@ export interface CompleteResponse {
   onboarding_completed_at: string;
 }
 
+export interface EnableFskitResponse {
+  success: boolean;
+  newly_enabled: boolean;
+  activated: boolean;
+  error?: string;
+}
+
 export class WizardApiClient {
   private baseUrl: string;
 
@@ -120,6 +127,24 @@ export class WizardApiClient {
 
     if (!response.ok) {
       throw new Error(`Failed to import credentials: ${response.statusText}`);
+    }
+
+    return response.json();
+  }
+
+  /**
+   * Enable the FSKit extension (macOS only)
+   */
+  async enableFskit(): Promise<EnableFskitResponse> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/enable-fskit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Failed to enable FSKit extension: ${response.statusText}`);
     }
 
     return response.json();

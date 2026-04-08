@@ -137,9 +137,18 @@ impl DaemonPaths {
 
         #[cfg(target_os = "macos")]
         {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            // Production: the daemon runs as a system-wide LaunchDaemon (root),
+            // so the socket lives at a system-wide path accessible to all users.
+            // Dev mode: use a per-user path to avoid permission issues and
+            // collisions between users on the same machine.
+            let socket_base = if is_dev_mode() {
+                PathBuf::from(std::env::var("HOME").expect("HOME must be set"))
+                    .join("Library/Caches/agent-harbor/run")
+            } else {
+                PathBuf::from("/var/run/agent-harbor")
+            };
             Self {
-                socket_base: PathBuf::from(&home).join("Library/Caches/agent-harbor/run/agentfsd"),
+                socket_base,
                 socket_name: "ah-fs-snapshots-daemon".to_string(),
                 mount_base: PathBuf::from("/tmp"),
                 mount_prefix: "agentfs-fuse".to_string(),
@@ -174,9 +183,11 @@ impl DaemonPaths {
     ///
     /// The path can be overridden via `AH_FS_SNAPSHOTS_DAEMON_SOCKET` env var.
     pub fn socket_path(&self) -> PathBuf {
-        // Check for explicit override first
+        // Check for explicit override first (ignore empty values)
         if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
-            return PathBuf::from(socket_path);
+            if !socket_path.is_empty() {
+                return PathBuf::from(socket_path);
+            }
         }
 
         let base = if let Some(suffix) = get_worktree_suffix() {
@@ -192,9 +203,11 @@ impl DaemonPaths {
     ///
     /// The path can be overridden via `AGENTFS_FUSE_MOUNT_POINT` env var.
     pub fn mount_point(&self) -> PathBuf {
-        // Check for explicit override first
+        // Check for explicit override first (ignore empty values)
         if let Ok(mount_point) = std::env::var("AGENTFS_FUSE_MOUNT_POINT") {
-            return PathBuf::from(mount_point);
+            if !mount_point.is_empty() {
+                return PathBuf::from(mount_point);
+            }
         }
 
         if let Some(suffix) = get_worktree_suffix() {
@@ -211,9 +224,11 @@ impl DaemonPaths {
     ///
     /// The path can be overridden via `AGENTFS_FUSE_RUNTIME_DIR` env var.
     pub fn fuse_runtime_dir(&self) -> PathBuf {
-        // Check for explicit override first
+        // Check for explicit override first (ignore empty values)
         if let Ok(runtime_dir) = std::env::var("AGENTFS_FUSE_RUNTIME_DIR") {
-            return PathBuf::from(runtime_dir);
+            if !runtime_dir.is_empty() {
+                return PathBuf::from(runtime_dir);
+            }
         }
 
         // Put the runtime directory inside the socket base directory, which is already
@@ -239,9 +254,11 @@ impl DaemonPaths {
     ///
     /// The path can be overridden via `AH_FS_SNAPSHOTS_LOG_DIR` env var.
     pub fn log_dir(&self) -> PathBuf {
-        // Check for explicit override first
+        // Check for explicit override first (ignore empty values)
         if let Ok(log_dir) = std::env::var("AH_FS_SNAPSHOTS_LOG_DIR") {
-            return PathBuf::from(log_dir);
+            if !log_dir.is_empty() {
+                return PathBuf::from(log_dir);
+            }
         }
 
         #[cfg(target_os = "macos")]

@@ -68,6 +68,21 @@ pub struct TestFilesystemCapabilities {
     /// This indicates that AgentFS has been started for the test session.
     pub agentfs_ready: bool,
 
+    /// Whether FSKit overlay mode is available (macOS 15.4+).
+    ///
+    /// True when running on macOS 15.4+ with the FSKit extension installed
+    /// and activated. Detected via `agentfs::modes::supports_fskit()`.
+    /// FSKit provides native Apple user-space filesystem support without
+    /// requiring FUSE or a daemon socket.
+    pub fskit_ready: bool,
+
+    /// Whether AgentFS interpose mode is available (macOS only, daemon running).
+    ///
+    /// True when running on macOS with the AgentFS daemon socket available.
+    /// Interpose mode uses DYLD injection to intercept filesystem calls
+    /// and communicate with the daemon via socket.
+    pub interpose_ready: bool,
+
     /// Path to the AgentFS FUSE mount point, if available and accessible.
     ///
     /// This is used as the temp directory base for overlay mode tests, because
@@ -192,44 +207,74 @@ impl TestFilesystemCapabilities {
         let git_ready = true;
         status_messages.push("Git: ready".to_string());
 
-        // Detect AgentFS/daemon availability
-        let agentfs_ready = daemon_available;
-        if agentfs_ready {
+        // Detect AgentFS daemon socket availability
+        if daemon_available {
             status_messages.push("AgentFS: daemon socket available".to_string());
         } else {
             status_messages.push("AgentFS: daemon not running".to_string());
         }
 
-        // Detect AgentFS FUSE mount point (needed for overlay mode temp dir creation).
-        // The AgentFS provider requires source paths to be inside the FUSE mount, so
-        // overlay mode can only work when the mount is accessible and has a control file.
-        let agentfs_mount = if agentfs_ready {
-            let mount_point = ah_domain_types::get_default_mount_point();
-            let control = mount_point.join(".agentfs").join("control");
-            if control.exists() {
-                status_messages.push(format!(
-                    "AgentFS mount: {} (available)",
-                    mount_point.display()
-                ));
-                Some(mount_point)
-            } else {
-                status_messages.push(format!(
-                    "AgentFS mount: {} (control file missing)",
-                    mount_point.display()
-                ));
-                None
-            }
+        // Detect AgentFS mount point availability (needed for overlay mode).
+        // On Unix, the daemon creates a FUSE mount. On Windows, the WinFsp host
+        // provides the mount directly at a drive letter without a daemon socket.
+        // Check the mount point unconditionally so cow-overlay works on both.
+        let mount_point = ah_domain_types::get_default_mount_point();
+        let control = mount_point.join(".agentfs").join("control");
+        let agentfs_mount = if control.exists() {
+            status_messages.push(format!(
+                "AgentFS mount: {} (available)",
+                mount_point.display()
+            ));
+            Some(mount_point)
         } else {
+            status_messages.push(format!(
+                "AgentFS mount: {} (not found)",
+                mount_point.display()
+            ));
             None
         };
 
-        // Detect sandbox availability by checking for user namespace support
+        // Detect FSKit availability (macOS 15.4+ native overlay)
+        #[cfg(target_os = "macos")]
+        let fskit_ready = agentfs::modes::supports_fskit();
+        #[cfg(not(target_os = "macos"))]
+        let fskit_ready = false;
+
+        if fskit_ready {
+            status_messages.push("FSKit: available (macOS 15.4+ native overlay)".to_string());
+        } else {
+            status_messages.push("FSKit: not available".to_string());
+        }
+
+        // Detect AgentFS interpose mode availability (macOS only, requires daemon)
+        #[cfg(target_os = "macos")]
+        let interpose_ready = daemon_available;
+        #[cfg(not(target_os = "macos"))]
+        let interpose_ready = false;
+
+        if interpose_ready {
+            status_messages
+                .push("Interpose: available (AgentFS daemon + DYLD injection)".to_string());
+        } else if cfg!(target_os = "macos") {
+            status_messages.push("Interpose: not available (daemon not running)".to_string());
+        } else {
+            status_messages.push("Interpose: not available (macOS only)".to_string());
+        }
+
+        // AgentFS is ready if the daemon socket exists OR the mount is directly accessible
+        let agentfs_ready = daemon_available || agentfs_mount.is_some();
+
+        // Detect sandbox availability
         let sandbox_ready = Self::check_user_namespace_support();
         if sandbox_ready {
-            status_messages.push("Sandbox: user namespaces available".to_string());
+            if cfg!(target_os = "windows") {
+                status_messages.push("Sandbox: Windows Job Objects available".to_string());
+            } else {
+                status_messages.push("Sandbox: user namespaces available".to_string());
+            }
         } else {
             status_messages
-                .push("Sandbox: user namespaces not available (check kernel config)".to_string());
+                .push("Sandbox: not available (check platform/kernel config)".to_string());
         }
 
         // Get preferred test root
@@ -278,6 +323,8 @@ impl TestFilesystemCapabilities {
             git_ready,
             agentfs_ready,
             agentfs_mount,
+            fskit_ready,
+            interpose_ready,
             sandbox_ready,
             test_root,
             opencode_available,
@@ -354,6 +401,21 @@ impl TestFilesystemCapabilities {
             }
         }
 
+        // On Windows, check named pipe location for daemon
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let run_dir = format!("{}\\AgentHarbor\\run", local_app_data);
+                if std::path::Path::new(&run_dir).exists() {
+                    debug!("Found AgentFS run dir on Windows: {}", run_dir);
+                    // The daemon socket on Windows is a named pipe, which doesn't appear
+                    // as a filesystem path. The presence of the run directory suggests
+                    // the daemon may be configured. Full named-pipe connect check could
+                    // be added here in the future.
+                }
+            }
+        }
+
         false
     }
 
@@ -380,34 +442,48 @@ impl TestFilesystemCapabilities {
         false
     }
 
-    /// Check if Linux user namespaces are available for sandboxing.
+    /// Check if sandbox isolation is available on this platform.
     ///
-    /// The sandbox-core crate uses Linux user namespaces (CLONE_NEWUSER) for isolation.
-    /// This checks if unprivileged user namespaces are enabled on the system.
+    /// - Linux: checks user namespace support (CLONE_NEWUSER)
+    /// - Windows: Job Objects are always available
+    /// - Other platforms: returns false
     fn check_user_namespace_support() -> bool {
-        // Check if unprivileged user namespaces are enabled
-        // This sysctl controls whether unprivileged users can create user namespaces
-        if let Ok(content) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
-            if content.trim() == "0" {
-                debug!("Unprivileged user namespaces disabled via sysctl");
-                return false;
-            }
-        }
-
-        // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
-        if let Ok(content) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
-            if let Ok(max) = content.trim().parse::<u64>() {
-                if max == 0 {
-                    debug!("User namespaces disabled (max_user_namespaces=0)");
+        #[cfg(target_os = "linux")]
+        {
+            // Check if unprivileged user namespaces are enabled
+            if let Ok(content) =
+                std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            {
+                if content.trim() == "0" {
+                    debug!("Unprivileged user namespaces disabled via sysctl");
                     return false;
                 }
             }
+
+            // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
+            if let Ok(content) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
+                if let Ok(max) = content.trim().parse::<u64>() {
+                    if max == 0 {
+                        debug!("User namespaces disabled (max_user_namespaces=0)");
+                        return false;
+                    }
+                }
+            }
+
+            true
         }
 
-        // User namespaces should be available on modern Linux kernels (3.8+)
-        // The actual test is whether we can create them, but that's expensive
-        // to check here. We assume they're available if not explicitly disabled.
-        true
+        #[cfg(target_os = "windows")]
+        {
+            // Windows Job Objects are always available for process containment
+            debug!("Windows: Job Object sandbox always available");
+            true
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     /// Check if a binary is available in PATH.
@@ -447,11 +523,13 @@ impl TestFilesystemCapabilities {
     pub fn available_working_copy_modes(&self) -> Vec<&'static str> {
         let mut modes = vec!["in_place", "git_worktree"];
 
-        // Overlay mode requires the AgentFS FUSE mount to be accessible (not just the
-        // daemon socket), because the provider probes upward for .agentfs/control and
-        // test sources must be created inside the mount.
-        if self.agentfs_mount.is_some() {
-            modes.push("overlay");
+        // Transport-specific overlay modes. Each uses explicit --fs-snapshots
+        // selection so the agent fails hard if that transport is unavailable.
+        if self.fskit_ready {
+            modes.push("overlay_fskit");
+        }
+        if self.interpose_ready {
+            modes.push("overlay_interpose");
         }
 
         // NOTE: "snapshot" mode is NOT included because the ZFS worktree provider
@@ -474,11 +552,16 @@ impl TestFilesystemCapabilities {
         match mode {
             "in_place" | "in-place" => true,
             "worktree" | "git_worktree" => self.git_ready,
+            // Transport-specific overlay modes
+            "overlay_fskit" | "overlay-fskit" => self.fskit_ready,
+            "overlay_interpose" | "overlay-interpose" => self.interpose_ready,
+            // Generic overlay (any transport)
             "cow_overlay" | "cow-overlay" | "overlay" => {
-                // COW overlay is available if the AgentFS FUSE mount is accessible
-                // (daemon running AND mount point has control file), or if a native
-                // CoW filesystem (ZFS/Btrfs) is ready.
-                self.agentfs_mount.is_some() || self.zfs_ready || self.btrfs_ready
+                self.fskit_ready
+                    || self.interpose_ready
+                    || self.agentfs_mount.is_some()
+                    || self.zfs_ready
+                    || self.btrfs_ready
             }
             "auto" => true, // Auto mode always available
             _ => false,
@@ -610,6 +693,12 @@ impl TestFilesystemCapabilities {
         }
         if self.agentfs_ready {
             parts.push("AgentFS");
+        }
+        if self.fskit_ready {
+            parts.push("FSKit");
+        }
+        if self.interpose_ready {
+            parts.push("Interpose");
         }
         if self.sandbox_ready {
             parts.push("Sandbox");
@@ -746,6 +835,54 @@ mod tests {
         assert!(SandboxProfile::NetworkIsolated.to_config().is_some());
         assert!(SandboxProfile::WithNetwork.to_config().is_some());
         assert!(SandboxProfile::WithContainers.to_config().is_some());
+    }
+
+    /// Test transport-specific overlay detection (FSKit and Interpose).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test diagnostics use eprintln per convention
+    fn test_overlay_transport_detection() {
+        let caps = TestFilesystemCapabilities::detect();
+        let modes = caps.available_working_copy_modes();
+        eprintln!("=== Overlay Transport Detection ===");
+        eprintln!("fskit_ready: {}", caps.fskit_ready);
+        eprintln!("interpose_ready: {}", caps.interpose_ready);
+        eprintln!("agentfs_ready: {}", caps.agentfs_ready);
+        eprintln!("agentfs_mount: {:?}", caps.agentfs_mount);
+        eprintln!("summary: {}", caps.summary());
+        eprintln!("available modes: {:?}", modes);
+        for msg in &caps.status_messages {
+            eprintln!("  status: {}", msg);
+        }
+
+        // Transport-specific modes
+        if caps.fskit_ready {
+            assert!(
+                caps.is_mode_available("overlay_fskit"),
+                "overlay_fskit should be available when FSKit is ready"
+            );
+            assert!(
+                modes.contains(&"overlay_fskit"),
+                "overlay_fskit should be in available_working_copy_modes()"
+            );
+        }
+        if caps.interpose_ready {
+            assert!(
+                caps.is_mode_available("overlay_interpose"),
+                "overlay_interpose should be available when interpose is ready"
+            );
+            assert!(
+                modes.contains(&"overlay_interpose"),
+                "overlay_interpose should be in available_working_copy_modes()"
+            );
+        }
+
+        // Generic overlay should work if any transport is available
+        if caps.fskit_ready || caps.interpose_ready {
+            assert!(
+                caps.is_mode_available("overlay"),
+                "generic overlay should be available when any transport is ready"
+            );
+        }
     }
 
     /// Test summary generation.

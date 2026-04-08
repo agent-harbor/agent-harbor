@@ -22,6 +22,7 @@ Every distributable artifact is composed from these components:
 | Component                   | Description                               | Platforms        | Notes                                                                     |
 | --------------------------- | ----------------------------------------- | ---------------- | ------------------------------------------------------------------------- |
 | `ah` CLI                    | Main CLI tool with embedded webui         | All              | Standalone binary; webui assets embedded via `rust-embed`                 |
+| `llm-api-proxy`             | LLM API proxy with routing and metrics    | All              | Request routing, API translation, scenario playback; bundled with CLI     |
 | `agentfs-fuse`              | FUSE filesystem host                      | Linux            | Mounts agent workspaces via FUSE; requires `fuse3` at runtime             |
 | `ah-fs-snapshots-daemon`    | Privileged sandbox daemon                 | All              | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS |
 | `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)   |
@@ -128,6 +129,7 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
     bin/ah
     bin/agentfs-fuse
     bin/ah-fs-snapshots-daemon
+    bin/llm-api-proxy
     lib/libseccomp.so.2
 ```
 
@@ -209,7 +211,7 @@ resources. A separate native SwiftUI application (`AgentHarbor.app`) exists in t
 repository as a development playground but is **not** shipped to end users.
 
 ```
-Agent Harbor.app/                    # Electron app bundle (arch-specific)
+Agent Harbor.app/                    # Electron app bundle (one per architecture)
   Contents/
     MacOS/
       Agent Harbor                   # Electron main process
@@ -217,12 +219,13 @@ Agent Harbor.app/                    # Electron app bundle (arch-specific)
       AgentFSKitExtension.appex/     # FSKit filesystem extension (macOS 15.4+)
     Resources/
       cli/
-        ah-arm64                     # CLI binary (with embedded webui) — in arm64 bundle
-        ah-fs-snapshots-daemon-arm64 # Privileged sandbox daemon (required) — in arm64 bundle
-        codex-arm64                  # AI coding agent — in arm64 bundle
-        codex-acp-arm64              # AI coding agent (ACP variant) — in arm64 bundle
-        claude-code-acp-arm64        # AI coding agent (ACP variant) — in arm64 bundle
-        activate-system-extension-arm64 # FSKit extension activator utility
+        ah                           # CLI binary (with embedded webui)
+        ah-fs-snapshots-daemon       # Privileged sandbox daemon (required)
+        llm-api-proxy                # LLM API proxy (routing, metrics, translation)
+        codex                        # AI coding agent
+        codex-acp                    # AI coding agent (ACP variant)
+        claude-code-acp              # AI coding agent (ACP variant)
+        activate-system-extension    # FSKit extension activator utility
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
           bash, grep, sed, ...       # GNU alternatives not protected by SIP
@@ -234,12 +237,12 @@ Agent Harbor.app/                    # Electron app bundle (arch-specific)
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
 
-**Arch-specific bundles:** We build separate DMGs for Apple Silicon (arm64) and Intel
-(x86_64) rather than universal binaries. Each bundle contains only the binaries for its
-target architecture, named with an arch suffix (e.g. `ah-arm64`). The runtime binary
-resolver in `ah-webui-subprocess.ts` selects the correct variant based on `process.arch`.
-The FSKit extension is the one exception — it is built as a universal binary via
-`just build-agentfs-extension-universal` since it's loaded by the system.
+**Per-architecture bundles:** We build separate DMGs for Apple Silicon (arm64) and Intel
+(x86_64). Each DMG contains a single-architecture app bundle with binaries named using
+their original names (e.g. `ah`, not `ah-arm64`). This avoids unnecessary complexity in
+runtime binary resolution and keeps the bundle lean — users download only the DMG for
+their architecture. There is no universal/fat DMG; Apple Silicon is the primary target
+and Intel support is maintained for the small number of remaining x86_64 Macs.
 
 **Why Electron as the host bundle:** The FSKit extension must live inside a `.app` bundle
 in `/Applications`. Rather than shipping two separate apps (a SwiftUI host just for FSKit +
@@ -286,10 +289,10 @@ interpose shims to work.
 
 ### What Goes in the DMG vs. What's Separate
 
-| Distribution Channel    | Contents                                                                        | Target User                         |
-| ----------------------- | ------------------------------------------------------------------------------- | ----------------------------------- |
-| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + FSKit extension    | Typical macOS users                 |
-| **Homebrew** (CLI-only) | `ah` binary + `ah-fs-snapshots-daemon` + shell completions + LaunchDaemon plist | Developers who don't need GUI/FSKit |
+| Distribution Channel    | Contents                                                                     | Target User                         |
+| ----------------------- | ---------------------------------------------------------------------------- | ----------------------------------- |
+| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + FSKit extension | Typical macOS users                 |
+| **Homebrew** (CLI-only) | `ah` + `ah-fs-snapshots-daemon` + `llm-api-proxy` + shell completions        | Developers who don't need GUI/FSKit |
 
 ### DMG Distribution
 
@@ -368,29 +371,25 @@ ah-fs-snapshots-daemon start
 **The `install` subcommand performs these steps:**
 
 1. Verify it's running from `/Applications/Agent Harbor.app/Contents/Resources/cli/`
-2. Detect current architecture (arm64 or x86_64) and create symlink:
-   ```bash
-   ln -sf ah-fs-snapshots-daemon-{arch} ah-fs-snapshots-daemon
-   ```
-3. Copy plist from app bundle to system location:
+2. Copy plist from app bundle to system location:
    ```bash
    cp "/Applications/Agent Harbor.app/Contents/Resources/daemons/com.agentharbor.daemon.plist" \
       /Library/LaunchDaemons/
    chmod 644 /Library/LaunchDaemons/com.agentharbor.daemon.plist
    chown root:wheel /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
-4. Create log directory:
+3. Create log directory:
    ```bash
    mkdir -p /Library/Logs/AgentHarbor
    chmod 755 /Library/Logs/AgentHarbor
    ```
-5. Bootstrap the LaunchDaemon (modern approach):
+4. Bootstrap the LaunchDaemon (modern approach):
    ```bash
    launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
    Falls back to legacy `launchctl load` on older macOS versions.
-6. Wait for daemon socket to appear (verify successful start)
-7. Exit with code 0 on success, non-zero on failure with descriptive stderr
+5. Wait for daemon socket to appear (verify successful start)
+6. Exit with code 0 on success, non-zero on failure with descriptive stderr
 
 **2. Electron App Detection and Installation**
 
@@ -441,7 +440,7 @@ The daemon:
 
 ```typescript
 async function installDaemon(): Promise<void> {
-  const daemonPath = resolveDaemonBinaryPath(); // arch-specific resolution
+  const daemonPath = resolveDaemonBinaryPath();
   const shellCmd = `"${daemonPath}" install`;
 
   // Use osascript to request admin privileges (same as CLI symlink helper)
@@ -552,7 +551,7 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 **Complete Specification:** See [User-Onboarding.md](User-Onboarding.md).
 
-Agent Harbor provides onboarding wizards for initial configuration (selecting terminal multiplexer, configuring AI agents, importing credentials). Some onboarding steps may be performed automatically during installation (e.g., daemon installation), while others require user interaction (e.g., FSKit extension activation on macOS).
+Agent Harbor provides onboarding wizards for initial configuration (selecting terminal multiplexer, configuring AI agents, importing credentials). Most onboarding steps are performed automatically during installation (e.g., daemon installation, FSKit extension activation on macOS), while others require user interaction (e.g., agent credential setup).
 
 ### Packaging-Specific Requirements
 
@@ -806,15 +805,15 @@ When user selects native installation, behavior depends on platform and detected
    - App bundle contains:
      - Electron GUI app
      - CLI binaries in `Contents/Resources/cli/`:
-       - `ah-arm64` / `ah-x64`
-       - `ah-fs-snapshots-daemon-arm64` / `ah-fs-snapshots-daemon-x64`
+       - `ah`
+       - `ah-fs-snapshots-daemon`
      - FSKit extension in `Contents/Extensions/`
    - Use `sudo` if `/Applications` not writable
    - Remove existing installation if present
 
 6. **Install daemon as LaunchDaemon** (using existing sudo)
    - Locate daemon binary from app bundle:
-     - `/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon-{arch}`
+     - `/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon`
    - Execute: `sudo "$daemon_bin" install`
      - Daemon handles plist creation
      - Runs `launchctl bootstrap`
@@ -822,22 +821,31 @@ When user selects native installation, behavior depends on platform and detected
    - On success: Daemon installed and running
    - On failure: Print warning with manual install instructions
 
-7. **Create CLI symlink**
+7. **Enable FSKit extension**
+   - The FSKit extension lives in `Contents/Extensions/` and must be activated
+     via the SystemExtensions framework before it can mount filesystems.
+   - Execute: `/Applications/Agent Harbor.app/Contents/Resources/cli/ah system enable-extensions`
+   - Does not require `sudo` — SystemExtensions activation is user-scoped.
+   - On success: Extension registered and active
+   - On failure: Print warning with manual activation instructions
+     (System Settings → General → Login Items & Extensions)
+
+8. **Create CLI symlink**
    - Symlink `ah` binary from app bundle to `/usr/local/bin/ah`:
      ```bash
-     sudo ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-{arch}' /usr/local/bin/ah
+     sudo ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah' /usr/local/bin/ah
      ```
    - Allows running `ah` from terminal without full path
 
-8. **Install tmux** (if needed)
+9. **Install tmux** (if needed)
    - Check if tmux is installed: `which tmux`
    - If not and Homebrew is available: `brew install tmux`
    - If Homebrew not available: Print install instructions
 
-9. **Unmount DMG**
-   - Execute: `hdiutil detach {mount_point} -quiet`
+10. **Unmount DMG**
+    - Execute: `hdiutil detach {mount_point} -quiet`
 
-10. **Prompt to launch GUI app**
+11. **Prompt to launch GUI app**
 
     ```
     ╭──────────────────────────────────────────╮
@@ -859,9 +867,9 @@ When user selects native installation, behavior depends on platform and detected
     - Accepted inputs for "No": `N`, `n`, `no`, `NO`
     - Invalid input: Re-prompt
 
-11a. **If user chooses Yes:** - Execute: `open -a "Agent Harbor"` - Print: "Opening Agent Harbor..." - GUI app launches - GUI wizard runs remaining onboarding steps: - Daemon installation step is skipped (already installed) - FSKit extension activation (cannot be automated) - Agent setup (credential import, selection) - Completion
+12a. **If user chooses Yes:** - Execute: `open -a "Agent Harbor"` - Print: "Opening Agent Harbor..." - GUI app launches - GUI wizard runs remaining onboarding steps: - Daemon installation step is skipped (already installed) - FSKit extension activation step is skipped (already enabled by install script) - Agent setup (credential import, selection) - Completion
 
-11b. **If user chooses No:** - Print next steps:
+12b. **If user chooses No:** - Print next steps:
 
 ````
 You can launch Agent Harbor anytime from:
@@ -997,14 +1005,20 @@ When the install script runs on macOS:
     sudo ah-fs-snapshots-daemon install
   ```
 
-6. **Install tmux** (if needed)
+6. **Enable FSKit extension**
+- Execute: `ah system enable-extensions`
+- Activates the FSKit extension bundled in the app via the SystemExtensions framework
+- Does not require `sudo`
+- On failure: Print warning with manual activation instructions
+
+7. **Install tmux** (if needed)
 - Check if tmux is installed
 - If not found and Homebrew is available:
   - Prompt: "Install tmux via Homebrew? [Y/n]"
   - Run: `brew install tmux`
 - If Homebrew not available: Print install instructions for tmux
 
-7. **Prompt to launch GUI app**
+8. **Prompt to launch GUI app**
 
 ````
 
@@ -1016,6 +1030,7 @@ Agent Harbor has been installed to:
 /Applications/Agent Harbor.app
 
 The daemon has been installed and is running.
+FSKit extension is enabled.
 
 Launch Agent Harbor now? [Y/n]:
 
@@ -1027,18 +1042,18 @@ Launch Agent Harbor now? [Y/n]:
 - Accepted inputs for "No": `N`, `n`, `no`, `NO`
 - Invalid input: Re-prompt
 
-8a. **If user chooses Yes:**
+9a. **If user chooses Yes:**
 
 - Execute: `open -a "Agent Harbor"`
 - Print: "Opening Agent Harbor..."
 - GUI app launches
 - GUI wizard runs remaining onboarding steps:
 - Daemon installation step is skipped (already installed)
-- FSKit extension activation (cannot be automated)
+- FSKit extension activation step is skipped (already enabled by install script)
 - Agent setup (credential import, selection)
 - Completion
 
-8b. **If user chooses No:**
+9b. **If user chooses No:**
 
 - Print next steps:
 
@@ -1075,10 +1090,11 @@ When the GUI app is launched (either by install script or manually):
 2. **Adapt wizard flow:**
  - **Skip daemon installation step**
  - Show notification: "✓ Daemon configured during installation"
- - Proceed to FSKit activation (macOS only)
+ - **Skip FSKit extension activation step** (macOS only)
+ - Show notification: "✓ FSKit extension enabled during installation"
  - Proceed to agent setup
 
-This prevents redundant daemon installation prompts for install script users.
+This prevents redundant daemon installation and FSKit activation prompts for install script users.
 
 ### Error Handling
 
@@ -1187,8 +1203,30 @@ The `fskit.fsmodule` entitlement may also require approval (FSKit is new as of
 macOS 15.4). See M9 in [Packaging.status.org](Packaging.status.org) for the approval
 process.
 
-electron-builder uses `entitlementsInherit` (set to the same `entitlements.mac.plist`)
-for child processes and helper binaries within the app bundle.
+**Electron build signing architecture (inside-out, per Apple TN2206):**
+
+electron-builder uses `entitlementsInherit` (set to a separate
+`entitlements.mac.inherit.plist` with only JIT + unsigned-executable-memory) for
+Electron helper processes (Renderer, GPU, Plugin). The FSKit extension requires
+different entitlements (`app-sandbox` + `fskit.fsmodule`) that are incompatible with
+the helper entitlements — so it must be signed separately.
+
+This is handled by:
+
+1. **`afterPack.cjs`** hook — runs after the `.app` is assembled but _before_
+   electron-builder invokes `@electron/osx-sign`. Signs the extension with its
+   FSKit-specific entitlements and embeds provisioning profiles for both the host app
+   and the extension.
+
+2. **`signIgnore`** in `electron-builder.yml` — a regex that tells `@electron/osx-sign`
+   to skip `AgentFSKitExtension.appex` entirely, preserving the correct signature
+   applied by `afterPack.cjs`.
+
+3. electron-builder then signs the host app and all helpers with the host entitlements
+   and `entitlementsInherit` respectively, sealing the already-signed extension inside.
+
+This satisfies Apple's inside-out signing requirement: the innermost bundle (extension)
+is signed first, then the outer bundle (host app) is signed on top.
 
 ### Provisioning Profiles
 
@@ -1289,8 +1327,10 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 | File                                                        | Purpose                                                                      |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml`                         | Electron packaging config (macOS, Linux, Windows targets)                    |
+| `electron-app/build-resources/afterPack.cjs`                | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
 | `electron-app/build-resources/entitlements.mac.plist`       | macOS host app entitlements (Electron + FSKit + system-extension)            |
-| `electron-app/src/main/ah-webui-subprocess.ts`              | Runtime `ah` binary resolution (arch-specific)                               |
+| `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                  |
+| `electron-app/src/main/ah-webui-subprocess.ts`              | Runtime `ah` binary resolution                                               |
 | `nix/packages.nix`                                          | Package derivations, composition, portable/musl builds, sandbox-tools        |
 | `packaging/nfpm/`                                           | Lightweight Linux package configs (agent-harbor, -cli, -fs)                  |
 | `packaging/homebrew/agent-harbor.rb`                        | Homebrew formula                                                             |

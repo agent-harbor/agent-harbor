@@ -666,7 +666,7 @@ impl TaskCreateArgs {
 
             // Prepare filesystem workspace (records provider/mode for telemetry)
             let prepared_workspace = self
-                .plan_workspace(repo.root(), fs_snapshots.clone())
+                .plan_workspace(repo.root(), fs_snapshots)
                 .await?;
             let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
 
@@ -851,7 +851,7 @@ impl TaskCreateArgs {
                 "provider": provider_name,
                 "working_copy": format!("{:?}", prepared_workspace.working_copy),
                 "cleanup_token": prepared_workspace.cleanup_token,
-                "fs_snapshots_flag": Self::fs_snapshot_flag(fs_snapshots.clone()),
+                "fs_snapshots_flag": Self::fs_snapshot_flag(fs_snapshots),
             });
             let agent_meta = serde_json::json!({
                 "delivery": delivery,
@@ -3053,6 +3053,7 @@ exit {}
         let mut cmd = Command::new(&binary_path);
         cmd.args(["task", "create", branch])
             .current_dir(repo_path)
+            .env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "echo")

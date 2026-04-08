@@ -5,6 +5,8 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod browser_profiles;
+pub(crate) use agent_browser_profiles_utils::cookie_check;
 mod credentials;
 mod formatters;
 mod fs_snapshot;
@@ -20,7 +22,7 @@ use crate::tui::FsSnapshotsType;
 use ah_local_db::Database;
 use anyhow::Context;
 use clap::Args;
-use formatters::{HumanReadableFormatter, JsonFormatter};
+use formatters::{JsonFormatter, StyledFormatter};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
@@ -80,6 +82,10 @@ pub struct HealthArgs {
     #[arg(long, help = "Skip filesystem snapshot provider detection")]
     pub(crate) skip_fs: bool,
 
+    /// Skip browser profile scanning
+    #[arg(long, help = "Skip browser profile scanning")]
+    pub(crate) skip_browser_profiles: bool,
+
     /// Run starting point health diagnostics
     ///
     /// Reports the state of the starting-point cache including active and
@@ -121,6 +127,13 @@ impl HealthArgs {
         // Collect credential account health status
         let credential_health = credentials::collect_credential_health().await;
 
+        // Collect browser profiles health unless skipped
+        let browser_profiles_health = if self.skip_browser_profiles {
+            None
+        } else {
+            Some(browser_profiles::collect_browser_profiles_health())
+        };
+
         // Collect FS snapshot provider status unless skipped
         let fs_snapshot_status = if self.skip_fs {
             None
@@ -155,6 +168,7 @@ impl HealthArgs {
                 &environments,
                 &multiplexers,
                 &agent_statuses,
+                browser_profiles_health.as_ref(),
                 fs_snapshot_status.as_ref(),
                 show_credentials,
             );
@@ -167,18 +181,20 @@ impl HealthArgs {
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
-            let formatter = HumanReadableFormatter;
-            print!(
-                "{}",
-                formatter.format_full_report(
-                    shell.as_ref(),
-                    &environments,
-                    &multiplexers,
-                    &agent_statuses,
-                    fs_snapshot_status.as_ref(),
-                    show_credentials
-                )
-            );
+            let tui_config = ah_tui::tui_config::TuiConfig::default();
+            let theme = ah_tui::theme::Theme::from_tui_config(&tui_config).unwrap_or_default();
+            let (width, _) = crossterm::terminal::size().unwrap_or((80, 24));
+
+            let formatter = StyledFormatter::new(&theme, width);
+            formatter.render_full_report(
+                shell.as_ref(),
+                &environments,
+                &multiplexers,
+                &agent_statuses,
+                browser_profiles_health.as_ref(),
+                fs_snapshot_status.as_ref(),
+                show_credentials,
+            )?;
             // Add credential health section to human output
             print!(
                 "{}",

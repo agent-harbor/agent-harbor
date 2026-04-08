@@ -26,6 +26,8 @@ pub enum FsError {
     IsADirectory,
     #[error("busy")]
     Busy,
+    #[error("directory not empty")]
+    DirectoryNotEmpty,
     #[error("too many open files")]
     TooManyOpenFiles,
     #[error("bad file descriptor")]
@@ -42,6 +44,12 @@ pub enum FsError {
     PathOutsideWorkspace,
     #[error("read-only filesystem")]
     ReadOnlyFilesystem,
+    #[error("too many levels of symbolic links")]
+    TooManySymlinks,
+    #[error("name too long")]
+    NameTooLong,
+    #[error("cross-device link")]
+    CrossDeviceLink,
 }
 
 pub type FsResult<T> = Result<T, FsError>;

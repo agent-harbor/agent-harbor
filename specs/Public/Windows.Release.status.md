@@ -19,7 +19,7 @@
 The DIY toolchain (`scripts/windows-devenv/`) installs pinned versions of
 Rust, Node, Python, LLVM/Clang, and supporting tools from GitHub releases.
 Versions are pinned in `scripts/windows-devenv/toolchain-versions.env`.
-Two shell entrypoints are provided (PowerShell `scripts/env.ps1` and Git Bash
+Two shell entrypoints are provided (PowerShell `env.ps1` and Git Bash
 `scripts/windows-devenv/env.sh`). An autoenv hook (`ah-env`) is available
 for Git Bash.
 

@@ -31,7 +31,9 @@ agentfs = ["ah-fs-snapshots/agentfs", "dep:agentfs-proto"]
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
+agent-browser-profiles-utils = { workspace = true }
 agent-client-protocol = { workspace = true }
+browser-credentials-migration = { workspace = true }
 
 # AgentFS dependencies
 agentfs-proto = { workspace = true, optional = true }
@@ -41,6 +43,7 @@ ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+ah-ipc = { workspace = true }
 ah-credentials = { workspace = true }
 ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
@@ -56,7 +59,7 @@ ah-starting-point = { workspace = true }
 ah-vm = { workspace = true }
 
 # UI and TUI dependencies
-ah-mux = { workspace = true }
+ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
@@ -87,6 +90,7 @@ dirs = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 futures-util = "0.3"
+nucleo-matcher = "0.3"
 quinn = { workspace = true }
 ratatui = "0.29"
 rcgen = { workspace = true }
@@ -167,6 +171,7 @@ ah-fs-snapshots-git = { workspace = true }
 ah-fs-snapshots-zfs = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+agentfs = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
@@ -182,6 +187,7 @@ libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl"] }
 
 [target.'cfg(windows)'.dependencies]
+ah-sandbox-windows = { workspace = true }
 winapi = { version = "0.3", features = [
   "handleapi",
   "fileapi",

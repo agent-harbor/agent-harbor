@@ -32,6 +32,9 @@ agent-harbor/
 │  │  └─ recording/              # `ah agent record` integration tests with Scenario-Format.md
 │  ├─ acceptance/
 │  ├─ fixtures/
+│  ├─ agentfs-daemon-backstore-integration/ # Integration tests for agentfs-daemon backstore modes
+│  ├─ fs-snapshots-test-harness/ # Smoke tests for snapshot providers (AgentFS, FSKit, git)
+│  ├─ fskit/                     # FSKit extension integration tests (shell-based, macOS)
 │  ├─ fleet-connectivity-harness-local/ # M3 local-process harness crate (test-only)
 │  ├─ fleet-container-harness/          # M4 container harness tests (incus/docker) built atop ah-container-runtime
 │  └─ tools/                     # Testing and debugging utilities
@@ -125,12 +128,23 @@ agent-harbor/
 │  ├─ agentfs-core/            # Core FS: VFS, CoW, snapshots/branches, locks, xattrs/ADS
 │  ├─ agentfs-proto/           # Control plane types + validators
 │  ├─ agentfs-client/          # High-level daemon client (handshake/config + control RPCs)
+│  ├─ agentfs-daemon/          # Bin: agentfs-daemon (socket-based backend server)
+│  ├─ agentfs-fuse/            # Lib: FUSE filesystem implementation
 │  ├─ agentfs-fuse-host/       # Bin: libfuse host → `agentfs-core`
+│  ├─ agentfs-fuse-stress/     # Bin: FUSE stress test tool
 │  ├─ agentfs-winfsp-host/     # Bin: WinFsp host → `agentfs-core`
 │  ├─ agentfs-ffi/             # C ABI (FFI) for FSKit/Swift bridging
+│  ├─ agentfs-fskit-sys/       # Lib: Raw FSKit FFI bindings (macOS)
+│  ├─ agentfs-fskit-bridge/    # Lib: Swift↔Rust bridge for FSKit extension
+│  ├─ agentfs-fskit-host/      # Bin: FSKit filesystem host (macOS)
+│  ├─ agentfs-fskit-unified/   # Lib: Unified FSKit library (static lib for Swift linking)
 │  ├─ agentfs-backstore-macos/ # Lib: macOS backstore (APFS snapshots, reflink) → `agentfs-core`
-│  ├─ agentfs/                 # Lib: High-level client with transport abstraction (interpose/FUSE)
-│  ├─ agentfs-e2e-tests/       # Lib/bin: Filesystem-agnostic e2e tests for both transports
+│  ├─ agentfs-interpose-shim/  # Lib: DYLD_INSERT_LIBRARIES interpose shim for syscall capture
+│  ├─ agentfs-control-cli/     # Bin: CLI for AgentFS control plane operations
+│  ├─ agentfs-test-helper/     # Lib: Shared test utilities for AgentFS tests
+│  ├─ agentfs/                 # Lib: High-level client with transport abstraction (interpose/FUSE/FSKit)
+│  ├─ agentfs-e2e-tests/       # Lib/bin: Filesystem-agnostic e2e tests for all transports (interpose, FUSE, FSKit, WinFsp)
+│  ├─ agentfs-concurrency-stress-tests/ # Lib: Concurrency stress tests for AgentFS core
 │  ├─ sandbox-core/            # Namespaces/lifecycle/exec
 │  ├─ sandbox-fs/              # Mount planning (RO seal, overlays)
 │  ├─ sandbox-seccomp/         # Dynamic read allow-list (seccomp notify)
@@ -220,7 +234,7 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 - CLI/TUI: `ah-cli`, `ah-tui`, `tui-testing`, `ah-core`, `ah-domain-types`, `ah-logging`, `config-core`, `ah-config-types`, `ah-state`, `ah-repo`, `ah-workflows`, `ah-rest-client`, `ah-rest-server`, `ah-scenario-format`, `ah-notify`, `ah-fleet`, `ah-agents`, `ah-agent-claude`, `ah-agent-codex`, `ah-schemas`.
 - Testing Tools: `cargo-test-catalog` (cargo subcommand for building and managing test catalogs from Rust test metadata), `ah-status-lint` (linter for status.org files).
 - GUI (Electron native addons): `ah-gui-webui-manager`. (`ah-gui-core` deprecated)
-- AgentFS: `agentfs` (high-level client with transport abstraction), `agentfs-core`, `agentfs-proto`, `agentfs-client`, `agentfs-fuse-host`, `agentfs-winfsp-host`, `agentfs-ffi`, `agentfs-e2e-tests` (filesystem-agnostic integration tests).
+- AgentFS: `agentfs` (high-level client with transport abstraction), `agentfs-core`, `agentfs-proto`, `agentfs-client`, `agentfs-daemon`, `agentfs-fuse`, `agentfs-fuse-host`, `agentfs-fuse-stress`, `agentfs-winfsp-host`, `agentfs-ffi`, `agentfs-fskit-sys`, `agentfs-fskit-bridge`, `agentfs-fskit-host`, `agentfs-fskit-unified`, `agentfs-backstore-macos`, `agentfs-interpose-shim`, `agentfs-control-cli`, `agentfs-test-helper`, `agentfs-e2e-tests` (filesystem-agnostic integration tests for all transports), `agentfs-concurrency-stress-tests`.
 - Sandbox (Local profile): `sandbox-core`, `sandbox-fs`, `sandbox-seccomp`, `sandbox-cgroups`, `sandbox-net`, `sandbox-proto`, `sbx-helper`.
 - Command Trace (R9): `ah-command-trace-shim`, `ah-command-trace-proto`, `ah-command-trace-server`, `ah-command-trace-e2e-tests`.
 

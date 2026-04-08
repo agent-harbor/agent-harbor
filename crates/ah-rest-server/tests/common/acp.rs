@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![allow(dead_code)]
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 
 use ah_rest_server::{
@@ -21,30 +20,23 @@ pub fn set_unique_socket_dir() -> TempDir {
 }
 
 /// Default test configuration shared by ACP integration tests.
-fn base_config() -> (ServerConfig, std::net::SocketAddr, std::net::SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-
-    let acp_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let acp_addr = acp_listener.local_addr().unwrap();
-    drop(acp_listener);
-
+///
+/// Uses port 0 for both REST and ACP listeners so the OS assigns free ports,
+/// avoiding TOCTOU races from the previous bind-drop-rebind pattern.
+fn base_config() -> ServerConfig {
     let acp_cfg = AcpConfig {
         enabled: true,
-        bind_addr: acp_addr,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
         ..AcpConfig::default()
     };
 
-    let config = ServerConfig {
-        bind_addr: addr,
+    ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
         enable_cors: true,
         api_key: Some("secret".into()),
         acp: acp_cfg,
         ..ServerConfig::default()
-    };
-
-    (config, addr, acp_addr)
+    }
 }
 
 /// Spawn an ACP-enabled server with optional config mutation and optional scenario playback.
@@ -52,7 +44,7 @@ pub async fn spawn_acp_server(
     configure: impl FnOnce(&mut ServerConfig),
     scenario: Option<ScenarioPlaybackOptions>,
 ) -> (String, JoinHandle<()>) {
-    let (mut config, _rest_addr, acp_addr) = base_config();
+    let mut config = base_config();
     configure(&mut config);
 
     let deps = match scenario {
@@ -63,6 +55,7 @@ pub async fn spawn_acp_server(
     };
 
     let server = Server::with_state(config, deps.into_state()).await.expect("server");
+    let acp_addr = server.acp_bind_addr().expect("ACP gateway should be bound");
     let handle = tokio::spawn(async move {
         server.run().await.expect("server run");
     });

@@ -21,11 +21,26 @@ BTRFS_LOOP="/dev/loop99" # Use a high number to avoid conflicts
 APFS_FILE="$CACHE_DIR/apfs_backing.sparseimage"
 APFS_VOLNAME="AH_test_apfs"
 
-# FSKit/AgentFS configuration (macOS only)
+# FSKit/AgentFS configuration (macOS only) — InMemory backstore
 FSKIT_FILE="$CACHE_DIR/fskit_backing.dmg"
 FSKIT_DEVICE_FILE="$CACHE_DIR/fskit_device.txt" # Stores the disk device path
 FSKIT_MOUNT_POINT="$CACHE_DIR/fskit_mount"
 FSKIT_FS_TYPE="AgentHarborFS" # Must match FSShortName in Info.plist
+
+# FUSE/AgentFS mount (persistent agentfs-fuse-host process)
+FUSE_MOUNT_POINT="$CACHE_DIR/fuse_mount"
+FUSE_PID_FILE="$CACHE_DIR/fuse_host.pid"
+FUSE_CONFIG_FILE="$CACHE_DIR/fuse_config.json"
+
+# FSKit/AgentFS BumpAllocator mount (kernel-assisted I/O)
+# Larger backing image since BumpAllocator stores file content on the device.
+FSKIT_BUMP_FILE="$CACHE_DIR/fskit_bump_backing.dmg"
+FSKIT_BUMP_DEVICE_FILE="$CACHE_DIR/fskit_bump_device.txt"
+FSKIT_BUMP_MOUNT_POINT="$CACHE_DIR/fskit_bump_mount"
+
+# WinFsp/AgentFS configuration (Windows only)
+WIN_TEST_DRIVE="${AH_WIN_TEST_DRIVE:-T:}"
+WIN_WINFSP_PID_FILE="$CACHE_DIR/winfsp-host.pid"
 
 # =============================================================================
 # Daemon Path Configuration

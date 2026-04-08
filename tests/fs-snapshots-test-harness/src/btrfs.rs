@@ -143,6 +143,84 @@ impl Drop for BtrfsHarnessEnvironment {
     }
 }
 
+/// Get the mount point of the shared Btrfs test subvolume.
+///
+/// Returns `Err` if the Btrfs test filesystem isn't mounted or the subvolume doesn't exist.
+pub fn get_btrfs_test_mount_point() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME environment variable not set")?;
+    let mount_point = PathBuf::from(&home).join(".cache/agent-harbor/btrfs_mount");
+    let test_subvol = mount_point.join("test_subvol");
+
+    let status = Command::new("mountpoint").arg("-q").arg(&mount_point).status();
+
+    match status {
+        Ok(s) if s.success() => {
+            if test_subvol.exists() {
+                Ok(test_subvol)
+            } else {
+                anyhow::bail!(
+                    "Btrfs test subvolume does not exist at {}. Run 'just create-test-filesystems'",
+                    test_subvol.display()
+                );
+            }
+        }
+        _ => anyhow::bail!(
+            "Btrfs filesystem not mounted at {}. Run 'just create-test-filesystems'",
+            mount_point.display()
+        ),
+    }
+}
+
+/// An isolated child subvolume within the shared Btrfs test mount.
+///
+/// This replaces `BtrfsHarnessEnvironment` for tests that use the shared dev daemon.
+/// Instead of creating a separate loop-backed Btrfs filesystem, this creates a
+/// child subvolume within the test subvolume, ensuring all operations stay within
+/// the daemon's allowed path prefix.
+///
+/// The child subvolume is deleted on drop.
+pub struct TestBtrfsChildSubvol {
+    /// Filesystem path of the child subvolume.
+    pub path: PathBuf,
+}
+
+impl TestBtrfsChildSubvol {
+    /// Create a new child subvolume with a unique name derived from `name` and the PID.
+    pub fn new(name: &str) -> Result<Self> {
+        let parent = get_btrfs_test_mount_point()?;
+        let unique_name = format!("{}_{}", name, std::process::id());
+        let path = parent.join(&unique_name);
+
+        let status = Command::new("btrfs")
+            .args(["subvolume", "create", path.to_str().unwrap()])
+            .status()
+            .with_context(|| {
+                format!(
+                    "failed to create Btrfs child subvolume at '{}'",
+                    path.display()
+                )
+            })?;
+
+        if !status.success() {
+            anyhow::bail!(
+                "Failed to create Btrfs child subvolume at '{}'. \
+                 Run 'just create-test-filesystems' to set up the test filesystem",
+                path.display()
+            );
+        }
+
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TestBtrfsChildSubvol {
+    fn drop(&mut self) {
+        let _ = Command::new("btrfs")
+            .args(["subvolume", "delete", "-R", self.path.to_str().unwrap()])
+            .status();
+    }
+}
+
 /// Return true when the test is running with elevated privileges.
 #[cfg(unix)]
 pub fn is_root() -> bool {

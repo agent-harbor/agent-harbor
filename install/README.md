@@ -96,7 +96,7 @@ Check if the daemon is running:
 launchctl list | grep com.agentharbor.snapshots-daemon
 
 # Check daemon socket
-ls ~/Library/Caches/agent-harbor/run/agentfsd/
+ls /var/run/agent-harbor/
 ```
 
 ## Testing

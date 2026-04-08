@@ -18,27 +18,19 @@ import { ElectronApplication, Page } from '@playwright/test';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'url';
-import { spawn, ChildProcess } from 'child_process';
+import { resolveElectronExecutable } from '../helpers/electron-path';
+import { spawnMockServer, type MockServer } from '../helpers/mock-server';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const require = createRequire(import.meta.url);
 
-let mockServer: ChildProcess | null = null;
+// Chromium flags needed for headless CI environments (NixOS runners)
+const ciChromiumArgs = process.env.CI
+  ? ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-zygote']
+  : [];
 
-/**
- * Resolve Electron executable using Node's module resolver (PnP-aware)
- */
-function resolveElectronExecutable(): string | undefined {
-  try {
-    const binPath = require('electron') as unknown as string;
-    return binPath;
-  } catch {
-    return undefined;
-  }
-}
+let mockServer: MockServer;
 
 // Helper to create isolated test environment
 function createTestDataDir(): string {
@@ -59,14 +51,14 @@ async function launchElectronApp(
 
   const app = await electron.launch({
     executablePath: electronExecutable,
-    args: [appPath, userDataArg],
+    args: [appPath, userDataArg, ...ciChromiumArgs],
     timeout: 30000,
     env: {
       ...process.env,
       AH_HOME: dataDir,
       NODE_ENV: 'test',
       // Point Electron to the mock server for API calls
-      WEBUI_URL: 'http://localhost:3001',
+      WEBUI_URL: mockServer.url,
     },
   });
 
@@ -113,41 +105,12 @@ async function getWizardWindow(app: ElectronApplication): Promise<Page> {
 test.describe('Onboarding Wizard', () => {
   test.beforeAll(async () => {
     console.log('Starting mock server for onboarding wizard tests...');
-    // Start mock server
-    const mockServerPath = path.join(__dirname, '../../../webui/mock-server');
-    const mockServerScript = path.join(mockServerPath, 'dist/index.js');
-    mockServer = spawn('node', [mockServerScript], {
-      cwd: mockServerPath,
-      stdio: 'inherit',
-      env: { ...process.env, QUIET_MODE: 'true' },
-    });
-
-    // Wait for mock server to be ready
-    console.log('Waiting for mock server...');
-    const maxRetries = 30;
-    for (let i = 0; i < maxRetries; i++) {
-      try {
-        const response = await fetch('http://localhost:3001/health');
-        if (response.ok) {
-          console.log('Mock server is ready!');
-          break;
-        }
-      } catch {
-        // Server not ready yet
-      }
-      await new Promise(resolve => setTimeout(resolve, 100));
-      if (i === maxRetries - 1) {
-        throw new Error('Mock server failed to start after 3 seconds');
-      }
-    }
+    mockServer = await spawnMockServer();
+    console.log(`Mock server is ready on port ${mockServer.port}`);
   });
 
   test.afterAll(async () => {
-    // Stop mock server
-    if (mockServer) {
-      mockServer.kill();
-      mockServer = null;
-    }
+    mockServer.kill();
   });
 
   test('should show wizard on first launch with no config', async () => {

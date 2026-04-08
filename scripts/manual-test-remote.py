@@ -507,7 +507,7 @@ def start_rest_mode(
             project_root
             / "target"
             / ("release" if os.environ.get("AH_BUILD_RELEASE") else "debug")
-            / "ah-rest-server"
+            / ("ah-rest-server.exe" if sys.platform == "win32" else "ah-rest-server")
         )
         if binary.exists():
             cmd = [
@@ -637,7 +637,7 @@ def start_rust_mock_mode(
             project_root
             / "target"
             / ("release" if os.environ.get("AH_BUILD_RELEASE") else "debug")
-            / "mock_server"
+            / ("mock_server.exe" if sys.platform == "win32" else "mock_server")
         )
         if binary.exists():
             cmd = [str(binary)]

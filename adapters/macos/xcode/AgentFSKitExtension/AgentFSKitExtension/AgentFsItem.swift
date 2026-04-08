@@ -100,11 +100,16 @@ final class AgentFsItem: FSItem {
         root.attributes.fileID = FSItem.Identifier.rootDirectory
         root.attributes.uid = 0
         root.attributes.gid = 0
-        root.attributes.linkCount = 1
+        root.attributes.linkCount = 2
         root.attributes.type = FSItem.ItemType.directory
         root.attributes.mode = UInt32(S_IFDIR | 0o755)
         root.attributes.allocSize = 4096
         root.attributes.size = 4096
+        NSLog("AgentFS createRoot: linkCount_valid=%d mode_valid=%d type_valid=%d flags_valid=%d",
+              root.attributes.isValid(.linkCount) ? 1 : 0,
+              root.attributes.isValid(.mode) ? 1 : 0,
+              root.attributes.isValid(.type) ? 1 : 0,
+              root.attributes.isValid(.flags) ? 1 : 0)
         return root
     }
 

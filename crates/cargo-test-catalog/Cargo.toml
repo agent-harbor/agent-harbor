@@ -66,6 +66,9 @@ tempfile = { workspace = true }
 # Daemon socket path resolution for external test pre-checks
 ah-domain-types = { workspace = true }
 
+# Unix UID check for chroot requirement gating
+libc = { workspace = true }
+
 # We need to expose the parse module for integration tests.
 # The binary is named cargo-test-catalog, so tests import via that name.
 [lib]

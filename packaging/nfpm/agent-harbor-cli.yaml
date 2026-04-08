@@ -12,6 +12,7 @@
 # Contents:
 #   /usr/bin/ah                        - Agent Harbor CLI (musl static)
 #   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
+#   /usr/bin/llm-api-proxy             - LLM API proxy (musl static)
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor-cli.yaml -p deb -t dist/
@@ -59,6 +60,11 @@ contents:
 
   - src: ${BINDIR}/ah-fs-snapshots-daemon
     dst: /usr/bin/ah-fs-snapshots-daemon
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/llm-api-proxy
+    dst: /usr/bin/llm-api-proxy
     file_info:
       mode: 0755
 

@@ -36,7 +36,6 @@ use async_trait::async_trait;
 use clap::ValueEnum;
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
-#[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,7 +45,6 @@ use std::{
     os::unix::process::CommandExt,
     process::{Command, Stdio},
 };
-#[cfg(unix)]
 use tokio::io::AsyncRead;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
@@ -55,7 +53,6 @@ use tokio::sync::Mutex as AsyncMutex;
 #[cfg(unix)]
 use tokio::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-#[cfg(unix)]
 use tracing::warn;
 use url::Url;
 
@@ -919,7 +916,6 @@ where
     Ok(())
 }
 
-#[cfg(unix)]
 async fn forward_uds(
     path: &Path,
     mode: DaemonizeMode,
@@ -944,21 +940,6 @@ async fn forward_uds(
     }
 }
 
-#[cfg(not(unix))]
-async fn forward_uds(
-    path: &Path,
-    _mode: DaemonizeMode,
-    _wait_secs: u64,
-    _remote_server: Option<String>,
-    _preload_session: Option<&str>,
-) -> Result<()> {
-    bail!(
-        "Unix socket transport is not supported on this platform (path: {})",
-        path.display()
-    );
-}
-
-#[cfg(unix)]
 async fn forward_uds_with_io<R, W>(
     path: &Path,
     mode: DaemonizeMode,
@@ -971,10 +952,16 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    // `wait_secs` and `remote_server` are only used in #[cfg(unix)] daemon-spawning blocks.
     #[cfg(not(unix))]
-    let _ = remote_server;
+    let _ = (&wait_secs, &remote_server);
 
-    if !path.exists() {
+    // On Unix, check whether the socket file exists on disk.
+    // On Windows (named pipes), the path won't appear as a regular file,
+    // so we skip the existence check and go straight to connect.
+    let endpoint_missing = cfg!(unix) && !path.exists();
+
+    if endpoint_missing {
         match mode {
             DaemonizeMode::Disabled => {
                 bail!(
@@ -990,23 +977,33 @@ where
             }
             DaemonizeMode::Auto => {
                 #[cfg(unix)]
-                if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
-                    let uds = path.to_path_buf();
-                    spawn_access_point_daemon(uds, upstream, wait_secs).await?;
-                } else {
-                    let uds = path.to_path_buf();
-                    spawn_local_access_point_daemon(uds).await?;
+                {
+                    if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
+                        let uds = path.to_path_buf();
+                        spawn_access_point_daemon(uds, upstream, wait_secs).await?;
+                    } else {
+                        let uds = path.to_path_buf();
+                        spawn_local_access_point_daemon(uds).await?;
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+                    loop {
+                        if path.exists() {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            bail!("timed out waiting for access point at {}", path.display());
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
-                let deadline =
-                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(wait_secs);
-                loop {
-                    if path.exists() {
-                        break;
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        bail!("timed out waiting for access point at {}", path.display());
-                    }
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                #[cfg(not(unix))]
+                {
+                    // Daemon auto-spawning is not yet supported on Windows.
+                    bail!(
+                        "no ACP access point found at {} and auto-daemonize is not supported on this platform; \
+                         start an access point manually or use --remote-server",
+                        path.display()
+                    );
                 }
             }
         }
@@ -1016,7 +1013,7 @@ where
     // and mode=auto, treat it as stale/missing, respawn once, and retry.
     let mut attempts = 0;
     let stream = loop {
-        match UnixStream::connect(path).await {
+        match ah_ipc::connect(path).await {
             Ok(stream) => break stream,
             Err(err)
                 if matches!(err.kind(), ErrorKind::ConnectionRefused)
@@ -1024,26 +1021,28 @@ where
                         && matches!(mode, DaemonizeMode::Auto) =>
             {
                 attempts += 1;
-                warn!(attempts, path = %path.display(), "stale ACP socket detected; removing and respawning daemon");
-                let _ = tokio::fs::remove_file(path).await;
-                if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
-                    spawn_access_point_daemon(path.to_path_buf(), upstream, wait_secs).await?;
-                } else {
-                    spawn_local_access_point_daemon(path.to_path_buf()).await?;
-                }
-                // Wait for the socket to appear before retrying connect.
-                let deadline =
-                    tokio::time::Instant::now() + tokio::time::Duration::from_secs(wait_secs);
-                loop {
-                    if path.exists() {
-                        break;
+                warn!(attempts, path = %path.display(), "stale ACP socket detected; respawning daemon");
+                #[cfg(unix)]
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                    if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
+                        spawn_access_point_daemon(path.to_path_buf(), upstream, wait_secs).await?;
+                    } else {
+                        spawn_local_access_point_daemon(path.to_path_buf()).await?;
                     }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(err).with_context(|| {
-                            format!("timed out waiting for access point at {}", path.display())
-                        });
+                    // Wait for the socket to appear before retrying connect.
+                    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+                    loop {
+                        if path.exists() {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(err).with_context(|| {
+                                format!("timed out waiting for access point at {}", path.display())
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 }
                 if attempts >= 2 {
                     return Err(err)
@@ -1057,7 +1056,7 @@ where
             }
         }
     };
-    let (mut uds_reader, mut uds_writer) = stream.into_split();
+    let (mut uds_reader, mut uds_writer) = tokio::io::split(stream);
 
     let stdout_task = tokio::spawn(async move {
         io::copy(&mut uds_reader, &mut writer).await?;

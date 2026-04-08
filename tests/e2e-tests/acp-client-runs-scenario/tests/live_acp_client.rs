@@ -73,10 +73,6 @@ async fn e2e_acp_client_single() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_single");
 
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
-
     // Create temporary directory for test artifacts
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("sg-{}.sock", short_socket_id()));
@@ -222,10 +218,6 @@ async fn e2e_acp_client_single() -> Result<()> {
 async fn e2e_acp_client_session_persistence() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_session_persistence");
-
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
 
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("ps-{}.sock", short_socket_id()));
@@ -416,10 +408,6 @@ async fn e2e_acp_client_session_persistence() -> Result<()> {
 async fn e2e_acp_client_multi_concurrent() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_multi_concurrent");
-
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
 
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("ml-{}.sock", short_socket_id()));
@@ -612,10 +600,6 @@ async fn e2e_acp_client_daemonize_never_failure() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_daemonize_never_failure");
 
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
-    }
-
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("ne-{}.sock", short_socket_id()));
 
@@ -624,7 +608,8 @@ async fn e2e_acp_client_daemonize_never_failure() -> Result<()> {
         "attempting to connect to non-existent daemon"
     );
 
-    // Verify socket doesn't exist
+    // Verify socket doesn't exist (on Windows, named pipes never appear as files,
+    // so this assertion trivially passes -- the important checks are below)
     assert!(!socket_path.exists(), "socket should not exist before test");
 
     // Attempt to start ah acp client with daemonize=never

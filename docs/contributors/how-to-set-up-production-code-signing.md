@@ -651,12 +651,12 @@ build-windows:
     - name: Install JS dependencies
       shell: pwsh
       run: |
-        & .\scripts\env.ps1 "yarn install --immutable"
+        & .\env.ps1 "yarn install --immutable"
 
     - name: Build Rust CLI binaries
       shell: pwsh
       run: |
-        & .\scripts\env.ps1 "just build-cli-windows-x64"
+        & .\env.ps1 "just build-cli-windows-x64"
 
     - name: Sign Rust CLI binaries
       uses: azure/artifact-signing-action@v1
@@ -676,10 +676,10 @@ build-windows:
     - name: Build Electron app (NSIS + MSI)
       shell: pwsh
       run: |
-        & .\scripts\env.ps1 "just electron-build-webui"
+        & .\env.ps1 "just electron-build-webui"
         cd electron-app
-        & ..\scripts\env.ps1 "yarn build:dev"
-        & ..\scripts\env.ps1 "yarn electron-builder --win --x64"
+        & ..\env.ps1 "yarn build:dev"
+        & ..\env.ps1 "yarn electron-builder --win --x64"
 
     - name: Sign Electron installers
       uses: azure/artifact-signing-action@v1

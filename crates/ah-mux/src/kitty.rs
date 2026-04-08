@@ -961,8 +961,38 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    // Global test Kitty instance
+    // Global test Kitty instance and its worktree-scoped socket path.
     static TEST_KITTY: Mutex<Option<std::process::Child>> = Mutex::new(None);
+    static TEST_KITTY_SOCKET: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Return the worktree-scoped socket path for the test kitty instance.
+    /// Panics if `start_test_kitty()` hasn't been called yet.
+    fn test_kitty_socket() -> String {
+        TEST_KITTY_SOCKET
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("start_test_kitty() must be called first")
+    }
+
+    /// Compute a short hash of the git worktree root to isolate concurrent
+    /// test runs in different worktrees (same mechanism as `DaemonPaths` in
+    /// `ah-domain-types`).  Falls back to the PID when not inside a repo.
+    fn worktree_test_suffix() -> String {
+        if let Ok(output) = std::process::Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+        {
+            if output.status.success() {
+                let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                root.hash(&mut h);
+                return format!("{:08x}", h.finish() as u32);
+            }
+        }
+        format!("pid-{}", std::process::id())
+    }
 
     /// Helper struct to manage test HOME directory and automatic cleanup
     struct TestHomeGuard {
@@ -1037,7 +1067,25 @@ mod tests {
         }
     }
 
-    /// Start a test Kitty instance with remote control enabled
+    /// Kill any stale kitty instance for the current worktree's test socket.
+    ///
+    /// When nextest kills a timed-out test process, the `KittyCleanupGuard` Drop
+    /// never runs and the kitty subprocess leaks.  Since the socket path is
+    /// worktree-scoped (not PID-scoped), we can simply kill whatever is listening
+    /// on our socket and remove the stale socket file before starting fresh.
+    /// Other worktrees' sockets are left untouched.
+    fn kill_stale_test_kitty(socket_path: &str) {
+        if !std::path::Path::new(socket_path).exists() {
+            return;
+        }
+        let pattern = format!("kitty --listen-on unix:{}", socket_path);
+        let _ = std::process::Command::new("pkill").args(["-f", &pattern]).output();
+        let _ = std::fs::remove_file(socket_path);
+        tracing::debug!(socket = socket_path, "Cleaned up stale kitty test instance");
+        // Brief pause so the killed process releases the socket.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
     fn start_test_kitty() -> Result<(), Box<dyn std::error::Error>> {
         // Kitty requires a GUI session to start (even in hidden mode) on Linux.
         // Skip remote-control tests when no display server is available.
@@ -1055,19 +1103,24 @@ mod tests {
             return Ok(()); // Already started
         }
 
-        // Create a temporary socket path for testing
-        let socket_path = "/tmp/kitty-ah.sock";
+        // Use worktree-scoped paths so concurrent runs in different worktrees
+        // don't collide (same isolation mechanism as DaemonPaths in ah-domain-types).
+        let suffix = worktree_test_suffix();
+        let socket_path = format!("/tmp/kitty-ah-test-{}.sock", suffix);
+        let config_dir = format!("/tmp/kitty-test-config-{}", suffix);
 
-        // Remove any existing socket
-        let _ = std::fs::remove_file(socket_path);
+        // Kill any stale kitty from a previous run in the same worktree.
+        kill_stale_test_kitty(&socket_path);
 
         // Create a temporary config directory with remote control enabled
-        let config_dir = "/tmp/kitty-test-config";
-        std::fs::create_dir_all(config_dir)?;
+        std::fs::create_dir_all(&config_dir)?;
         let config_file = format!("{}/kitty.conf", config_dir);
         std::fs::write(
             &config_file,
-            "allow_remote_control yes\nlisten_on unix:/tmp/kitty-ah.sock\nenabled_layouts splits\n",
+            format!(
+                "allow_remote_control yes\nlisten_on unix:{}\nenabled_layouts splits\n",
+                socket_path
+            ),
         )?;
 
         // Try to start Kitty in hidden mode with custom config directory
@@ -1105,11 +1158,11 @@ mod tests {
             Ok(None) => {
                 tracing::debug!("Kitty still running after initial wait; checking socket");
                 // Kitty is still running, check if socket was created
-                if !std::path::Path::new(socket_path).exists() {
+                if !std::path::Path::new(&socket_path).exists() {
                     tracing::debug!(socket=?socket_path, "Socket not found yet");
                     // Wait a bit more and check again
                     std::thread::sleep(Duration::from_secs(3));
-                    if !std::path::Path::new(socket_path).exists() {
+                    if !std::path::Path::new(&socket_path).exists() {
                         tracing::error!(socket=?socket_path, "Socket not created after extended wait");
                         let _ = child.kill();
                         return Err("Kitty started but failed to create socket".into());
@@ -1123,6 +1176,7 @@ mod tests {
             }
         }
 
+        *TEST_KITTY_SOCKET.lock().unwrap() = Some(socket_path);
         *kitty_guard = Some(child);
         Ok(())
     }
@@ -1135,6 +1189,12 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // Clean up the worktree-scoped socket and config directory.
+        if let Some(socket_path) = TEST_KITTY_SOCKET.lock().unwrap().take() {
+            let _ = std::fs::remove_file(&socket_path);
+        }
+        let config_dir = format!("/tmp/kitty-test-config-{}", worktree_test_suffix());
+        let _ = std::fs::remove_dir_all(config_dir);
     }
 
     struct KittyCleanupGuard;
@@ -1368,7 +1428,7 @@ mod tests {
             return;
         }
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         let opts = WindowOptions {
             env: None,
@@ -1421,7 +1481,7 @@ mod tests {
             return;
         }
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         let opts = WindowOptions {
             env: None,
@@ -1483,7 +1543,7 @@ mod tests {
             return;
         }
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         // Get initial window count
         let initial_windows = kitty.list_windows_detailed().unwrap_or_default();
@@ -1595,7 +1655,7 @@ mod tests {
             return;
         }
         let _cleanup = KittyCleanupGuard;
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         let window_opts = WindowOptions {
             env: None,
@@ -1639,7 +1699,7 @@ mod tests {
         }
 
         let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         let window_opts = WindowOptions {
             env: None,
@@ -1711,7 +1771,7 @@ mod tests {
         }
 
         let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         let window_opts1 = WindowOptions {
             env: None,
@@ -1811,7 +1871,7 @@ mod tests {
         }
 
         let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         // Create test windows
         let window_opts = vec![
@@ -1934,7 +1994,7 @@ mod tests {
         }
 
         let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
         // Try to focus a non-existent window
         let invalid_window = "99999".to_string();
         let result = kitty.focus_window(&invalid_window);
@@ -1961,7 +2021,7 @@ mod tests {
         }
 
         let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         // Try to focus a non-existent pane
         let invalid_pane = "99999".to_string();
@@ -2000,7 +2060,7 @@ mod tests {
         }
 
         let _ = start_test_kitty();
-        let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+        let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
         // Get initial window count
         let initial_windows = kitty.list_windows_detailed().unwrap_or_default();
@@ -2425,7 +2485,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             let opts = WindowOptions {
                 title: Some("my-test-window-001"),
@@ -2465,7 +2525,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             let opts = WindowOptions {
                 title: Some("focus-test-002"),
@@ -2506,7 +2566,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             // Get initial window count
             let initial_windows = kitty.list_windows_detailed().unwrap_or_default();
@@ -2591,7 +2651,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             let window_opts = WindowOptions {
                 title: Some("split-cmd-test"),
@@ -2628,7 +2688,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             let window_opts = WindowOptions {
                 title: Some("cmd-text-test"),
@@ -2701,7 +2761,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             let window_opts1 = WindowOptions {
                 title: Some("window1-005"),
@@ -2799,7 +2859,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             // Create test windows
             let window_opts = vec![
@@ -2920,7 +2980,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
             // Try to focus a non-existent window
             let invalid_window = "99999".to_string();
             let result = kitty.focus_window(&invalid_window);
@@ -2945,7 +3005,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             // Try to focus a non-existent pane
             let invalid_pane = "99999".to_string();
@@ -2982,7 +3042,7 @@ mod tests {
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
-            let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
+            let kitty = KittyMultiplexer::with_socket_path(test_kitty_socket());
 
             // Get initial window count
             let initial_windows = kitty.list_windows_detailed().unwrap_or_default();

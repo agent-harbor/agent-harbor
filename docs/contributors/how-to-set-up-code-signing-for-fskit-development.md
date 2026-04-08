@@ -86,8 +86,15 @@ The simplest approach is to run the automated setup:
 just user-setup
 ```
 
-This detects your Apple Development certificate and writes the SHA-1 fingerprint
-to `~/.config/agent-harbor-dev/env`. After running it, reload direnv:
+This will:
+
+- Install the Apple WWDR G3 intermediate certificate if your certificate
+  appears invalid (common on fresh machines)
+- Detect your Apple Development certificate and write the SHA-1 fingerprint
+  to `~/.config/agent-harbor-dev/env`
+- Verify that provisioning profiles are installed
+
+After running it, reload direnv:
 
 ```bash
 direnv reload
@@ -117,17 +124,33 @@ echo "CODESIGN_IDENTITY=your-40-char-sha1-hash-here" > ~/.config/agent-harbor-de
 You can also set overrides in the project-local `.env` file (gitignored).
 See `env.sample` at the project root for all available variables.
 
-## Step 5 — Create or Update the Provisioning Profile
+## Step 5 — Register Your Mac and Create Provisioning Profiles
 
 A provisioning profile ties together:
 
 - An **App ID** (e.g. `com.agentharbor.AgentHarbor`)
 - One or more **certificates** (yours must be included)
+- One or more **devices** (your Mac must be included)
 - A set of **entitlements** (including `com.apple.developer.fskit.fsmodule`)
 
-### Option A: Automatic Signing via Xcode (recommended for getting started)
+> **Important:** macOS development profiles are **device-bound**. Each Mac has
+> a unique Provisioning UDID (different from the Hardware UUID on Apple Silicon)
+> that must be registered in the Apple Developer portal and included in the
+> profile. Without this, the profile installation will fail with "This profile
+> does not allow this device."
+>
+> Find your Mac's Provisioning UDID:
+>
+> ```bash
+> system_profiler SPHardwareDataType | grep "Provisioning UDID"
+> ```
 
-1. Open the AgentHarbor Xcode project:
+### Option A: Automatic Signing via Xcode (recommended)
+
+This is the easiest approach — Xcode handles device registration, profile
+creation, and certificate inclusion automatically:
+
+1. Generate and open the AgentHarbor Xcode project:
    ```bash
    just setup-agent-harbor-xcode   # generates .xcodeproj from project.yml
    open apps/macos/AgentHarbor/AgentHarbor.xcodeproj
@@ -135,11 +158,20 @@ A provisioning profile ties together:
 2. Select the **AgentHarbor** target > **Signing & Capabilities**.
 3. Check **Automatically manage signing**.
 4. Select team `22N368X833`.
-5. Xcode will create/update a development provisioning profile that includes
-   your certificate and the required entitlements.
+5. If Xcode shows "Device not registered", click **Register Device** — Xcode
+   will register this Mac's Provisioning UDID in the Apple Developer portal.
+6. Xcode creates/updates a development provisioning profile that includes your
+   certificate, this device, and the required entitlements.
+7. Repeat for the **AgentFSKitExtension** target if present.
 
-> This is useful for one-off Xcode GUI builds but the `Justfile` SwiftPM-based
-> builds use **manual** signing (see Option B).
+After Xcode has registered the device and created the profiles, run
+`just user-setup` to verify everything is in order. The build system searches
+for profiles by their internal Name field across the standard Xcode profile
+directories, so no manual file copying or renaming is needed.
+
+> **Note:** If Xcode's automatic signing doesn't properly include restricted
+> entitlements (`fskit.fsmodule`, `system-extension.install`), switch to
+> manual signing (Option B) after the device is registered.
 
 ### Option B: Manual Signing (required for `just build-agent-harbor`)
 
@@ -148,17 +180,33 @@ targets, signing happens via explicit `codesign` calls. These targets read
 the `CODESIGN_IDENTITY` environment variable (your certificate's SHA-1
 fingerprint), which is set up by `just user-setup` in Step 4.
 
-You may also need a provisioning profile:
+You need provisioning profiles that include both your certificate and your
+Mac as a registered device:
 
-1. Go to the [Apple Developer portal > Certificates, Identifiers & Profiles >
-   Profiles](https://developer.apple.com/account/resources/profiles/list).
+**Register your Mac (if not already registered):**
+
+1. Go to the [Apple Developer portal > Devices](https://developer.apple.com/account/resources/devices/list).
+2. Click **+** to register a new device.
+3. Select **macOS** as the platform.
+4. Enter a name (e.g. "John's MacBook Pro") and your Mac's Provisioning UDID:
+   ```bash
+   system_profiler SPHardwareDataType | grep "Provisioning UDID"
+   ```
+5. Click **Continue** then **Register**.
+
+> **Tip:** If you used Xcode automatic signing (Option A) at any point, your
+> Mac is already registered. You can skip the device registration step.
+
+**Create or update the provisioning profiles:**
+
+1. Go to the [Apple Developer portal > Profiles](https://developer.apple.com/account/resources/profiles/list).
 2. Find the existing **"Agent Harbor Development"** profile. If your certificate
-   is not included, a team Admin needs to **edit** the profile and add your
-   certificate to it, then click **Save** / **Generate**.
+   or device is not included, a team Admin needs to **edit** the profile and
+   add them, then click **Save** / **Generate**.
 3. Download the updated profile. For macOS the file will have a
    `.provisionprofile` extension.
-4. Double-click to install it, or place it in
-   `~/Library/MobileDevice/Provisioning Profiles/`.
+4. Double-click to install it. Xcode will place it in the correct directory
+   automatically.
 
 ### How the Build System Finds Your Identity
 
@@ -225,11 +273,60 @@ Your keychain does not contain a certificate matching the signing identity.
 Run `security find-identity -v -p codesigning` and verify you have a valid
 Apple Development certificate. If not, repeat Step 3.
 
-### "Profile doesn't include signing certificate"
+### "0 valid identities found" but certificate exists
 
-The provisioning profile was created before your certificate existed. Ask a
-team Admin to regenerate the profile with your certificate included (Step 5,
-Option B).
+If `security find-identity -p codesigning` (without `-v`) shows your
+certificate but `security find-identity -v -p codesigning` shows 0, the
+Apple WWDR G3 intermediate certificate is missing from your keychain.
+Run `just user-setup` — it will detect this and install the intermediate
+certificate automatically.
+
+### "Profile doesn't include signing certificate" / AMFI error -413
+
+**Symptom:** The app fails to launch with:
+
+```
+Error Domain=NSPOSIXErrorDomain Code=163 "Unknown error: 163"
+```
+
+And `log show` reveals:
+
+```
+amfid: Restricted entitlements not validated, bailing out.
+       Error: No matching profile found
+```
+
+**Cause:** The provisioning profile was generated with a different Apple
+Development certificate than the one currently in your keychain. This commonly
+happens when:
+
+- A new developer joins the team and creates their own certificate
+- A certificate was revoked and recreated
+- The profile was generated before the current certificate existed
+
+Each provisioning profile contains a list of specific certificates it trusts.
+macOS (AMFI) checks at launch time that the signing certificate is in this list.
+If not, it blocks the app with error code 163 (EPOLICY).
+
+`just user-setup` detects this automatically and tells you which profiles need
+updating.
+
+**Fix — requires a team Admin:**
+
+1. Go to <https://developer.apple.com/account/resources/profiles/list>
+2. Click on **"Agent Harbor Development"** (host app profile)
+3. Click **Edit**
+4. In the Certificates section, check the box for the new developer's certificate
+5. Click **Save** / **Generate**
+6. Download the regenerated `.provisionprofile` and double-click to install
+7. Repeat for **"AgentHarborFS Provisioning Profile"** (extension profile)
+8. Run `just user-setup` again to verify
+
+> **Note:** There is no API or CLI tool to add a certificate to an existing
+> profile without admin access to the Apple Developer portal. The App Store
+> Connect API can delete and recreate profiles programmatically (see
+> [API docs](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-profiles)),
+> but this requires a team API key (`.p8` file) which must be set up by an admin.
 
 ### Extension Not Appearing in System Settings
 
@@ -242,7 +339,8 @@ Option B).
 
 - Verify the extension is code-signed: `codesign -v /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex`
 - Verify entitlements include `com.apple.developer.fskit.fsmodule`.
-- Check that the provisioning profile is correctly installed.
+- Check that the provisioning profile is correctly installed and includes your
+  certificate (run `just user-setup` to verify).
 
 ## References
 

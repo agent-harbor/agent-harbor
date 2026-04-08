@@ -319,7 +319,19 @@ impl Server {
                 "/onboard/import-credentials",
                 post(handlers::onboard::import_credentials),
             )
-            .route("/onboard/complete", post(handlers::onboard::complete));
+            .route(
+                "/onboard/browser-profiles",
+                get(handlers::onboard::get_browser_profiles),
+            )
+            .route(
+                "/onboard/migrate-cookies",
+                post(handlers::onboard::migrate_cookies),
+            )
+            .route("/onboard/complete", post(handlers::onboard::complete))
+            .route(
+                "/onboard/enable-fskit",
+                post(handlers::onboard::enable_fskit),
+            );
 
         // OpenAPI routes
         let openapi_routes = Router::new()

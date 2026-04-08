@@ -3,7 +3,7 @@
 
 //! Virtual filesystem implementation for AgentFS Core
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
 use std::io::Write;
@@ -26,7 +26,7 @@ use crate::{EventKind, EventSink, SubscriptionId};
 
 // Import proto types for interpose operations
 use agentfs_proto::messages::{StatData, StatfsData, TimespecData};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 // Directory file descriptor mapping for *at functions.
 // Uses i64 for cross-platform compatibility (holds Unix RawFd or Windows HANDLE).
@@ -209,6 +209,10 @@ pub(crate) struct Branch {
     /// When true, files not in the upper layer are NOT visible (Eager/CloneEager isolation).
     /// When false, files fall back to the lower layer (Lazy mode behavior).
     pub sealed_from_lower: bool,
+    /// Paths that have been deleted from the lower layer (overlay whiteouts).
+    /// When a file only exists in the lower layer and is unlinked, we record it here
+    /// so that subsequent getattr/readdir calls don't resurrect it from lower.
+    pub whiteouts: HashSet<PathBuf>,
 }
 
 /// Active byte-range lock
@@ -301,6 +305,13 @@ impl FsCore {
                 // RamDisk creates an APFS volume for backstore, but uses in-memory for core storage
                 Arc::new(crate::storage::InMemoryBackend::new())
             }
+            crate::config::BackstoreMode::BumpAllocator {
+                device_path,
+                block_size,
+            } => Arc::new(crate::bump_allocator::BumpAllocatorBackend::new(
+                device_path.clone(),
+                *block_size,
+            )?),
         };
 
         // Initialize backstore for overlay operations or standalone backstore modes
@@ -335,7 +346,7 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(1),
+            next_node_id: Mutex::new(3),
             next_handle_id: Mutex::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
@@ -418,7 +429,7 @@ impl FsCore {
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(1),
+            next_node_id: Mutex::new(3),
             next_handle_id: Mutex::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
@@ -450,6 +461,16 @@ impl FsCore {
             supports_native_snapshots: backstore.supports_native_snapshots(),
             mount_point: backstore.mount_point(),
         })
+    }
+
+    /// Get a reference to the storage backend (crate-internal).
+    pub(crate) fn storage(&self) -> Arc<dyn StorageBackend> {
+        Arc::clone(&self.storage)
+    }
+
+    /// Get a reference to the node table (crate-internal).
+    pub(crate) fn nodes(&self) -> &Mutex<HashMap<NodeId, Node>> {
+        &self.nodes
     }
 
     /// Create a new FsCore instance with RamDisk backstore for testing
@@ -535,6 +556,7 @@ impl FsCore {
             materialization_mode: self.config.overlay.materialization,
             // Default branch is NOT sealed - it uses normal overlay semantics
             sealed_from_lower: false,
+            whiteouts: HashSet::new(),
         };
 
         self.nodes.lock().unwrap().insert(root_node_id, root_node);
@@ -624,15 +646,255 @@ impl FsCore {
         }
     }
 
-    /// Perform copy-up operation for a path
-    #[allow(dead_code)]
-    fn copy_up(&self, _pid: &PID, _path: &Path) -> FsResult<()> {
-        if !self.is_overlay_enabled() {
+    /// Check if a path is whiteout (deleted from lower layer) in the current branch.
+    fn is_whiteout(&self, pid: &PID, path: &Path) -> bool {
+        let branch_id = self.branch_for_process(pid);
+        self.is_whiteout_in_branch(branch_id, path)
+    }
+
+    /// Check if a path is whiteout in a specific branch.
+    fn is_whiteout_in_branch(&self, branch_id: BranchId, path: &Path) -> bool {
+        let branches = self.branches.lock().unwrap();
+        branches.get(&branch_id).map(|b| b.whiteouts.contains(path)).unwrap_or(false)
+    }
+
+    /// Record a whiteout for a path in the current branch.
+    fn record_whiteout(&self, pid: &PID, path: &Path) {
+        let branch_id = self.branch_for_process(pid);
+        let mut branches = self.branches.lock().unwrap();
+        if let Some(branch) = branches.get_mut(&branch_id) {
+            branch.whiteouts.insert(path.to_path_buf());
+        }
+    }
+
+    /// Clear a whiteout for a path (e.g., when re-creating a previously deleted file).
+    fn clear_whiteout(&self, pid: &PID, path: &Path) {
+        let branch_id = self.branch_for_process(pid);
+        let mut branches = self.branches.lock().unwrap();
+        if let Some(branch) = branches.get_mut(&branch_id) {
+            branch.whiteouts.remove(path);
+        }
+    }
+
+    /// Register a VFS node for a file that was copied up in the fd_open path.
+    ///
+    /// The fd_open path copies files from lower to backstore on disk but doesn't
+    /// create VFS nodes. Without this registration, subsequent fd_open calls
+    /// fail resolve_path and re-copy from lower, overwriting any user writes.
+    ///
+    /// `host_path` is the original host filesystem path (used for resolve_path which
+    /// does its own interpose normalization). `vfs_path` is the VFS-relative path
+    /// (used for lower_fs lookups and file name extraction).
+    fn register_fd_copyup_node(
+        &self,
+        pid: &PID,
+        host_path: &Path,
+        vfs_path: &Path,
+        attrs: &Attributes,
+    ) -> FsResult<()> {
+        // Ensure parent directories exist in VFS
+        if let Some(host_parent) = host_path.parent() {
+            if let Some(vfs_parent) = vfs_path.parent() {
+                let vfs_parent_str = vfs_parent.to_string_lossy();
+                if vfs_parent_str != "/"
+                    && !vfs_parent_str.is_empty()
+                    && self.resolve_path(pid, host_parent).is_err()
+                {
+                    // Parent doesn't exist in VFS; check if it's a directory in lower
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(parent_attrs) = lower_fs.stat(vfs_parent) {
+                            if parent_attrs.is_dir {
+                                self.register_fd_copyup_node(
+                                    pid,
+                                    host_parent,
+                                    vfs_parent,
+                                    &parent_attrs,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve parent to get the parent node ID (use host path for interpose compat)
+        let host_parent = host_path.parent().unwrap_or(host_path);
+        let (parent_node_id, _) = self.resolve_path(pid, host_parent)?;
+
+        let file_name = vfs_path
+            .file_name()
+            .ok_or(FsError::InvalidArgument)?
+            .to_string_lossy()
+            .to_string();
+
+        // Check if node already exists (avoid duplicates)
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(parent_node) = nodes.get(&parent_node_id) {
+                if let NodeKind::Directory { children } = &parent_node.kind {
+                    if children.contains_key(&file_name) {
+                        return Ok(()); // Already registered
+                    }
+                }
+            }
+        }
+
+        let node_id = self.allocate_node_id();
+
+        let node = if attrs.is_dir {
+            Node {
+                id: node_id,
+                kind: NodeKind::Directory {
+                    children: HashMap::new(),
+                },
+                times: attrs.times,
+                mode: attrs.mode_bits & 0o7777,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 2,
+            }
+        } else {
+            Node {
+                id: node_id,
+                kind: NodeKind::File {
+                    streams: HashMap::new(),
+                },
+                times: attrs.times,
+                mode: attrs.mode_bits & 0o7777,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 1,
+            }
+        };
+
+        self.nodes.lock().unwrap().insert(node_id, node);
+
+        // Link into parent directory
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
+            if let NodeKind::Directory { children } = &mut parent_node.kind {
+                children.insert(file_name, node_id);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Copy a file from the lower layer to the upper layer (VFS + storage).
+    /// This is the overlay copy-on-write operation: the file is read from the lower
+    /// filesystem and created as a full upper entry so subsequent operations work normally.
+    /// Copies a lower-layer entry into the upper (VFS) layer.
+    ///
+    /// This is an **internal** operation that materialises already-existing
+    /// content, so it bypasses POSIX permission checks.  Parent directories
+    /// are recursively copied up first.
+    fn copy_up_from_lower(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+
+        // Read attributes and content from lower
+        let attrs = lower_fs.stat(path)?;
+
+        // Ensure parent directories exist in upper (applies to both files and directories)
+        if let Some(parent) = path.parent() {
+            if parent != Path::new("/") && self.resolve_path(pid, parent).is_err() {
+                self.copy_up_from_lower(pid, parent)?;
+            }
+        }
+
+        // Resolve parent so we can link the new node into the tree
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let entry_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+
+        // When the calling process doesn't own the lower-layer entry, re-own
+        // the copied-up node to the process user.  This ensures the overlay
+        // workspace is writable even when the lower layer has root-owned (or
+        // otherwise foreign-owned) directories, which is the common case when
+        // the daemon runs as root but serves a non-root user's workspace.
+        let process_user = self.user_for_process(pid);
+        let (effective_uid, effective_gid) = match &process_user {
+            Some(user) if user.uid != attrs.uid => (user.uid, user.gid),
+            _ => (attrs.uid, attrs.gid),
+        };
+
+        if attrs.is_dir {
+            let dir_id = self.create_directory_node()?;
+            {
+                let mut nodes = self.nodes.lock().unwrap();
+                if let Some(node) = nodes.get_mut(&dir_id) {
+                    node.mode = attrs.mode_bits & 0o7777;
+                    node.uid = effective_uid;
+                    node.gid = effective_gid;
+                    node.times = attrs.times;
+                }
+            }
+            self.link_child_into_parent(parent_id, entry_name, dir_id)?;
+            self.clear_whiteout(pid, path);
             return Ok(());
         }
 
-        // For now, copy-up is handled implicitly when operations create upper entries
-        // This method can be expanded later for explicit copy-up scenarios
+        // Read file content from lower
+        let mut reader = lower_fs.open_ro(path)?;
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut content)?;
+
+        // Create the file node directly (bypassing permission-checked create())
+        let file_len = content.len() as u64;
+        let content_id = self.storage.allocate(&content)?;
+        let file_id = self.create_file_node(content_id)?;
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&file_id) {
+                node.mode = attrs.mode_bits & 0o7777;
+                node.uid = effective_uid;
+                node.gid = effective_gid;
+                node.times = attrs.times;
+                // Set the stream size to match actual content length
+                if let NodeKind::File { streams } = &mut node.kind {
+                    if let Some(stream) = streams.get_mut("") {
+                        stream.size = file_len;
+                    }
+                }
+            }
+        }
+        self.link_child_into_parent(parent_id, entry_name, file_id)?;
+        self.clear_whiteout(pid, path);
+
+        Ok(())
+    }
+
+    /// Ensures a lower-layer file is copied up to the VFS before a mutation.
+    ///
+    /// If the file already exists in the VFS, this is a no-op.
+    /// If it exists only in the lower layer (and is not whited out), it is
+    /// copied up so that subsequent `resolve_path` / `resolve_following_symlinks`
+    /// calls will find it. If it doesn't exist in either layer, returns Ok(())
+    /// and lets the caller's own resolve produce the appropriate error.
+    fn ensure_overlay_copy_up(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Already materialised in the VFS — nothing to do.
+        match self.resolve_path(pid, path) {
+            Ok(_) => return Ok(()),
+            // Permission errors must propagate — the entry exists in the upper
+            // layer but is inaccessible; copy-up from lower would be wrong.
+            Err(FsError::AccessDenied) => return Err(FsError::AccessDenied),
+            Err(FsError::OperationNotPermitted) => return Err(FsError::OperationNotPermitted),
+            Err(_) => {} // NotFound, etc. — may need copy-up
+        }
+        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+            if let Some(lower_fs) = &self.lower_fs {
+                if lower_fs.stat(path).is_ok() {
+                    return self.copy_up_from_lower(pid, path);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -738,6 +1000,11 @@ impl FsCore {
     }
 
     /// Registers a process while supplying the full supplementary group list.
+    ///
+    /// This is the full registration path used by **interpose mode**: it records
+    /// the POSIX identity *and* establishes parent-child relationships plus
+    /// branch inheritance.  FUSE / FSKit / WinFsp adapters should prefer the
+    /// lighter [`register_process_identity`] which only stores identity.
     pub fn register_process_with_groups(
         &self,
         pid: u32,
@@ -746,31 +1013,13 @@ impl FsCore {
         gid: u32,
         groups: &[u32],
     ) -> PID {
-        let normalized_groups = Self::normalize_groups(gid, groups);
-        let user = User {
-            uid,
-            gid,
-            groups: normalized_groups.clone(),
-        };
-
-        // Check if already registered - if so, refresh identity and return
-        {
-            let mut identities = self.process_identities.lock().unwrap();
-            if let Some(existing) = identities.get_mut(&pid) {
-                if existing.uid != uid
-                    || existing.gid != gid
-                    || existing.groups != normalized_groups
-                {
-                    existing.uid = uid;
-                    existing.gid = gid;
-                    existing.groups = normalized_groups;
-                }
-                return PID(pid);
-            }
-            identities.insert(pid, user);
+        // Step 1 – identity (shared with register_process_identity)
+        let already_known = self.upsert_process_identity(pid, uid, gid, groups);
+        if already_known {
+            return PID(pid);
         }
 
-        // Establish parent-child relationship
+        // Step 2 – parent-child hierarchy (interpose-only)
         {
             let mut children = self.process_children.lock().unwrap();
             children.entry(parent_pid).or_default().push(pid);
@@ -781,7 +1030,7 @@ impl FsCore {
             parents.insert(pid, parent_pid);
         }
 
-        // Inherit branch binding from parent (walking up the hierarchy if needed)
+        // Step 3 – branch inheritance from parent (interpose-only)
         let inherited_branch = self.find_inherited_branch(parent_pid);
         if let Some(branch_id) = inherited_branch {
             let mut branches = self.process_branches.lock().unwrap();
@@ -789,6 +1038,45 @@ impl FsCore {
         }
 
         PID(pid)
+    }
+
+    /// Registers only the POSIX identity (uid / gid / groups) of a process.
+    ///
+    /// Use this from adapters that resolve branches via path prefixes
+    /// (FUSE, FSKit, WinFsp).  It does **not** establish parent-child
+    /// relationships or inherit branch bindings — those are only meaningful
+    /// for the interpose shim.
+    pub fn register_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> PID {
+        self.upsert_process_identity(pid, uid, gid, groups);
+        PID(pid)
+    }
+
+    /// Convenience wrapper that passes `&[gid]` as the supplementary group list.
+    pub fn register_process_identity_simple(&self, pid: u32, uid: u32, gid: u32) -> PID {
+        self.register_process_identity(pid, uid, gid, &[gid])
+    }
+
+    /// Insert or update the POSIX identity for `pid`.
+    /// Returns `true` if the pid was already registered.
+    fn upsert_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> bool {
+        let normalized_groups = Self::normalize_groups(gid, groups);
+        let user = User {
+            uid,
+            gid,
+            groups: normalized_groups.clone(),
+        };
+
+        let mut identities = self.process_identities.lock().unwrap();
+        if let Some(existing) = identities.get_mut(&pid) {
+            if existing.uid != uid || existing.gid != gid || existing.groups != normalized_groups {
+                existing.uid = uid;
+                existing.gid = gid;
+                existing.groups = normalized_groups;
+            }
+            return true;
+        }
+        identities.insert(pid, user);
+        false
     }
 
     pub fn node_special_kind(&self, node_id_u64: u64) -> Option<SpecialNodeKind> {
@@ -1225,6 +1513,15 @@ impl FsCore {
         path: &Path,
         user_opt: Option<User>,
     ) -> FsResult<(NodeId, Option<(NodeId, String)>)> {
+        // PATH_MAX validation (1024 on macOS, 4096 on Linux)
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
         let branches = self.branches.lock().unwrap();
         let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
         let mut current_node_id = branch.root_id;
@@ -1259,13 +1556,35 @@ impl FsCore {
                 std::borrow::Cow::Borrowed(path)
             };
 
-        let components: Vec<&str> = effective_path
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => s.to_str(),
-                _ => None,
-            })
-            .collect();
+        // Build a list of resolved components, handling ".." by walking up
+        enum PathComponent<'a> {
+            Normal(&'a str),
+            ParentDir,
+        }
+        let mut components: Vec<PathComponent<'_>> = Vec::new();
+        for c in effective_path.components() {
+            match c {
+                std::path::Component::Normal(s) => {
+                    if let Some(s_str) = s.to_str() {
+                        // Fix 1: NAME_MAX validation - reject component names > 255 bytes
+                        if s_str.len() > 255 {
+                            return Err(FsError::NameTooLong);
+                        }
+                        components.push(PathComponent::Normal(s_str));
+                    }
+                }
+                std::path::Component::ParentDir => {
+                    // Fix 7: handle ".." by popping the last Normal component if possible
+                    // (logical resolution, like shell `cd`)
+                    if let Some(PathComponent::Normal(_)) = components.last() {
+                        components.pop();
+                    } else {
+                        components.push(PathComponent::ParentDir);
+                    }
+                }
+                _ => {} // RootDir, CurDir, Prefix - skip
+            }
+        }
 
         if components.is_empty() {
             // Root directory
@@ -1279,52 +1598,66 @@ impl FsCore {
         }
         let mut parent_node_id = None;
         let mut parent_name = None;
+        // Track parent stack for ".." traversal
+        let mut parent_stack: Vec<NodeId> = Vec::new();
 
+        let total = components.len();
         for (i, component) in components.iter().enumerate() {
-            let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+            match component {
+                PathComponent::ParentDir => {
+                    // Walk up to parent - pop from parent stack if possible
+                    if let Some(prev_parent) = parent_stack.pop() {
+                        parent_node_id = parent_stack.last().copied();
+                        parent_name = None; // We don't track name for ".." traversal
+                        current_node_id = prev_parent;
+                    }
+                    // else: already at root, stay at root (like real filesystems)
+                    if i == total - 1 {
+                        return Ok((
+                            current_node_id,
+                            parent_node_id.map(|p| (p, "..".to_string())),
+                        ));
+                    }
+                }
+                PathComponent::Normal(comp) => {
+                    let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
 
-            match &node.kind {
-                NodeKind::Directory { children } => {
-                    if self.config.security.enforce_posix_permissions {
-                        if let Some(user) = &user_opt {
-                            if !self.allowed_for_user(node, user, false, false, true) {
-                                return Err(FsError::AccessDenied);
+                    match &node.kind {
+                        NodeKind::Directory { children } => {
+                            if self.config.security.enforce_posix_permissions {
+                                if let Some(user) = &user_opt {
+                                    if !self.allowed_for_user(node, user, false, false, true) {
+                                        return Err(FsError::AccessDenied);
+                                    }
+                                }
+                            }
+                            if let Some(child_id) = children.get(*comp) {
+                                if i == total - 1 {
+                                    // Last component
+                                    return Ok((
+                                        *child_id,
+                                        Some((current_node_id, comp.to_string())),
+                                    ));
+                                } else {
+                                    parent_stack.push(current_node_id);
+                                    parent_node_id = Some(current_node_id);
+                                    parent_name = Some(comp.to_string());
+                                    current_node_id = *child_id;
+                                }
+                            } else {
+                                return Err(FsError::NotFound);
                             }
                         }
-                    }
-                    if let Some(child_id) = children.get(*component) {
-                        if i == components.len() - 1 {
-                            // Last component
-                            return Ok((*child_id, Some((current_node_id, component.to_string()))));
-                        } else {
-                            parent_node_id = Some(current_node_id);
-                            parent_name = Some(component.to_string());
-                            current_node_id = *child_id;
+                        NodeKind::File { .. } => {
+                            // current_node_id is a file from a previous iteration;
+                            // we cannot look up any child inside a file.
+                            return Err(FsError::NotADirectory);
                         }
-                    } else {
-                        return Err(FsError::NotFound);
-                    }
-                }
-                NodeKind::File { .. } => {
-                    if i == components.len() - 1 {
-                        // Last component is a file
-                        return Ok((
-                            current_node_id,
-                            Some((current_node_id, component.to_string())),
-                        ));
-                    } else {
-                        return Err(FsError::NotADirectory);
-                    }
-                }
-                NodeKind::Symlink { .. } => {
-                    if i == components.len() - 1 {
-                        // Last component is a symlink
-                        return Ok((
-                            current_node_id,
-                            Some((current_node_id, component.to_string())),
-                        ));
-                    } else {
-                        return Err(FsError::NotADirectory);
+                        NodeKind::Symlink { .. } => {
+                            // current_node_id is a symlink from a previous iteration;
+                            // we cannot traverse into an unresolved symlink.
+                            return Err(FsError::NotADirectory);
+                        }
                     }
                 }
             }
@@ -1344,7 +1677,15 @@ impl FsCore {
     fn path_exists(&self, pid: &PID, path: &Path) -> FsResult<bool> {
         match self.resolve_path(pid, path) {
             Ok(_) => Ok(true),
-            Err(FsError::NotFound) => Ok(false),
+            Err(FsError::NotFound) => {
+                // Also check lower layer in overlay mode (unless whiteout)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        return Ok(lower_fs.stat(path).is_ok());
+                    }
+                }
+                Ok(false)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1352,10 +1693,11 @@ impl FsCore {
     fn validate_symlink_target(target: &str) -> FsResult<()> {
         use std::path::Component;
 
+        // Symlink targets may be absolute or relative; POSIX imposes no
+        // restriction on the target path — it need not even exist.
+        // We only reject `..` (parent-dir) traversal and Windows-style
+        // drive/UNC prefixes, which have no meaning inside the VFS.
         let target_path = Path::new(target);
-        if target_path.is_absolute() {
-            return Err(FsError::AccessDenied);
-        }
         for component in target_path.components() {
             if matches!(component, Component::ParentDir | Component::Prefix(_)) {
                 return Err(FsError::AccessDenied);
@@ -1433,7 +1775,7 @@ impl FsCore {
     }
 
     /// Create a new directory node
-    fn create_directory_node(&self) -> FsResult<NodeId> {
+    pub(crate) fn create_directory_node(&self) -> FsResult<NodeId> {
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
 
@@ -1468,6 +1810,8 @@ impl FsCore {
 
     /// Change ownership of a node addressed by path
     pub fn set_owner(&self, pid: &PID, path: &Path, uid: u32, gid: u32) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, parent_info) = match self.resolve_path(pid, path) {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -1798,7 +2142,8 @@ impl FsCore {
                 // Fall back to lower layer only if:
                 // 1. Overlay is enabled
                 // 2. The branch is NOT sealed (i.e., Lazy mode allows lower fallback)
-                if self.should_fallback_to_lower(pid) {
+                // 3. The path is NOT whiteout (deleted from lower layer)
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         return lower_fs.stat(path).map(|attrs| (attrs, None));
                     }
@@ -1828,8 +2173,11 @@ impl FsCore {
                 Ok(attrs)
             }
             Err(FsError::NotFound) => {
-                // Fall back to lower layer only if overlay is enabled and branch is not sealed
-                if self.should_fallback_to_lower_for_branch(branch) {
+                // Fall back to lower layer only if overlay is enabled, branch is not sealed,
+                // and the path is not whiteout
+                if self.should_fallback_to_lower_for_branch(branch)
+                    && !self.is_whiteout_in_branch(branch, path)
+                {
                     if let Some(lower_fs) = &self.lower_fs {
                         return lower_fs.stat(path);
                     }
@@ -1919,8 +2267,45 @@ impl FsCore {
         name: Option<&str>,
     ) -> FsResult<SnapshotId> {
         let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+        let branch = branches.get(&branch_id).ok_or_else(|| {
+            warn!(
+                %branch_id,
+                branch_count = branches.len(),
+                branch_keys = ?branches.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
+                "snapshot_create_for_branch: branch NOT FOUND in branches map"
+            );
+            FsError::NotFound
+        })?;
         let branch_root_id = branch.root_id;
+        info!(
+            %branch_id,
+            ?branch_root_id,
+            ?name,
+            "snapshot_create_for_branch"
+        );
+        // Log children count of the branch root
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&branch_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    info!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "snapshot_create_for_branch: branch root children"
+                    );
+                } else {
+                    warn!(
+                        kind = ?std::mem::discriminant(&root_node.kind),
+                        "snapshot_create_for_branch: branch root is NOT a directory"
+                    );
+                }
+            } else {
+                warn!(
+                    ?branch_root_id,
+                    "snapshot_create_for_branch: branch root node NOT FOUND in nodes map"
+                );
+            }
+        }
         drop(branches);
 
         let snapshot_id = SnapshotId::new();
@@ -2285,11 +2670,61 @@ impl FsCore {
         name: Option<&str>,
     ) -> FsResult<BranchId> {
         let snapshots = self.snapshots.lock().unwrap();
-        let snapshot = snapshots.get(&snapshot_id).ok_or(FsError::NotFound)?;
+        let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
+            warn!(
+                %snapshot_id,
+                "branch_create_from_snapshot: snapshot NOT FOUND"
+            );
+            FsError::NotFound
+        })?;
+        let snapshot_root_id = snapshot.root_id;
+        info!(
+            %snapshot_id,
+            ?snapshot_root_id,
+            ?name,
+            "branch_create_from_snapshot"
+        );
+        // Log snapshot root children before cloning
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&snapshot_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    info!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "branch_create_from_snapshot: snapshot root children"
+                    );
+                } else {
+                    warn!(
+                        kind = ?std::mem::discriminant(&root_node.kind),
+                        "branch_create_from_snapshot: snapshot root is NOT a directory"
+                    );
+                }
+            } else {
+                warn!(
+                    ?snapshot_root_id,
+                    "branch_create_from_snapshot: snapshot root node NOT FOUND"
+                );
+            }
+        }
 
         // Clone the snapshot's root directory for the branch (immediate CoW for directory structure)
         let branch_root_id = self.clone_node_cow(snapshot.root_id)?;
         drop(snapshots);
+        info!(?branch_root_id, "branch_create_from_snapshot: cloned root");
+        // Log new branch root children after cloning
+        {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(root_node) = nodes.get(&branch_root_id) {
+                if let NodeKind::Directory { children } = &root_node.kind {
+                    info!(
+                        children_count = children.len(),
+                        children_keys = ?children.keys().collect::<Vec<_>>(),
+                        "branch_create_from_snapshot: new branch root children"
+                    );
+                }
+            }
+        }
 
         let materialization_mode = self.config.overlay.materialization;
 
@@ -2321,6 +2756,7 @@ impl FsCore {
             name: name.map(|s| s.to_string()),
             materialization_mode,
             sealed_from_lower,
+            whiteouts: HashSet::new(),
         };
 
         self.branches.lock().unwrap().insert(branch_id, branch);
@@ -2374,10 +2810,18 @@ impl FsCore {
             name: name.map(|s| s.to_string()),
             materialization_mode,
             sealed_from_lower,
+            whiteouts: HashSet::new(),
         };
 
         self.branches.lock().unwrap().insert(branch_id, new_branch);
         Ok(branch_id)
+    }
+
+    /// Return the root node ID of the given branch.
+    pub fn branch_root_node_id(&self, branch_id: BranchId) -> FsResult<u64> {
+        let branches = self.branches.lock().unwrap();
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
+        Ok(branch.root_id.0)
     }
 
     pub fn branch_list(&self) -> Vec<BranchInfo> {
@@ -3286,6 +3730,9 @@ impl FsCore {
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
         // Permission check for parent directory w+x access
@@ -3333,6 +3780,9 @@ impl FsCore {
         };
 
         self.handles.lock().unwrap().insert(handle_id, handle);
+
+        // Clear any whiteout at this path since we're creating a new file here
+        self.clear_whiteout(pid, path);
 
         // Emit event
         let path_str = path.to_string_lossy().to_string();
@@ -3490,24 +3940,15 @@ impl FsCore {
                 Ok(handle_id)
             }
             Err(FsError::NotFound) => {
-                // No upper entry, check if we can open from lower filesystem in overlay mode.
-                // This is only allowed if the branch is not sealed (Lazy mode).
-                if self.should_fallback_to_lower(pid) && opts.read && !opts.write && !opts.create {
+                // No upper entry — check lower filesystem in overlay mode.
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
-                        // Check if lower file exists and is readable
                         if lower_fs.stat(path).is_ok() {
-                            // For interpose mode, we should provide direct access to lower files
-                            // without creating upper entries. However, the current architecture
-                            // doesn't support this, so we return Unsupported for now.
-                            if self.config.interpose.enabled {
-                                // TODO: Implement proper FD forwarding for interpose
-                                // For now, return Unsupported to indicate interpose isn't fully implemented
-                                return Err(FsError::Unsupported);
-                            } else {
-                                // Regular overlay mode - read through from lower
-                                // For now, return unsupported as we don't have direct lower handle support
-                                return Err(FsError::Unsupported);
-                            }
+                            // Copy-up from lower to upper, then open normally.
+                            // This materializes the file so all subsequent operations
+                            // (read, write, truncate, etc.) go through the standard path.
+                            self.copy_up_from_lower(pid, path)?;
+                            return self.open(pid, path, opts);
                         }
                     }
                 }
@@ -3575,21 +4016,7 @@ impl FsCore {
                 self.handles.lock().unwrap().insert(handle_id, handle);
                 Ok(handle_id)
             }
-            Err(FsError::NotFound) => {
-                // No upper entry, check if we can open from lower filesystem in overlay mode.
-                if self.should_fallback_to_lower_for_branch(branch)
-                    && opts.read
-                    && !opts.write
-                    && !opts.create
-                {
-                    if let Some(lower_fs) = &self.lower_fs {
-                        if lower_fs.stat(path).is_ok() {
-                            return Err(FsError::Unsupported);
-                        }
-                    }
-                }
-                Err(FsError::NotFound)
-            }
+            Err(FsError::NotFound) => Err(FsError::NotFound),
             Err(e) => Err(e),
         }
     }
@@ -3658,9 +4085,34 @@ impl FsCore {
     /// On Unix, this returns a raw file descriptor; on Windows, this would return a HANDLE.
     #[cfg(unix)]
     pub fn fd_open(&self, pid: u32, path: &Path, flags: u32, _mode: u32) -> Result<i64, String> {
+        self.fd_open_inner(pid, path, flags, _mode, 0)
+    }
+
+    fn fd_open_inner(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        _mode: u32,
+        symlink_depth: u32,
+    ) -> Result<i64, String> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if symlink_depth > MAX_SYMLINK_DEPTH {
+            return Err("Too many levels of symbolic links".to_string());
+        }
+
         // Only support interpose mode
         if !self.config.interpose.enabled {
             return Err("Interpose mode not enabled".to_string());
+        }
+
+        // PATH_MAX validation
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if path.as_os_str().len() > PATH_MAX {
+            return Err(format!("{:?}", FsError::NameTooLong));
         }
 
         // Convert host path to VFS-relative path
@@ -3692,20 +4144,84 @@ impl FsCore {
         // Support file creation and writing for interpose mode
         let truncate = (flags & platform::O_TRUNC) != 0;
         let append = (flags & platform::O_APPEND) != 0;
+        let excl = (flags & platform::O_EXCL) != 0;
 
         let pid_struct = PID(pid);
 
         // Check if path exists in upper layer (use original path for resolve_path
         // since it does its own path normalization)
         match self.resolve_path(&pid_struct, path) {
-            Ok(_) => {
+            Ok((node_id, _)) => {
+                // O_CREAT|O_EXCL: file must not already exist
+                if create && excl {
+                    return Err("File exists".to_string());
+                }
+
+                // Check if the resolved node is a directory and enforce permissions
+                {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if matches!(&node.kind, NodeKind::Directory { .. }) && write {
+                            return Err("Is a directory".to_string());
+                        }
+                        // Enforce POSIX file permissions for the requested access mode
+                        if self.config.security.enforce_posix_permissions {
+                            let user_opt = self.user_for_process(&pid_struct);
+                            if let Some(user) = user_opt {
+                                let allowed =
+                                    self.allowed_for_user(node, &user, read, write, false);
+                                if !allowed {
+                                    return Err("Permission denied".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fix 3: O_NOFOLLOW - if set and node is a symlink, return ELOOP
+                let nofollow = (flags & platform::O_NOFOLLOW) != 0;
+
+                // If the resolved node is a symlink, follow it by resolving the target
+                {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if let NodeKind::Symlink { target } = &node.kind {
+                            if nofollow {
+                                return Err("Too many levels of symbolic links".to_string());
+                            }
+                            // Follow the symlink by recursively opening the target.
+                            // For absolute targets in interpose mode, the target is
+                            // a host path that fd_open already knows how to handle.
+                            let target_path = if Path::new(target).is_absolute() {
+                                PathBuf::from(target)
+                            } else {
+                                // Relative target: resolve relative to symlink's parent
+                                // Use the *host* path's parent so interpose path
+                                // normalization works correctly.
+                                let parent = path.parent().unwrap_or(Path::new("/"));
+                                parent.join(target)
+                            };
+                            drop(nodes);
+                            return self.fd_open_inner(
+                                pid,
+                                &target_path,
+                                flags,
+                                _mode,
+                                symlink_depth + 1,
+                            );
+                        }
+                    }
+                }
+                let effective_vfs_path = vfs_path.clone();
+
                 // File exists in upper layer - open directly from backstore
                 if let Some(backstore) = &self.backstore {
                     use std::os::unix::io::IntoRawFd;
 
-                    // Use vfs_path for constructing the upper path
-                    let upper_path =
-                        backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                    // Use effective_vfs_path for constructing the upper path
+                    let upper_path = backstore
+                        .root_path()
+                        .join(effective_vfs_path.strip_prefix("/").unwrap_or(&effective_vfs_path));
 
                     let mut open_options = std::fs::OpenOptions::new();
                     open_options.read(read);
@@ -3734,6 +4250,10 @@ impl FsCore {
                 if let Some(lower_fs) = &self.lower_fs {
                     match lower_fs.stat(&vfs_path) {
                         Ok(attrs) => {
+                            // O_CREAT|O_EXCL: file must not already exist (even in lower layer)
+                            if create && excl {
+                                return Err("File exists".to_string());
+                            }
                             // File exists in lower layer, check size limits
                             if attrs.len > self.config.interpose.max_copy_bytes {
                                 return Err("File too large for forwarding".to_string());
@@ -3793,6 +4313,23 @@ impl FsCore {
 
                                 match copy_result {
                                     Ok(()) => {
+                                        // Register the copied-up file in the VFS node tree so
+                                        // subsequent resolve_path() calls find it in the upper
+                                        // layer rather than re-copying from lower (which would
+                                        // overwrite any writes made through the returned fd).
+                                        if let Err(e) = self.register_fd_copyup_node(
+                                            &pid_struct,
+                                            path,
+                                            &vfs_path,
+                                            &attrs,
+                                        ) {
+                                            warn!(
+                                                ?vfs_path,
+                                                ?e,
+                                                "VFS node registration after fd_open copy-up failed"
+                                            );
+                                        }
+
                                         // Now open the upper file with proper flags
                                         use std::os::unix::io::IntoRawFd;
 
@@ -3844,9 +4381,41 @@ impl FsCore {
                                     }
                                 };
 
+                                // Check parent directory write permission for O_CREAT
+                                if self.config.security.enforce_posix_permissions {
+                                    if let Some(user) = self.user_for_process(&pid_struct) {
+                                        let nodes = self.nodes.lock().unwrap();
+                                        if let Some(parent_node) = nodes.get(&parent_node_id) {
+                                            if !self.allowed_for_user(
+                                                parent_node,
+                                                &user,
+                                                false,
+                                                true,
+                                                true,
+                                            ) {
+                                                return Err(format!(
+                                                    "O_CREAT in parent directory: {:?}",
+                                                    FsError::AccessDenied
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Create the file node
                                 let file_node_id = self.allocate_node_id();
                                 let (now_sec, now_nsec) = Self::current_time_components();
+
+                                // Use the creating process's identity for ownership
+                                let (file_uid, file_gid) =
+                                    if let Some(user) = self.user_for_process(&pid_struct) {
+                                        (user.uid, user.gid)
+                                    } else {
+                                        (
+                                            self.config.security.default_uid,
+                                            self.config.security.default_gid,
+                                        )
+                                    };
 
                                 let file_node = Node {
                                     id: file_node_id,
@@ -3864,8 +4433,8 @@ impl FsCore {
                                         birthtime_nsec: now_nsec,
                                     },
                                     mode: 0o644,
-                                    uid: self.config.security.default_uid,
-                                    gid: self.config.security.default_gid,
+                                    uid: file_uid,
+                                    gid: file_gid,
                                     special_kind: None,
                                     xattrs: HashMap::new(),
                                     acls: HashMap::new(),
@@ -3929,7 +4498,11 @@ impl FsCore {
                                     }
 
                                     match open_options.open(&upper_path) {
-                                        Ok(file) => Ok(file.into_raw_fd() as i64),
+                                        Ok(file) => {
+                                            // Clear any whiteout so the new file is visible
+                                            self.clear_whiteout(&pid_struct, &vfs_path);
+                                            Ok(file.into_raw_fd() as i64)
+                                        }
                                         Err(e) => Err(format!("Failed to create new file: {}", e)),
                                     }
                                 } else {
@@ -4738,6 +5311,8 @@ impl FsCore {
     }
 
     pub fn set_times(&self, pid: &PID, path: &Path, times: FileTimes) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         self.update_node_times(node_id, times);
 
@@ -4752,14 +5327,22 @@ impl FsCore {
 
     // Directory operations
     pub fn mkdir(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Get parent directory and validate name length first
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+
+        // NAME_MAX validation - reject component names > 255 bytes
+        if dir_name.len() > 255 {
+            return Err(FsError::NameTooLong);
+        }
+
         // Check if the path already exists
         if self.path_exists(pid, path)? {
             return Err(FsError::AlreadyExists);
         }
 
-        // Get parent directory
-        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
-        let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
@@ -4804,6 +5387,9 @@ impl FsCore {
         }
 
         self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+
+        // Clear any whiteout at this path since we're creating a new directory here
+        self.clear_whiteout(pid, path);
 
         // Emit event
         let path_str = path.to_string_lossy().to_string();
@@ -4884,42 +5470,59 @@ impl FsCore {
     }
 
     pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
-        let (node_id, parent_info) = self.resolve_path(pid, path)?;
+        match self.resolve_path(pid, path) {
+            Ok((node_id, parent_info)) => {
+                let Some((parent_id, name)) = parent_info else {
+                    return Err(FsError::Busy); // Can't rmdir the root / mount point
+                };
 
-        let Some((parent_id, name)) = parent_info else {
-            return Err(FsError::InvalidArgument); // Can't remove root
-        };
+                let node = {
+                    let nodes = self.nodes.lock().unwrap();
+                    nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+                };
 
-        let node = {
-            let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
-        };
-
-        match &node.kind {
-            NodeKind::Directory { children } => {
-                if !children.is_empty() {
-                    return Err(FsError::Busy);
+                match &node.kind {
+                    NodeKind::Directory { children } => {
+                        if !children.is_empty() {
+                            return Err(FsError::DirectoryNotEmpty);
+                        }
+                    }
+                    _ => return Err(FsError::NotADirectory),
                 }
+
+                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+
+                self.unlink_child_from_parent(parent_id, &name);
+
+                // Remove the directory node itself to avoid leaking nodes
+                {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    nodes.remove(&node_id);
+                }
+
+                // Emit event
+                let path_str = path.to_string_lossy().to_string();
+                #[cfg(feature = "events")]
+                self.emit_event(EventKind::Removed { path: path_str });
+
+                Ok(())
             }
-            _ => return Err(FsError::NotADirectory),
+            Err(FsError::NotFound) => {
+                // Directory not in upper layer — record whiteout if it exists in lower
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if let Ok(attrs) = lower_fs.stat(path) {
+                            if attrs.is_dir {
+                                self.record_whiteout(pid, path);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
         }
-
-        self.check_dir_permissions(pid, parent_id, Some(&node))?;
-
-        self.unlink_child_from_parent(parent_id, &name);
-
-        // Remove the directory node itself to avoid leaking nodes
-        {
-            let mut nodes = self.nodes.lock().unwrap();
-            nodes.remove(&node_id);
-        }
-
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
-        #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed { path: path_str });
-
-        Ok(())
     }
 
     // Optional readdir+ that includes attributes without extra getattr calls (libfuse pattern)
@@ -4960,13 +5563,16 @@ impl FsCore {
         }
 
         // No upper entry, check lower filesystem in overlay mode (only for unsealed branches)
-        if self.should_fallback_to_lower(pid) {
+        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
             if let Some(lower_fs) = &self.lower_fs {
                 let lower_entries = lower_fs.readdir(path)?;
                 let mut entries = Vec::new();
                 for entry in lower_entries {
-                    // Get attributes for each entry
                     let entry_path = path.join(&entry.name);
+                    // Skip whiteout entries
+                    if self.is_whiteout(pid, &entry_path) {
+                        continue;
+                    }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
                         entries.push((entry, attrs));
                     }
@@ -5043,19 +5649,22 @@ impl FsCore {
 
     fn readdir_plus_overlay(
         &self,
-        _pid: &PID,
+        pid: &PID,
         path: &Path,
         upper_children: &HashMap<String, NodeId>,
         nodes: &std::collections::HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
         let mut entries = std::collections::HashMap::new();
 
-        // Add lower entries first (if any)
+        // Add lower entries first (if any), skipping whiteouts
         if let Some(lower_fs) = &self.lower_fs {
             if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
                 for entry in lower_dir_entries {
-                    // Get attributes for each entry
                     let entry_path = path.join(&entry.name);
+                    // Skip entries that have been deleted (whiteout)
+                    if self.is_whiteout(pid, &entry_path) {
+                        continue;
+                    }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
                         entries.insert(entry.name.clone(), (entry, attrs));
                     }
@@ -5075,10 +5684,6 @@ impl FsCore {
                     }
                     NodeKind::Symlink { target } => (false, true, target.len() as u64),
                 };
-
-                // Check if this is a whiteout (deleted file)
-                // For now, we don't implement whiteouts in this simplified version
-                // TODO: Implement proper whiteout detection
 
                 let dir_entry = DirEntry {
                     name: name.clone(),
@@ -6068,59 +6673,84 @@ impl FsCore {
     }
 
     pub fn unlink(&self, pid: &PID, path: &Path) -> FsResult<()> {
-        let (node_id, parent_info) = self.resolve_path(pid, path)?;
+        match self.resolve_path(pid, path) {
+            Ok((node_id, parent_info)) => {
+                let Some((parent_id, name)) = parent_info else {
+                    return Err(FsError::InvalidArgument); // Can't unlink root
+                };
 
-        let Some((parent_id, name)) = parent_info else {
-            return Err(FsError::InvalidArgument); // Can't unlink root
-        };
+                let node = {
+                    let nodes = self.nodes.lock().unwrap();
+                    nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+                };
 
-        let node = {
-            let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
-        };
+                if let NodeKind::Directory { .. } = &node.kind {
+                    return Err(FsError::IsADirectory);
+                }
+                self.check_dir_permissions(pid, parent_id, Some(&node))?;
 
-        if let NodeKind::Directory { .. } = &node.kind {
-            return Err(FsError::IsADirectory);
-        }
-        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                let mut handles = self.handles.lock().unwrap();
+                let has_open_handles = handles.values().any(|h| h.node_id == node_id);
+                let remaining_links = self.decrement_link_count(node_id);
 
-        let mut handles = self.handles.lock().unwrap();
-        let has_open_handles = handles.values().any(|h| h.node_id == node_id);
-        let remaining_links = self.decrement_link_count(node_id);
-
-        if has_open_handles {
-            // Mark all file handles to this file as deleted
-            for handle in handles.values_mut() {
-                if handle.node_id == node_id {
-                    if let HandleType::File { deleted, .. } = &mut handle.kind {
-                        *deleted = true;
+                if has_open_handles {
+                    // Mark all file handles to this file as deleted
+                    for handle in handles.values_mut() {
+                        if handle.node_id == node_id {
+                            if let HandleType::File { deleted, .. } = &mut handle.kind {
+                                *deleted = true;
+                            }
+                        }
                     }
                 }
+                drop(handles);
+
+                let (sec, nsec) = FsCore::current_time_components();
+                {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get_mut(&node_id) {
+                        node.times.ctime = sec;
+                        node.times.ctime_nsec = nsec;
+                    }
+                    if remaining_links == 0 && !has_open_handles {
+                        // No open handles and no more directory links, remove immediately
+                        nodes.remove(&node_id);
+                    }
+                }
+
+                self.unlink_child_from_parent(parent_id, &name);
+
+                // If the file also exists in the lower layer, record a whiteout
+                // so that stat/readdir don't fall back and "resurrect" the lower entry.
+                if self.should_fallback_to_lower(pid) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            self.record_whiteout(pid, path);
+                        }
+                    }
+                }
+
+                // Emit event
+                let path_str = path.to_string_lossy().to_string();
+                #[cfg(feature = "events")]
+                self.emit_event(EventKind::Removed { path: path_str });
+
+                Ok(())
             }
+            Err(FsError::NotFound) => {
+                // File not in upper layer — record a whiteout if it exists in lower
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        if lower_fs.stat(path).is_ok() {
+                            self.record_whiteout(pid, path);
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(FsError::NotFound)
+            }
+            Err(e) => Err(e),
         }
-        drop(handles);
-
-        let (sec, nsec) = FsCore::current_time_components();
-        {
-            let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&node_id) {
-                node.times.ctime = sec;
-                node.times.ctime_nsec = nsec;
-            }
-            if remaining_links == 0 && !has_open_handles {
-                // No open handles and no more directory links, remove immediately
-                nodes.remove(&node_id);
-            }
-        }
-
-        self.unlink_child_from_parent(parent_id, &name);
-
-        // Emit event
-        let path_str = path.to_string_lossy().to_string();
-        #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed { path: path_str });
-
-        Ok(())
     }
 
     /// Public helper to resolve path and return internal IDs for FFI consumers
@@ -6130,9 +6760,150 @@ impl FsCore {
         Ok((node_id.0, parent_id))
     }
 
+    /// Public helper to resolve path within a specific branch (for FSKit /branches/<id>/path)
+    pub fn resolve_path_in_branch_public(
+        &self,
+        branch_id: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(u64, Option<u64>)> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent_info) = self.resolve_path_impl(branch_id, path, user_opt)?;
+        let parent_id = parent_info.map(|(pid, _name)| pid.0);
+        Ok((node_id.0, parent_id))
+    }
+
+    /// Get the content ID and physical extent for a file in a branch.
+    /// Used by kernel-assisted I/O to report file locations on the backing device.
+    ///
+    /// Returns a vector of (device_offset, length) pairs representing the physical
+    /// extents that cover the requested byte range. Returns an empty vector if the
+    /// backend does not support physical extent mapping.
+    pub fn get_file_physical_extent(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> FsResult<Vec<(u64, u64)>> {
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+        let content_id = match &node.kind {
+            NodeKind::File { streams } => {
+                let stream = streams.get("").ok_or(FsError::NotFound)?;
+                stream.content_id
+            }
+            _ => return Err(FsError::InvalidArgument),
+        };
+        drop(nodes);
+
+        let extent = match self.storage.get_physical_extent(content_id) {
+            Some(ext) => ext,
+            None => return Ok(vec![]),
+        };
+
+        let (dev_offset, dev_length) = extent;
+
+        // Clamp the requested range to the file's actual data
+        if offset >= dev_length {
+            return Ok(vec![]);
+        }
+        let available = dev_length - offset;
+        let clamped_length = if length == 0 {
+            available
+        } else {
+            std::cmp::min(length, available)
+        };
+
+        Ok(vec![(dev_offset + offset, clamped_length)])
+    }
+
+    /// Configure overlay root after FsCore creation (for FSKit extension).
+    /// This enables overlay mode with the given lower filesystem root path,
+    /// allowing the VFS to serve files from the host filesystem.
+    pub fn set_overlay_root(&mut self, lower_root: &Path) -> FsResult<()> {
+        let lower_fs = crate::overlay::create_lower_fs(lower_root)?;
+        self.lower_fs = Some(lower_fs);
+        self.config.overlay.enabled = true;
+        self.config.overlay.lower_root = Some(lower_root.to_path_buf());
+        Ok(())
+    }
+
+    /// Switch the storage backend to BumpAllocator mode after FsCore creation.
+    ///
+    /// This reconfigures the FsCore to use a bump-pointer allocator backed by
+    /// the given device path, enabling kernel-assisted I/O via physical extent
+    /// reporting. The device file must already exist and have non-zero size.
+    ///
+    /// This should only be called on a freshly created FsCore before any data
+    /// has been written, as existing in-memory data will not be migrated.
+    pub fn set_backstore_bump_allocator(
+        &mut self,
+        device_path: &Path,
+        block_size: u64,
+    ) -> FsResult<()> {
+        let backend = crate::bump_allocator::BumpAllocatorBackend::new(
+            device_path.to_path_buf(),
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: device_path.to_path_buf(),
+            block_size,
+        };
+        Ok(())
+    }
+
+    /// Create a new BumpAllocator backstore backed by a temporary file.
+    ///
+    /// Creates a temp file of `capacity_bytes` and switches the storage backend
+    /// to BumpAllocator mode. This is useful when the caller cannot provide
+    /// a device path (e.g., FSKit sandbox prevents opening raw devices).
+    ///
+    /// This should only be called on a freshly created FsCore before any data
+    /// has been written, as existing in-memory data will not be migrated.
+    pub fn create_backstore_bump_allocator(
+        &mut self,
+        capacity_bytes: u64,
+        block_size: u64,
+    ) -> FsResult<()> {
+        tracing::info!(
+            "create_backstore_bump_allocator: capacity_bytes={}, block_size={}",
+            capacity_bytes,
+            block_size
+        );
+        let temp_file =
+            tempfile::Builder::new().prefix("agentfs-bump-").suffix(".raw").tempfile()?;
+        let path = temp_file.path().to_path_buf();
+        tracing::info!("create_backstore_bump_allocator: temp file at {:?}", path);
+        // Persist the temp file (prevent auto-deletion) so the mmap stays valid.
+        temp_file.persist(&path).map_err(std::io::Error::other)?;
+        tracing::info!("create_backstore_bump_allocator: creating BumpAllocatorBackend::from_size");
+        let backend = crate::bump_allocator::BumpAllocatorBackend::from_size(
+            path.clone(),
+            capacity_bytes,
+            block_size,
+        )?;
+        self.storage = Arc::new(backend);
+        self.config.backstore = crate::config::BackstoreMode::BumpAllocator {
+            device_path: path,
+            block_size,
+        };
+        tracing::info!(
+            "create_backstore_bump_allocator: SUCCESS — backstore switched to BumpAllocator"
+        );
+        Ok(())
+    }
+
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
-        let (node_id, _) = self.resolve_path(pid, path)?;
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
+        // Fix 5: chmod follows symlinks - resolve the symlink target first
+        let node_id = self.resolve_following_symlinks(pid, path, 0)?;
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
         let new_mode = self.sanitize_mode_change(pid, node, mode)?;
@@ -6188,8 +6959,83 @@ impl FsCore {
         }
 
         // Normal VFS path handling (non-interpose mode or workspace paths in interpose mode)
-        match self.getattr_with_node_id(pid, path) {
-            Ok((attrs, node_id)) => self.attributes_to_stat_data(attrs, node_id, Some(path)),
+        // stat() follows symlinks, so if the resolved node is a symlink, follow the target
+        self.stat_follow_symlinks(pid, path, 0)
+    }
+
+    /// Resolve a path to a NodeId, following symlinks (up to max depth to prevent loops)
+    fn resolve_following_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<NodeId> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let symlink_target = {
+            let nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get(&node_id) {
+                if let NodeKind::Symlink { target } = &node.kind {
+                    Some(target.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(target) = symlink_target {
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let resolved = parent.join(&target);
+            self.resolve_following_symlinks(pid, &resolved, depth + 1)
+        } else {
+            Ok(node_id)
+        }
+    }
+
+    /// Stat with symlink following (up to max depth to prevent loops)
+    fn stat_follow_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<StatData> {
+        const MAX_SYMLINK_DEPTH: u32 = 40;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                // Check if the resolved node is a symlink
+                let symlink_target = {
+                    let nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get(&node_id) {
+                        if let NodeKind::Symlink { target } = &node.kind {
+                            Some(target.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(target) = symlink_target {
+                    // Resolve symlink target relative to parent directory
+                    let parent = path.parent().unwrap_or(Path::new("/"));
+                    let resolved = parent.join(&target);
+                    self.stat_follow_symlinks(pid, &resolved, depth + 1)
+                } else {
+                    let attrs = self.get_node_attributes(node_id)?;
+                    self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+                }
+            }
+            Err(FsError::NotFound) => {
+                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                    if let Some(lower_fs) = &self.lower_fs {
+                        let attrs = lower_fs.stat(path)?;
+                        return self.attributes_to_stat_data(attrs, None, Some(path));
+                    }
+                }
+                Err(FsError::NotFound)
+            }
             Err(e) => Err(e),
         }
     }
@@ -6519,15 +7365,88 @@ impl FsCore {
         times: Option<(TimespecData, TimespecData)>,
         flags: u32,
     ) -> FsResult<()> {
-        let _ = flags; // unused in simplified version
-        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nofollow = (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0;
+        let node_id = if nofollow {
+            let (nid, _) = self.resolve_path(pid, path)?;
+            nid
+        } else {
+            self.resolve_following_symlinks(pid, path, 0)?
+        };
         self.update_node_times_with_specs(pid, node_id, times)
+    }
+
+    /// Truncate file by path (truncate syscall).
+    ///
+    /// Resolves the path to a node and truncates it to the given length.
+    /// This is the path-based variant of `ftruncate`, used by FSKit's
+    /// `setAttributes(.size)` which doesn't have an open file handle.
+    pub fn truncate(&self, pid: &PID, path: &Path, length: u64) -> FsResult<()> {
+        // Overlay: copy-up lower-only files before mutation
+        self.ensure_overlay_copy_up(pid, path)?;
+        let (node_id, _) = self.resolve_path(pid, path)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length != stream.size {
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                } else if length > 0 {
+                    // Allocate an empty stream and set the metadata size.
+                    // The backstore file (if any) holds the actual sparse data on disk;
+                    // the VFS only needs to track the logical size without allocating
+                    // potentially huge amounts of memory for zero-fill.
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, length));
+                } else {
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        {
+            let event_path = path.to_string_lossy().to_string();
+            drop(nodes);
+            self.emit_event(EventKind::Modified { path: event_path });
+        }
+
+        Ok(())
     }
 
     /// Truncate file (ftruncate) for an open file descriptor
     pub fn ftruncate(&self, _pid: &PID, handle_id: HandleId, length: u64) -> FsResult<()> {
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+
+        // Fix 6: Check that the handle was opened with write permission
+        // POSIX specifies EINVAL (or EBADF) for ftruncate on a read-only fd
+        match &handle.kind {
+            HandleType::File { options, .. } => {
+                if !options.write {
+                    return Err(FsError::InvalidArgument);
+                }
+            }
+            HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
+        }
+
         let node_id = handle.node_id;
         let handle_path = handle.path.clone();
         drop(handles);
@@ -6958,9 +7877,43 @@ impl FsCore {
 
     /// Rename a node from old path to new path. Fails if destination exists.
     pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
+        // Fix 2: Reject rename of "." or ".." as final component
+        if let Some(old_name) = old.file_name().and_then(|n| n.to_str()) {
+            if old_name == "." || old_name == ".." {
+                return Err(FsError::InvalidArgument);
+            }
+        } else {
+            // No file_name means path ends in ".." or is root-like
+            let last = old.components().next_back();
+            if matches!(
+                last,
+                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
+            ) {
+                return Err(FsError::InvalidArgument);
+            }
+        }
+        if let Some(new_name) = new.file_name().and_then(|n| n.to_str()) {
+            if new_name == "." || new_name == ".." {
+                return Err(FsError::InvalidArgument);
+            }
+        } else {
+            let last = new.components().next_back();
+            if matches!(
+                last,
+                Some(std::path::Component::ParentDir) | Some(std::path::Component::CurDir)
+            ) {
+                return Err(FsError::InvalidArgument);
+            }
+        }
+
         if old == new {
             return Ok(());
         }
+
+        // Copy-up source and destination parents from lower layer if needed
+        self.ensure_overlay_copy_up(pid, old)?;
+        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
+        self.ensure_overlay_copy_up(pid, new_parent_path)?;
 
         let (src_id, src_parent_info) = self.resolve_path(pid, old)?;
         let Some((src_parent_id, src_name)) = src_parent_info else {
@@ -6968,7 +7921,6 @@ impl FsCore {
         };
         let src_node = self.get_node_clone(src_id)?;
 
-        let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         let new_name = new
             .file_name()
             .and_then(|n| n.to_str())
@@ -7126,6 +8078,9 @@ impl FsCore {
             .to_string_lossy()
             .to_string();
 
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
         let nodes = self.nodes.lock().unwrap();
 
@@ -7159,8 +8114,13 @@ impl FsCore {
 
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
-        // Resolve the source file
-        let (node_id, _) = self.resolve_path(pid, old_path)?;
+        // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
+        let source_result = self.resolve_path(pid, old_path);
+        let (node_id, _) = match source_result {
+            Ok(r) => r,
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        };
         let nodes = self.nodes.lock().unwrap();
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
@@ -7171,8 +8131,11 @@ impl FsCore {
         drop(nodes);
 
         // Check if the link path already exists
-        if self.path_exists(pid, new_path)? {
-            return Err(FsError::AlreadyExists);
+        match self.path_exists(pid, new_path) {
+            Ok(true) => return Err(FsError::AlreadyExists),
+            Ok(false) => {}
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
         }
 
         // Get parent directory of new path
@@ -7183,7 +8146,14 @@ impl FsCore {
             .ok_or(FsError::InvalidName)?
             .to_string();
 
-        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+        // Copy-up parent directory from lower layer if needed
+        self.ensure_overlay_copy_up(pid, parent_path)?;
+
+        let (parent_id, _) = match self.resolve_path(pid, parent_path) {
+            Ok(r) => r,
+            Err(FsError::PathOutsideWorkspace) => return Err(FsError::CrossDeviceLink),
+            Err(e) => return Err(e),
+        };
 
         // Permission checks
         if self.config.security.enforce_posix_permissions {
@@ -7211,6 +8181,34 @@ impl FsCore {
             let mut nodes = self.nodes.lock().unwrap();
             if let Some(node) = nodes.get_mut(&node_id) {
                 node.times.ctime = Self::current_timestamp();
+            }
+        }
+
+        // Create a hard link on the backstore so fd_open can find the file at the new path
+        if let Some(backstore) = &self.backstore {
+            let to_backstore = |p: &Path| -> PathBuf {
+                let vfs_path = if self.config.interpose.enabled {
+                    if let Some(ref lower_root) = self.config.overlay.lower_root {
+                        if let Ok(relative) = p.strip_prefix(lower_root) {
+                            PathBuf::from("/").join(relative)
+                        } else {
+                            p.to_path_buf()
+                        }
+                    } else {
+                        p.to_path_buf()
+                    }
+                } else {
+                    p.to_path_buf()
+                };
+                backstore.root_path().join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path))
+            };
+            let old_bs = to_backstore(old_path);
+            let new_bs = to_backstore(new_path);
+            if old_bs.exists() {
+                if let Some(parent) = new_bs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::hard_link(&old_bs, &new_bs);
             }
         }
 
@@ -7347,7 +8345,7 @@ impl FsCore {
         let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
 
         let Some((parent_id, name)) = parent_info else {
-            return Err(FsError::InvalidArgument); // Can't remove root
+            return Err(FsError::Busy); // Can't rmdir the root / mount point
         };
 
         let node = {
@@ -7650,6 +8648,65 @@ impl FsCore {
         self.emit_event(EventKind::Modified {
             path: path.to_string_lossy().to_string(),
         });
+
+        Ok(())
+    }
+
+    /// Truncate file by path in a specific branch.
+    ///
+    /// Used by the FSKit extension's `setAttributes(.size)` handler.
+    pub fn truncate_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        length: u64,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if let Some(stream) = streams.get_mut("") {
+                    if self.is_content_shared(stream) {
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    }
+                    if length != stream.size {
+                        self.storage.truncate(stream.content_id, length)?;
+                        stream.size = length;
+                    }
+                } else if length > 0 {
+                    // Allocate an empty stream and set the metadata size.
+                    // The backstore file (if any) holds the actual sparse data on disk;
+                    // the VFS only needs to track the logical size without allocating
+                    // potentially huge amounts of memory for zero-fill.
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, length));
+                } else {
+                    let content_id = self.storage.allocate(&[])?;
+                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                }
+            }
+            _ => return Err(FsError::InvalidArgument),
+        }
+
+        let (sec, nsec) = FsCore::current_time_components();
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+
+        #[cfg(feature = "events")]
+        {
+            let event_path = path.to_string_lossy().to_string();
+            drop(nodes);
+            self.emit_event(EventKind::Modified { path: event_path });
+        }
 
         Ok(())
     }

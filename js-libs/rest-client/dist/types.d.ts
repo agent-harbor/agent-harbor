@@ -177,6 +177,18 @@ export interface CreateTaskRequest {
      * Defaults to `native` for REST API clients.
      */
     taskExecutor?: TaskExecutorRequest;
+    /**
+     * Starting point mode or ID for workspace provisioning.
+     *
+     * When set, the task will be launched from a specific starting point
+     * instead of the default repository branch. Accepted values:
+     * - `"clean"` : use a clean-build starting point
+     * - `"dirty"` : use a dirty capture of the current working copy
+     * - Any other string is treated as a specific starting point ID
+     *
+     * Omit this field to let the system choose automatically.
+     */
+    fromSnapshot?: string;
 }
 /**
  * Response from task creation.

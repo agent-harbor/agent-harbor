@@ -31,6 +31,10 @@ pub mod dir_ops;
 #[cfg(unix)]
 pub mod file_ops;
 #[cfg(unix)]
+pub mod gap_ops;
+#[cfg(unix)]
+pub mod overlay_ops;
+#[cfg(unix)]
 pub mod special;
 
 #[cfg(not(unix))]
@@ -320,12 +324,25 @@ pub mod special {
         }
 
         // Test hard link
+        // WinFSP does not support hard links at the kernel driver level
+        // (FileLinkInformation class 11 is not dispatched to user-mode),
+        // so this operation is expected to fail on WinFSP mounts.
         println!("Testing link (hard link)...");
-        std::fs::hard_link(&file1_path, &link_path).unwrap_or_else(|e| {
-            eprintln!("link failed: {}", e);
-            std::process::exit(1);
-        });
-        println!("link succeeded");
+        let hard_link_created = match std::fs::hard_link(&file1_path, &link_path) {
+            Ok(()) => {
+                println!("link succeeded");
+                true
+            }
+            Err(e) if e.raw_os_error() == Some(50) => {
+                // ERROR_NOT_SUPPORTED — expected on WinFSP
+                println!("link not supported on this filesystem (expected on WinFSP), continuing");
+                false
+            }
+            Err(e) => {
+                eprintln!("link failed: {}", e);
+                std::process::exit(1);
+            }
+        };
 
         // Skip symlink (requires elevation on Windows)
         println!("Skipping symlink test (requires elevation on Windows)");
@@ -375,13 +392,23 @@ pub mod special {
         }
         println!("Renamed file verified successfully");
 
-        // Test unlink (regular file)
-        println!("Testing unlink...");
-        std::fs::remove_file(&link_path).unwrap_or_else(|e| {
-            eprintln!("unlink failed: {}", e);
-            std::process::exit(1);
-        });
-        println!("unlink succeeded");
+        // Test unlink
+        if hard_link_created {
+            println!("Testing unlink...");
+            std::fs::remove_file(&link_path).unwrap_or_else(|e| {
+                eprintln!("unlink failed: {}", e);
+                std::process::exit(1);
+            });
+            println!("unlink succeeded");
+        } else {
+            // Exercise unlink on the renamed file instead
+            println!("Testing unlink (on renamed file, since hard link was not created)...");
+            std::fs::remove_file(&renamed_path).unwrap_or_else(|e| {
+                eprintln!("unlink failed: {}", e);
+                std::process::exit(1);
+            });
+            println!("unlink succeeded");
+        }
 
         // Clean up remaining files
         let _ = std::fs::remove_file(&renamed_path);
@@ -483,6 +510,20 @@ pub fn available_commands() -> Vec<&'static str> {
         "metadata-ops",
         // Special/namespace operations
         "namespace-ops",
+        "symlink-ops",
+        "rename-ops",
+        "unlink-ops",
+        "truncate-ops",
+        // Decomposed metadata operations
+        "chmod-ops",
+        "chown-ops",
+        "time-ops",
+        "statfs-ops",
+        // pjdfstest-inspired operations
+        "open-modes-ops",
+        "ftruncate-ops",
+        "rmdir-ops",
+        "mkdir-ops",
         // Dirfd resolution tests (T25 series)
         "--test-t25-1",
         "--test-t25-2",

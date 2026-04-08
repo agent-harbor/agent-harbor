@@ -51,6 +51,13 @@ pub trait StorageBackend: Send + Sync {
     /// Mark content immutable so further writes are prevented.
     fn seal(&self, id: ContentId) -> FsResult<()>; // for snapshot immutability
 
+    /// Get the physical extent for a content ID on the backing device.
+    /// Returns None if the backend doesn't support physical extent mapping
+    /// (e.g., in-memory backends).
+    fn get_physical_extent(&self, _id: ContentId) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Get the filesystem path for a content ID (if the backend stores content as files).
     /// Default returns None. Backends with file-based storage override this.
     fn get_content_path(&self, _id: ContentId) -> Option<std::path::PathBuf> {
@@ -975,6 +982,20 @@ pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> 
             root.clone(),
             *prefer_native_snapshots,
         )?)),
+        BackstoreMode::BumpAllocator {
+            device_path,
+            block_size,
+        } => {
+            // BumpAllocator is a StorageBackend, not a Backstore.
+            // It cannot be used as a Backstore directly. Return an error
+            // directing the caller to use BumpAllocatorBackend via the
+            // storage backend API instead.
+            let _ = (device_path, block_size);
+            Err(FsError::Io(std::io::Error::other(
+                "BumpAllocator is a StorageBackend, not a Backstore; \
+                 use BumpAllocatorBackend::new() or ::from_size() directly",
+            )))
+        }
         BackstoreMode::RamDisk { size_mb } => {
             // RamDisk backstore requires platform-specific provisioning that cannot
             // be performed inside agentfs-core:

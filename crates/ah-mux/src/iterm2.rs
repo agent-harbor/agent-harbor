@@ -627,6 +627,38 @@ mod tests {
             .try_init();
     }
 
+    /// Close any iTerm2 windows left over from previous test runs.
+    ///
+    /// When nextest kills a timed-out test process, the cleanup AppleScript never
+    /// runs and test windows accumulate. This finds windows whose session name
+    /// starts with "agent-harbor-test-" and closes them.
+    fn close_stale_iterm2_test_windows() {
+        let script = r#"
+tell application "iTerm2"
+  set staleWindows to {}
+  repeat with w in windows
+    try
+      set s to current session of first tab of w
+      set n to name of s
+      if n starts with "agent-harbor-test-" then
+        set end of staleWindows to w
+      end if
+    end try
+  end repeat
+  repeat with w in staleWindows
+    close w
+  end repeat
+  return (count of staleWindows) as text
+end tell
+"#;
+        if let Ok(output) = Command::new("osascript").arg("-e").arg(script).output() {
+            let count = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if count != "0" {
+                tracing::debug!("Closed {} stale iTerm2 test window(s)", count);
+            }
+        }
+    }
+
     /// Start iTerm2 test window
     ///
     /// This function creates a dedicated test window in iTerm2 and returns its window ID.
@@ -640,6 +672,9 @@ mod tests {
             );
             return Ok(window_id.clone()); // Already initialized
         }
+
+        // Close any stale test windows from crashed/timed-out previous runs.
+        close_stale_iterm2_test_windows();
 
         tracing::info!("Starting iTerm2 test instance");
 

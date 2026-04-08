@@ -327,109 +327,171 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
-    // Generate a unique observer ID for this streaming session
-    const observerId = `observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-
     // Step 1: Type the prompt into the input field
     await this.typeIntoInput(frame, prompt);
 
-    // Step 2: Click the send button
-    await this.clickSubmit(frame);
+    // Step 2: Click the send button, fall back to pressing Enter
+    try {
+      await this.clickSubmit(frame);
+    } catch {
+      await frame.page().keyboard.press('Enter');
+    }
 
     // Step 3: Yield 'started' event
-    const startedEvent: ChatStreamEvent = {
-      event: 'started',
-      timestamp: new Date(),
-    };
-    yield startedEvent;
+    yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
 
-    // Step 4: Set up MutationObserver on the response container
-    // We need to observe the parent container that holds all messages,
-    // not the assistant message selector itself (which selects message elements)
-    // Try common container selectors used by ChatGPT-like interfaces
-    const containerSelector =
-      '[data-testid="response-container"], #messages, .conversation-main, [role="presentation"]';
-
-    // Inject the MutationObserver script into the page
-    await this.setupStreamingObserver(frame, containerSelector, observerId);
-
-    // Step 5: Poll for streaming events and yield text_delta events
-    // Track the accumulated content to calculate deltas correctly
+    // Step 4: Poll the DOM directly for response content.
+    // This is more resilient to UI changes than MutationObserver.
     let lastContent = '';
+    let lastChangeTime = Date.now();
+    let responseAppeared = false;
+    // For deep research, use a much longer stability threshold since the
+    // response text may not change for minutes during the research phase.
+    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
+    // For regular queries, give up after 30s if no response appears.
+    // For deep research, wait the full timeout since research takes minutes.
+    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
 
-    // Loop while streaming is active, checking for new mutations
     while (Date.now() - startTime < timeout) {
-      // Check if streaming has completed (stop button is gone)
-      const isCurrentlyStreaming = await this.isStreaming(frame);
+      const content = await this.extractLastResponseContent(frame, {
+        deepResearch: options?.deepResearch,
+      });
 
-      // Poll for new text from the MutationObserver
-      const newText = await this.pollStreamingObserver(frame, observerId);
+      if (content && content !== prompt && !prompt.startsWith(content)) {
+        if (content !== lastContent) {
+          const delta =
+            lastContent && content.startsWith(lastContent)
+              ? content.substring(lastContent.length)
+              : content;
 
-      // Yield text_delta events for any new content
-      for (const text of newText) {
-        // Skip empty text and duplicate content
-        // The observer may capture the same text multiple times during updates
-        if (text && text !== lastContent) {
-          // Calculate the delta (new content that wasn't in the last update)
-          // For characterData mutations, we get the full current text, so we need to find what's new
-          let delta = text;
-          if (text.startsWith(lastContent)) {
-            // The new text extends the previous content, extract only the new part
-            delta = text.substring(lastContent.length);
+          if (!responseAppeared) {
+            responseAppeared = true;
           }
 
-          // Only yield if there's actual new content
-          if (delta.trim() || delta.includes(' ')) {
-            const textDeltaEvent: ChatStreamEvent = {
-              event: 'text_delta',
-              content: delta,
-            };
-            yield textDeltaEvent;
+          if (delta.trim()) {
+            yield { event: 'text_delta', content: delta } as ChatStreamEvent;
           }
 
-          lastContent = text;
+          lastContent = content;
+          lastChangeTime = Date.now();
+        } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
         }
-      }
-
-      // If streaming has stopped, do one final poll and exit
-      if (!isCurrentlyStreaming) {
-        // Final poll to capture any remaining content
-        const finalText = await this.pollStreamingObserver(frame, observerId);
-        for (const text of finalText) {
-          if (text && text !== lastContent) {
-            let delta = text;
-            if (text.startsWith(lastContent)) {
-              delta = text.substring(lastContent.length);
-            }
-            if (delta.trim() || delta.includes(' ')) {
-              const textDeltaEvent: ChatStreamEvent = {
-                event: 'text_delta',
-                content: delta,
-              };
-              yield textDeltaEvent;
-            }
-            lastContent = text;
+      } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
+        // For deep research, check if research is still in progress before
+        // giving up. The stop button disappears early but the research
+        // continues in the background (shown as a progress bar/plan).
+        if (options?.deepResearch) {
+          const researchActive = await this.isDeepResearchActive(frame);
+          if (researchActive) {
+            // Research is still running; sleep and keep waiting
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            continue;
           }
         }
         break;
       }
 
-      // Wait before next poll
-      await new Promise(resolve => setTimeout(resolve, ChatGptAdapter.STREAMING_POLL_INTERVAL_MS));
+      if (responseAppeared) {
+        const streaming = await this.isStreaming(frame);
+        if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
+        }
+      }
+
+      // Poll less frequently for deep research (every 5s instead of 50ms)
+      // since research runs for 10-30 minutes.
+      const pollMs = options?.deepResearch ? 5000 : ChatGptAdapter.STREAMING_POLL_INTERVAL_MS;
+      await new Promise(resolve => setTimeout(resolve, pollMs));
     }
 
-    // Clean up the observer
-    await this.cleanupStreamingObserver(frame, observerId);
-
-    // Calculate duration
     const durationMs = Date.now() - startTime;
+    yield { event: 'completed', durationMs } as ChatStreamEvent;
+  }
 
-    // Step 6: Yield 'completed' event
-    const completedEvent: ChatStreamEvent = {
-      event: 'completed',
-      durationMs,
-    };
-    yield completedEvent;
+  /**
+   * Extract the text content of the last assistant response from the DOM.
+   */
+  private async extractLastResponseContent(
+    frame: Frame,
+    options?: { deepResearch?: boolean },
+  ): Promise<string> {
+    // For deep research, the report is rendered inside a nested iframe
+    // (about:blank frame named "root" inside the deep research sandbox).
+    if (options?.deepResearch) {
+      const page = frame.page();
+      const allFrames = page.frames();
+      for (const f of allFrames) {
+        if (f === page.mainFrame()) continue;
+        try {
+          const text = await f.evaluate(() => {
+            const body = document.body;
+            if (!body) return '';
+            // Use innerText (respects visibility) to avoid animation noise
+            const content = body.innerText?.trim() || '';
+            if (content.length < 50) return '';
+            // Strip the "Research completed in N · X citations · Y searches"
+            // header and the number ticker noise (digit sequences like "0\n1\n2...9")
+            const cleaned = content
+              .replace(/^Research completed in.*?searches\s*/s, '')
+              // Remove remaining ticker digit sequences
+              .replace(/(\d\n){5,}/g, '')
+              .trim();
+            return cleaned;
+          });
+          // Only return content if it's substantial (not just research plan steps).
+          // During active research, the frame shows the plan (~300 chars);
+          // the final report is typically 1000+ chars.
+          if (text.length > 500) return text;
+        } catch {
+          /* cross-origin or detached frame */
+        }
+      }
+    }
+
+    return frame.evaluate(() => {
+      // Strategy 1: ChatGPT's data-message-author-role attribute
+      const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
+      if (assistantMessages.length > 0) {
+        const last = assistantMessages[assistantMessages.length - 1];
+        // Look for markdown content within the message
+        const markdown =
+          last.querySelector('.markdown') ||
+          last.querySelector('[class*="markdown"]') ||
+          last.querySelector('.prose');
+        if (markdown) {
+          const text = markdown.textContent?.trim();
+          if (text) return text;
+        }
+        const text = last.textContent?.trim();
+        if (text) return text;
+      }
+
+      // Strategy 2: Look for assistant response containers
+      const responseSelectors = [
+        '[data-testid="conversation-turn-response"]',
+        '.agent-turn .markdown',
+        '.group\\/conversation-turn .markdown',
+      ];
+      for (const sel of responseSelectors) {
+        const elements = document.querySelectorAll(sel);
+        if (elements.length > 0) {
+          const last = elements[elements.length - 1];
+          const text = last.textContent?.trim();
+          if (text) return text;
+        }
+      }
+
+      // Strategy 3: Last markdown content block
+      const markdownBlocks = document.querySelectorAll('.markdown, .prose');
+      if (markdownBlocks.length > 0) {
+        const last = markdownBlocks[markdownBlocks.length - 1];
+        const text = last.textContent?.trim();
+        if (text) return text;
+      }
+
+      return '';
+    });
   }
 
   /**
@@ -617,6 +679,47 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // Check if the stop button is visible (not hidden via display:none or similar)
     const isVisible = await stopButton.isVisible();
     return isVisible;
+  }
+
+  /**
+   * Check if a deep research session is still actively running.
+   * Deep research has its own progress UI (plan steps, progress bar,
+   * "Seeking more authoritative sources..." text) that persists even
+   * after the stop button disappears.
+   */
+  private async isDeepResearchActive(frame: Frame): Promise<boolean> {
+    return frame.evaluate(() => {
+      // Check for progress indicators in the main page (not iframe).
+      // During active research, ChatGPT shows a research plan card with
+      // progress text like "Seeking more authoritative sources..." or
+      // "Clarifying..." and a search counter like "63 searches".
+      const candidates = document.querySelectorAll('span, p, div');
+      for (const el of candidates) {
+        const text = el.textContent?.trim() || '';
+        if (text.length > 5 && text.length < 150) {
+          if (
+            text.includes('Seeking') ||
+            text.includes('Searching') ||
+            text.includes('Clarifying') ||
+            text.includes('Researching') ||
+            text.includes('Analyzing') ||
+            text.includes('Addressing') ||
+            text.includes('Investigating') ||
+            text.includes('Compiling') ||
+            text.includes('Synthesizing') ||
+            text.includes('Stop research')
+          ) {
+            return true;
+          }
+        }
+      }
+      // Also check: if "Research completed" text exists, research is done
+      for (const el of candidates) {
+        const text = el.textContent?.trim() || '';
+        if (text.includes('Research completed')) return false;
+      }
+      return false;
+    });
   }
 
   /**
@@ -1416,47 +1519,91 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
    */
   async setDeepResearch(frame: Frame, enabled: boolean): Promise<void> {
-    const currentlyEnabled = await this.isDeepResearchEnabled(frame);
-    if (currentlyEnabled === enabled) {
-      return;
-    }
-
-    if (!enabled) {
-      const page = frame.page();
-      if (!page) {
-        throw ChatError.elementNotFound('Page', 'frame.page()');
-      }
-      await page.goto(this.primaryUrl, { waitUntil: 'domcontentloaded' });
-      return;
-    }
-
-    const menuItem = await this.findDeepResearchMenuItem(frame);
-    if (menuItem) {
-      const ariaChecked = await menuItem.getAttribute('aria-checked');
-      if (ariaChecked !== 'true') {
-        await menuItem.click();
-      }
-      await frame.page()?.waitForTimeout(200);
-      return;
-    }
-
-    const entrypoint = await frame.$(chatGptFeatureSelectors.researchSidebarLink);
-    if (!entrypoint || !(await entrypoint.isVisible())) {
-      throw ChatError.elementNotFound(
-        'Deep Research entrypoint',
-        ChatGptAdapter.DEEP_RESEARCH_ENTRYPOINTS.join(', '),
-      );
-    }
-
-    await entrypoint.element.click();
+    // Check current state - if already in desired state, no-op
+    const currentState = await this.isDeepResearchEnabled(frame);
+    if (currentState === enabled) return;
 
     const page = frame.page();
-    if (page) {
-      await page.waitForURL(/\/deep-research(?:\/|$)?/, {
-        timeout: 10000,
-      });
-      await page.waitForTimeout(500);
+
+    // Strategy 1: Direct research toggle button (aria-pressed toggle)
+    const researchToggle = await frame.$(chatGptFeatureSelectors.researchToggle);
+    if (researchToggle && (await researchToggle.isVisible())) {
+      await researchToggle.click();
+      return;
     }
+
+    // Strategy 2 (current UI, 2026-03): Click the composer-btn button
+    // (aria-label="Add files and more") in the prompt area, then select
+    // "Deep research" from the popup menu.
+    const composerBtn = await frame.$(
+      'button.composer-btn[aria-label="Add files and more"], button[aria-label="Add files and more"]',
+    );
+    if (composerBtn && (await composerBtn.isVisible())) {
+      await composerBtn.click();
+      await page.waitForTimeout(1000);
+
+      // The popup is a .popover container with __menu-item children.
+      // Find "Deep research" inside the popover, not in the sidebar.
+      const found = await frame.evaluate(() => {
+        const popover = document.querySelector(
+          '.popover[data-state="open"], [data-radix-popper-content-wrapper] .popover',
+        );
+        if (!popover) return false;
+        const items = popover.querySelectorAll('.__menu-item, [class*="menu-item"]');
+        for (const item of items) {
+          if (item.textContent?.trim().toLowerCase().startsWith('deep research')) {
+            (item as HTMLElement).click();
+            return true;
+          }
+        }
+        return false;
+      });
+
+      if (found) {
+        await page.waitForTimeout(500);
+        return;
+      }
+
+      // Close popup if we didn't find it
+      await page.keyboard.press('Escape');
+    }
+
+    // Strategy 3 (older UI): Open model selector dropdown and look for
+    // a "Pro" option with "research" in its context.
+    const modelButton = await frame.$(chatGptFeatureSelectors.modelSelectorButton);
+    if (modelButton) {
+      await modelButton.click();
+      await page.waitForTimeout(1000);
+
+      const found = await frame.evaluate(() => {
+        const options = document.querySelectorAll(
+          '[role="option"], [role="menuitem"], [role="menuitemradio"]',
+        );
+        for (const opt of options) {
+          const text = opt.textContent?.toLowerCase() || '';
+          if (
+            text.includes('deep research') ||
+            (text.includes('pro') && text.includes('research'))
+          ) {
+            (opt as HTMLElement).click();
+            return true;
+          }
+        }
+        return false;
+      });
+
+      if (found) {
+        await page.waitForTimeout(500);
+        return;
+      }
+
+      await page.keyboard.press('Escape');
+    }
+
+    throw ChatError.elementNotFound(
+      'Research toggle button',
+      'Could not find Deep Research in toggle, composer menu, or model selector',
+    );
   }
 
   /**
@@ -1512,7 +1659,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
     // Delegate to the standard submitPrompt for the actual streaming
     // This ensures we get all the standard events (started, text_delta, completed)
-    for await (const event of this.submitPrompt(frame, query, { timeout })) {
+    for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
       yield event;
     }
   }

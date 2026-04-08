@@ -118,7 +118,7 @@ When a test fails, check the log file for detailed error messages and system log
    <key>FSShortName</key>
    <string>AgentHarborFS</string>
    ```
-2. Check system logs: `log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m`
+2. Check system logs: `log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m`
 3. Check fskitd logs: `log show --predicate 'process == "fskitd"' --last 5m`
 
 ### Filesystem Operations Fail
@@ -135,7 +135,7 @@ When a test fails, check the log file for detailed error messages and system log
 
 1. Check extension logs for errors during operations
 2. Verify AgentFS core is initialized: Look for "AgentFS core initialized successfully" in logs
-3. Test operations manually: `mkdir /tmp/AgentFS_Test_*/test` to see detailed errors
+3. Test operations manually: `mkdir /tmp/AgentHarborFS_Test_*/test` to see detailed errors
 
 ## Debugging
 
@@ -143,10 +143,10 @@ When a test fails, check the log file for detailed error messages and system log
 
 ```bash
 # Last 5 minutes
-log show --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"' --last 5m
+log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 5m
 
 # Follow live logs
-log stream --predicate 'subsystem == "com.agentfs.AgentFSKitExtension"'
+log stream --predicate 'subsystem == "com.agentharbor.AgentHarborFS"'
 ```
 
 ### View FSKit Daemon Logs

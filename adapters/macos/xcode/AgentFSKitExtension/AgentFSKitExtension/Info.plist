@@ -28,6 +28,8 @@
 		<string>AgentHarborFS</string>
 		<key>FSSupportsBlockResources</key>
 		<true/>
+		<key>FSActivateOptionSyntax</key>
+		<dict/>
 		<key>FSPersonalities</key>
 		<dict>
 			<key>AgentHarborFSPersonality</key>

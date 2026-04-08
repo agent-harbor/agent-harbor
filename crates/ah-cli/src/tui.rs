@@ -52,6 +52,8 @@ pub enum TerminalMultiplexer {
     Zellij,
     /// GNU screen
     Screen,
+    /// Native Agent Harbor multiplexer (built-in, no external dependency)
+    Ah,
 }
 
 /// Terminal emulators and editors with embedded terminal support.
@@ -86,6 +88,7 @@ pub enum TerminalEmulator {
 /// Filesystem snapshot provider type
 #[derive(
     Clone,
+    Copy,
     Debug,
     PartialEq,
     Eq,
@@ -154,6 +157,7 @@ impl TerminalMultiplexer {
             TerminalMultiplexer::Tmux => "Tmux",
             TerminalMultiplexer::Zellij => "Zellij",
             TerminalMultiplexer::Screen => "GNU Screen",
+            TerminalMultiplexer::Ah => "AH Native",
         }
     }
 
@@ -173,6 +177,7 @@ impl TerminalMultiplexer {
             TerminalMultiplexer::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
             TerminalMultiplexer::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
             TerminalMultiplexer::Screen => Some(ah_domain_types::MultiplexerType::Screen),
+            TerminalMultiplexer::Ah => Some(ah_domain_types::MultiplexerType::Ah),
         }
     }
 }
@@ -358,6 +363,7 @@ impl SubcommandOverrides for TuiArgs {
                 TerminalMultiplexer::Tmux => "tmux",
                 TerminalMultiplexer::Zellij => "zellij",
                 TerminalMultiplexer::Screen => "screen",
+                TerminalMultiplexer::Ah => "ah",
             };
             config.insert(
                 "multiplexer".to_string(),
@@ -844,6 +850,7 @@ impl TuiArgs {
                         "tmux" => Some(TerminalMultiplexer::Tmux),
                         "zellij" => Some(TerminalMultiplexer::Zellij),
                         "screen" => Some(TerminalMultiplexer::Screen),
+                        "ah" => Some(TerminalMultiplexer::Ah),
                         // "auto" and unrecognized values fall through to auto-detection
                         _ => None,
                     }
@@ -858,6 +865,12 @@ impl TuiArgs {
             Some(TerminalMultiplexer::Tmux) => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
             Some(TerminalMultiplexer::Zellij) => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
             Some(TerminalMultiplexer::Screen) => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
+            #[cfg(unix)]
+            Some(TerminalMultiplexer::Ah) => Ok(Box::new(ah_mux::AhMultiplexer::new()?)),
+            #[cfg(not(unix))]
+            Some(TerminalMultiplexer::Ah) => Err(anyhow::anyhow!(
+                "AH native multiplexer is only available on Unix"
+            )),
         }
     }
 
@@ -2742,6 +2755,8 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::io::FromRawFd;
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -3021,6 +3036,14 @@ exit 0
     #[test]
     fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
         ci_skip_tracker::skip_in_ci!("Requires TTY for tmux switch-client path");
+        // The switch-client code path requires a TTY; nextest captures output
+        // so /dev/tty is typically unavailable. Skip when that's the case.
+        if !std::io::stdin().is_terminal()
+            && std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_err()
+        {
+            tracing::info!("skipping: no usable TTY available (test runner captures output)");
+            return;
+        }
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =
@@ -3028,6 +3051,30 @@ exit 0
         let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/tmux-1018/default,123,0");
         let _tmux_pane_guard = EnvVarGuard::set("TMUX_PANE", "%1");
         let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-35");
+        // Allocate a real PTY so the SSH_TTY path points to an actual terminal
+        // device.  This lets the TTY availability check and the TIOCSCTTY
+        // ioctl succeed even when stdin/stdout are captured by cargo-nextest.
+        let (_pty_master, pty_slave_path) = unsafe {
+            let mut master: libc::c_int = 0;
+            let mut slave: libc::c_int = 0;
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0,
+                "openpty failed"
+            );
+            let slave_name = libc::ttyname(slave);
+            assert!(!slave_name.is_null(), "ttyname failed");
+            let path = std::ffi::CStr::from_ptr(slave_name).to_str().unwrap().to_owned();
+            libc::close(slave);
+            (std::fs::File::from_raw_fd(master), path)
+        };
+        let _ssh_tty_guard = EnvVarGuard::set("SSH_TTY", &pty_slave_path);
 
         let args = make_tui_args_with_name(None);
         let mux = FakeTmuxSessionMultiplexer;

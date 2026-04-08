@@ -355,7 +355,7 @@
       # environment") for the startup message. All devShells share the same
       # environment configuration — only the package set differs.
       mkDevShellHook = variant: ''
-        export PATH="$PATH:$PWD/target/debug"
+        export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
 
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.
@@ -452,6 +452,20 @@
 
         export PUPPETEER_PRODUCT=chrome
         # Use the Nix-provided browser path (fully reproducible)
+
+        # Set AH_ELECTRON_PATH for `ah ask`, `ah research`, `ah agent ask-expert`.
+        # On NixOS, the npm-installed Electron binary in node_modules cannot run
+        # because it expects FHS dynamic library paths. We use the nix-managed
+        # electron package instead. The electron-app code uses standard APIs that
+        # are compatible across Electron major versions.
+        export AH_ELECTRON_PATH="${pkgs.electron}/bin/electron"
+
+        # Set AH_AGENT_BROWSER_EXECUTABLE for headless standalone browser mode.
+        # When no display server is available (SSH, CI, headless), `ah ask` and
+        # `ah research` bypass Electron's BrowserWindow and use Playwright directly
+        # with this browser. The nix-managed chromium works reliably on NixOS.
+        # Chromium is not packaged for aarch64-darwin, so only set this on Linux.
+        ${pkgs.lib.optionalString isLinux ''export AH_AGENT_BROWSER_EXECUTABLE="${pkgs.chromium}/bin/chromium"''}
 
         # Convenience function for Docson
         docson () {

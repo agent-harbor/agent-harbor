@@ -117,6 +117,7 @@ impl BackstoreTestRunner {
                 BackstoreMode::InMemory => "InMemory",
                 BackstoreMode::HostFs { .. } => "HostFs",
                 BackstoreMode::RamDisk { .. } => "RamDisk",
+                BackstoreMode::BumpAllocator { .. } => "BumpAllocator",
             })
             .arg(&socket_path);
 

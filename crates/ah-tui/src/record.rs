@@ -630,51 +630,103 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Determine PTY size
-    let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
-        (c, r)
-    } else {
-        match crossterm::terminal::size() {
-            Ok((c, r)) => (c, r),
-            Err(_) => (120, 40), // Fallback
+    // On Windows, portable-pty's ConPTY does not work correctly for headless
+    // processes: the PTY reader immediately returns EOF, causing the recorder
+    // to disconnect. Instead, spawn the child directly with piped I/O.
+    #[cfg(windows)]
+    {
+        info!("Windows: bypassing PTY recorder, spawning child directly");
+
+        let mut cmd = std::process::Command::new(&args.command);
+        cmd.args(&args.args);
+        for (key, value) in &env_vars {
+            cmd.env(key, value);
         }
-    };
+        cmd.stdout(std::process::Stdio::inherit());
+        cmd.stderr(std::process::Stdio::inherit());
+        cmd.stdin(std::process::Stdio::null());
 
-    // Configure the passthrough recorder
-    let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
-        command: args.command,
-        args: args.args,
-        env_vars,
-        session_socket_path: args.session_socket.map(PathBuf::from),
-        pty_cols,
-        pty_rows,
-        out_file: args.out_file,
-        brotli_q: args.brotli_q,
-        ..Default::default()
-    };
+        let status = tokio::task::spawn_blocking(move || cmd.status())
+            .await
+            .context("Failed to join spawn_blocking task")?
+            .context("Failed to execute child process")?;
 
-    // Start the recorder
-    let mut recorder = ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
-        .await
-        .context("Failed to start passthrough recorder")?;
+        // Send terminal status event
+        if let Some(ref mut sender) = events_sender {
+            let terminal_status = if status.success() {
+                ah_rest_api_contract::types::SessionStatus::Completed
+            } else {
+                ah_rest_api_contract::types::SessionStatus::Failed
+            };
+            let event = SessionEvent::status(
+                terminal_status,
+                chrono::Utc::now().timestamp_millis() as u64,
+            );
+            let msg = TaskManagerMessage::SessionEvent(event);
+            if let Err(e) = msg.write_to(sender).await {
+                warn!("Failed to send terminal status event: {}", e);
+            }
+        }
 
-    // Run until completion
-    let result = recorder.run().await?;
-
-    // Send "completed" status event
-    if let Some(ref mut sender) = events_sender {
-        let event = SessionEvent::status(
-            ah_rest_api_contract::types::SessionStatus::Completed,
-            chrono::Utc::now().timestamp_millis() as u64,
+        info!(
+            exit_code = ?status.code(),
+            success = status.success(),
+            "Windows passthrough recording completed"
         );
-        let msg = TaskManagerMessage::SessionEvent(event);
-        if let Err(e) = msg.write_to(sender).await {
-            warn!("Failed to send completed status event: {}", e);
+
+        if !status.success() {
+            anyhow::bail!("Process exited with non-zero status: {:?}", status.code());
         }
+
+        return Ok(());
     }
 
-    #[cfg(unix)]
+    // Unix: use PTY-based recorder for full terminal capture
+    #[cfg(not(windows))]
     {
+        // Determine PTY size
+        let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
+            (c, r)
+        } else {
+            match crossterm::terminal::size() {
+                Ok((c, r)) => (c, r),
+                Err(_) => (120, 40), // Fallback
+            }
+        };
+
+        // Configure the passthrough recorder
+        let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+            command: args.command,
+            args: args.args,
+            env_vars,
+            session_socket_path: args.session_socket.map(PathBuf::from),
+            pty_cols,
+            pty_rows,
+            out_file: args.out_file,
+            brotli_q: args.brotli_q,
+            ..Default::default()
+        };
+
+        // Start the recorder
+        let mut recorder = ah_recorder::passthrough_recorder::PassthroughRecorder::start(config)
+            .await
+            .context("Failed to start passthrough recorder")?;
+
+        // Run until completion
+        let result = recorder.run().await?;
+
+        // Send "completed" status event
+        if let Some(ref mut sender) = events_sender {
+            let event = SessionEvent::status(
+                ah_rest_api_contract::types::SessionStatus::Completed,
+                chrono::Utc::now().timestamp_millis() as u64,
+            );
+            let msg = TaskManagerMessage::SessionEvent(event);
+            if let Err(e) = msg.write_to(sender).await {
+                warn!("Failed to send completed status event: {}", e);
+            }
+        }
+
         info!(
             exit_code = ?result.exit_status.code,
             success = result.exit_status.success(),
@@ -689,22 +741,9 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 result.exit_status.code
             );
         }
+
+        Ok(())
     }
-
-    #[cfg(windows)]
-    {
-        info!(
-            exit_code = ?result.code,
-            success = result.success(),
-            "Passthrough recording completed"
-        );
-
-        if !result.success() {
-            anyhow::bail!("Process exited with non-zero status: {:?}", result.code);
-        }
-    }
-
-    Ok(())
 }
 
 /// DEC private mode numbers stripped from headless stdout by [`HeadlessPaneFilter`].

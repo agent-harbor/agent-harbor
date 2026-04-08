@@ -530,10 +530,23 @@ impl TerminalCommandExecutor {
                 .await
                 {
                     Ok(mut recorder) => {
-                        // Verify socket file exists before signaling readiness
+                        // Verify the session socket is ready.
+                        // On Unix, IpcListener creates a socket file on disk, so
+                        // we verify it exists. On Windows, IpcListener creates a
+                        // named pipe which has no file — if
+                        // PassthroughRecorder::start() succeeded, the pipe is
+                        // already listening.
                         let socket_ready =
                             if let Some(ref socket_path) = recorder_config.session_socket_path {
-                                if socket_path.exists() {
+                                if cfg!(windows) {
+                                    debug!(
+                                        execution_id = %exec_id_clone,
+                                        socket_path = %socket_path.display(),
+                                        pipe_name = %ah_ipc::to_pipe_name(socket_path),
+                                        "Session named pipe ready (bind succeeded)"
+                                    );
+                                    true
+                                } else if socket_path.exists() {
                                     debug!(
                                         execution_id = %exec_id_clone,
                                         socket_path = %socket_path.display(),
@@ -568,47 +581,25 @@ impl TerminalCommandExecutor {
                         // Run the recorder until the command exits
                         match recorder.run().await {
                             Ok(result) => {
-                                #[cfg(unix)]
-                                {
-                                    info!(
-                                        execution_id = %exec_id_clone,
-                                        exit_code = ?result.exit_status.code,
-                                        total_output_bytes = result.stats.total_output_bytes,
-                                        total_lines = result.stats.total_lines,
-                                        "Terminal execution completed"
-                                    );
-                                    // Capture the exit status
-                                    *exit_status_thread.lock().await = Some(result.exit_status);
+                                info!(
+                                    execution_id = %exec_id_clone,
+                                    exit_code = ?result.exit_status.code,
+                                    total_output_bytes = result.stats.total_output_bytes,
+                                    total_lines = result.stats.total_lines,
+                                    "Terminal execution completed"
+                                );
+                                // Capture the exit status
+                                *exit_status_thread.lock().await = Some(result.exit_status);
 
-                                    // Convert recording stats to OutputStats
-                                    // Note: PTY output combines stdout/stderr, so we report all bytes
-                                    // as stdout_bytes (cannot distinguish in PTY mode)
-                                    *output_stats_thread.lock().await = Some(OutputStats {
-                                        stdout_bytes: result.stats.total_output_bytes,
-                                        stderr_bytes: 0, // PTY merges stdout/stderr
-                                        total_lines: result.stats.total_lines,
-                                        estimated_tokens: None, // Token estimation not implemented yet
-                                    });
-                                }
-
-                                #[cfg(windows)]
-                                {
-                                    info!(
-                                        execution_id = %exec_id_clone,
-                                        exit_code = ?result.code,
-                                        "Terminal execution completed"
-                                    );
-                                    *exit_status_thread.lock().await = Some(result);
-
-                                    // Windows passthrough recorder currently does not expose
-                                    // output stats; provide a zeroed placeholder.
-                                    *output_stats_thread.lock().await = Some(OutputStats {
-                                        stdout_bytes: 0,
-                                        stderr_bytes: 0,
-                                        total_lines: 0,
-                                        estimated_tokens: None,
-                                    });
-                                }
+                                // Convert recording stats to OutputStats
+                                // Note: PTY output combines stdout/stderr, so we report all bytes
+                                // as stdout_bytes (cannot distinguish in PTY mode)
+                                *output_stats_thread.lock().await = Some(OutputStats {
+                                    stdout_bytes: result.stats.total_output_bytes,
+                                    stderr_bytes: 0, // PTY merges stdout/stderr
+                                    total_lines: result.stats.total_lines,
+                                    estimated_tokens: None, // Token estimation not implemented yet
+                                });
                             }
                             Err(e) => {
                                 warn!(

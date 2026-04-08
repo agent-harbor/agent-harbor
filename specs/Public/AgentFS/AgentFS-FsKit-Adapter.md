@@ -105,9 +105,15 @@ The FSKit adapter implements the branch directory architecture (see [Branch-Dire
 
 ### Control Plane
 
-The FSKit adapter exposes an XPC service for control operations. The adapter implements an XPC service that external processes can connect to for performing AgentFS control operations.
+The FSKit adapter uses an **xattr-based RPC** mechanism on the pseudo-file `<mount>/.agentfs/control`. This is the same control file used by the FUSE adapter, but instead of `ioctl` (which FSKit does not support), control messages are exchanged via extended attributes.
 
-The XPC service name is `com.agentfs.AgentFSKitExtension.control` and implements the `AgentFSControlProtocol` with methods for:
+**Protocol:**
+
+1. Client sets the `user.afs.rpc` xattr on `<mount>/.agentfs/control` with a framed SSZ request (4-byte LE length prefix + SSZ payload).
+2. The FSKit extension intercepts the `setXattr` call, decodes the request, calls `af_control_request` FFI, and stores the framed SSZ response.
+3. Client reads the `user.afs.rpc` xattr via `getxattr` to retrieve the response.
+
+**Supported operations:**
 
 - Creating snapshots
 - Creating branches from snapshots
@@ -115,7 +121,11 @@ The XPC service name is `com.agentfs.AgentFSKitExtension.control` and implements
 
 **Note:** The `branch.bind` method does not exist in FSKit mode; branch resolution is path-based.
 
-External tools and the `ah agent fs` CLI connect to this XPC service to perform control operations on the mounted filesystem.
+The `ah agent fs` CLI uses `ControlTransport::FSKit` (xattr-based) to communicate with the mounted filesystem.
+
+**Design decision — mount-before-control:** Control operations require the filesystem to be mounted, since the xattr transport operates through the VFS. This is consistent with the FUSE adapter (which requires a mounted `ioctl` control file) and the WinFSP adapter (which requires a mounted volume for `DeviceIoControl`). All AgentFS transports share this mount-first requirement by design. If a future need arises for pre-mount control operations, a Unix domain socket transport could be added as an alternative.
+
+**Why not XPC?** Sandboxed FSKit extensions (`.appex`) are launched by `fskitd`, not `launchd`, and therefore cannot register Mach services via `NSXPCListener(machServiceName:)`. The xattr approach works through the already-mounted VFS and requires no additional IPC infrastructure.
 
 ### Notes and Limits
 

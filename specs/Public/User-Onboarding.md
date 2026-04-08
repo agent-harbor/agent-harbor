@@ -13,7 +13,8 @@ User onboarding configures Agent Harbor for first-time use by:
 1. Detecting available tools (terminal multiplexers, AI coding agents)
 2. Configuring platform-specific components (daemon, FSKit extension on macOS)
 3. Setting up agent authentication and credentials
-4. Persisting user preferences to configuration file
+4. Migrating browser credentials (AI service cookies) to the agent browser profile
+5. Persisting user preferences to configuration file
 
 Agent Harbor provides two onboarding experiences:
 
@@ -52,6 +53,12 @@ pub fn detect_multiplexers() -> Result<Vec<MultiplexerInfo>>;
 
 /// Detect installed AI coding agents with authentication status
 pub fn detect_agents() -> Result<Vec<AgentInfo>>;
+
+/// Discover browser profiles with active AI service sessions
+pub fn detect_browser_profiles() -> Vec<DetectedBrowserProfile>;
+
+/// Migrate cookies from a browser profile to the agent browser profile
+pub fn migrate_browser_cookies(source: &Path) -> Result<BrowserMigrationResult>;
 
 /// Check macOS LaunchDaemon installation status (macOS only)
 pub fn detect_daemon_status() -> Result<DaemonStatus>;
@@ -101,6 +108,25 @@ pub struct OnboardingConfig {
     pub multiplexer: Option<String>,  // TUI only
     pub agents: Vec<String>,          // Selected agent names
 }
+
+pub struct DetectedBrowserProfile {
+    pub browser_name: String,          // "Google Chrome", "Firefox"
+    pub profile_name: String,          // "Default", "Profile 1"
+    pub profile_path: PathBuf,         // Absolute path to profile dir
+    pub services: Vec<ServiceCookieStatus>,  // AI services with cookies
+}
+
+pub struct ServiceCookieStatus {
+    pub service: String,               // "ChatGPT", "Claude", "Gemini", "Grok"
+    pub has_cookies: bool,             // Active session cookies found
+}
+
+pub struct BrowserMigrationResult {
+    pub source: String,                // Source profile display name
+    pub cookies_written: usize,        // Cookies successfully migrated
+    pub cookies_skipped: usize,        // Cookies already present
+    pub warnings: Vec<String>,         // Any warnings during migration
+}
 ```
 
 ### REST API Endpoints
@@ -127,7 +153,7 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
     "installed": false,
     "running": false,
     "plist_path": "/Library/LaunchDaemons/com.agentharbor.daemon.plist",
-    "socket_path": "~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon"
+    "socket_path": "/var/run/agent-harbor/ah-fs-snapshots-daemon"
   },
   "cli_symlink": {
     "exists": false,
@@ -171,12 +197,14 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 
 **Apply user selections/actions at each wizard step:**
 
-| Method | Endpoint                          | Description                                      |
-| ------ | --------------------------------- | ------------------------------------------------ |
-| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS) |
-| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections         |
-| POST   | `/api/onboard/import-credentials` | Import credentials from system locations         |
-| POST   | `/api/onboard/complete`           | Mark onboarding as completed                     |
+| Method | Endpoint                          | Description                                       |
+| ------ | --------------------------------- | ------------------------------------------------- |
+| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS)  |
+| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections          |
+| POST   | `/api/onboard/import-credentials` | Import credentials from system locations          |
+| GET    | `/api/onboard/browser-profiles`   | Discover browser profiles with AI service cookies |
+| POST   | `/api/onboard/migrate-cookies`    | Migrate browser cookies to agent profile          |
+| POST   | `/api/onboard/complete`           | Mark onboarding as completed                      |
 
 **Request/Response Examples:**
 
@@ -216,6 +244,41 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 {
   "success": true,
   "imported_from": "/Users/alice/.codex/auth.json"
+}
+
+// GET /api/onboard/browser-profiles
+// Response:
+{
+  "profiles": [
+    {
+      "browser_name": "Google Chrome",
+      "profile_name": "Default",
+      "profile_path": "/home/alice/.config/google-chrome/Default",
+      "services": [
+        { "service": "ChatGPT", "has_cookies": true },
+        { "service": "Claude", "has_cookies": true },
+        { "service": "Gemini", "has_cookies": false },
+        { "service": "Grok", "has_cookies": false }
+      ]
+    }
+  ]
+}
+
+// POST /api/onboard/migrate-cookies
+// Request:
+{
+  "profile_paths": ["/home/alice/.config/google-chrome/Default"]
+}
+// Response:
+{
+  "results": [
+    {
+      "source": "Default",
+      "cookies_written": 12,
+      "cookies_skipped": 0,
+      "warnings": []
+    }
+  ]
 }
 
 // POST /api/onboard/complete
@@ -292,7 +355,7 @@ The onboarding wizard displays an ASCII logo and version information on stdout b
 The wizard opens in a centered modal with rounded borders. Title shows current step and requirement.
 
 ```text
-┌─ Onboarding — Step 1/2 (required) ──────────────────┐
+┌─ Onboarding — Step 1/3 (required) ──────────────────┐
 │                                                      │
 │  Choose a terminal multiplexer                       │
 │                                                      │
@@ -359,7 +422,7 @@ multiplexer = "zellij"
 **Display:**
 
 ```text
-┌─ Onboarding — Step 2/2 (required) ──────────────────┐
+┌─ Onboarding — Step 2/3 (required) ──────────────────┐
 │                                                      │
 │  Set up your coding agents                           │
 │                                                      │
@@ -422,6 +485,72 @@ Please authenticate at least one agent and re-run `ah onboard`.
 agents = ["codex", "claude-code"]
 ```
 
+#### Step 3: Browser Credential Migration (Optional)
+
+**Display:**
+
+This step is shown only when browser profiles with active AI service sessions
+are discovered. The step counter adjusts dynamically: when no browser profiles
+are found, Steps 1 and 2 show "1/2" and "2/2" instead of "1/3" and "2/3".
+
+```text
+┌─ Onboarding — Step 3/3 (optional) ─────────────────┐
+│                                                      │
+│  Import browser credentials                          │
+│                                                      │
+│  Select browser profiles to migrate AI service       │
+│  cookies from.                                       │
+│                                                      │
+│                                                      │
+│  ❯ ☑ Google Chrome / Default  [ChatGPT, Claude]      │
+│    ☐ Firefox / default-release  [Gemini]             │
+│                                                      │
+│                                                      │
+│  ↑/↓ navigate  Space toggle  Enter confirm/skip      │
+│  Backspace back                                      │
+└──────────────────────────────────────────────────────┘
+```
+
+**Visual Elements:**
+
+- **Cursor:** ❯ indicates current selection (Cyan, bold)
+- **Checkboxes:** ☐ (unselected), ☑ (selected, Green + bold)
+- **Browser/Profile name:** White text (Cyan+bold when cursor is on it)
+- **Service tags:** DarkGray text in brackets showing which AI services have active cookies
+- All profiles are selectable (no disabled state)
+
+**Behavior:**
+
+- Scans installed browsers via `discover_browsers()` from `browser-credentials-migration`
+- For each profile, reads cookies using `CookieReader` to detect active AI sessions
+- Checks four AI service domain groups:
+  - **ChatGPT**: `.chatgpt.com`, `.openai.com`
+  - **Claude**: `.claude.ai`
+  - **Gemini**: `.google.com`
+  - **Grok**: `.x.com`, `.twitter.com`, `.grok.com`
+- Only profiles with at least one active service are shown
+- Multi-select with Space bar (checkboxes)
+- Enter with no selection skips migration (step is optional)
+- Enter with selections performs migration and advances to Completion
+- Backspace returns to Step 2
+- Migration target is always the default agent browser profile at
+  `~/.local/share/agent-browser-profiles/default/browsers/chromium/Default/`
+
+**Migration Process:**
+
+When the user confirms selected profiles:
+
+1. For each selected profile, determine the source browser family (Chromium or Firefox)
+2. Create a `CookieReader` for the source profile
+3. Create a `ChromiumCookieWriter` for the agent browser profile
+4. Call `migrate_cookies()` with AI service domains
+5. Collect `MigrationReport` results (cookies written, skipped, warnings)
+6. Display results on the Completion screen
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_browser_step()`, `handle_browser_key()`
+
+**Shared Backend:** `crates/ah-core/src/onboard/detection.rs` - `detect_browser_profiles()`, `migrate_browser_cookies()`
+
 #### Completion Screen
 
 After selections are confirmed, the wizard shows a completion screen:
@@ -439,6 +568,9 @@ After selections are confirmed, the wizard shows a completion screen:
 │     Agents                                           │
 │        Claude Code                                   │
 │        Codex                                         │
+│                                                      │
+│     Browser Credentials                              │
+│        12 cookies migrated, 0 skipped                │
 │                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │

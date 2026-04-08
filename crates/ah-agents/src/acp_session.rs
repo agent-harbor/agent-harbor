@@ -1443,6 +1443,34 @@ impl AcpAgentSession {
                         error = %err,
                         "Terminal interceptor failed"
                     );
+
+                    // Send an error response back to the agent so it doesn't hang
+                    // waiting for a terminal/create response that will never come.
+                    if let Some(request_id) = val.get("id") {
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("terminal/create failed: {}", err)
+                            }
+                        });
+
+                        use futures::SinkExt;
+                        let mut process_guard = agent_process.lock().await;
+                        if let Some(process) = process_guard.as_mut() {
+                            if let Err(send_err) =
+                                process.stdin_writer.send(response.to_string()).await
+                            {
+                                error!(
+                                    session_id = %session_id,
+                                    error = %send_err,
+                                    "Failed to send terminal/create error response to agent"
+                                );
+                            }
+                        }
+                        drop(process_guard);
+                    }
                 }
             }
 

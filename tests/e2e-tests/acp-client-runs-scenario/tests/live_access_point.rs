@@ -30,7 +30,7 @@ use acp_client_runs_scenario::{short_socket_id, short_tmpdir};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{debug, info};
 
 /// Initialize test tracing
@@ -58,7 +58,10 @@ fn scenarios_dir() -> PathBuf {
 }
 
 /// Helper to send a JSON-RPC message on a writer
-async fn send_json_rpc(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: Value) -> Result<()> {
+async fn send_json_rpc(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    msg: Value,
+) -> Result<()> {
     let line = serde_json::to_string(&msg)?;
     writer.write_all(line.as_bytes()).await?;
     writer.write_all(b"\n").await?;
@@ -66,7 +69,9 @@ async fn send_json_rpc(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: Value
 }
 
 /// Helper to receive a JSON-RPC message from a buffered reader
-async fn recv_json_rpc(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Result<Value> {
+async fn recv_json_rpc(
+    reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>,
+) -> Result<Value> {
     let mut line = String::new();
     reader.read_line(&mut line).await?;
     if line.is_empty() {
@@ -79,7 +84,7 @@ async fn recv_json_rpc(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) 
 /// Helper to wait for a specific method in the stream (unused but may be useful for future tests)
 #[allow(dead_code)]
 async fn wait_for_method(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>,
     expected_method: &str,
     timeout_secs: u64,
 ) -> Result<Value> {
@@ -117,7 +122,7 @@ async fn wait_for_method(
 
 /// Helper to drain session updates until prompt response
 async fn drain_until_prompt_response(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>,
     timeout_secs: u64,
 ) -> Result<Vec<Value>> {
     let mut updates = Vec::new();
@@ -182,7 +187,7 @@ async fn e2e_access_point_basic_roundtrip() -> Result<()> {
 
     // Connect to the socket
     let stream = ap_handle.connect().await?;
-    let (read, write) = stream.into_split();
+    let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
 
@@ -298,7 +303,7 @@ async fn e2e_access_point_session_pooling() -> Result<()> {
 
     // Create Session A
     let stream_a = ap_handle.connect().await?;
-    let (read_a, write_a) = stream_a.into_split();
+    let (read_a, write_a) = tokio::io::split(stream_a);
     let mut reader_a = BufReader::new(read_a);
     let mut writer_a = write_a;
 
@@ -336,7 +341,7 @@ async fn e2e_access_point_session_pooling() -> Result<()> {
 
     // Create Session B (different connection)
     let stream_b = ap_handle.connect().await?;
-    let (read_b, write_b) = stream_b.into_split();
+    let (read_b, write_b) = tokio::io::split(stream_b);
     let mut reader_b = BufReader::new(read_b);
     let mut writer_b = write_b;
 
@@ -460,7 +465,7 @@ async fn e2e_access_point_multi_client_join() -> Result<()> {
 
     // Client A creates session
     let stream_a = ap_handle.connect().await?;
-    let (read_a, write_a) = stream_a.into_split();
+    let (read_a, write_a) = tokio::io::split(stream_a);
     let mut reader_a = BufReader::new(read_a);
     let mut writer_a = write_a;
 
@@ -516,7 +521,7 @@ async fn e2e_access_point_multi_client_join() -> Result<()> {
 
     // Client B joins the session using session/load
     let stream_b = ap_handle.connect().await?;
-    let (read_b, write_b) = stream_b.into_split();
+    let (read_b, write_b) = tokio::io::split(stream_b);
     let mut reader_b = BufReader::new(read_b);
     let mut writer_b = write_b;
 
@@ -688,12 +693,12 @@ async fn e2e_access_point_id_translation() -> Result<()> {
 
     // Create two clients that will use the same request IDs
     let stream_a = ap_handle.connect().await?;
-    let (read_a, write_a) = stream_a.into_split();
+    let (read_a, write_a) = tokio::io::split(stream_a);
     let mut reader_a = BufReader::new(read_a);
     let mut writer_a = write_a;
 
     let stream_b = ap_handle.connect().await?;
-    let (read_b, write_b) = stream_b.into_split();
+    let (read_b, write_b) = tokio::io::split(stream_b);
     let mut reader_b = BufReader::new(read_b);
     let mut writer_b = write_b;
 
@@ -818,7 +823,7 @@ async fn e2e_access_point_message_backlog() -> Result<()> {
 
     // Client A creates session and generates some history
     let stream_a = ap_handle.connect().await?;
-    let (read_a, write_a) = stream_a.into_split();
+    let (read_a, write_a) = tokio::io::split(stream_a);
     let mut reader_a = BufReader::new(read_a);
     let mut writer_a = write_a;
 
@@ -885,7 +890,7 @@ async fn e2e_access_point_message_backlog() -> Result<()> {
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     let stream_b = ap_handle.connect().await?;
-    let (read_b, write_b) = stream_b.into_split();
+    let (read_b, write_b) = tokio::io::split(stream_b);
     let mut reader_b = BufReader::new(read_b);
     let mut writer_b = write_b;
 

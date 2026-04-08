@@ -25,6 +25,9 @@ agent-client-protocol = { workspace = true }
 # API contracts
 ah-acp-bridge = { workspace = true }
 
+# AgentFS (FSKit extension enablement)
+agentfs = { workspace = true }
+
 # Core functionality
 ah-agents = { workspace = true }
 ah-command-trace-proto = { workspace = true }
@@ -33,6 +36,7 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 ah-fs-snapshots = { workspace = true, default-features = false, features = [
   "git",
 ] }
+ah-ipc = { workspace = true }
 
 # Database
 ah-local-db = { workspace = true }
@@ -71,6 +75,9 @@ clap = { workspace = true }
 
 # Concurrent hash maps with fine-grained locking
 dashmap = { workspace = true }
+
+# Windows-safe canonicalize (avoids \\?\ prefix)
+dunce = "1.0"
 
 # SSE streaming
 futures = { workspace = true }

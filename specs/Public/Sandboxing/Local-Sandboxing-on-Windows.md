@@ -1,0 +1,671 @@
+## 1) Scope & goals (Windows-specific)
+
+- Provide a **developer-illusion** environment on Windows: familiar drive letters, paths, tools, and configs should appear in their usual locations, while host caches remain immediately readable at the same paths.
+
+- Maintain a **hardened posture** with **no publicly known escape path in the intended threat model** by layering a real Windows security boundary with brokered filesystem access, network filtering, and strict resource governance.
+
+- Default to a **dynamic read allow-list** for filesystem access (block-until-approved); provide a **static RO/overlay** mode for trusted or non-interactive sessions.
+
+- Keep **debugging enabled by default** for in-sandbox processes only; allow it to be disabled per session.
+
+- Keep **internet egress disabled by default**; no inbound unless explicitly configured.
+
+- Prefer a **no-elevation startup path** for the common case. Any privileged work must be pushed into a minimal helper/service that never runs the workload itself.
+
+- Ensure **deterministic teardown**: processes terminated, filters removed, temporary profiles cleaned up, mounts gone, and no residual write access left behind.
+
+- Meet the cross-platform sandbox goals in [Agent-Harbor-Sandboxing-Strategies.md](Agent-Harbor-Sandboxing-Strategies.md) while aligning with [AgentFS.md](../AgentFS/AgentFS.md), [Windows-FS-Hooks.md](../AgentFS/Windows-FS-Hooks.md), and [AgentFS-WinFsp-Adapter.md](../AgentFS/AgentFS-WinFsp-Adapter.md).
+
+- **Important cache design point:** to satisfy the global sandbox strategy, package-manager caches are **overlay-backed and discarded at session end by default**. Existing host cache contents are still readable under the same path, but new writes go to session-local upper storage unless the user explicitly opts into a persistent daemon-mediated carve-out.
+
+### Dual-mode architecture
+
+The Windows local sandbox supports two operational modes. Both share the same interpose shim, Job Object lifecycle, and AgentFS overlay; they differ in where the **security boundary** sits.
+
+#### Mode A — Interpose mode (default)
+
+The Detours-based interpose DLL is the **primary isolation mechanism** for filesystem, network, and process APIs. Job Objects provide process containment, resource limits, and deterministic teardown. Drive substitution (`DefineDosDevice`) maps a virtual drive letter to the AgentFS overlay branch, and the shim rewrites all covered path operations to that overlay drive. Network hooks enforce connection policy; process hooks filter enumeration and block cross-session signals.
+
+This mode offers the **best compatibility** with development tools, debuggers, profilers, and native Windows workflows. It does not require AppContainer support and works without elevation. A restricted token with lowered privileges and a low-integrity label can optionally be applied for additional defense-in-depth.
+
+The trade-off is that a sufficiently determined adversary could bypass user-mode hooks by issuing direct `Nt*` syscalls from hand-crafted code. In the intended threat model — containing AI-agent-driven development workflows and their transitive tool dependencies — this is an acceptable posture because the agent orchestrator controls what code is executed and the interpose DLL is injected before the target process runs.
+
+#### Mode B — AppContainer mode (opt-in, hardened)
+
+Adds a per-session **AppContainer** as a kernel-enforced security boundary, a **restricted token** at **low integrity**, **process object DACLs** scoped to the session, and **WFP network rules** keyed to the AppContainer SID. In this mode the interpose shim still provides the developer illusion and dynamic policy UX, but the kernel enforces the security boundary as a backstop: even if hooks are bypassed, the AppContainer token lacks access to real host resources.
+
+This mode is recommended for **high-risk sessions**, CI runners, or environments where the executed code is not fully trusted. It may have compatibility issues with some development tools that expect full-trust desktop tokens (e.g., certain debugger integrations, elevated installers, tools that probe for AppContainer restrictions).
+
+#### Mode selection
+
+- `--sandbox-mode interpose` (default): interpose-only isolation
+- `--sandbox-mode appcontainer`: full AppContainer + interpose isolation
+- Configuration files can set the default per user, project, or organization
+
+Both modes are valid implementations of the cross-platform sandbox strategy. The project will ship interpose mode first and add AppContainer mode as a hardening layer.
+
+-- Windows mechanisms --
+
+- **Security boundary (interpose mode):** **Job Objects** + **interpose DLL** hooks + optional restricted token. The shim enforces filesystem, network, and process policy at the Win32/NT API level.
+
+- **Security boundary (AppContainer mode):** per-session **AppContainer** for legacy/unpackaged apps, launched with `SECURITY_CAPABILITIES`; optional stricter mode when compatibility allows. The kernel enforces the boundary; hooks provide UX.
+
+- **Filesystem illusion and copy-on-write:** **AgentFS** with the Windows hook set from `Windows-FS-Hooks.md`, plus hidden **WinFsp** mounts for KBP fallback when FD forwarding is unavailable.
+
+- **Process cohorting and teardown:** **Job objects** for lifetime management, limits, and whole-session termination.
+
+- **Dynamic filesystem policy:** supervisor-mediated approvals via the interpose shim and AgentFS control plane.
+
+- **Network isolation (interpose mode):** interpose hooks on `connect`, `bind`, `WSAConnect`, `sendto`, and DNS APIs enforce connection policy directly.
+
+- **Network isolation (AppContainer mode):** **Windows Filtering Platform (WFP)** keyed to the per-session AppContainer SID, combined with hook-based bind/connect rewriting for localhost semantics.
+
+---
+
+## 2) Security & threat model
+
+- Threat: potentially hostile tooling/code (from an AI agent or dependencies) attempting to read secrets, write to the host, tamper with other sessions, inspect host processes, or use the network unexpectedly.
+
+- Objective: prevent writes outside approved locations; prevent reads of sensitive data without explicit approval; prevent process and network visibility/collision with the host; contain resource abuse.
+
+- Security boundary:
+  - **Interpose mode:** the interpose DLL hooks all covered Win32 and NT APIs before the target process executes. Combined with a Job Object, optional restricted token, and optional low-integrity label, this provides practical isolation for the intended threat model (AI-agent-driven dev workflows).
+  - **AppContainer mode:** the sandboxed workload runs in a **unique per-session AppContainer** using a **restricted token** at **low integrity**. The AppContainer receives access only to session objects, explicit overlay/mount paths, and broker-approved handles. If a process bypasses hooks and issues direct `Nt*` calls, it still fails to reach real host resources because the AppContainer token has not been granted direct access.
+
+- In AppContainer mode, the sandbox must avoid broad grants such as `ALL APPLICATION PACKAGES`, wide-open named pipes, global loopback exemptions, or persistent ACL edits to user directories. Access should be granted narrowly to the **session AppContainer SID** and only for the lifetime of the session.
+
+---
+
+## 3) Windows prerequisites
+
+- A **currently supported and patched** Windows client or server release. Windows 11 is the primary target for local developer workflows.
+
+- **AppContainer** support available for desktop apps, including `CreateAppContainerProfile`, `DeriveAppContainerSidFromAppContainerName`, `UpdateProcThreadAttribute`, and `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`.
+
+- **WinFsp** installed and usable for the AgentFS Windows adapter.
+
+- The **AgentFS Windows interpose shim** and **WinFsp adapter** available on the machine.
+
+- **WFP** available for per-session network policy. For the common case, rule installation may be delegated to a minimal Windows service running with appropriate rights.
+
+- Optional privileged helper/service available for:
+  - WFP rule installation/removal
+  - loopback alias provisioning or loopback exemption setup when enabled
+  - hidden mount setup that needs elevated filesystem plumbing
+  - optional container/VM support
+
+- Optional support components for advanced modes:
+  - ConPTY for interactive terminals
+  - QEMU or equivalent for VM mode
+  - WSL2 / Windows Containers / Hyper-V broker only when explicitly enabled
+
+---
+
+## 4) Isolation requirements (process view)
+
+Windows has no PID namespaces, mount namespaces, or general-purpose unprivileged syscall filter equivalent to Linux seccomp. Process isolation is therefore composed from several layers.
+
+### 4.1 Per-session AppContainer (kernel security boundary — AppContainer mode only)
+
+- In AppContainer mode, every sandbox session creates or reuses a **unique AppContainer profile** named with the session ID. In interpose mode, this section does not apply; isolation is provided by the interpose DLL and Job Object.
+
+- The launcher derives the AppContainer SID and starts the workload with `SECURITY_CAPABILITIES` attached through `STARTUPINFOEX` / `UpdateProcThreadAttribute`.
+
+- The default capability set is minimal:
+  - no network capability unless `--allow-network` is set
+  - no broad filesystem grants
+  - no access to host process objects except what is explicitly ACL'd for the session
+
+- The AppContainer is **ephemeral** at the sandbox level:
+  - profile created on launch
+  - associated storage and ACLs used only for the session
+  - best-effort deletion at teardown, with retry if handles remain open
+
+- Compatibility mode uses **standard AppContainer**. A stricter mode may be added later for CI or high-risk sessions, but the baseline design should not depend on packaging every tool as MSIX.
+
+### 4.2 Restricted token and integrity level
+
+- The launcher can create a **restricted token** (mandatory in AppContainer mode, optional but recommended in interpose mode):
+  - remove unnecessary privileges
+  - remove elevation/admin SIDs
+  - force a **low integrity** label
+
+- The workload must not have `SeDebugPrivilege`, `SeLoadDriverPrivilege`, or similar dangerous rights.
+
+- Any helper/service with elevated rights stays outside the sandbox and never hosts the workload.
+
+### 4.3 Job object as the session cohort and teardown anchor
+
+- All sandbox processes are placed in a **dedicated Job object**.
+
+- The Job object is responsible for:
+  - `KILL_ON_JOB_CLOSE` style deterministic teardown
+  - active-process limits
+  - memory and CPU limits
+  - optional I/O and network rate controls where supported
+  - session-wide accounting and observability
+
+- The Job object becomes the authoritative list of sandbox processes for teardown and for same-session policy checks.
+
+### 4.4 Interpose library for process APIs (developer illusion)
+
+The Windows shim provides the Linux-like UX where process tools appear to operate only on the current session.
+
+Hooked API families include:
+
+- **Enumeration:** `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, PSAPI enumeration, and `NtQuerySystemInformation(SystemProcessInformation)`.
+
+- **Process open/manipulation:** `OpenProcess`, `NtOpenProcess`, `TerminateProcess`, `DebugActiveProcess`, and related inspection helpers.
+
+- **Optional diagnostics:** functions that surface command lines, image paths, and process names.
+
+Behavior:
+
+- Results are filtered to processes in the same Job/AppContainer session cohort.
+
+- Cross-boundary `OpenProcess`, `TerminateProcess`, `DebugActiveProcess`, and similar operations fail with `ERROR_ACCESS_DENIED` or `ERROR_INVALID_PARAMETER` / `ESRCH`-style behavior chosen for the API.
+
+- If cohort state is unavailable, the shim **fails closed** rather than returning unfiltered host results.
+
+### 4.5 Process object DACLs as the enforcement backstop
+
+- Every sandbox process object is created with a DACL that grants debug/terminate/query rights to:
+  - the launching user (as needed)
+  - **AppContainer mode:** the **session AppContainer SID**
+  - **Interpose mode:** the session's Job Object identity (processes outside the Job cannot open session processes due to DACL restrictions)
+  - the sandbox supervisor/service if required for teardown
+
+- In AppContainer mode, each session uses a **different AppContainer SID**, so same-session debugging is allowed while cross-session access is denied by the kernel even if a caller bypasses the shim. In interpose mode, process DACLs provide defense-in-depth alongside the hook-based filtering.
+
+---
+
+## 5) Filesystem policy requirements
+
+### 5.1 Baseline
+
+- Present the host filesystem at its usual drive letters and paths to preserve developer muscle memory.
+
+- The Windows sandbox uses **AgentFS as the authoritative filesystem policy engine**. In interpose mode, the overlay root conceptually spans all relevant drive letters rather than a single Unix root.
+
+- **Workspace roots** receive full copy-on-write overlay semantics.
+
+- **Package-manager caches** and similar high-value warm directories are exposed at the same paths but are **overlay-backed by default**:
+  - existing host cache contents are readable immediately
+  - new writes go to the session upper layer
+  - changes are discarded at teardown
+
+- **Persistent writable carve-outs** are allowed only as an explicit opt-in for safe daemon-mediated stores or other narrowly justified cases.
+
+- Hidden **WinFsp KBP fallback mounts** exist only for correctness when FD forwarding is declined. They must be ACL'd so that only the session AppContainer can reach them.
+
+- The sandbox must never expose the real backstore or hidden fallback mounts in user-visible path reporting.
+
+### 5.2 Path classes
+
+The Windows local sandbox tightens the generic AgentFS capabilities into four practical classes:
+
+| Category | Default semantics in Windows local sandbox |
+| --- | --- |
+| **Workspace** | Full overlay, writable, session-local upper, discarded at teardown |
+| **Overlay-backed cache** | Read existing host data at same path; writes copy-up into session upper; discarded at teardown |
+| **Read-only passthrough** | Read-only host access after policy approval; returns duplicated read handles, not direct path grants |
+| **Persistent carve-out (opt-in)** | Explicit direct host read/write for daemon-mediated or otherwise approved safe stores |
+| **Blacklisted** | Always denied |
+
+### 5.3 Secrets & sensitive paths
+
+- Default-deny access to known sensitive locations such as:
+  - `%USERPROFILE%\.ssh`
+  - `%USERPROFILE%\.gnupg`
+  - cloud credential directories
+  - browser profile secrets
+  - DPAPI-protected secret stores unless explicitly brokered
+
+- Sensitive directories remain blocked even when the user selects a more relaxed static model.
+
+### 5.4 Dynamic read allow-list (default mode)
+
+- The default mode is **block until approved**.
+
+- Path-based operations are intercepted by the Windows hook set described in `Windows-FS-Hooks.md`, including at minimum:
+  - `CreateFileW`, `CreateFile2`, `NtCreateFile`, `NtOpenFile`
+  - attribute and enumeration APIs
+  - rename/delete/metadata APIs
+  - path reporting APIs such as `GetFinalPathNameByHandleW`
+
+- On first access to a non-allowed path:
+  1. the calling thread blocks in the shim
+  2. the shim sends a request to the supervisor/AgentFS server
+  3. the supervisor consults merged policy and prompts the human if needed
+  4. approval updates session policy immediately, without restarting the process
+
+- **Approve:**
+  - for workspace or overlay-backed cache paths, AgentFS opens/materializes the correct upper object and duplicates the resulting handle into the sandbox process
+  - for approved read-only passthrough paths, the broker duplicates a read handle rather than granting broad directory ACLs
+  - if FD forwarding is unavailable, the shim may fall back to a **hidden AgentFS/WinFsp mount**, never to the real host syscall path
+
+- **Deny:** return `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`.
+
+- **Critical invariant:** the shim must never fall back to real unhooked syscalls for covered operations. If the AgentFS server is unavailable, the operation fails.
+
+### 5.5 Static RO/overlay mode (opt-in)
+
+- Provide a read-only view with a configurable blacklist of sensitive directories and a configurable set of overlay-backed writable paths.
+
+- No interactive gating.
+
+- Intended for trusted or non-interactive workloads.
+
+### 5.6 Windows-specific path correctness requirements
+
+Windows path handling must normalize and preserve semantics for:
+
+- drive-letter paths (`C:\...`)
+- drive-relative paths (`C:foo`)
+- UNC paths
+- `\\?\` long paths and device paths
+- junctions and reparse points
+- case-preserving but case-insensitive lookup
+- 8.3 short names where enabled
+- alternate data streams (`path:stream`)
+
+The shim and AgentFS server must canonicalize these consistently before policy lookup and auditing.
+
+---
+
+## 6) Process & debugging requirements
+
+- Debugging is **enabled by default** but must be confined to **same-session processes only**.
+
+- Same-session debugging is enabled by the combination of:
+  - shared session AppContainer SID
+  - process object DACLs that grant debug rights to that SID
+  - hook-layer filtering so tools like debuggers and `tasklist`-style tools only see the session cohort
+
+- Cross-boundary debugging and signaling must fail, both at the shim layer and at the kernel security boundary.
+
+- `--no-debug` disables same-session debug rights by tightening process DACLs and denying relevant shim-mediated operations.
+
+- The supervisor, helper service, and AgentFS daemon remain outside the sandbox and must not be debug-attachable from inside it.
+
+---
+
+## 7) Networking requirements and localhost strategies
+
+### 7.1 Baseline networking policy
+
+- **Default:** no egress, no inbound.
+
+- The per-session AppContainer receives **no network capability** by default.
+
+- WFP installs per-session rules keyed to the session AppContainer SID at least at:
+  - `ALE_RESOURCE_ASSIGNMENT` (bind/resource allocation)
+  - `ALE_AUTH_LISTEN`
+  - `ALE_AUTH_CONNECT`
+  - `ALE_AUTH_RECV_ACCEPT`
+
+- `--allow-network` enables outbound networking, still subject to policy and auditing.
+
+- Inbound remains off unless explicitly configured.
+
+### 7.2 Localhost isolation strategies
+
+Because Windows has no network namespace for ordinary desktop processes, localhost semantics need an explicit per-session strategy.
+
+- **Strategy A — Fail with error (default):**
+  - each sandbox session receives a listening port window
+  - the launcher exposes `LISTENING_BASE_PORT` and optionally `LISTENING_PORT_COUNT`
+  - binds outside the window are denied with a clear error
+  - no rewrite occurs
+
+- **Strategy B — Rewrite to alternative port window:**
+  - the network hook library interposes `bind`, `connect`, Winsock equivalents, and relevant extension APIs
+  - attempts to use localhost are rewritten into a per-session mapped port range
+  - the port map is maintained by the supervisor and shared with the shim via a protected shared-memory object or named pipe
+  - WFP still enforces the resulting port window as a backstop
+
+- **Strategy C — Rewrite to per-session loopback alias (advanced):**
+  - a privileged helper pre-allocates a loopback alias for the session
+  - the hook layer rewrites localhost binds/connects to that alias
+  - WFP constrains use of the alias and associated port window
+  - use this only when device-level separation is specifically desired and the operational overhead is acceptable
+
+Notes:
+
+- Strategies B and C are mutually exclusive with A.
+
+- AppContainer loopback should remain **disabled by default**. If a strategy requires loopback, grant exemption only to the **session AppContainer** and remove it at teardown.
+
+- For non-localhost egress, the supervisor may later add domain/IP approval caching similar to macOS and Linux.
+
+---
+
+## 8) Package manager integration
+
+- The default rule is: **warm reads from the host, disposable writes in the session**.
+
+- For common developer caches (Cargo, npm, pip, NuGet, Gradle, etc.), use overlay-backed directories so that:
+  - the host cache contents are visible immediately
+  - writes stay session-local and are discarded
+
+- Persistent write access is reserved for explicit brokered cases such as daemon-mediated stores.
+
+- System-wide installers and package managers that require elevation or broad host mutation are denied by default. Examples include:
+  - machine-scope MSI installs
+  - admin-scoped `winget` flows
+  - Chocolatey or similar tools when they would escape the sandbox boundary
+
+- If support is added later, it should be via a **brokered installer service** with explicit approval and strict policy, not by giving the sandbox broad admin access.
+
+---
+
+## 9) Nested virtualization (optional capability)
+
+- **Containers inside the sandbox** are allowed only via an explicit toggle and must not expose the host Docker/Containerd named pipes or host control sockets.
+
+- Preferred model for advanced support:
+  - a brokered per-session runtime (for example, a dedicated WSL2 distro or Windows container environment)
+  - a session-scoped named pipe or control channel, not the host daemon endpoint
+
+- **VMs inside the sandbox** are allowed only via an explicit toggle:
+  - default to user-mode networking where possible
+  - keep VM images under session-approved storage
+  - Hyper-V acceleration is opt-in and should be surfaced as an increased trust/attack-surface decision
+
+- None of these advanced modes may weaken the base guarantees for the default local sandbox profile.
+
+---
+
+## 10) Privilege model & hardening
+
+### 10.0 No-elevation default path and helper boundary
+
+- The normal launch path should work **without elevation** for:
+  - per-session AppContainer profile creation
+  - restricted token setup
+  - Job object creation and assignment
+  - ConPTY setup
+  - AgentFS interpose launch and control-plane communication
+
+- A **minimal Windows service** (or an extension of the existing privileged daemon model) is used only when necessary for:
+  - WFP rule installation/removal
+  - loopback alias setup or teardown
+  - session-specific loopback exemptions
+  - hidden mount plumbing that cannot be done unprivileged
+  - advanced container/VM features
+
+- The privileged helper/service must never run the target workload. It performs setup, returns handles/IDs, and remains outside the sandbox.
+
+### 10.1 Token and object hardening
+
+- Use `CreateRestrictedToken` (or equivalent token-hardening flow) before launch.
+
+- Launch at **low integrity** inside the AppContainer.
+
+- Create all named pipes, shared memory objects, events, hidden mounts, and temp roots with DACLs scoped to:
+  - the user SID as needed
+  - the session AppContainer SID
+  - the supervisor/service as needed
+
+- Do not grant `Everyone`, `Authenticated Users`, or `ALL APPLICATION PACKAGES` broader access than necessary.
+
+### 10.2 Filesystem/backstore hardening
+
+- The sandboxed AppContainer must not be granted blanket access to the real host filesystem.
+
+- It may be granted access only to:
+  - hidden AgentFS/WinFsp fallback mounts
+  - session temp/state roots
+  - explicit persistent carve-outs when configured
+  - session control endpoints
+
+- The real host paths remain inaccessible unless a broker duplicates an approved handle or the path is an explicit carve-out.
+
+---
+
+## 11) Resource governance & quotas
+
+- Place all sandbox processes in a dedicated **Job object** with limits for:
+  - active process count
+  - memory
+  - CPU rate or weight
+  - optional I/O rate control where supported
+  - optional network rate control where supported
+
+- The launcher/supervisor should surface live usage metrics to the UI and logs.
+
+- Fork-bomb style behavior must be contained by the job’s active-process limits and deterministic kill-on-close behavior.
+
+---
+
+## 12) Policy, supervisor & audit
+
+- The supervisor remains outside the sandbox and is responsible for:
+  - interactive approval prompts
+  - merged policy evaluation (org -> project -> user -> session)
+  - LRU caches / TTLs to reduce prompt noise
+  - append-only audit logs for decisions and significant actions
+
+- Non-interactive sessions default to deny.
+
+- The audit log should include session ID, AppContainer SID, process ID, executable, operation, normalized path or network tuple, decision, latency, and persistence scope.
+
+---
+
+## 13) CLI & configuration defaults (Windows)
+
+- **Defaults:**
+  - Mode = **Secure-Dynamic**
+  - Debugging = **enabled** (same-session only)
+  - Internet egress = **disabled**
+  - Containers/VMs = **disabled**
+  - Localhost strategy = **fail with error**
+  - AppContainer mode = **standard AppContainer**
+
+- **Representative toggles:**
+  - `--sandbox-mode <interpose|appcontainer>` (default: interpose)
+  - `--mode <dynamic|static>`
+  - `--no-debug`
+  - `--allow-network`
+  - `--network-strategy <fail|rewire-port|rewire-loopback>`
+  - `--listening-base-port <port>`
+  - `--listening-port-count <n>`
+  - `--listening-loopback <ip>`
+  - `--rw <PATH>` for explicit persistent carve-outs
+  - `--overlay <PATH>` for discardable writable overlays
+  - `--blacklist <PATH>`
+  - `--containers`
+  - `--vm`
+  - `--allow-hyperv`
+  - `--appcontainer-mode <standard|strict>` (only relevant in AppContainer mode)
+
+- Config files remain layered at user, project, and organization scope.
+
+---
+
+## 14) Acceptance criteria (Windows)
+
+- Filesystem policy verified:
+  - writes outside approved overlay/carve-out areas fail
+  - sensitive paths are unreadable without approval
+  - dynamic approvals block/unblock correctly
+  - static mode honors blacklists and overlays
+  - cache paths preserve host warm reads while discarding sandbox writes at teardown
+
+- Process isolation verified:
+  - host and other-session processes are hidden or inaccessible
+  - same-session signals/debugging work when enabled
+  - cross-session and host process manipulation fails even if direct `Nt*` APIs are used
+
+- Networking isolation verified:
+  - default no egress/no inbound
+  - `--allow-network` enables outbound only under policy
+  - localhost strategies behave as configured and avoid port collisions
+
+- Resource governance verified:
+  - process, memory, and CPU limits are enforced
+  - teardown kills the whole job tree
+
+- CLI end-to-end verified:
+  - launch, approve, deny, persist, attach, and teardown leave no residue (filters, profiles, mounts, handles, temp dirs)
+
+---
+
+## 15) Design & mechanics — architecture
+
+### Components
+
+- **CLI / launcher (Rust, user process):** parses config, creates session ID, prepares ConPTY or stdio plumbing, creates AppContainer profile, launches the sandboxed process, and talks to the supervisor.
+
+- **AgentFS server and WinFsp adapter:** provide overlay semantics, hidden fallback mounts, branch management, handle brokering, and path-policy enforcement.
+
+- **Windows interpose shim:** hooks filesystem, process, and optionally networking APIs in the sandboxed process tree.
+
+- **Supervisor:** manages prompts, policy stores, audit logs, and session state.
+
+- **Privileged Windows service (minimal):** installs/removes WFP rules, manages advanced loopback or mount plumbing, and optionally brokers advanced container/VM features.
+
+### High-level flow
+
+1. CLI resolves config (defaults + user/project/org policy) and determines workspace roots, overlay-backed cache roots, and optional persistent carve-outs.
+
+2. CLI asks AgentFS to create a session branch and prepare any hidden fallback mount roots needed for Windows KBP fallback.
+
+3. CLI creates a **unique AppContainer profile** for the session and derives the AppContainer SID.
+
+4. CLI creates the Job object, session state objects (shared memory / named pipes / events), and ConPTY or stdio handles.
+
+5. If needed, the privileged service installs per-session WFP rules and optional loopback alias/exemption configuration keyed to the AppContainer SID.
+
+6. CLI launches the target process suspended with:
+   - `SECURITY_CAPABILITIES`
+   - the restricted token / low-integrity policy
+   - shim injection configuration
+   - environment variables for session state and localhost strategy
+
+7. CLI assigns the process to the Job object, finalizes ACLs for process objects and session objects, then resumes execution.
+
+8. The shim intercepts filesystem/process/network APIs and consults AgentFS and the supervisor as needed.
+
+9. On teardown, the launcher closes the Job object, removes WFP rules, tears down loopback configuration, deletes the AppContainer profile, removes hidden mounts, and clears session state.
+
+---
+
+## 16) AgentFS + AppContainer integration
+
+- The Windows sandbox uses **AgentFS for semantics** and **AppContainer for the security boundary**.
+
+- Full-filesystem overlay means the shim must mediate all covered path operations for all relevant drive letters.
+
+- AgentFS returns real handles using `DuplicateHandle`:
+  - upper handles for workspace/overlay-backed paths
+  - host read-only handles for approved passthrough reads
+  - host read-write handles only for explicit persistent carve-outs
+
+- If forwarding is unavailable, the only acceptable fallback is a **hidden AgentFS/WinFsp mount** ACL'd to the session AppContainer SID.
+
+- `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path.
+
+---
+
+## 17) Dynamic read allow-list — implementation (Windows)
+
+- The shim intercepts the path/metadata families described in `Windows-FS-Hooks.md`.
+
+- For each request, the shim constructs a canonical path representation and sends `{session_id, pid, exe, cwd, op, path, flags}` to the AgentFS/supervisor control plane.
+
+- The calling thread waits synchronously.
+
+- On approval:
+  - AgentFS decides whether the path is workspace, overlay-backed cache, passthrough, persistent carve-out, or blacklisted
+  - AgentFS/broker opens the correct object and duplicates the handle into the sandbox process
+  - metadata and directory enumeration APIs are answered consistently with overlay state
+
+- On denial:
+  - return the Windows-native error for the API family (`ERROR_ACCESS_DENIED`, `STATUS_ACCESS_DENIED`, etc.)
+
+- Prompt coalescing should occur at directory granularity when appropriate.
+
+- Policy persistence takes effect immediately and without process restart.
+
+---
+
+## 18) Networking mechanics — WFP + rewrite library
+
+- WFP is the enforcement backstop and audit surface.
+
+- The rewrite library is the developer-illusion layer for localhost semantics.
+
+- Default behavior:
+  - no network capability in AppContainer
+  - WFP denies outbound and inbound
+
+- Allow-network behavior:
+  - grant the minimal network capability needed
+  - install WFP rules keyed to the AppContainer SID
+  - optionally consult supervisor policy for outbound endpoints in future milestones
+
+- Localhost strategies B and C use the hook library to rewrite APIs such as `bind`, `connect`, Winsock variants, and relevant extension APIs. WFP still verifies the rewritten tuple.
+
+---
+
+## 19) Port management
+
+- The supervisor allocates a non-overlapping port window per session.
+
+- For port-rewrite mode, the session maintains a protected map `{requested_port -> effective_port}`.
+
+- Conflicts with host daemons and other sessions are prevented by allocation from a reserved high-port pool.
+
+- Audit entries record both the requested tuple and the effective tuple.
+
+---
+
+## 20) Supervisor protocol (events relevant to Windows)
+
+Transport may be a named pipe, AF_UNIX socket, or another authenticated local IPC mechanism. Messages are newline-delimited JSON.
+
+Representative additions:
+
+- `event.fs_request { id, session_id, pid, exe, cwd, op, path, flags }`
+- `event.proc_request { id, session_id, pid, op, target_pid }`
+- `event.net_request { id, session_id, pid, exe, op: "connect|bind|listen|accept", addr, port, is_loopback }`
+- `cmd.approve { id, scope: "once|project|user|org", persist: bool }`
+- `cmd.deny { id }`
+- `event.audit { id, decision, scope, ts }`
+- `event.net_rewrite { pid, from: {addr,port}, to: {addr,port} }`
+
+Timeouts default to deny.
+
+---
+
+## 21) Logging & telemetry
+
+- Structured logs (JSON) for the launcher, AgentFS server, shim, WFP helper/service, and supervisor.
+
+- Metrics:
+  - approval latency and cache hit rate
+  - job object CPU/memory/process counters
+  - forwarded-handle vs hidden-mount fallback rates
+  - WFP decision counts
+  - teardown cleanup success/failure counts
+
+- Logs and metrics must be keyed by session ID and AppContainer SID for debugging and audits.
+
+---
+
+## 22) Test harness (mechanics-focused)
+
+- **Bootstrap:** AppContainer profile lifecycle, restricted-token launch, Job-object kill-on-close, ConPTY plumbing.
+
+- **Filesystem:** hook coverage, no real-syscall fallback, hidden KBP fallback correctness, ADS/share/delete semantics, path-leak prevention.
+
+- **Dynamic policy:** block/unblock/deny, persistence precedence, prompt coalescing, non-interactive default-deny.
+
+- **Process:** enumeration filtering, same-session debug only, host-process access denial, direct `NtOpenProcess` denial.
+
+- **Network:** WFP enforcement, localhost fail mode, port rewrite mode, optional loopback alias mode, inbound default-deny.
+
+- **Resources/teardown:** memory/CPU/process limits, orphan cleanup, AppContainer profile deletion, filter removal.
+
+- **Advanced modes:** overlay-backed cache discard semantics, brokered package installs, containers/VMs only when explicitly enabled.

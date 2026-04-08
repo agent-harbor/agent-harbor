@@ -66,19 +66,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-
 
 ```powershell
 # Source into current shell
-. .\scripts\env.ps1
+. .\env.ps1
 
 # Execute one command with the DIY environment
-.\scripts\env.ps1 cargo build
+.\env.ps1 cargo build
 
 # Force refresh downloads
-.\scripts\env.ps1 --sync cargo --version
+.\env.ps1 --sync cargo --version
 
 # Verify Python runtime
-.\scripts\env.ps1 python --version
+.\env.ps1 python --version
 
 # Run garbage collection (keeps current + recent rollback versions)
-.\scripts\env.ps1 --gc cargo --version
+.\env.ps1 --gc cargo --version
 ```
 
 ### Git Bash usage
@@ -118,6 +118,8 @@ source ./scripts/windows-devenv/env.sh
   intent with local/system hooks and is used by Windows `just` targets.
 - DIY installs a pinned LLVM/Clang toolchain from upstream releases and
   prepends it to `PATH` (`CC`/`CXX` default to `clang-cl`).
+- DIY installs the WinFsp driver (required for AgentFS filesystem
+  hosting). The MSI installation triggers a UAC elevation prompt.
 - Default install root is shared across worktrees:
   `%LOCALAPPDATA%\agent-harbor\windows-diy`.
 - To use a non-default install root in PowerShell, set
@@ -201,7 +203,7 @@ the AgentFS mount:
 
 ```powershell
 $env:AGENTFS_CONTROL_PATH = "X:\.agentfs\control"
-.\scripts\env.ps1 -Command "cargo test -p ah-fs-snapshots provider_core_behavior_agentfs_windows --no-default-features --features agentfs,git -- --nocapture"
+.\env.ps1 -Command "cargo test -p ah-fs-snapshots provider_core_behavior_agentfs_windows --no-default-features --features agentfs,git -- --nocapture"
 ```
 
 If `AGENTFS_CONTROL_PATH` is unset, the test probes

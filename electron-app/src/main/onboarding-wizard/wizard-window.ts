@@ -198,6 +198,19 @@ export function setupWizardIpcHandlers(): void {
     },
   );
 
+  // Enable FSKit extension via REST API
+  ipcMain.handle('wizard:enable-fskit', async () => {
+    try {
+      return await apiClient.enableFskit();
+    } catch (error) {
+      console.error('[wizard] Failed to enable FSKit extension:', error);
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    }
+  });
+
   // Update FSKit activation status
   ipcMain.handle('wizard:fskit-activated', async (_, activated: boolean) => {
     try {

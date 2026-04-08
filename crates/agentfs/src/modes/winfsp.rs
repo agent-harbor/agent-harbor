@@ -310,6 +310,11 @@ mod winfsp_impl {
                         let _ = state.child.wait().await;
                     }
                 }
+
+                // Brief pause after process exit to let the WinFSP driver
+                // finish unmounting the volume, so the next test can reuse
+                // the drive letter without a stale mount conflict.
+                sleep(Duration::from_millis(500)).await;
             }
 
             Ok(())

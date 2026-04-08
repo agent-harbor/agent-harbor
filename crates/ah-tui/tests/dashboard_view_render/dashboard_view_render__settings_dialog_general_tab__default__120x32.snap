@@ -16,10 +16,10 @@ expression: snapshot
 ║  ╰───│   Font Style          Unicode                  Font rendering style                                      │ ──╯  ║
 ║──────│   High Contrast       Off                      Enhanced contrast for accessibility                       │ : all║
 ║      │   Activity Lines      3                        Number of activity lines per card                         │      ║
-║      │   Card Height         20                       Default height for task cards                             │      ║
-║      │   Dialog Style        Default                  Selection dialog display style                            │      ║
-║      │   Word Wrap           On                       Wrap long lines in text areas                             │      ║
-║      │   Workspace Terms     Menu                     Show suggestions menu for workspace term autocomplete     │      ║
+║ ╭Task│   Card Height         20                       Default height for task cards                             │ ───╮ ║
+║ │    │   Dialog Style        Default                  Selection dialog display style                            │    │ ║
+║ │    │   Word Wrap           On                       Wrap long lines in text areas                             │    │ ║
+║ ╰─● R│   Workspace Terms     Menu                     Show suggestions menu for workspace term autocomplete     │ ───╯ ║
 ║      │                                                                                                          │      ║
 ║      │   Use ← → to change values, Space to toggle, ↑ ↓ to navigate                                             │      ║
 ║      │                                                                                                          │      ║

@@ -41,20 +41,19 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DistinguishedName, Error as RustlsError};
 
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
+use ah_ipc::{BoxedIpcStream, IpcListener};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::Arc,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
-    net::UnixListener,
+    io::{ReadHalf, WriteHalf},
     process::ChildStdout,
     sync::{Mutex, RwLock, broadcast},
     time::Duration,
@@ -1263,6 +1262,11 @@ pub struct AccessPointArgs {
     /// Executor identity validation policy for incoming QUIC connections.
     #[command(flatten)]
     pub executor_policy: ExecutorPolicyArgs,
+
+    /// Filesystem snapshot provider for workspace isolation.
+    /// Use "disable" to skip workspace snapshotting (useful for tests).
+    #[arg(long = "fs-snapshots", value_enum, default_value_t = FsSnapshotsType::Auto)]
+    pub fs_snapshots: FsSnapshotsType,
 }
 
 impl AccessPointArgs {
@@ -1274,6 +1278,7 @@ impl AccessPointArgs {
     pub async fn run(self) -> Result<()> {
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
+        #[cfg(unix)]
         if uds.exists() {
             let _ = std::fs::remove_file(&uds);
         }
@@ -1283,9 +1288,13 @@ impl AccessPointArgs {
 
         debug!(?uds, agents = agents.len(), "access-point configured");
 
-        let listener = UnixListener::bind(&uds)
+        let listener = IpcListener::bind(&uds)
             .with_context(|| format!("bind ACP access point at {}", uds.display()))?;
-        let _ = std::fs::set_permissions(&uds, std::fs::Permissions::from_mode(0o600));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&uds, std::fs::Permissions::from_mode(0o600));
+        }
         info!("ACP access point listening on {}", uds.display());
 
         let agents = Arc::new(agents);
@@ -1395,24 +1404,27 @@ impl AccessPointArgs {
         }
     }
 
-    /// Run the ACP Unix socket listener loop
+    /// Run the ACP IPC listener loop
     async fn run_acp_loop(
         &self,
-        listener: UnixListener,
+        mut listener: IpcListener,
         agents: Arc<Vec<AgentDescriptor>>,
         idx: Arc<Mutex<usize>>,
         registry: SessionRegistry,
         agent_pool: AgentProcessPool,
     ) -> Result<()> {
+        let fs_snapshots = self.fs_snapshots;
         loop {
-            let (stream, _) = listener.accept().await?;
+            let stream = listener.accept().await?;
             let cmds = agents.clone();
             let idx = idx.clone();
             let registry = registry.clone();
             let pool = agent_pool.clone();
             tokio::spawn(async move {
                 debug!("accepted ACP client connection");
-                if let Err(err) = handle_connection(stream, cmds, idx, registry, pool).await {
+                if let Err(err) =
+                    handle_connection(stream, cmds, idx, registry, pool, fs_snapshots).await
+                {
                     warn!(?err, "access-point connection closed with error");
                 }
             });
@@ -2461,11 +2473,12 @@ async fn build_agent_descriptors(commands: Vec<AcpLaunchCommand>) -> Result<Vec<
 }
 
 async fn handle_connection(
-    stream: tokio::net::UnixStream,
+    stream: BoxedIpcStream,
     agents: Arc<Vec<AgentDescriptor>>,
     idx: Arc<Mutex<usize>>,
     registry: SessionRegistry,
     agent_pool: AgentProcessPool,
+    fs_snapshots: FsSnapshotsType,
 ) -> Result<()> {
     // Derive next agent in round-robin as default for sessions that do not
     // specify a prefixed model.
@@ -2476,17 +2489,26 @@ async fn handle_connection(
         cmd
     };
 
-    run_prefixed_proxy(stream, agents, default_agent, registry, agent_pool).await
+    run_prefixed_proxy(
+        stream,
+        agents,
+        default_agent,
+        registry,
+        agent_pool,
+        fs_snapshots,
+    )
+    .await
 }
 
 async fn run_prefixed_proxy(
-    stream: tokio::net::UnixStream,
+    stream: BoxedIpcStream,
     agents: Arc<Vec<AgentDescriptor>>,
     default_agent: AgentDescriptor,
     registry: SessionRegistry,
     agent_pool: AgentProcessPool,
+    fs_snapshots: FsSnapshotsType,
 ) -> Result<()> {
-    let (client_read, client_write) = stream.into_split();
+    let (client_read, client_write) = tokio::io::split(stream);
     let mut client_reader = FramedRead::new(client_read, LinesCodec::new());
     let mut client_writer = FramedWrite::new(client_write, LinesCodec::new());
 
@@ -2569,6 +2591,7 @@ async fn run_prefixed_proxy(
                 registry,
                 agent_pool,
                 init_params,
+                fs_snapshots,
             )
             .await
         }
@@ -2587,13 +2610,14 @@ async fn run_prefixed_proxy(
 #[allow(clippy::too_many_arguments)]
 async fn create_new_session(
     mut session_msg: Value,
-    client_reader: FramedRead<OwnedReadHalf, LinesCodec>,
-    mut client_writer: FramedWrite<OwnedWriteHalf, LinesCodec>,
+    client_reader: FramedRead<ReadHalf<BoxedIpcStream>, LinesCodec>,
+    mut client_writer: FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
     agents: Arc<Vec<AgentDescriptor>>,
     default_agent: AgentDescriptor,
     registry: SessionRegistry,
     agent_pool: AgentProcessPool,
     init_params: Value,
+    fs_snapshots: FsSnapshotsType,
 ) -> Result<()> {
     let session_id = session_msg.get("id").cloned().unwrap_or(json!(null));
     let session_params_readonly = session_msg.get("params").and_then(|v| v.as_object());
@@ -2606,7 +2630,7 @@ async fn create_new_session(
     let mut workspace_dir: Option<PathBuf> = None;
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
-        match prepare_workspace_with_fallback(&cwd_path, FsSnapshotsType::Auto, None, None).await {
+        match prepare_workspace_with_fallback(&cwd_path, fs_snapshots, None, None).await {
             Ok(prepared) => {
                 workspace_dir = Some(prepared.exec_path.clone());
                 // Point upstream agent at the isolated workspace.
@@ -2812,8 +2836,8 @@ async fn create_new_session(
 /// Join an existing session by subscribing to its broadcast channel
 async fn join_existing_session(
     session_msg: Value,
-    client_reader: FramedRead<OwnedReadHalf, LinesCodec>,
-    mut client_writer: FramedWrite<OwnedWriteHalf, LinesCodec>,
+    client_reader: FramedRead<ReadHalf<BoxedIpcStream>, LinesCodec>,
+    mut client_writer: FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
     registry: SessionRegistry,
 ) -> Result<()> {
     let request_id = session_msg.get("id").cloned().unwrap_or(json!(null));
@@ -3115,7 +3139,7 @@ fn rewrite_models_with_prefix(result: &mut Value, chosen_prefix: &str, agents: &
 }
 
 async fn send_parse_error(
-    client_writer: &mut FramedWrite<tokio::net::unix::OwnedWriteHalf, LinesCodec>,
+    client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
     id: Option<Value>,
     message: &str,
 ) -> Result<()> {
@@ -3132,7 +3156,7 @@ async fn send_parse_error(
 }
 
 async fn send_invalid_request(
-    client_writer: &mut FramedWrite<tokio::net::unix::OwnedWriteHalf, LinesCodec>,
+    client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
     id: Option<Value>,
     message: &str,
 ) -> Result<()> {
@@ -3284,6 +3308,7 @@ mod tests {
                 spiffe_server_id: None,
             },
             executor_policy: ExecutorPolicyArgs::default(),
+            fs_snapshots: FsSnapshotsType::Auto,
         };
 
         let result = args.load_fleet_config();
@@ -3311,6 +3336,7 @@ mod tests {
                 spiffe_server_id: None,
             },
             executor_policy: ExecutorPolicyArgs::default(),
+            fs_snapshots: FsSnapshotsType::Auto,
         };
 
         let result = args.load_fleet_config();

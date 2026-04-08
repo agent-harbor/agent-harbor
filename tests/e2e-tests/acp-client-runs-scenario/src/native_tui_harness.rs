@@ -1721,6 +1721,15 @@ impl NativeTuiHarnessBuilder {
             portpicker::pick_unused_port().unwrap_or(18090)
         });
 
+        // On Windows, always use the recorder wrapper to work around ConPTY EOF
+        // issues where the PTY reader returns immediately.  The `ah agent record`
+        // wrapper handles this with a direct spawn bypass.
+        let use_recorder = if cfg!(windows) {
+            true
+        } else {
+            self.use_recorder
+        };
+
         // Perform session seeding for agents that support it
         // If the scenario has historical events (before sessionStart), seed them
         let seeded_session_id = match self.agent_type {
@@ -1744,7 +1753,7 @@ impl NativeTuiHarnessBuilder {
             proxy_port,
             self.capture_terminal_output,
             seeded_session_id,
-            self.use_recorder,
+            use_recorder,
             self.ahr_output_file,
             self.task_manager_socket,
         ))
@@ -1876,8 +1885,14 @@ mod tests {
             .build()
             .await?;
 
-        // Verify recorder is disabled by default
-        assert!(!harness.is_using_recorder());
+        // On Unix, recorder is disabled by default.
+        // On Windows, recorder is always force-enabled (ConPTY workaround),
+        // but ahr_output_file remains None unless explicitly set by the builder.
+        if cfg!(windows) {
+            assert!(harness.is_using_recorder());
+        } else {
+            assert!(!harness.is_using_recorder());
+        }
         assert!(harness.ahr_output_file().is_none());
 
         Ok(())

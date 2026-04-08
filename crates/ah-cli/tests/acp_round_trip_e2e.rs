@@ -101,10 +101,6 @@ fn assert_round_trip_events(events: &[SessionEvent]) {
 /// Tests ACP round-trip produces expected JSON-normalized SessionEvents.
 #[test]
 fn acp_round_trip_json_normalized() {
-    if cfg!(windows) {
-        return;
-    }
-
     #[allow(deprecated)]
     let ah_bin = assert_cmd::cargo::cargo_bin("ah");
     #[allow(deprecated)]
@@ -171,6 +167,9 @@ fn acp_round_trip_json_normalized() {
 /// acp-client, which should include rendered messages from AgentMessageChunk events.
 #[test]
 fn acp_round_trip_recording() {
+    // On Windows, the passthrough recorder bypasses the PTY entirely (spawns
+    // the child directly with inherited stdio) and does NOT write an .ahr
+    // recording file. This test requires the PTY-based recording path.
     if cfg!(windows) {
         return;
     }

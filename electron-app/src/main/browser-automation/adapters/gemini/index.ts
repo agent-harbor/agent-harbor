@@ -261,6 +261,21 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
+    // Check for logged-out indicators FIRST — "Sign in" button is a strong
+    // negative signal and avoids false positives from Google infrastructure
+    // elements that exist on the page regardless of login state.
+    for (const selector of geminiAuthSelectors.loggedOut) {
+      try {
+        const element = await frame.$(selector);
+        if (element) {
+          return { status: 'not_authenticated' };
+        }
+      } catch {
+        // Selector might fail, continue checking
+        continue;
+      }
+    }
+
     // Check for logged-in indicators (Google Account)
     for (const selector of geminiAuthSelectors.loggedIn) {
       try {
@@ -269,19 +284,6 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
           // Try to extract username/email from the account area
           const username = await this.extractUsername(frame);
           return { status: 'authenticated', username };
-        }
-      } catch {
-        // Selector might fail, continue checking
-        continue;
-      }
-    }
-
-    // Check for logged-out indicators
-    for (const selector of geminiAuthSelectors.loggedOut) {
-      try {
-        const element = await frame.$(selector);
-        if (element) {
-          return { status: 'not_authenticated' };
         }
       } catch {
         // Selector might fail, continue checking
@@ -364,9 +366,6 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
-    // Generate a unique observer ID for this streaming session
-    const observerId = `gemini_observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-
     // Step 1: Type the prompt into the input field (contenteditable)
     await this.typeIntoInput(frame, prompt);
 
@@ -374,252 +373,140 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     await this.clickSubmit(frame);
 
     // Step 3: Yield 'started' event
-    const startedEvent: ChatStreamEvent = {
-      event: 'started',
-      timestamp: new Date(),
-    };
-    yield startedEvent;
+    yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
 
-    // Step 4: Set up MutationObserver on the response container
-    const containerSelector =
-      '[data-testid="response-container"], #messages, .conversation-main, [role="presentation"]';
-
-    await this.setupStreamingObserver(frame, containerSelector, observerId);
-
-    // Step 5: Poll for streaming events and yield text_delta events
+    // Step 4: Poll for the response using direct DOM scraping.
+    //
+    // Gemini's DOM is complex and doesn't reliably expose data-message-role
+    // attributes or a stop button that matches our selectors. Instead of a
+    // MutationObserver (which captures typing into the contenteditable and
+    // produces false positives), we poll extractLastResponseContent() and
+    // wait until the response stabilizes (no changes for 2 seconds).
     let lastContent = '';
+    let lastChangeTime = Date.now();
+    let responseAppeared = false;
+    // For deep research, use a much longer stability threshold since the
+    // response text may not change for minutes during the research phase.
+    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
+    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
 
     while (Date.now() - startTime < timeout) {
-      // Check if streaming has completed (stop button is gone)
-      const isCurrentlyStreaming = await this.isStreaming(frame);
+      const content = await this.extractLastResponseContent(frame);
 
-      // Poll for new text from the MutationObserver
-      const pollResult = await this.pollStreamingObserver(frame, observerId);
+      if (content && content !== prompt && !prompt.startsWith(content)) {
+        if (content !== lastContent) {
+          // New content appeared or existing content grew
+          const delta =
+            lastContent && content.startsWith(lastContent)
+              ? content.substring(lastContent.length)
+              : content;
 
-      // Process text content
-      for (const text of pollResult.text) {
-        if (text && text !== lastContent) {
-          let delta = text;
-          if (text.startsWith(lastContent)) {
-            delta = text.substring(lastContent.length);
+          if (!responseAppeared) {
+            // Clear any echoed prompt text — only yield from model response
+            responseAppeared = true;
           }
 
-          if (delta.trim() || delta.includes(' ')) {
-            const textDeltaEvent: ChatStreamEvent = {
-              event: 'text_delta',
-              content: delta,
-            };
-            yield textDeltaEvent;
+          if (delta.trim()) {
+            yield { event: 'text_delta', content: delta } as ChatStreamEvent;
           }
 
-          lastContent = text;
+          lastContent = content;
+          lastChangeTime = Date.now();
+        } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
         }
-      }
-
-      // If streaming has stopped, do one final poll and exit
-      if (!isCurrentlyStreaming) {
-        const finalPoll = await this.pollStreamingObserver(frame, observerId);
-        for (const text of finalPoll.text) {
-          if (text && text !== lastContent) {
-            let delta = text;
-            if (text.startsWith(lastContent)) {
-              delta = text.substring(lastContent.length);
-            }
-            if (delta.trim() || delta.includes(' ')) {
-              const textDeltaEvent: ChatStreamEvent = {
-                event: 'text_delta',
-                content: delta,
-              };
-              yield textDeltaEvent;
-            }
-            lastContent = text;
-          }
-        }
+      } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
+        // No response appeared within the grace period — give up
         break;
       }
 
-      // Wait before next poll
+      if (responseAppeared) {
+        const streaming = await this.isStreaming(frame);
+        if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
+        }
+      }
+
       await new Promise(resolve => setTimeout(resolve, GeminiAdapter.STREAMING_POLL_INTERVAL_MS));
     }
-
-    // Clean up the observer
-    await this.cleanupStreamingObserver(frame, observerId);
 
     // Calculate duration
     const durationMs = Date.now() - startTime;
 
-    // Step 6: Yield 'completed' event
-    const completedEvent: ChatStreamEvent = {
-      event: 'completed',
-      durationMs,
-    };
-    yield completedEvent;
+    // Step 5: Yield 'completed' event
+    yield { event: 'completed', durationMs } as ChatStreamEvent;
   }
 
   /**
-   * Set up a MutationObserver in the page to capture streaming text changes.
+   * Extract the last model response directly from the DOM.
+   * Used as a fallback when the MutationObserver doesn't capture content,
+   * for example when Gemini renders the response without triggering
+   * the specific mutations we observe.
    *
-   * @param frame - The Playwright Frame to inject the observer into
-   * @param containerSelector - CSS selector for the response container
-   * @param observerId - Unique identifier for this observer instance
+   * @param frame - The Playwright Frame containing the Gemini UI
+   * @returns The text content of the last model response, or empty string
    */
-  private async setupStreamingObserver(
-    frame: Frame,
-    containerSelector: string,
-    observerId: string,
-  ): Promise<void> {
-    await frame.evaluate(
-      ({ selector, id }) => {
-        type ObserverStore = Record<string, unknown>;
-        const win = window as unknown as { __geminiObserverStore?: ObserverStore };
-        if (!win.__geminiObserverStore) {
-          win.__geminiObserverStore = {};
+  private async extractLastResponseContent(frame: Frame): Promise<string> {
+    return frame.evaluate(() => {
+      // Strategy 1: Look for markdown content within model response turns.
+      // Gemini renders model responses with markdown-rendered content inside
+      // elements with class names containing "markdown" or within message
+      // containers that have model role indicators.
+      const markdownSelectors = [
+        // Gemini's rendered markdown content area
+        '[data-message-role="model"] .markdown',
+        '[data-message-role="model"] [class*="markdown"]',
+        '[data-message-role="model"] [class*="response-content"]',
+        // The model turn's inner content (avoid outer UI labels)
+        'message-content[data-message-author-role="model"]',
+        '.model-response-text',
+      ];
+      for (const sel of markdownSelectors) {
+        const elements = document.querySelectorAll(sel);
+        if (elements.length > 0) {
+          const last = elements[elements.length - 1];
+          const text = last.textContent?.trim();
+          if (text) return text;
         }
-        const store = win.__geminiObserverStore;
+      }
 
-        // Find the container to observe
-        const container = document.querySelector(selector);
-        if (!container) {
-          store[id] = { text: [], research: [] };
-          store[`${id}_stop`] = () => {};
-          return;
+      // Strategy 2: Find the last model turn container and extract only
+      // the inner content, skipping header/label elements.
+      const modelTurns = document.querySelectorAll('[data-message-role="model"]');
+      if (modelTurns.length > 0) {
+        const lastTurn = modelTurns[modelTurns.length - 1];
+        // Try to find the content area within the turn, skipping labels
+        const contentArea =
+          lastTurn.querySelector('[class*="content"]') ||
+          lastTurn.querySelector('[class*="text"]') ||
+          lastTurn.querySelector('p') ||
+          lastTurn.querySelector('div > div');
+        if (contentArea) {
+          const text = contentArea.textContent?.trim();
+          if (text) return text;
         }
-
-        // Arrays to collect events
-        const events = {
-          text: [] as string[],
-          research: [] as unknown[],
-        };
-        store[id] = events;
-
-        // Create the MutationObserver
-        const observer = new MutationObserver(mutations => {
-          for (const mutation of mutations) {
-            if (mutation.type === 'childList') {
-              for (const node of mutation.addedNodes) {
-                if (node.nodeType === Node.ELEMENT_NODE) {
-                  const element = node as Element;
-
-                  // Check for model/assistant message
-                  if (element.getAttribute('data-message-role') === 'model') {
-                    const text = element.textContent || '';
-                    if (text) {
-                      events.text.push(text);
-                    }
-                  }
-
-                  // Check if it contains a model message
-                  const modelMsg = element.querySelector?.('[data-message-role="model"]');
-                  if (modelMsg) {
-                    const text = modelMsg.textContent || '';
-                    if (text) {
-                      events.text.push(text);
-                    }
-                  }
-
-                  // Check for research plan steps
-                  const researchStep = element.querySelector?.('[data-testid="research-step"]');
-                  if (researchStep) {
-                    events.research.push({
-                      type: 'step',
-                      content: researchStep.textContent || '',
-                    });
-                  }
-                }
-
-                // Handle text nodes added directly
-                if (node.nodeType === Node.TEXT_NODE) {
-                  const text = node.textContent || '';
-                  if (text) {
-                    events.text.push(text);
-                  }
-                }
-              }
-            } else if (mutation.type === 'characterData') {
-              const text = mutation.target.textContent || '';
-              if (text) {
-                events.text.push(text);
-              }
-            }
-          }
-        });
-
-        // Observe the container with all relevant mutation types
-        observer.observe(container, {
-          childList: true,
-          subtree: true,
-          characterData: true,
-        });
-
-        // Store the stop function for cleanup
-        store[`${id}_stop`] = () => observer.disconnect();
-      },
-      { selector: containerSelector, id: observerId },
-    );
-  }
-
-  /**
-   * Poll the streaming observer for new content.
-   *
-   * @param frame - The Playwright Frame containing the observer
-   * @param observerId - Unique identifier for the observer instance
-   * @returns Poll result with text and research events
-   */
-  private async pollStreamingObserver(
-    frame: Frame,
-    observerId: string,
-  ): Promise<{
-    text: string[];
-    research: Array<{ type: string; content: string }>;
-  }> {
-    const result = await frame.evaluate(id => {
-      type ObserverStore = Record<string, unknown>;
-      const win = window as unknown as { __geminiObserverStore?: ObserverStore };
-      const store = win.__geminiObserverStore;
-      if (!store) {
-        return { text: [], research: [] };
+        // Fallback: use the full turn text but it may include labels
+        const text = lastTurn.textContent?.trim();
+        if (text) return text;
       }
-      const events = store[id] as { text: string[]; research: unknown[] } | undefined;
-      if (!events) {
-        return { text: [], research: [] };
-      }
-      // Copy and clear the arrays
-      const result = {
-        text: [...events.text],
-        research: [...events.research],
-      };
-      events.text.length = 0;
-      events.research.length = 0;
-      return result;
-    }, observerId);
 
-    return {
-      text: result.text,
-      research: result.research as Array<{ type: string; content: string }>,
-    };
-  }
+      // Strategy 3: Broad fallback — find the last substantial text block
+      // that looks like a response (not a UI control).
+      const candidates = document.querySelectorAll(
+        '[class*="response"] p, [class*="model"] p, [class*="answer"] p, [class*="markdown"] p',
+      );
+      if (candidates.length > 0) {
+        // Collect all paragraph text from the last response area
+        const texts: string[] = [];
+        for (const el of candidates) {
+          const t = el.textContent?.trim();
+          if (t) texts.push(t);
+        }
+        if (texts.length > 0) return texts.join('\n');
+      }
 
-  /**
-   * Clean up the streaming observer.
-   *
-   * @param frame - The Playwright Frame containing the observer
-   * @param observerId - Unique identifier for the observer instance
-   */
-  private async cleanupStreamingObserver(frame: Frame, observerId: string): Promise<void> {
-    await frame.evaluate(id => {
-      type ObserverStore = Record<string, unknown>;
-      const win = window as unknown as { __geminiObserverStore?: ObserverStore };
-      const store = win.__geminiObserverStore;
-      if (!store) {
-        return;
-      }
-      const stopFn = store[`${id}_stop`] as (() => void) | undefined;
-      if (stopFn) {
-        stopFn();
-      }
-      store[id] = undefined;
-      store[`${id}_stop`] = undefined;
-    }, observerId);
+      return '';
+    });
   }
 
   /**
@@ -1003,16 +890,126 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     query: string,
     options?: GeminiResearchOptions,
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
-    // Activate Deep Research mode
-    const researchToggle = await frame.$(geminiResearchSelectors.toggle);
-    if (!researchToggle) {
-      throw ChatError.elementNotFound('Deep Research toggle', geminiResearchSelectors.toggle);
+    // Activate Deep Research mode.
+    // In the current Gemini UI, Deep Research is accessed via:
+    // 1. Click "Tools" button at the bottom of the prompt area
+    // 2. Select "Deep Research" from the popup menu
+    const page = frame.page();
+    let toggled = false;
+
+    // Strategy 1: Click "Tools" button then "Deep Research" menu item
+    const toolsSelectors = [
+      'button:has-text("Tools")',
+      'button[aria-label="Tools"]',
+      '[role="button"]:has-text("Tools")',
+    ];
+
+    for (const toolsSel of toolsSelectors) {
+      const toolsBtn = await frame.$(toolsSel);
+      if (toolsBtn) {
+        await toolsBtn.click();
+        await page.waitForTimeout(500);
+
+        // Now find "Deep Research" in the popup menu
+        const menuSelectors = [
+          'text=Deep Research',
+          'text=Deep research',
+          '[role="menuitem"]:has-text("Deep Research")',
+          '[role="option"]:has-text("Deep Research")',
+          'button:has-text("Deep Research")',
+        ];
+
+        for (const menuSel of menuSelectors) {
+          try {
+            const menuItem = await frame.$(menuSel);
+            if (menuItem && (await menuItem.isVisible())) {
+              await menuItem.click();
+              await page.waitForTimeout(500);
+              toggled = true;
+              break;
+            }
+          } catch {
+            // Selector might not be valid, skip
+          }
+        }
+
+        if (toggled) break;
+
+        // Menu didn't have "Deep Research" — try finding it via evaluate
+        // to avoid matching sidebar text
+        const clickResult = await frame.evaluate(() => {
+          const allEls = document.querySelectorAll('*');
+          for (const el of allEls) {
+            const text = el.textContent?.trim();
+            if (text && /^Deep [Rr]esearch$/.test(text) && el.children.length === 0) {
+              const rect = (el as HTMLElement).getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                (el as HTMLElement).click();
+                return 'clicked';
+              }
+            }
+          }
+          return 'not-found';
+        });
+
+        if (clickResult === 'clicked') {
+          await page.waitForTimeout(500);
+          toggled = true;
+          break;
+        }
+
+        // Close the menu if nothing was found
+        await page.keyboard.press('Escape');
+      }
     }
 
-    await researchToggle.click();
+    // Strategy 2: Direct toggle selectors (older UI)
+    if (!toggled) {
+      const directSelectors = [
+        geminiResearchSelectors.toggle,
+        'button:has-text("Deep Research")',
+        '[data-testid*="deep-research"]',
+      ];
 
-    // Wait a moment for the mode to activate
-    await frame.page()?.waitForTimeout(200);
+      for (const sel of directSelectors) {
+        const el = await frame.$(sel);
+        if (el) {
+          await el.click();
+          await page.waitForTimeout(200);
+          toggled = true;
+          break;
+        }
+      }
+    }
+
+    if (!toggled) {
+      // Include diagnostic info in the error for debugging
+      const diagElements = await frame
+        .evaluate(() => {
+          const btns = Array.from(
+            document.querySelectorAll('button, [role="button"], [role="menuitem"]'),
+          );
+          return btns.slice(0, 25).map(b => {
+            const text = b.textContent?.trim().substring(0, 50) || '';
+            const ariaLabel = b.getAttribute('aria-label') || '';
+            return `${b.tagName}[${ariaLabel}]:${text}`;
+          });
+        })
+        .catch(() => [] as string[]);
+      throw ChatError.elementNotFound(
+        'Deep Research toggle',
+        `Tried Tools → Deep Research menu and direct selectors. Elements: ${JSON.stringify(diagElements)}`,
+      );
+    }
+
+    // Take a screenshot to verify deep research mode is active
+    try {
+      await frame
+        .page()
+        .screenshot({ path: '/tmp/gemini-deep-research-toggle.png', fullPage: false });
+    } catch {
+      /* ignore screenshot errors */
+    }
 
     const timeout = options?.maxDurationMs ?? 300000; // Default 5 minutes for research
 
@@ -1030,7 +1027,7 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     yield researchPlanEvent;
 
     // Delegate to standard submitPrompt for streaming
-    for await (const event of this.submitPrompt(frame, query, { timeout })) {
+    for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
       yield event;
     }
   }

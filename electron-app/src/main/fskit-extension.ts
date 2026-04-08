@@ -2,20 +2,19 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * FSKit Extension Activation Helper for macOS Electron app.
+ * FSKit Extension Enablement Helper for macOS Electron app.
  *
- * On first launch from /Applications, this module automatically triggers
- * FSKit extension activation by invoking `ah system activate-extensions`.
- * This ensures the AgentHarborFS extension appears in System Settings and
- * can be enabled by the user.
+ * On first launch from /Applications, this module automatically enables
+ * the FSKit extension by calling the `ah` REST API endpoint which writes
+ * to the enabledModules plist and signals fskit_agent to reload.
  *
- * The activation is performed only once per installation to avoid redundant
- * system extension prompts on every app launch.
+ * No admin privileges or user interaction required.
+ *
+ * The enablement is performed only once per installation to avoid redundant
+ * API calls on every app launch.
  */
 
 import { app } from 'electron';
-import { spawn } from 'child_process';
-import { join } from 'path';
 import Store from 'electron-store';
 
 // ============================================================================
@@ -23,7 +22,7 @@ import Store from 'electron-store';
 // ============================================================================
 
 interface FskitExtensionConfig {
-  /** Whether we've already attempted activation for this installation */
+  /** Whether we've already attempted enablement for this installation */
   hasActivated: boolean;
 }
 
@@ -37,35 +36,17 @@ const configStore = new Store<FskitExtensionConfig>({
 });
 
 // ============================================================================
-// Helpers
-// ============================================================================
-
-/**
- * Resolve the path to the arch-specific system extension activator binary.
- *
- * electron-builder places extraResources in the app's `Resources/` directory.
- * We ship separate arm64 and x64 binaries and pick the one matching the
- * running process architecture.
- *
- * @returns Absolute path to the activator binary for the current architecture.
- */
-function resolveActivatorBinaryPath(): string {
-  const archSuffix = process.arch === 'arm64' ? 'arm64' : 'x64';
-  return join(process.resourcesPath, 'cli', `activate-system-extension-${archSuffix}`);
-}
-
-// ============================================================================
 // Public API
 // ============================================================================
 
 /**
- * Check conditions and, if appropriate, activate the FSKit extension.
+ * Check conditions and, if appropriate, enable the FSKit extension.
  *
  * This function is a no-op when any of the following is true:
  *   - The app is running in development mode (not packaged).
  *   - The platform is not macOS.
  *   - The app is not running from /Applications/.
- *   - Activation has already been attempted for this installation.
+ *   - Enablement has already been attempted for this installation.
  *
  * Safe to call on every launch -- it exits early when no action is needed.
  */
@@ -91,59 +72,54 @@ export async function checkAndActivateFskitExtension(): Promise<void> {
     return;
   }
 
-  // Check if we've already attempted activation
+  // Check if we've already attempted enablement
   const config = configStore.store;
   if (config.hasActivated) {
-    console.log('[fskit-extension] Skipping: extension activation already attempted');
+    console.log('[fskit-extension] Skipping: extension enablement already attempted');
     return;
   }
 
-  // Activate the extension
-  await activateExtension();
+  // Enable the extension via REST API
+  await enableExtension();
 }
 
 /**
- * Spawn the system extension activator utility to trigger FSKit extension activation.
+ * Enable the FSKit extension by calling the ah webui REST API.
  *
- * This runs non-blocking in the background. Success/failure is logged but
- * doesn't block app startup or show dialogs to the user.
+ * The API endpoint calls `enable_fskit_extension()` which writes the extension
+ * bundle ID to the enabledModules plist and signals fskit_agent to reload.
+ * No admin privileges or user interaction required.
  */
-async function activateExtension(): Promise<void> {
-  const activatorPath = resolveActivatorBinaryPath();
-  const extensionBundleId = 'com.agentharbor.AgentHarbor.AgentHarborFS';
+async function enableExtension(): Promise<void> {
+  console.log('[fskit-extension] Enabling FSKit extension via REST API');
 
-  console.log('[fskit-extension] Activating FSKit extension via:', activatorPath);
-  console.log('[fskit-extension] Extension bundle ID:', extensionBundleId);
-
-  // Mark as activated before spawning to avoid retry loops on rapid restart
+  // Mark as activated before calling to avoid retry loops on rapid restart
   configStore.set('hasActivated', true);
 
-  // Spawn the activation command
-  const child = spawn(activatorPath, [extensionBundleId], {
-    stdio: 'pipe',
-    detached: false,
-  });
+  try {
+    // The webui server runs on the default port; use the same default as WizardApiClient
+    const baseUrl = process.env.WEBUI_URL || 'http://localhost:3721';
+    const response = await fetch(`${baseUrl}/api/onboard/enable-fskit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
 
-  // Log output for debugging
-  child.stdout?.on('data', (data: Buffer) => {
-    console.log(`[fskit-extension stdout] ${data.toString().trim()}`);
-  });
-
-  child.stderr?.on('data', (data: Buffer) => {
-    console.error(`[fskit-extension stderr] ${data.toString().trim()}`);
-  });
-
-  child.on('error', error => {
-    console.error('[fskit-extension] Failed to spawn activation command:', error);
-  });
-
-  child.on('exit', (code, signal) => {
-    if (code === 0) {
-      console.log('[fskit-extension] Extension activation completed successfully');
-    } else {
+    if (!response.ok) {
       console.error(
-        `[fskit-extension] Extension activation exited with code ${code}, signal ${signal}`,
+        `[fskit-extension] REST API returned ${response.status}: ${response.statusText}`,
       );
+      return;
     }
-  });
+
+    const result = await response.json();
+    if (result.success) {
+      console.log(
+        `[fskit-extension] Extension enabled successfully (newly_enabled: ${result.newly_enabled}, activated: ${result.activated})`,
+      );
+    } else {
+      console.error('[fskit-extension] Enable failed:', result.error);
+    }
+  } catch (error) {
+    console.error('[fskit-extension] Failed to enable extension:', error);
+  }
 }

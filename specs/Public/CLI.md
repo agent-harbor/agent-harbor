@@ -1321,6 +1321,143 @@ NOTES
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
 
+#### ah browser-profiles
+
+```text
+ah browser-profiles [--json] <SUBCOMMAND>
+
+DESCRIPTION
+  Manage agent browser profiles — persistent browser data directories used by
+  `ah ask`, `ah research`, and `ah agent ask-expert` for headless browser
+  automation with pre-authenticated sessions.
+
+GLOBAL OPTIONS
+  --json    Emit machine-readable JSON for any subcommand output.
+```
+
+##### ah browser-profiles list
+
+```text
+ah browser-profiles list [--json]
+
+DESCRIPTION
+  List all agent browser profiles with their active AI service cookies and
+  creation date.
+```
+
+##### ah browser-profiles show
+
+```text
+ah browser-profiles show <NAME> [--json]
+
+DESCRIPTION
+  Show detailed info about a profile including per-service cookie verification
+  status (ChatGPT, Claude, Gemini, Grok).
+
+ARGUMENTS
+  NAME    Profile name (default: "default")
+```
+
+##### ah browser-profiles create
+
+```text
+ah browser-profiles create <NAME> [--import-from <BROWSER:PROFILE>]
+
+DESCRIPTION
+  Create a new empty browser profile with metadata. Optionally import cookies
+  from an installed browser in the same step.
+
+ARGUMENTS
+  NAME    Profile name (lowercase slug matching [a-z0-9][a-z0-9-_]{0,62})
+
+OPTIONS
+  --import-from <BROWSER:PROFILE>   Import cookies from an installed browser
+                                    (e.g. "Chrome:Default", "Firefox:default-release")
+```
+
+##### ah browser-profiles delete
+
+```text
+ah browser-profiles delete <NAME> [--force]
+
+DESCRIPTION
+  Delete a browser profile and all its browser data.
+
+ARGUMENTS
+  NAME    Profile name
+
+OPTIONS
+  --force, -f    Skip confirmation prompt
+```
+
+##### ah browser-profiles login
+
+```text
+ah browser-profiles login [--profile <NAME>] [--url <URL>] [--services <LIST>]
+
+DESCRIPTION
+  Open a visible (non-headless) Chromium browser window using the specified
+  agent profile's user data directory. The user logs in to AI services
+  interactively; cookies are persisted directly in the profile.
+
+OPTIONS
+  --profile <NAME>      Target agent profile (default: "default")
+  --url <URL>           Open a specific URL instead of the default start page
+  --services <LIST>     Open login pages for specific services (comma-separated:
+                        chatgpt, claude, gemini, grok)
+```
+
+##### ah browser-profiles import-cookies
+
+```text
+ah browser-profiles import-cookies [--profile <NAME>] [--from <BROWSER:PROFILE>]
+    [--services <LIST>] [--dry-run]
+
+DESCRIPTION
+  Import (or re-sync) AI service cookies from an installed system browser into
+  an agent profile. When run without --from, enters interactive mode: discovers
+  browsers with AI cookies and prompts for selection.
+
+OPTIONS
+  --profile <NAME>              Target agent profile (default: "default")
+  --from <BROWSER:PROFILE>     Source browser and profile (e.g. "Chrome:Default")
+  --services <LIST>            Only import cookies for specific services
+  --dry-run                    Show what would be imported without writing
+
+EXAMPLES
+  ah browser-profiles import-cookies
+  ah browser-profiles import-cookies --from "Chrome:Default" --profile work
+  ah browser-profiles import-cookies --services chatgpt,claude
+```
+
+##### ah browser-profiles copy-cookies
+
+```text
+ah browser-profiles copy-cookies --from <PROFILE> --to <PROFILE>
+    [--services <LIST>] [--dry-run]
+
+DESCRIPTION
+  Copy AI service cookies between two agent profiles. Both source and target
+  use Chromium storage.
+
+OPTIONS
+  --from <PROFILE>     Source agent profile name
+  --to <PROFILE>       Target agent profile name
+  --services <LIST>    Only copy cookies for specific services
+  --dry-run            Show what would be copied without writing
+```
+
+##### ah browser-profiles discover
+
+```text
+ah browser-profiles discover [--json]
+
+DESCRIPTION
+  Discover installed system browsers and show which profiles have AI service
+  cookies (ChatGPT, Claude, Gemini, Grok). Useful for debugging before running
+  import-cookies.
+```
+
 ```text
 `ah onboard`
 
@@ -1628,6 +1765,181 @@ ah acp --remote-server https://ah.example.com --daemonize=disabled
 
 # Bridge to REST server without daemon auto-start
 ah acp --remote-server staging --daemonize=disabled
+```
+
+### 9a) AI Ask & Research (`ah ask`, `ah research`)
+
+Top-level commands for querying AI services directly from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented).
+
+#### ah ask
+
+```text
+ah ask [OPTIONS] [QUESTION]
+
+SYNOPSIS
+  ah ask "What is Rust?"
+  ah ask --service claude "Explain monads"
+  ah ask --all "Compare Rust and Go"
+  ah ask --prompt-file question.md
+  cat brief.md | ah ask
+
+DESCRIPTION
+  Ask AI a question and get a quick answer. Queries browser-automated chat
+  services (ChatGPT, Claude, Gemini, Grok) or local agent CLIs. Supports
+  multi-provider fan-out, thinking level control, and JSON output.
+
+  Question input (precedence order, first match wins):
+    1. Positional argument: ah ask "What is Rust?"
+    2. --prompt-file <FILE>: for longer prepared questions
+    3. Stdin (piped): auto-detected when stdin is not a TTY
+
+  Default selection: picks the first service in the configured preference
+  list that has an authenticated browser profile.
+
+ARGUMENTS
+  QUESTION              The question to ask (optional if using --prompt-file or stdin)
+
+OPTIONS
+  --service <SERVICE>        Use specific service (chatgpt, claude, gemini, grok)
+  --all                      Fan out to ALL online chat services with profiles
+  --with-agents              Also query local agents with active credentials
+  --only-agents              Only query local agents (no browser services)
+  --include <SERVICES>       Restrict to named services/agents (comma-separated)
+  --exclude <SERVICES>       Skip named services/agents (comma-separated)
+  --allow-login              Allow services without authenticated profiles
+  --model <MODEL>            Request specific model (service-dependent)
+  --browser-profile <NAME>   Browser profile for auth
+  --timeout <SECONDS>        Per-service timeout (default: 120)
+  --stream                   Enable streaming output
+  --no-stream                Disable streaming output
+  --json                     JSON output mode
+  --browser-executable <PATH>  Direct Playwright (bypass Electron)
+
+  Thinking level flags (mutually exclusive):
+  --instant                  Fast response, no extended thinking (default)
+  --think                    Enable thinking / reasoning mode
+  --xthink                   Extra thinking: higher reasoning budget
+  --deep-think               Maximum reasoning depth
+
+CONFIGURATION
+  [ask]
+  service-preference = ["chatgpt", "claude", "gemini", "grok"]
+  agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+  timeout = 120
+  stream = true
+  thinking-level = "instant"
+  allow-login = false
+```
+
+```bash
+# Quick question
+ah ask "What is Rust?"
+
+# Use Claude with thinking
+ah ask --service claude --think "Prove sqrt(2) is irrational"
+
+# Fan out to all services, JSON output
+ah ask --all --json "What is the meaning of life?"
+
+# Pipe from file
+cat brief.md | ah ask --service chatgpt
+```
+
+#### ah research
+
+```text
+ah research [OPTIONS] [QUESTION]
+
+SYNOPSIS
+  ah research "Latest advances in quantum error correction"
+  ah research --all --topic "quantum-ec" --output-dir ./research/
+  ah research --prompt-file brief.md -o results.md
+
+DESCRIPTION
+  Deep research using AI. Same interface as `ah ask` but oriented toward
+  producing research documents: deep_research is enabled by default, longer
+  timeout (600s), auto-selects services that support deep research, and
+  supports batch file output with auto-generated filenames.
+
+ARGUMENTS
+  QUESTION              The research question (optional if using --prompt-file or stdin)
+
+OPTIONS
+  (All options from `ah ask` plus:)
+
+  Output file flags:
+  -o, --output <FILE>           Write response to a markdown file
+  --output-dir <DIR>            Directory for output files (default: current dir)
+  --topic <NAME>                Topic name for auto-generated filenames
+  --filename-template <TMPL>    Custom template: {topic}, {provider}, {model}, {date}, {timestamp}
+                                Default: "{topic}-{provider}.md"
+
+  Thinking level default: --deep-think (instead of --instant)
+
+CONFIGURATION
+  [research]
+  service-preference = ["chatgpt", "gemini", "claude", "grok"]
+  timeout = 600
+  stream = true
+  deep-research = true
+  thinking-level = "deep-think"
+  output-dir = "."
+  filename-template = "{topic}-{provider}.md"
+```
+
+```bash
+# Produce deep research docs from all available services
+ah research --all --topic "quantum-error-correction" --output-dir ./research/
+# Creates: ./research/quantum-error-correction-chatgpt.md
+#          ./research/quantum-error-correction-gemini.md
+#          ./research/quantum-error-correction-claude.md
+
+# Custom filename template
+ah research --all --topic "rust-async" \
+    --filename-template "{date}-{topic}-{provider}-{model}.md"
+
+# Single provider to file
+ah research --service gemini -o results.md "Compare RISC-V and ARM"
+```
+
+#### Multi-provider output format
+
+**Single provider**: Stream directly to stdout (same as ask-expert).
+
+**Multiple providers** (`--all`):
+
+```
+[ChatGPT] (gpt-4o, 3.2s)
+────────────────────────────────────────
+<response>
+
+[Claude] (claude-4-sonnet, 2.8s)
+────────────────────────────────────────
+<response>
+```
+
+**JSON mode** (`--json`):
+
+```json
+{
+  "question": "...",
+  "results": [
+    {
+      "provider": "chatgpt",
+      "content": "...",
+      "model": "gpt-4o",
+      "duration_ms": 3200,
+      "error": null
+    },
+    {
+      "provider": "claude",
+      "content": "...",
+      "model": "claude-4-sonnet",
+      "duration_ms": 2800,
+      "error": null
+    }
+  ]
+}
 ```
 
 ### 10) Agent Utilities (`ah agent ...`)
@@ -2701,7 +3013,7 @@ OPTIONS
                               to use instead of Electron. When specified, bypasses
                               Electron and uses Playwright directly with the browser.
                               Useful for testing without Electron or in CI/CD.
-                              Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var
+                              Overrides AH_AGENT_BROWSER_EXECUTABLE env var
                               and config file.
   --deep-research             Enable deep research mode. The chat service performs
                               more thorough research with multi-step web searches
@@ -2758,7 +3070,7 @@ ENVIRONMENT VARIABLES
                                     is not set
   AGENT_RESEARCH_TIMEOUT            Request timeout in seconds
   AGENT_RESEARCH_STREAM             Enable streaming output ("true" or "false")
-  AGENT_RESEARCH_BROWSER_EXECUTABLE Path to alternative browser executable
+  AH_AGENT_BROWSER_EXECUTABLE Path to alternative browser executable
   AGENT_RESEARCH_DEEP_RESEARCH      Enable deep research mode ("true" or "false")
 
 NOTES
@@ -2770,6 +3082,175 @@ NOTES
   - Deep research mode is only supported by ChatGPT and Gemini
   - Browser executable option supports Chromium-based browsers: Chromium, Chrome, Edge
 ```
+
+#### ah agent branch
+
+```text
+ah agent branch [SUBCOMMAND] [OPTIONS]
+
+DESCRIPTION
+  Interactive branch management for AgentFS filesystem branches. Creates,
+  enters, lists, and deletes branches. When invoked without a subcommand,
+  opens an interactive fuzzy selector to choose and enter an existing branch.
+
+  Branches provide isolated filesystem views (copy-on-write overlays) for
+  agent coding sessions. They are stackable with `ah agent sandbox` — enter
+  a branch first, then launch a sandbox inside the branch shell for full
+  process + filesystem isolation.
+
+SUBCOMMANDS
+  create    Create a new branch and optionally enter it
+  enter     Enter an existing branch (fuzzy select if no ID given)
+  list      List active branches
+  delete    Delete a branch and reclaim its storage
+
+GLOBAL OPTIONS
+  --mount <PATH>     AgentFS mount point (default: $XDG_RUNTIME_DIR/agentfs)
+```
+
+##### ah agent branch create
+
+```text
+ah agent branch create [SNAPSHOT_ID] [OPTIONS]
+
+DESCRIPTION
+  Create a new AgentFS branch, optionally from a specific snapshot. If no
+  snapshot ID is given, the most recent snapshot is used. By default, enters
+  the branch by spawning the user's $SHELL.
+
+OPTIONS
+  --name <NAME>              Human-readable name for the branch
+  --command <CMD...>         Command to run inside the branch (default: $SHELL)
+  --fs-snapshots <TYPE>      Filesystem snapshot provider override (for --dry-run)
+  --dry-run                  Report what kind of snapshot would be created without
+                             actually creating anything (provider, score, CoW support)
+  --no-enter                 Create the branch but don't enter it
+
+ARGUMENTS
+  SNAPSHOT_ID                Snapshot ID to branch from (default: most recent)
+```
+
+Examples:
+
+```bash
+# Create a branch from the latest snapshot and enter it
+ah agent branch create --name my-feature
+
+# Dry-run: see which provider would be used
+ah agent branch create --dry-run
+
+# Create a branch without entering it
+ah agent branch create --no-enter --name experiment
+```
+
+Exit codes:
+
+- 0 success (or dry-run report); non-zero on creation errors or missing snapshots.
+
+##### ah agent branch enter
+
+```text
+ah agent branch enter [BRANCH] [--] [COMMAND...]
+
+DESCRIPTION
+  Enter an existing AgentFS branch. If no branch ID or name is given, opens
+  an interactive fuzzy selector. Spawns $SHELL by default, or the specified
+  command. Sets the AH_BRANCH_ID environment variable in the spawned process
+  for integration with `ah agent sandbox`.
+
+ARGUMENTS
+  BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
+  COMMAND                    Command to run (default: $SHELL)
+```
+
+Examples:
+
+```bash
+# Interactive fuzzy-select a branch
+ah agent branch enter
+
+# Enter a specific branch by ID
+ah agent branch enter 0000000000000042
+
+# Enter a branch and run a specific command
+ah agent branch enter my-feature -- bash -c "make test"
+```
+
+Exit codes:
+
+- 0 success; non-zero on branch lookup failure or command exit code propagation.
+
+##### ah agent branch list
+
+```text
+ah agent branch list [OPTIONS]
+
+DESCRIPTION
+  List all active AgentFS branches.
+
+OPTIONS
+  --json                     Emit machine-readable JSON output
+```
+
+Examples:
+
+```bash
+ah agent branch list
+ah agent branch list --json
+```
+
+Exit codes:
+
+- 0 success; non-zero on communication errors with the AgentFS daemon.
+
+##### ah agent branch delete
+
+```text
+ah agent branch delete [BRANCH] [OPTIONS]
+
+DESCRIPTION
+  Delete an AgentFS branch and reclaim its storage. If no branch ID or name
+  is given, opens an interactive fuzzy selector. Prompts for confirmation
+  unless --yes is given.
+
+OPTIONS
+  -f, --force                Force deletion even if branch has bound processes
+  -y, --yes                  Skip confirmation prompt
+
+ARGUMENTS
+  BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
+```
+
+Examples:
+
+```bash
+# Interactive deletion with confirmation
+ah agent branch delete
+
+# Force-delete a specific branch
+ah agent branch delete my-feature --force --yes
+```
+
+Exit codes:
+
+- 0 success; non-zero on deletion errors.
+
+##### Stacking with ah agent sandbox
+
+Branches and sandboxes are designed to be stackable. The recommended workflow is:
+
+1. Enter a branch (provides filesystem isolation via CoW overlay):
+
+   ```bash
+   ah agent branch enter my-feature
+   ```
+
+2. Inside the branch shell, add process isolation:
+   ```bash
+   ah agent sandbox -- bash
+   ```
+
+The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
 
 - Filesystem (AgentFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.

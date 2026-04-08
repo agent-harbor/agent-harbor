@@ -10,6 +10,10 @@ function Get-DefaultInstallRoot {
     return $envInstallRoot.Trim()
   }
 
+  if (Test-Path "D:\") {
+    return "D:\blocksense-dev-deps"
+  }
+
   $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
   if ([string]::IsNullOrWhiteSpace($localAppData)) {
     throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
@@ -23,4 +27,4 @@ if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
 }
 
 $env:WINDOWS_DIY_INSTALL_ROOT = $InstallRoot
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "env.ps1")
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "..\env.ps1")

@@ -625,6 +625,13 @@
         cp ${ah-fs-snapshots-daemon-musl}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
       '';
 
+      # Portable llm-api-proxy binary for non-Nix Linux systems
+      # Uses the musl static build for maximum portability.
+      llm-api-proxy-portable = pkgs.runCommand "llm-api-proxy-portable" { } ''
+        mkdir -p $out/bin
+        cp ${llm-api-proxy-musl}/bin/llm-api-proxy $out/bin/llm-api-proxy
+      '';
+
       # ==========================================================================
       # M16: Third-Party AI Coding Agents for Bundled Packages
       # ==========================================================================
@@ -950,6 +957,49 @@
           };
         };
 
+      # Musl-based static llm-api-proxy binary
+      # Fully static binary with no external dependencies.
+      llm-api-proxy-musl =
+        let
+          staticPkgs = pkgs.pkgsStatic;
+        in
+        staticPkgs.rustPlatform.buildRustPackage rec {
+          pname = "llm-api-proxy-musl";
+          version = "0.1.0";
+          src = rustWorkspaceSource;
+          cargoLock = {
+            lockFile = ../Cargo.lock;
+            outputHashes = gitDepHashes;
+          };
+          cargoBuildFlags = [
+            "-p"
+            "llm-api-proxy"
+          ];
+          doCheck = false;
+
+          # Force static linking
+          CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+          CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=-static";
+
+          nativeBuildInputs = with staticPkgs; [
+            pkg-config
+          ];
+          buildInputs = with staticPkgs; [
+            openssl.dev
+            openssl.out
+          ];
+
+          PKG_CONFIG_ALL_STATIC = "1";
+          OPENSSL_STATIC = "1";
+          OPENSSL_NO_VENDOR = "1";
+
+          meta = with pkgs.lib; {
+            description = "LLM API proxy (musl static build)";
+            license = licenses.agpl3Only;
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
       # Docker image for server deployments and CI pipelines.
       # Contains the `ah` CLI and `ah-fs-snapshots-daemon` binaries.
       # Built with `dockerTools.buildImage` which produces a tarball that can
@@ -1103,6 +1153,8 @@
         # M14: Admin Dashboard Backend API for tenant management
         ah-admin-api = ah-admin-api-binary;
         ah-fs-snapshots-daemon-musl = ah-fs-snapshots-daemon-musl;
+        llm-api-proxy-musl = llm-api-proxy-musl;
+        llm-api-proxy-portable = llm-api-proxy-portable;
         # AI coding agents musl builds
         codex-musl = aiMuslBuilds.codex-musl;
         codex-acp-musl = aiMuslBuilds.codex-acp-musl;
@@ -1117,25 +1169,5 @@
         sandbox-tools-portable = sandbox-tools-portable;
       };
 
-      # Re-export bundler functions from flake inputs so that
-      #   nix bundle --bundler .#toDEB .#agent-harbor
-      # uses the versions pinned in flake.lock.
-      #
-      # NixOS/bundlers provides: toDEB, toRPM, toArx, toDockerImage, toAppImage, etc.
-      # ralismark/nix-appimage provides a higher-quality AppImage bundler with
-      # User Namespace support; it is re-exported as "toAppImageNS".
-      #
-      # These bundlers only produce Linux artifacts; gating with isLinux avoids
-      # evaluation errors on macOS.
-      # See: https://github.com/NixOS/bundlers
-      # See: https://github.com/ralismark/nix-appimage
-      bundlers = lib.optionalAttrs isLinux (
-        # All bundlers from NixOS/bundlers (toDEB, toRPM, toArx, etc.)
-        (inputs'.bundlers.bundlers or { })
-        // lib.optionalAttrs ((inputs'.nix-appimage.bundlers or { }) ? default) {
-          # ralismark/nix-appimage bundler (User Namespace based)
-          toAppImageNS = inputs'.nix-appimage.bundlers.default;
-        }
-      );
     };
 }

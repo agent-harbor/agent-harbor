@@ -24,8 +24,16 @@ pub struct IpcListener {
     inner: UnixListener,
     #[cfg(windows)]
     pipe_name: String,
+    /// The instance currently waiting for a client to connect.
     #[cfg(windows)]
     pending: NamedPipeServer,
+    // NOTE: We intentionally do NOT pre-create spare pipe instances.
+    // A newly-created `NamedPipeServer` can accept client connections
+    // immediately (before `connect()` is called on it), which means
+    // spares "steal" clients from the `pending` instance and `accept()`
+    // never sees those connections.  The client-side `connect()` function
+    // already retries on ERROR_PIPE_BUSY, so the brief window between
+    // accept iterations is handled gracefully.
 }
 
 impl IpcListener {
@@ -39,7 +47,7 @@ impl IpcListener {
         #[cfg(windows)]
         {
             let pipe_name = to_pipe_name(path);
-            let pending = ServerOptions::new().create(&pipe_name)?;
+            let pending = ServerOptions::new().first_pipe_instance(true).create(&pipe_name)?;
             Ok(Self { pipe_name, pending })
         }
     }

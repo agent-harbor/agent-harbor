@@ -13,6 +13,7 @@
 # Contents:
 #   /usr/bin/ah                        - Agent Harbor CLI (musl static)
 #   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
+#   /usr/bin/llm-api-proxy             - LLM API proxy (musl static)
 #   /usr/bin/agentfs-fuse              - FUSE filesystem host (musl static)
 #
 # Dependencies (installed automatically):
@@ -67,6 +68,11 @@ contents:
 
   - src: ${BINDIR}/ah-fs-snapshots-daemon
     dst: /usr/bin/ah-fs-snapshots-daemon
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/llm-api-proxy
+    dst: /usr/bin/llm-api-proxy
     file_info:
       mode: 0755
 

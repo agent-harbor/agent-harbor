@@ -15,10 +15,6 @@ fn project_root() -> std::path::PathBuf {
 /// Verifies mock-agent ACP smoke test runs successfully via just target.
 #[test]
 fn run_smoke_via_just() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("Just-based ACP smoke test not yet ported to Windows");
-    }
-
     // Keep this fast: it runs the predefined smoke wrapper that uses the example client.
     // Skip gracefully if `just` is unavailable in the environment.
     if Command::new("just").arg("--version").output().is_err() {

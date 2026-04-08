@@ -139,7 +139,7 @@ This extension integrates with the main AgentFS system through:
 
 ### Runtime Issues
 
-- Check Console.app for extension logs (subsystem: `com.agentfs.AgentFSKitExtension`)
+- Check Console.app for extension logs (subsystem: `com.agentharbor.AgentHarborFS`)
 - Ensure extension is enabled in System Settings
 - Verify block device permissions
 

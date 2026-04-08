@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Information about the user's current shell
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,4 +323,41 @@ impl HealthStatusLevel {
             HealthStatusLevel::Error => "error",
         }
     }
+}
+
+/// Authentication status for a single service within a browser profile
+#[derive(Debug, Clone)]
+pub struct BrowserProfileServiceStatus {
+    /// Service display name (e.g., "ChatGPT", "Claude", "Gemini", "Grok")
+    pub service: String,
+    /// Whether the profile appears to be logged in (based on cookie verification)
+    pub authenticated: bool,
+    /// Username from the login expectation, if present
+    pub username: Option<String>,
+    /// Result of checking session cookies in the Chromium Cookies database
+    pub cookie_status: super::cookie_check::CookieVerification,
+}
+
+/// Health status for a single browser profile
+#[derive(Debug, Clone)]
+pub struct BrowserProfileStatus {
+    /// Profile name (e.g., "default")
+    pub name: String,
+    /// Absolute path to the profile directory
+    pub path: PathBuf,
+    /// Per-service authentication status
+    pub services: Vec<BrowserProfileServiceStatus>,
+    /// Error encountered loading this profile
+    pub error: Option<String>,
+}
+
+/// Overall browser profiles health
+#[derive(Debug, Clone)]
+pub struct BrowserProfilesHealth {
+    /// Base directory for all profiles
+    pub base_dir: PathBuf,
+    /// Per-profile status
+    pub profiles: Vec<BrowserProfileStatus>,
+    /// Error resolving base dir or scanning profiles
+    pub error: Option<String>,
 }

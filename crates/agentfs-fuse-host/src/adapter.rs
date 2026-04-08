@@ -12,10 +12,13 @@ compile_error!("This module requires the 'fuse' feature on Linux or macOS");
 use agentfs_core::FallocateMode;
 use agentfs_core::{
     Attributes, BranchId, FsConfig, FsCore, FsError, HandleId, OpenOptions, ShareMode,
-    SpecialNodeKind, error::FsResult, vfs::PID,
+    SpecialNodeKind,
+    error::FsResult,
+    path_classify::{self, ResolvedPath},
+    vfs::PID,
 };
 use agentfs_proto::messages::{StatData, TimespecData};
-use crossbeam_queue::SegQueue;
+
 use fuser::{
     FUSE_ROOT_ID, FileAttr, FileType, Notifier, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
@@ -31,18 +34,15 @@ use libc::{
 use ssz::{Decode, Encode};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::fs::OpenOptions as StdOpenOptions;
-use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Condvar, Mutex, Weak,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, Weak,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
@@ -84,12 +84,6 @@ macro_rules! mode_constant {
 /// Maximum single path component length to guard against overly long names
 const NAME_MAX: usize = 255;
 
-/// File-handle space reserved for lower pass-through handles
-const LOWER_HANDLE_BASE: u64 = 1u64 << 60;
-
-/// Base inode number reserved for lower-only entries that have not been materialized
-const LOWER_INODE_BASE: u64 = 1u64 << 58;
-
 /// Synthetic PID assignments for requests that arrive without a valid client PID.
 const PSEUDO_PID_BASE: u32 = 0x4000_0000;
 
@@ -97,150 +91,14 @@ const PSEUDO_PID_BASE: u32 = 0x4000_0000;
 const FUSE_WRITEBACK_CACHE_FLAG: u64 = 1 << 16;
 
 /// M4: Classifies FUSE mount paths to support the Branch Directory Architecture.
-/// Paths are organized as:
-/// - "/" - root directory containing "branches" and ".agentfs"
-/// - "/branches" - container for all branches
-/// - "/branches/<16-hex>" - root of a specific branch
-/// - "/branches/<16-hex>/path/to/file" - files within a branch
-/// - "/.agentfs" - control directory
-/// - "/.agentfs/control" - control file for management operations
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolvedPath {
-    /// Root directory "/"
-    Root,
-    /// The /branches container directory
-    BranchesContainer,
-    /// Root of a specific branch: /branches/<16-hex>
-    BranchRoot(BranchId),
-    /// Path within a branch: /branches/<16-hex>/path/to/file
-    BranchPath(BranchId, PathBuf),
-    /// The /.agentfs control directory
-    ControlDir,
-    /// The /.agentfs/control file
-    ControlFile,
-    /// Path does not exist or is invalid
-    NotFound,
-}
-
-/// M4: Resolves a FUSE path to its classification in the branch directory structure.
-///
-/// # Path Structure
-/// - "/" -> Root
-/// - "/branches" -> BranchesContainer
-/// - "/branches/<16-hex>" -> BranchRoot(BranchId)
-/// - "/branches/<16-hex>/..." -> BranchPath(BranchId, PathBuf)
-/// - "/.agentfs" -> ControlDir
-/// - "/.agentfs/control" -> ControlFile
-/// - Anything else -> NotFound
+// Path classification and inode generation are shared with FSKit via agentfs_core::path_classify.
+// Local aliases for convenience:
 fn resolve_fuse_path(path: &Path) -> ResolvedPath {
-    let components: Vec<_> = path.components().collect();
-
-    // Root directory
-    if components.is_empty()
-        || (components.len() == 1 && components[0] == std::path::Component::RootDir)
-    {
-        return ResolvedPath::Root;
-    }
-
-    // Skip the root component if present
-    let start = if matches!(components.first(), Some(std::path::Component::RootDir)) {
-        1
-    } else {
-        0
-    };
-
-    if start >= components.len() {
-        return ResolvedPath::Root;
-    }
-
-    let first = match components[start] {
-        std::path::Component::Normal(s) => s,
-        _ => return ResolvedPath::NotFound,
-    };
-
-    // Check for /branches
-    if first == "branches" {
-        if components.len() == start + 1 {
-            // Exactly "/branches"
-            return ResolvedPath::BranchesContainer;
-        }
-
-        // Extract branch ID from second component
-        let branch_str = match components[start + 1] {
-            std::path::Component::Normal(s) => s,
-            _ => return ResolvedPath::NotFound,
-        };
-
-        let branch_str = match branch_str.to_str() {
-            Some(s) => s,
-            None => return ResolvedPath::NotFound,
-        };
-
-        // Parse as 16-hex BranchId
-        let branch_id = match branch_str.parse::<BranchId>() {
-            Ok(id) => id,
-            Err(_) => return ResolvedPath::NotFound,
-        };
-
-        if components.len() == start + 2 {
-            // Exactly "/branches/<id>"
-            return ResolvedPath::BranchRoot(branch_id);
-        }
-
-        // Build path within branch from remaining components
-        let mut branch_path = PathBuf::new();
-        branch_path.push("/");
-        for component in &components[(start + 2)..] {
-            if let std::path::Component::Normal(s) = component {
-                branch_path.push(s);
-            } else {
-                return ResolvedPath::NotFound;
-            }
-        }
-
-        return ResolvedPath::BranchPath(branch_id, branch_path);
-    }
-
-    // Check for /.agentfs
-    if first == ".agentfs" {
-        if components.len() == start + 1 {
-            // Exactly "/.agentfs"
-            return ResolvedPath::ControlDir;
-        }
-
-        let second = match components[start + 1] {
-            std::path::Component::Normal(s) => s,
-            _ => return ResolvedPath::NotFound,
-        };
-
-        if second == "control" && components.len() == start + 2 {
-            // Exactly "/.agentfs/control"
-            return ResolvedPath::ControlFile;
-        }
-
-        return ResolvedPath::NotFound;
-    }
-
-    // Unknown path
-    ResolvedPath::NotFound
+    path_classify::resolve_branch_path(path)
 }
 
-/// M4: Generates a unique inode number for a node within a branch.
-/// Algorithm: (branch_id.0.rotate_left(32)) ^ path_hash
-/// This ensures different branches get different inode ranges.
-///
-/// Note: We use a hash of the path instead of node_id because the Attributes
-/// struct doesn't contain node_id information. This still provides stable
-/// and unique inodes across branches.
 fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    path.as_os_str().as_bytes().hash(&mut hasher);
-    let path_hash = hasher.finish();
-
-    branch_id.0.rotate_left(32) ^ path_hash
+    path_classify::generate_inode(branch_id, path)
 }
 
 /// Handle that lets the launcher thread install the kernel notifier after the FUSE
@@ -275,10 +133,6 @@ impl NotifierRegistration {
             );
         }
     }
-}
-
-struct LowerHandle {
-    file: File,
 }
 
 // Linux-only passthrough handle (requires abi-7-40 feature for BackingId)
@@ -398,142 +252,6 @@ impl WriteTrace {
     }
 }
 
-struct WriteJob {
-    pid: PID,
-    handle_id: HandleId,
-    offset: u64,
-    data: Vec<u8>,
-    completion: Arc<WriteHandleState>,
-    trace: Option<WriteTrace>,
-}
-
-struct WriteHandleState {
-    inflight: AtomicUsize,
-    waiter: (Mutex<()>, Condvar),
-    error: Mutex<Option<i32>>,
-}
-
-impl WriteHandleState {
-    fn new() -> Self {
-        Self {
-            inflight: AtomicUsize::new(0),
-            waiter: (Mutex::new(()), Condvar::new()),
-            error: Mutex::new(None),
-        }
-    }
-
-    fn begin_write(&self) {
-        self.inflight.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn finish_write(&self) {
-        if self.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            let (lock, cvar) = &self.waiter;
-            if let Ok(guard) = lock.lock() {
-                cvar.notify_all();
-                drop(guard);
-            }
-        }
-    }
-
-    fn wait_for_all(&self) {
-        let (lock, cvar) = &self.waiter;
-        let mut guard = lock.lock().unwrap();
-        while self.inflight.load(Ordering::Acquire) > 0 {
-            guard = cvar.wait(guard).unwrap();
-        }
-    }
-
-    fn record_error(&self, errno: i32) {
-        let mut guard = self.error.lock().unwrap();
-        *guard = Some(errno);
-    }
-
-    fn current_error(&self) -> Option<i32> {
-        *self.error.lock().unwrap()
-    }
-}
-
-struct WriteDispatcher {
-    queue: Arc<SegQueue<WriteJob>>,
-    signal: Arc<(Mutex<bool>, Condvar)>,
-    shutdown: Arc<AtomicBool>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl WriteDispatcher {
-    fn new(core: Arc<FsCore>, thread_count: usize) -> Self {
-        let queue = Arc::new(SegQueue::<WriteJob>::new());
-        let signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut handles = Vec::with_capacity(thread_count);
-
-        for _ in 0..thread_count {
-            let queue_clone = Arc::clone(&queue);
-            let signal_clone = Arc::clone(&signal);
-            let shutdown_clone = Arc::clone(&shutdown);
-            let core_clone = Arc::clone(&core);
-            handles.push(thread::spawn(move || {
-                loop {
-                    if shutdown_clone.load(Ordering::Acquire) {
-                        break;
-                    }
-
-                    match queue_clone.pop() {
-                        Some(mut job) => {
-                            let result =
-                                core_clone.write(&job.pid, job.handle_id, job.offset, &job.data);
-                            if let Err(err) = result {
-                                let errno = errno_from_fs_error(&err);
-                                job.completion.record_error(errno);
-                            }
-                            job.completion.finish_write();
-                            if let Some(trace) = job.trace.take() {
-                                trace.finish();
-                            }
-                        }
-                        None => {
-                            let (lock, cvar) = &*signal_clone;
-                            let guard = lock.lock().unwrap();
-                            let _ = cvar.wait_timeout(guard, Duration::from_millis(5)).unwrap();
-                        }
-                    }
-                }
-            }));
-        }
-
-        Self {
-            queue,
-            signal,
-            shutdown,
-            handles,
-        }
-    }
-
-    fn submit(&self, job: WriteJob) {
-        self.queue.push(job);
-        let (lock, cvar) = &*self.signal;
-        if let Ok(mut pending) = lock.lock() {
-            *pending = true;
-            cvar.notify_one();
-        }
-    }
-}
-
-impl Drop for WriteDispatcher {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let (lock, cvar) = &*self.signal;
-        if let Ok(mut pending) = lock.lock() {
-            *pending = true;
-            cvar.notify_all();
-        }
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
 struct RemovalOutcome {
     node_id: u64,
     has_other_bindings: bool,
@@ -549,10 +267,14 @@ fn errno_from_fs_error(err: &FsError) -> i32 {
         FsError::NotADirectory => ENOTDIR,
         FsError::NotFound => ENOENT,
         FsError::Busy => libc::EBUSY,
+        FsError::DirectoryNotEmpty => libc::ENOTEMPTY,
         FsError::TooManyOpenFiles => libc::EMFILE,
         FsError::NoSpace => libc::ENOSPC,
         FsError::InvalidName => ENAMETOOLONG,
         FsError::Unsupported => ENOTSUP,
+        FsError::BadFileDescriptor => libc::EBADF,
+        FsError::ReadOnlyFilesystem => libc::EROFS,
+        FsError::TooManySymlinks => libc::ELOOP,
         _ => EIO,
     }
 }
@@ -584,10 +306,6 @@ pub struct AgentFsFuse {
     inode_handles: HashMap<u64, HashSet<u64>>,
     /// Map handle IDs to (inode, owning pid)
     handle_index: HashMap<u64, (u64, u32)>,
-    /// Per-handle write back state
-    handle_write_states: HashMap<u64, Arc<WriteHandleState>>,
-    /// Cache of special node kinds keyed by canonical path
-    path_special_kinds: HashMap<Vec<u8>, SpecialNodeKind>,
     /// If true, force DIRECT_IO on opened files to bypass the kernel page cache
     force_direct_io: bool,
     /// Whether to attempt Linux passthrough fast-path (Linux only)
@@ -601,32 +319,18 @@ pub struct AgentFsFuse {
     passthrough_handles: HashMap<u64, PassthroughHandle>,
     #[cfg(target_os = "linux")]
     passthrough_metrics: PassthroughMetrics,
-    /// Lower pass-through handles
-    lower_handles: HashMap<u64, LowerHandle>,
-    /// Next pass-through handle id
-    next_lower_fh: u64,
-    /// Tracks inodes representing lower-only entries (not yet materialized in AgentFS)
-    lower_only_inodes: HashSet<u64>,
-    /// Next synthetic inode id for lower-only entries
-    next_lower_inode: u64,
-    /// Explicit whiteouts for lower-only entries
-    whiteouts: HashSet<Vec<u8>>,
     /// Whether to emit per-write latency tracing
     trace_writes: bool,
     /// Number of in-flight write requests (only tracked when tracing enabled)
     inflight_writes: Arc<AtomicU64>,
     /// Max observed concurrent write depth
     max_write_depth: Arc<AtomicU64>,
-    /// Worker dispatcher for offloading writes
-    write_dispatcher: WriteDispatcher,
     /// Optional kernel notifier for cache invalidation
     notifier_slot: Arc<Mutex<Option<Notifier>>>,
     /// Outstanding lookup refcounts per inode
     lookup_refcounts: HashMap<u64, u64>,
     /// Inodes that have been unlinked but not yet forgotten by the kernel
     tombstoned_inodes: HashSet<u64>,
-    /// Global mutex to serialize metadata mutations (chmod/chown/utimens)
-    metadata_lock: Arc<Mutex<()>>,
     /// Counter for assigning unique synthetic PIDs when the kernel reports pid=0
     pseudo_pid_counter: AtomicU32,
     /// Cached synthetic PID per (uid, gid, groups_hash) tuple for pid=0 requests
@@ -653,7 +357,7 @@ impl AgentFsFuse {
             .unwrap_or(false);
         let core = Arc::new(FsCore::new(config.clone())?);
         let host_pid = std::process::id();
-        let internal_pid = core.register_process_with_groups(host_pid, host_pid, 0, 0, &[0]);
+        let internal_pid = core.register_process_identity(host_pid, 0, 0, &[0]);
         if let Err(err) = core.set_owner(
             &internal_pid,
             Path::new("/"),
@@ -697,7 +401,6 @@ impl AgentFsFuse {
 
         let inflight_writes = Arc::new(AtomicU64::new(0));
         let max_write_depth = Arc::new(AtomicU64::new(0));
-        let write_dispatcher = WriteDispatcher::new(Arc::clone(&core), write_worker_count());
         let notifier_slot = Arc::new(Mutex::new(None));
 
         // Get the process UID/GID to use for control file ownership.
@@ -725,8 +428,6 @@ impl AgentFsFuse {
             paths,
             inode_handles: HashMap::new(),
             handle_index: HashMap::new(),
-            handle_write_states: HashMap::new(),
-            path_special_kinds: HashMap::new(),
             force_direct_io,
             #[cfg(target_os = "linux")]
             enable_passthrough,
@@ -736,19 +437,12 @@ impl AgentFsFuse {
             passthrough_handles: HashMap::new(),
             #[cfg(target_os = "linux")]
             passthrough_metrics: PassthroughMetrics::default(),
-            lower_handles: HashMap::new(),
-            next_lower_fh: LOWER_HANDLE_BASE,
-            lower_only_inodes: HashSet::new(),
-            next_lower_inode: LOWER_INODE_BASE,
-            whiteouts: HashSet::new(),
             trace_writes,
             inflight_writes,
             max_write_depth,
-            write_dispatcher,
             notifier_slot,
             lookup_refcounts: HashMap::new(),
             tombstoned_inodes: HashSet::new(),
-            metadata_lock: Arc::new(Mutex::new(())),
             pseudo_pid_counter: AtomicU32::new(0),
             pseudo_pid_map: Mutex::new(HashMap::new()),
         })
@@ -1018,8 +712,7 @@ impl AgentFsFuse {
             "registering client process"
         );
 
-        self.core.register_process_with_groups(
-            effective_pid,
+        self.core.register_process_identity(
             effective_pid,
             client_uid,
             client_gid,
@@ -1106,9 +799,6 @@ impl AgentFsFuse {
     }
 
     fn node_id_from_inode(&self, ino: u64) -> Option<u64> {
-        if self.lower_only_inodes.contains(&ino) {
-            return None;
-        }
         if ino >= FIRST_DYNAMIC_INO {
             Some(ino - FIRST_DYNAMIC_INO)
         } else {
@@ -1127,13 +817,6 @@ impl AgentFsFuse {
         }
         match self.core.resolve_path_public(pid, logical_path) {
             Ok((node_id, _)) => Ok(self.record_path_for_node(canonical_path.to_vec(), node_id)),
-            Err(FsError::NotFound) => {
-                if self.overlay_enabled() && self.lower_entry_exists(logical_path) {
-                    Ok(self.record_lower_inode(canonical_path.to_vec()))
-                } else {
-                    Err(FsError::NotFound)
-                }
-            }
             Err(err) => Err(err),
         }
     }
@@ -1141,14 +824,8 @@ impl AgentFsFuse {
     /// Associate a path with a node, preserving canonical mapping.
     fn record_path_for_node(&mut self, path: Vec<u8>, node_id: u64) -> u64 {
         let inode = self.fuse_ino_from_node(node_id);
-        self.whiteouts.remove(&path);
-        if let Some(old) = self.paths.insert(path.clone(), inode) {
-            if self.lower_only_inodes.remove(&old) {
-                self.inodes.remove(&old);
-            }
-        }
+        self.paths.insert(path.clone(), inode);
         self.inodes.insert(inode, path);
-        self.lower_only_inodes.remove(&inode);
         self.clear_tombstone(inode);
         inode
     }
@@ -1164,80 +841,9 @@ impl AgentFsFuse {
     /// causing subsequent operations on the original path to fail with truncated
     /// filenames (see macFUSE issues #409 and #466).
     fn record_hardlink_path(&mut self, path: Vec<u8>, inode: u64) {
-        self.whiteouts.remove(&path);
         // Only update paths map, do NOT update inodes map
-        if let Some(old) = self.paths.insert(path, inode) {
-            if self.lower_only_inodes.remove(&old) {
-                self.inodes.remove(&old);
-            }
-        }
-        self.lower_only_inodes.remove(&inode);
+        self.paths.insert(path, inode);
         self.clear_tombstone(inode);
-    }
-
-    fn record_lower_inode(&mut self, path: Vec<u8>) -> u64 {
-        let inode = self.next_lower_inode;
-        self.next_lower_inode = self.next_lower_inode.wrapping_add(1);
-        self.whiteouts.remove(&path);
-        self.paths.insert(path.clone(), inode);
-        self.inodes.insert(inode, path);
-        self.lower_only_inodes.insert(inode);
-        inode
-    }
-
-    fn cache_special_kind_for_inode(&mut self, inode: u64, special: Option<&SpecialNodeKind>) {
-        if let (Some(kind), Some(path_bytes)) = (special, self.inodes.get(&inode)) {
-            let path = path_bytes.clone();
-            debug!(
-                target: "agentfs::fuse",
-                event = "cache_special_kind",
-                ino = inode,
-                path = %self.path_from_bytes(&path).display(),
-                special = ?kind
-            );
-            self.path_special_kinds.insert(path, kind.clone());
-        }
-    }
-
-    fn clear_cached_special_kind(&mut self, path: &[u8]) {
-        if self.path_special_kinds.remove(path).is_some() {
-            debug!(
-                target: "agentfs::fuse",
-                event = "drop_special_kind",
-                path = %self.path_from_bytes(path).display()
-            );
-        }
-    }
-
-    fn clear_whiteout(&mut self, path: &[u8]) {
-        self.whiteouts.remove(path);
-    }
-
-    fn is_whiteouted(&self, path: &[u8]) -> bool {
-        self.whiteouts.contains(path)
-    }
-
-    fn record_whiteout(&mut self, path: Vec<u8>) {
-        self.whiteouts.insert(path);
-    }
-
-    fn overlay_enabled(&self) -> bool {
-        self.config.overlay.enabled && self.config.overlay.lower_root.is_some()
-    }
-
-    fn lower_root(&self) -> Option<&Path> {
-        self.config.overlay.lower_root.as_deref()
-    }
-
-    fn lower_full_path(&self, path: &Path) -> Option<PathBuf> {
-        self.lower_root().map(|root| {
-            let rel = path.strip_prefix("/").unwrap_or(path);
-            root.join(rel)
-        })
-    }
-
-    fn lower_entry_exists(&self, path: &Path) -> bool {
-        self.lower_full_path(path).map(|p| p.exists()).unwrap_or(false)
     }
 
     fn start_write_trace(
@@ -1289,13 +895,6 @@ impl AgentFsFuse {
         ))
     }
 
-    fn alloc_lower_handle(&mut self, file: File) -> u64 {
-        let fh = self.next_lower_fh;
-        self.next_lower_fh = self.next_lower_fh.saturating_add(1);
-        self.lower_handles.insert(fh, LowerHandle { file });
-        fh
-    }
-
     fn ensure_upper_parent_dirs(&mut self, pid: &PID, path: &Path) -> FsResult<()> {
         if let Some(parent) = path.parent() {
             use std::path::Component;
@@ -1318,57 +917,9 @@ impl AgentFsFuse {
         Ok(())
     }
 
-    fn copy_lower_to_upper(&mut self, pid: &PID, path: &Path, canonical: &[u8]) -> FsResult<()> {
-        let lower_path = self.lower_full_path(path).ok_or(FsError::NotFound)?;
-        if !lower_path.exists() {
-            return Err(FsError::NotFound);
-        }
-
-        self.ensure_upper_parent_dirs(pid, path)?;
-
-        let opts = OpenOptions {
-            read: true,
-            write: true,
-            create: true,
-            ..OpenOptions::default()
-        };
-        let handle = self.core.create(pid, path, &opts)?;
-
-        let mut lower_file = File::open(&lower_path)?;
-        let mut buffer = vec![0u8; 8192];
-        let mut offset = 0u64;
-        loop {
-            let read_bytes = lower_file.read(&mut buffer)?;
-            if read_bytes == 0 {
-                break;
-            }
-            self.core.write(pid, handle, offset, &buffer[..read_bytes])?;
-            offset += read_bytes as u64;
-        }
-        self.core.close(pid, handle)?;
-
-        let metadata = std::fs::metadata(&lower_path)?;
-        #[cfg(unix)]
-        {
-            let mode = metadata.permissions().mode();
-            let _ = self.core.set_mode(pid, path, mode);
-            let _ = self.core.set_owner(pid, path, metadata.uid() as u32, metadata.gid() as u32);
-        }
-
-        self.clear_whiteout(canonical);
-        if let Ok((node_id, _)) = self.core.resolve_path_public(pid, path) {
-            self.record_path_for_node(canonical.to_vec(), node_id);
-        }
-        Ok(())
-    }
-
     /// Remove a single path mapping and update canonical bookkeeping.
     fn remove_path_mapping(&mut self, path: &[u8]) -> Option<RemovalOutcome> {
         let inode = self.paths.remove(path)?;
-        if self.lower_only_inodes.remove(&inode) {
-            self.inodes.remove(&inode);
-            return None;
-        }
         let node_id = match self.node_id_from_inode(inode) {
             Some(id) => id,
             None => {
@@ -1404,7 +955,6 @@ impl AgentFsFuse {
         name_hint: Option<&[u8]>,
     ) -> Option<RemovalOutcome> {
         let removal = self.remove_path_mapping(canonical_path)?;
-        self.clear_cached_special_kind(canonical_path);
 
         if !removal.has_other_bindings {
             let inode = self.fuse_ino_from_node(removal.node_id);
@@ -1452,9 +1002,6 @@ impl AgentFsFuse {
     fn track_handle(&mut self, ino: u64, fh: u64, pid: &PID) {
         self.inode_handles.entry(ino).or_default().insert(fh);
         self.handle_index.insert(fh, (ino, pid.as_u32()));
-        self.handle_write_states
-            .entry(fh)
-            .or_insert_with(|| Arc::new(WriteHandleState::new()));
     }
 
     fn untrack_handle(&mut self, ino: u64, fh: u64) {
@@ -1465,7 +1012,6 @@ impl AgentFsFuse {
             }
         }
         self.handle_index.remove(&fh);
-        self.handle_write_states.remove(&fh);
     }
 
     fn handle_for_inode(&self, ino: u64) -> Option<(u64, PID)> {
@@ -1475,20 +1021,6 @@ impl AgentFsFuse {
             .and_then(|fh| self.handle_index.get(fh).map(|(_, pid)| (*fh, PID::new(*pid))))
     }
 
-    fn handle_write_state(&self, fh: u64) -> Option<Arc<WriteHandleState>> {
-        self.handle_write_states.get(&fh).cloned()
-    }
-
-    fn wait_for_handle_writes(&self, fh: u64) -> Result<(), i32> {
-        if let Some(state) = self.handle_write_state(fh) {
-            state.wait_for_all();
-            if let Some(errno) = state.current_error() {
-                return Err(errno);
-            }
-        }
-        Ok(())
-    }
-
     fn forget_inode(&mut self, inode: u64) {
         if inode == FUSE_ROOT_ID || inode == AGENTFS_DIR_INO || inode == CONTROL_FILE_INO {
             return;
@@ -1496,12 +1028,6 @@ impl AgentFsFuse {
 
         self.lookup_refcounts.remove(&inode);
         self.tombstoned_inodes.remove(&inode);
-
-        if self.lower_only_inodes.remove(&inode) {
-            self.inodes.remove(&inode);
-            self.paths.retain(|_, &mut ino| ino != inode);
-            return;
-        }
 
         if let Some(handles) = self.inode_handles.remove(&inode) {
             for fh in handles {
@@ -1561,8 +1087,7 @@ impl AgentFsFuse {
     }
 
     /// Convert FsCore Attributes to FUSE FileAttr
-    fn attr_to_fuse(&mut self, attr: &Attributes, ino: u64) -> FileAttr {
-        self.cache_special_kind_for_inode(ino, attr.special_kind.as_ref());
+    fn attr_to_fuse(&self, attr: &Attributes, ino: u64) -> FileAttr {
         let (kind, rdev) = if attr.is_dir {
             (FileType::Directory, 0)
         } else if attr.is_symlink {
@@ -2154,18 +1679,6 @@ impl AgentFsFuse {
     }
 }
 
-fn write_worker_count() -> usize {
-    if let Ok(value) = std::env::var("AGENTFS_FUSE_WRITE_THREADS") {
-        value
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| if n == 0 { None } else { Some(n) })
-            .unwrap_or_else(|| thread::available_parallelism().map(|p| p.get()).unwrap_or(1))
-    } else {
-        thread::available_parallelism().map(|p| p.get()).unwrap_or(1).max(2)
-    }
-}
-
 const DEFAULT_MAX_WRITE_BYTES: u32 = 4 * 1024 * 1024;
 const DEFAULT_MAX_BACKGROUND: u16 = 64;
 const MAX_SUPPORTED_WRITE_BYTES: u32 = 16 * 1024 * 1024;
@@ -2313,8 +1826,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         info!(
-            "AgentFS FUSE adapter initialized (write_threads={}, trace_writes={})",
-            self.write_dispatcher.handles.len(),
+            "AgentFS FUSE adapter initialized (trace_writes={})",
             self.trace_writes
         );
         Ok(())
@@ -2509,11 +2021,6 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         };
 
-        if self.is_whiteouted(path_bytes) {
-            reply.error(ENOENT);
-            return;
-        }
-
         let want_read = (mask & libc::R_OK) != 0;
         let want_write = (mask & libc::W_OK) != 0;
         let want_exec = (mask & libc::X_OK) != 0;
@@ -2528,13 +2035,6 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn getattr(&mut self, req: &Request, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        if let Some(path_bytes) = self.inode_to_path(ino) {
-            if self.is_whiteouted(path_bytes) {
-                reply.error(ENOENT);
-                return;
-            }
-        }
-
         let client_pid = self.get_client_pid(req);
 
         let mut fh_candidate = fh.map(|fh_raw| (fh_raw, client_pid));
@@ -2544,10 +2044,6 @@ impl fuser::Filesystem for AgentFsFuse {
 
         if let Some((fh_raw, owner_pid)) = fh_candidate {
             debug!("getattr using fh {} for ino {}", fh_raw, ino);
-            if let Err(errno) = self.wait_for_handle_writes(fh_raw) {
-                reply.error(errno);
-                return;
-            }
             let handle_id = HandleId(fh_raw);
             match self.core.fstat(&owner_pid, handle_id) {
                 Ok(stat) => {
@@ -2701,11 +2197,6 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let canonical_path = path_bytes.to_vec();
 
-        if self.is_whiteouted(&canonical_path) {
-            reply.error(ENOENT);
-            return;
-        }
-
         let path = self.path_from_bytes(&canonical_path);
         let user_path = path;
         let options = self.fuse_flags_to_options(flags);
@@ -2716,22 +2207,16 @@ impl fuser::Filesystem for AgentFsFuse {
         let req_uid = req.uid();
         let req_gid = req.gid();
 
-        let cached_special = self.path_special_kinds.get(&canonical_path).cloned();
-        let mut is_fifo = matches!(cached_special, Some(SpecialNodeKind::Fifo));
-        if !is_fifo {
-            if let Some(node_id_u64) = self.node_id_from_inode(ino) {
-                if matches!(
-                    self.core.node_special_kind(node_id_u64),
-                    Some(SpecialNodeKind::Fifo)
-                ) {
-                    is_fifo = true;
-                }
-            }
+        let mut is_fifo = false;
+        if let Some(node_id_u64) = self.node_id_from_inode(ino) {
+            is_fifo = matches!(
+                self.core.node_special_kind(node_id_u64),
+                Some(SpecialNodeKind::Fifo)
+            );
         }
         match self.branch_getattr(&client_pid, path) {
             Ok(attrs) => {
                 if let Some(kind) = attrs.special_kind.as_ref() {
-                    self.cache_special_kind_for_inode(ino, Some(kind));
                     is_fifo = matches!(kind, SpecialNodeKind::Fifo);
                 }
                 debug!(
@@ -2742,7 +2227,6 @@ impl fuser::Filesystem for AgentFsFuse {
                     uid = req_uid,
                     gid = req_gid,
                     special = ?attrs.special_kind,
-                    cached_special = ?cached_special,
                     fifo = is_fifo
                 );
             }
@@ -2754,7 +2238,6 @@ impl fuser::Filesystem for AgentFsFuse {
                     path = %user_path.display(),
                     uid = req_uid,
                     gid = req_gid,
-                    cached_special = ?cached_special,
                     fifo = is_fifo,
                     ?err
                 );
@@ -2856,59 +2339,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 reply.error(EACCES);
             }
             Err(FsError::NotFound) | Err(FsError::Unsupported) => {
-                if !self.overlay_enabled() || !self.lower_entry_exists(path) {
-                    reply.error(ENOENT);
-                    return;
-                }
-
-                if options.write || options.create || options.truncate || options.append {
-                    let internal_pid = self.internal_pid;
-                    if let Err(err) = self.copy_lower_to_upper(&internal_pid, path, &canonical_path)
-                    {
-                        error!("failed to materialize lower entry: {:?}", err);
-                        reply.error(EIO);
-                        return;
-                    }
-                    match self.core.open(&client_pid, path, &options) {
-                        Ok(handle_id) => {
-                            self.track_handle(ino, handle_id.0, &client_pid);
-                            reply.opened(handle_id.0, self.open_flags());
-                        }
-                        Err(FsError::AccessDenied) => {
-                            debug!(
-                                target: "agentfs::fuse",
-                                event = "open_deny",
-                                ino,
-                                path = %user_path.display(),
-                                uid = req_uid,
-                                gid = req_gid,
-                                read = options.read,
-                                write = options.write,
-                                fifo = is_fifo
-                            );
-                            reply.error(EACCES)
-                        }
-                        Err(FsError::NotFound) => reply.error(ENOENT),
-                        Err(_) => reply.error(EIO),
-                    }
-                } else if options.read {
-                    if let Some(lower_path) = self.lower_full_path(path) {
-                        match File::open(&lower_path) {
-                            Ok(file) => {
-                                let fh = self.alloc_lower_handle(file);
-                                reply.opened(fh, 0);
-                            }
-                            Err(err) => {
-                                error!("failed to open lower file {:?}: {:?}", lower_path, err);
-                                reply.error(EIO);
-                            }
-                        }
-                    } else {
-                        reply.error(ENOENT);
-                    }
-                } else {
-                    reply.error(EACCES);
-                }
+                reply.error(ENOENT);
             }
             Err(err) => {
                 error!(
@@ -2941,11 +2372,6 @@ impl fuser::Filesystem for AgentFsFuse {
                 return;
             }
         };
-
-        if self.is_whiteouted(path_bytes) {
-            reply.error(ENOENT);
-            return;
-        }
 
         let path = self.path_from_bytes(path_bytes);
         let client_pid = self.get_client_pid(req);
@@ -3067,18 +2493,6 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        if let Some(lower) = self.lower_handles.get(&fh) {
-            let mut buf = vec![0u8; size as usize];
-            match lower.file.read_at(&mut buf, offset as u64) {
-                Ok(bytes_read) => {
-                    buf.truncate(bytes_read);
-                    reply.data(&buf);
-                }
-                Err(_) => reply.error(EIO),
-            }
-            return;
-        }
-
         let handle_id = HandleId(fh);
         let mut buf = vec![0u8; size as usize];
         let client_pid = self.get_client_pid(req);
@@ -3111,11 +2525,6 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        if self.lower_handles.contains_key(&fh) {
-            reply.error(EACCES);
-            return;
-        }
-
         if offset < 0 {
             reply.error(EINVAL);
             return;
@@ -3123,42 +2532,18 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let handle_id = HandleId(fh);
         let client_pid = self.get_client_pid(req);
-        let mut buffer = Vec::with_capacity(data.len());
-        buffer.extend_from_slice(data);
-        let trace = self.start_write_trace(req, ino, fh, offset, buffer.len());
+        let trace = self.start_write_trace(req, ino, fh, offset, data.len());
 
-        let state = match self.handle_write_state(fh) {
-            Some(state) => state,
-            None => {
-                if let Some(trace) = trace {
-                    trace.finish();
-                }
-                reply.error(EIO);
-                return;
-            }
-        };
+        let result = self.core.write(&client_pid, handle_id, offset as u64, data);
 
-        if let Some(errno) = state.current_error() {
-            if let Some(trace) = trace {
-                trace.finish();
-            }
-            reply.error(errno);
-            return;
+        if let Some(trace) = trace {
+            trace.finish();
         }
 
-        state.begin_write();
-
-        let job = WriteJob {
-            pid: client_pid,
-            handle_id,
-            offset: offset as u64,
-            data: buffer,
-            completion: state.clone(),
-            trace,
-        };
-
-        self.write_dispatcher.submit(job);
-        reply.written(data.len() as u32);
+        match result {
+            Ok(n) => reply.written(n as u32),
+            Err(e) => reply.error(errno_from_fs_error(&e)),
+        }
     }
 
     fn release(
@@ -3177,19 +2562,9 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        if let Err(errno) = self.wait_for_handle_writes(fh) {
-            reply.error(errno);
-            return;
-        }
-
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
             self.maybe_refresh_passthrough_metadata(fh);
-        }
-
-        if self.lower_handles.remove(&fh).is_some() {
-            reply.ok();
-            return;
         }
 
         let handle_id = HandleId(fh);
@@ -3792,13 +3167,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 reply.ok();
             }
             Err(FsError::NotFound) => {
-                if self.overlay_enabled() && self.lower_entry_exists(path) {
-                    self.record_whiteout(full_path.clone());
-                    self.purge_by_canonical_path(&full_path, Some(parent), Some(name.as_bytes()));
-                    reply.ok();
-                } else {
-                    reply.error(ENOENT);
-                }
+                reply.error(ENOENT);
             }
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::IsADirectory) => reply.error(EISDIR),
@@ -3842,6 +3211,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 reply.ok();
             }
             Err(FsError::NotFound) => reply.error(ENOENT),
+            Err(FsError::DirectoryNotEmpty) => reply.error(ENOTEMPTY),
             Err(FsError::Busy) => reply.error(ENOTEMPTY),
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
@@ -3934,15 +3304,8 @@ impl fuser::Filesystem for AgentFsFuse {
             Ok(()) => {
                 self.purge_by_canonical_path(&new_path, Some(newparent), Some(new_name_bytes));
 
-                let moved_special = self.path_special_kinds.remove(&old_path);
                 if let Some(removal) = self.remove_path_mapping(&old_path) {
                     let _inode = self.record_path_for_node(new_path.clone(), removal.node_id);
-                    if let Some(kind) = moved_special {
-                        self.path_special_kinds.insert(new_path.clone(), kind);
-                    }
-                } else if let Some(kind) = moved_special {
-                    // Restore metadata if the mapping removal failed.
-                    self.path_special_kinds.insert(old_path.clone(), kind);
                 }
 
                 self.invalidate_entry(parent, old_name_bytes);
@@ -3970,6 +3333,7 @@ impl fuser::Filesystem for AgentFsFuse {
             Err(FsError::AccessDenied) => reply.error(EACCES),
             Err(FsError::NotADirectory) => reply.error(ENOTDIR),
             Err(FsError::IsADirectory) => reply.error(EISDIR),
+            Err(FsError::DirectoryNotEmpty) => reply.error(ENOTEMPTY),
             Err(FsError::Busy) => reply.error(ENOTEMPTY),
             Err(FsError::InvalidArgument) => reply.error(EINVAL),
             Err(_) => reply.error(EIO),
@@ -4173,33 +3537,8 @@ impl fuser::Filesystem for AgentFsFuse {
             return;
         }
 
-        if let Some(lower) = self.lower_handles.get(&fh) {
-            let result = if datasync {
-                lower.file.sync_data()
-            } else {
-                lower.file.sync_all()
-            };
-
-            match result {
-                Ok(()) => reply.ok(),
-                Err(err) => {
-                    if let Some(errno) = err.raw_os_error() {
-                        reply.error(errno);
-                    } else {
-                        reply.error(EIO);
-                    }
-                }
-            }
-            return;
-        }
-
         let handle_id = HandleId(fh);
         let client_pid = self.get_client_pid(req);
-
-        if let Err(errno) = self.wait_for_handle_writes(fh) {
-            reply.error(errno);
-            return;
-        }
 
         #[cfg(target_os = "linux")]
         if self.passthrough_handles.contains_key(&fh) {
@@ -4216,6 +3555,7 @@ impl fuser::Filesystem for AgentFsFuse {
     }
 
     fn flush(&mut self, _req: &Request, ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        let _ = fh; // used on Linux for passthrough
         if ino == CONTROL_FILE_INO {
             reply.ok(); // No-op for control file
             return;
@@ -4226,11 +3566,7 @@ impl fuser::Filesystem for AgentFsFuse {
             self.maybe_refresh_passthrough_metadata(fh);
         }
 
-        if let Err(errno) = self.wait_for_handle_writes(fh) {
-            reply.error(errno);
-        } else {
-            reply.ok();
-        }
+        reply.ok();
     }
 
     fn getxattr(&mut self, req: &Request, ino: u64, name: &OsStr, size: u32, reply: ReplyXattr) {
@@ -4534,58 +3870,9 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let canonical_path = path_bytes.to_vec();
 
-        if self.is_whiteouted(&canonical_path) {
-            reply.error(ENOENT);
-            return;
-        }
-
         let path = self.path_from_bytes(&canonical_path);
         let client_pid = self.get_client_pid(req);
-        let metadata_lock = Arc::clone(&self.metadata_lock);
-        let _metadata_guard = metadata_lock.lock().unwrap();
         let mut metadata_changed = false;
-
-        let needs_materialization = mode.is_some()
-            || uid.is_some()
-            || gid.is_some()
-            || size.is_some()
-            || atime.is_some()
-            || mtime.is_some();
-
-        if self.overlay_enabled() && needs_materialization {
-            let upper_exists = match self.core.has_upper_entry(&self.internal_pid, path) {
-                Ok(exists) => exists,
-                Err(err) => {
-                    warn!(
-                        target: "agentfs::fuse",
-                        path = %path.display(),
-                        ?err,
-                        "has_upper_entry failed during setattr"
-                    );
-                    reply.error(errno_from_fs_error(&err));
-                    return;
-                }
-            };
-            if !upper_exists {
-                if self.lower_entry_exists(path) {
-                    let internal_pid = self.internal_pid;
-                    if let Err(err) = self.copy_lower_to_upper(&internal_pid, path, &canonical_path)
-                    {
-                        reply.error(match err {
-                            FsError::AccessDenied => EACCES,
-
-                            FsError::OperationNotPermitted => EPERM,
-                            FsError::NotFound => ENOENT,
-                            _ => EIO,
-                        });
-                        return;
-                    }
-                } else {
-                    reply.error(ENOENT);
-                    return;
-                }
-            }
-        }
 
         // Apply size (truncate)
         if let Some(new_size) = size {
@@ -4797,57 +4084,6 @@ impl fuser::Filesystem for AgentFsFuse {
 
             match attempt_chown(&client_pid) {
                 Ok(()) => {}
-                Err(FsError::NotFound)
-                    if self.overlay_enabled() && self.lower_entry_exists(path) =>
-                {
-                    let internal_pid = self.internal_pid;
-                    if let Err(err) = self.copy_lower_to_upper(&internal_pid, path, &canonical_path)
-                    {
-                        let errno = match err {
-                            FsError::AccessDenied => EACCES,
-
-                            FsError::OperationNotPermitted => EPERM,
-                            FsError::NotFound => ENOENT,
-                            _ => EIO,
-                        };
-                        debug!(
-                            target: "agentfs::fuse",
-                            event = "copy_up_failed_before_chown",
-                            path = %path.display(),
-                            errno,
-                            ?err
-                        );
-                        reply.error(errno);
-                        return;
-                    }
-
-                    if let Err(e) = attempt_chown(&client_pid) {
-                        warn!(
-                            target: "agentfs::fuse",
-                            path = %path.display(),
-                            requested_uid = new_uid,
-                            requested_gid = new_gid,
-                            ?e,
-                            "fchown retry failed after copy-up"
-                        );
-                        let errno = match e {
-                            FsError::NotFound => ENOENT,
-                            FsError::AccessDenied => EACCES,
-
-                            FsError::OperationNotPermitted => EPERM,
-                            _ => EIO,
-                        };
-                        debug!(
-                            target: "agentfs::fuse",
-                            event = "chown_retry_failed",
-                            path = %path.display(),
-                            errno,
-                            ?e
-                        );
-                        reply.error(errno);
-                        return;
-                    }
-                }
                 Err(e) => {
                     let errno = match e {
                         FsError::NotFound => ENOENT,
@@ -4934,7 +4170,16 @@ impl fuser::Filesystem for AgentFsFuse {
                         Some((a_ts, m_ts)),
                     )
                 } else {
-                    self.core.utimensat(&client_pid, path, Some((a_ts, m_ts)), 0)
+                    // Always use AT_SYMLINK_NOFOLLOW: the FUSE kernel already
+                    // resolved the correct inode (symlink or target) before
+                    // calling setattr, so the path we have points directly at
+                    // the intended node. Re-following would modify the wrong node.
+                    self.core.utimensat(
+                        &client_pid,
+                        path,
+                        Some((a_ts, m_ts)),
+                        agentfs_core::platform::AT_SYMLINK_NOFOLLOW,
+                    )
                 };
                 if let Err(e) = times_result {
                     reply.error(match e {

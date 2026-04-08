@@ -33,6 +33,41 @@ pub struct DetectedAgent {
     pub authenticated: bool,
 }
 
+/// A browser profile discovered on the local system with cookie status for AI services.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedBrowserProfile {
+    /// Browser name (e.g. "Google Chrome", "Firefox").
+    pub browser_name: String,
+    /// Profile name within the browser (e.g. "Default", "Profile 1").
+    pub profile_name: String,
+    /// Path to the profile data directory.
+    pub profile_path: std::path::PathBuf,
+    /// Cookie status for each AI service checked.
+    pub services: Vec<ServiceCookieStatus>,
+}
+
+/// Cookie presence status for one AI service within a browser profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceCookieStatus {
+    /// Service name (e.g. "ChatGPT", "Claude", "Gemini", "Grok").
+    pub service: String,
+    /// Whether active session cookies were found for this service.
+    pub has_cookies: bool,
+}
+
+/// Result of migrating cookies from a single browser profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserMigrationResult {
+    /// Source browser and profile display string.
+    pub source: String,
+    /// Number of cookies written.
+    pub cookies_written: usize,
+    /// Number of cookies skipped (already exist).
+    pub cookies_skipped: usize,
+    /// Warning messages from the migration.
+    pub warnings: Vec<String>,
+}
+
 /// User selections made during the onboarding wizard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSelections {
@@ -81,10 +116,7 @@ impl OnboardingState {
             None
         };
 
-        // TODO: Implement macOS-specific status checks
-        let daemon_installed = false;
-        let cli_symlink_exists = false;
-        let fskit_activated = false;
+        let (daemon_installed, cli_symlink_exists, fskit_activated) = Self::detect_macos_status();
 
         Ok(Self {
             multiplexers,
@@ -100,5 +132,31 @@ impl OnboardingState {
     pub fn persist_selections(&self, selections: &UserSelections) -> anyhow::Result<()> {
         super::persist_selections(selections)?;
         Ok(())
+    }
+
+    /// Detect macOS-specific system state: daemon, CLI symlink, and FSKit extension.
+    ///
+    /// Returns `(daemon_installed, cli_symlink_exists, fskit_activated)`.
+    /// On non-macOS platforms, all values are `false`.
+    fn detect_macos_status() -> (bool, bool, bool) {
+        if cfg!(not(target_os = "macos")) {
+            return (false, false, false);
+        }
+
+        let daemon_installed =
+            std::path::Path::new("/Library/LaunchDaemons/com.agentharbor.daemon.plist").exists();
+
+        let cli_symlink_exists = std::path::Path::new("/usr/local/bin/ah").exists();
+
+        let fskit_activated = std::process::Command::new("pluginkit")
+            .args(["-m", "-p", "com.apple.fskit.fsmodule"])
+            .output()
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .contains("com.agentharbor.AgentHarbor.AgentHarborFS")
+            })
+            .unwrap_or(false);
+
+        (daemon_installed, cli_symlink_exists, fskit_activated)
     }
 }

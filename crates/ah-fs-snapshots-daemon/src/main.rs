@@ -55,6 +55,21 @@ struct Args {
     #[arg(long, global = true)]
     stdin_mode: bool,
 
+    /// Restrict ZFS operations to datasets under these prefixes (repeatable).
+    /// When specified, the daemon will reject ZFS operations on datasets
+    /// that don't match any allowed prefix. Snapshot names (with @), child
+    /// datasets (with /), and clone/branch names (with -) are matched by prefix.
+    /// Example: --allowed-zfs-dataset AH_test_zfs/test_dataset
+    #[arg(long)]
+    allowed_zfs_dataset: Vec<String>,
+
+    /// Restrict Btrfs operations to paths under these prefixes (repeatable).
+    /// When specified, the daemon will reject Btrfs operations on paths
+    /// that don't start with any allowed prefix.
+    /// Example: --allowed-btrfs-path /home/user/.cache/agent-harbor/btrfs_mount/test_subvol
+    #[arg(long)]
+    allowed_btrfs_path: Vec<String>,
+
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
 }
@@ -179,6 +194,8 @@ async fn main() -> Result<()> {
         log_level_str,
         should_log_to_file,
         log_dir_for_agentfs,
+        args.allowed_zfs_dataset,
+        args.allowed_btrfs_path,
     ));
     debug!(
         operation = "daemon_state_init",
@@ -223,11 +240,58 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Try to receive a pre-bound Unix listener from systemd socket activation.
+/// Returns `None` if not running under systemd or no file descriptors were passed.
+#[cfg(target_os = "linux")]
+fn try_systemd_listener() -> Option<tokio::net::UnixListener> {
+    use libsystemd::activation::receive_descriptors;
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+
+    let fds = receive_descriptors(true).ok()?;
+    if fds.len() != 1 {
+        if !fds.is_empty() {
+            tracing::warn!(
+                fd_count = fds.len(),
+                "Expected exactly 1 socket from systemd, got {}; falling back to self-bind",
+                fds.len()
+            );
+        }
+        return None;
+    }
+
+    let raw_fd = fds.into_iter().next().unwrap().into_raw_fd();
+    let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(raw_fd) };
+    std_listener.set_nonblocking(true).ok()?;
+    tokio::net::UnixListener::from_std(std_listener).ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn try_systemd_listener() -> Option<tokio::net::UnixListener> {
+    None
+}
+
+/// Notify systemd that the daemon is ready to accept connections.
+fn notify_ready() {
+    #[cfg(target_os = "linux")]
+    {
+        use libsystemd::daemon::{self, NotifyState};
+        let _ = daemon::notify(false, &[NotifyState::Ready]);
+    }
+}
+
 #[cfg(unix)]
 async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
-    let mut server = DaemonServer::new(socket_path.clone(), state)?;
+
+    let mut server = if let Some(listener) = try_systemd_listener() {
+        info!(operation = "systemd_activation", socket_path = %socket_path.display(), "Using systemd socket activation");
+        DaemonServer::from_listener(listener, socket_path.clone(), state)
+    } else {
+        DaemonServer::new(socket_path.clone(), state)?
+    };
     debug!(operation = "server_created", socket_path = %socket_path.display(), "Daemon server created successfully");
+
+    notify_ready();
 
     // Set up signal handlers for graceful shutdown
     debug!(

@@ -15,12 +15,11 @@ import { test as base, _electron as electron } from '@playwright/test';
 import type { ElectronApplication, Page } from 'playwright';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
-import { createRequire } from 'node:module';
-import { spawn, ChildProcess } from 'child_process';
+import { resolveElectronExecutable } from '../helpers/electron-path';
+import { spawnMockServer, type MockServer } from '../helpers/mock-server';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const require = createRequire(import.meta.url);
 
 // Chromium flags needed for headless CI environments (NixOS runners)
 const ciChromiumArgs = process.env.CI
@@ -34,36 +33,6 @@ export interface ElectronFixture {
   electronApp: ElectronApplication;
   page: Page;
   mode: TestMode;
-}
-
-/**
- * Resolve Electron executable using Node's module resolver (PnP-aware)
- */
-function resolveElectronExecutable(): string | undefined {
-  try {
-    const binPath = require('electron') as unknown as string;
-    return binPath;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Wait for a server to be ready by polling a health endpoint.
- */
-async function waitForServer(url: string, maxRetries = 60, intervalMs = 100): Promise<void> {
-  for (let i = 0; i < maxRetries; i++) {
-    try {
-      const response = await fetch(url);
-      if (response.ok) {
-        return;
-      }
-    } catch {
-      // Server not ready yet
-    }
-    await new Promise(resolve => setTimeout(resolve, intervalMs));
-  }
-  throw new Error(`Server at ${url} failed to become ready after ${maxRetries * intervalMs}ms`);
 }
 
 /**
@@ -90,26 +59,17 @@ export const test = base.extend<ElectronFixture>({
   },
 
   electronApp: async ({ mode }, use) => {
-    let mockServer: ChildProcess | null = null;
+    let mockServer: MockServer | null = null;
     let electronApp: ElectronApplication;
 
     const electronExecutable = resolveElectronExecutable();
     const distElectronPath = join(__dirname, '../../dist-electron/index.js');
 
     if (mode === 'mock') {
-      // Mock mode: Start mock server and use WEBUI_URL override
+      // Mock mode: Start mock server on dynamic port and use WEBUI_URL override
       console.log('[fixture] Starting in mock mode...');
-      const mockServerPath = join(__dirname, '../../../webui/mock-server');
-      const mockServerScript = join(mockServerPath, 'dist/index.js');
-
-      mockServer = spawn('node', [mockServerScript], {
-        cwd: mockServerPath,
-        stdio: 'inherit',
-        env: { ...process.env, QUIET_MODE: 'true' },
-      });
-
-      await waitForServer('http://localhost:3001/health');
-      console.log('[fixture] Mock server is ready');
+      mockServer = await spawnMockServer();
+      console.log(`[fixture] Mock server is ready on port ${mockServer.port}`);
 
       electronApp = await electron.launch({
         executablePath: electronExecutable,
@@ -118,7 +78,7 @@ export const test = base.extend<ElectronFixture>({
         env: {
           ...process.env,
           NODE_ENV: 'test',
-          WEBUI_URL: 'http://localhost:3001',
+          WEBUI_URL: mockServer.url,
         },
       });
     } else {
@@ -128,8 +88,7 @@ export const test = base.extend<ElectronFixture>({
 
       // Verify bundled binary exists
       const { existsSync } = await import('fs');
-      const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-      const bundledBinary = join(__dirname, '../../dist-electron/cli', `ah-${arch}`);
+      const bundledBinary = join(__dirname, '../../dist-electron/cli', 'ah');
 
       if (!existsSync(bundledBinary)) {
         throw new Error(

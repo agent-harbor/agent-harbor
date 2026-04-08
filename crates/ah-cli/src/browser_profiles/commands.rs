@@ -1,0 +1,996 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! CLI surface for browser profile management commands.
+#![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
+
+use agent_browser_profiles::{
+    ProfileMetadata, load_profile, resolve_base_dir, resolve_profile_dir, validate_profile_name,
+};
+use agent_browser_profiles_utils::cookie_check::{self, CookieVerification};
+use anyhow::{Context, Result};
+use browser_credentials_migration::{
+    BrowserFamily, CookieReader, chromium::ChromiumCookieStore, discover_browsers,
+    firefox::FirefoxCookieStore, migrate_cookies,
+};
+use chrono::Utc;
+use clap::{Args, Subcommand};
+use crossterm::style::Stylize;
+use serde_json::json;
+use std::path::PathBuf;
+
+/// AI service domains used for cookie discovery and migration.
+const AI_SERVICE_DOMAINS: &[(&str, &[&str])] = &[
+    ("ChatGPT", &[".chatgpt.com", ".openai.com"]),
+    ("Claude", &[".claude.ai"]),
+    ("Gemini", &[".google.com"]),
+    ("Grok", &[".x.com", ".twitter.com", ".grok.com"]),
+];
+
+/// Known services for cookie verification (display name to verification key).
+const KNOWN_SERVICES: &[&str] = &["ChatGPT", "Claude", "Gemini", "Grok"];
+
+#[derive(Debug, Clone, Args)]
+#[command(name = "browser-profiles")]
+pub struct BrowserProfilesArgs {
+    /// Emit JSON instead of human output
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: BrowserProfileCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BrowserProfileCommands {
+    /// List all agent browser profiles
+    List,
+
+    /// Show detailed info about a profile
+    Show {
+        /// Profile name (default: "default")
+        #[arg(default_value = "default")]
+        name: String,
+    },
+
+    /// Create a new browser profile
+    Create {
+        /// Profile name (lowercase slug)
+        name: String,
+
+        /// Import cookies from an installed browser (format: "Browser:Profile", e.g. "Chrome:Default")
+        #[arg(long = "import-from")]
+        import_from: Option<String>,
+    },
+
+    /// Delete a browser profile and all its data
+    Delete {
+        /// Profile name
+        name: String,
+
+        /// Skip confirmation prompt
+        #[arg(long, short)]
+        force: bool,
+    },
+
+    /// Open a browser window to log in to AI services directly
+    Login {
+        /// Profile name (default: "default")
+        #[arg(long, default_value = "default")]
+        profile: String,
+
+        /// Open a specific URL
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Open login pages for specific services (comma-separated: chatgpt,claude,gemini,grok)
+        #[arg(long, value_delimiter = ',')]
+        services: Option<Vec<String>>,
+    },
+
+    /// Import cookies from an installed browser into an agent profile
+    #[command(name = "import-cookies")]
+    ImportCookies {
+        /// Target agent profile (default: "default")
+        #[arg(long, default_value = "default")]
+        profile: String,
+
+        /// Source browser and profile (format: "Browser:Profile", e.g. "Chrome:Default")
+        #[arg(long = "from")]
+        from: Option<String>,
+
+        /// Only import cookies for specific services (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        services: Option<Vec<String>>,
+
+        /// Show what would be imported without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Copy cookies between two agent profiles
+    #[command(name = "copy-cookies")]
+    CopyCookies {
+        /// Source agent profile name
+        #[arg(long)]
+        from: String,
+
+        /// Target agent profile name
+        #[arg(long)]
+        to: String,
+
+        /// Only copy cookies for specific services (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        services: Option<Vec<String>>,
+
+        /// Show what would be copied without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Discover installed browsers and their AI service cookies
+    Discover,
+}
+
+impl BrowserProfilesArgs {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            BrowserProfileCommands::List => cmd_list(self.json),
+            BrowserProfileCommands::Show { name } => cmd_show(&name, self.json),
+            BrowserProfileCommands::Create { name, import_from } => {
+                cmd_create(&name, import_from.as_deref(), self.json)
+            }
+            BrowserProfileCommands::Delete { name, force } => cmd_delete(&name, force, self.json),
+            BrowserProfileCommands::Login {
+                profile,
+                url,
+                services,
+            } => cmd_login(&profile, url.as_deref(), services.as_deref()).await,
+            BrowserProfileCommands::ImportCookies {
+                profile,
+                from,
+                services,
+                dry_run,
+            } => cmd_import_cookies(
+                &profile,
+                from.as_deref(),
+                services.as_deref(),
+                dry_run,
+                self.json,
+            ),
+            BrowserProfileCommands::CopyCookies {
+                from,
+                to,
+                services,
+                dry_run,
+            } => cmd_copy_cookies(&from, &to, services.as_deref(), dry_run, self.json),
+            BrowserProfileCommands::Discover => cmd_discover(self.json),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------
+
+fn cmd_list(json_output: bool) -> Result<()> {
+    let base_dir = resolve_base_dir()?;
+    let mut profiles = Vec::new();
+
+    if base_dir.exists() {
+        for entry in std::fs::read_dir(&base_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            match load_profile(&path) {
+                Ok(profile) => profiles.push(profile),
+                Err(e) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    eprintln!("Warning: skipping profile '{}': {}", name, e);
+                }
+            }
+        }
+    }
+
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if json_output {
+        let payload: Vec<_> = profiles
+            .iter()
+            .map(|p| {
+                let cookie_results = cookie_check::verify_profile_cookies(&p.path, KNOWN_SERVICES);
+                let active_services: Vec<&str> = cookie_results
+                    .iter()
+                    .filter(|(_, status)| status.is_authenticated())
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                json!({
+                    "name": p.name,
+                    "path": p.path.display().to_string(),
+                    "services": active_services,
+                    "created_at": p.metadata.created_at.to_rfc3339(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "profiles": payload }))?
+        );
+        return Ok(());
+    }
+
+    if profiles.is_empty() {
+        println!("No browser profiles found.");
+        println!(
+            "  Create one with: {}",
+            "ah browser-profiles create <name>".green()
+        );
+        return Ok(());
+    }
+
+    println!("{:<16} {:<28} CREATED", "NAME", "SERVICES");
+    for p in &profiles {
+        let cookie_results = cookie_check::verify_profile_cookies(&p.path, KNOWN_SERVICES);
+        let active_services: Vec<&str> = cookie_results
+            .iter()
+            .filter(|(_, status)| status.is_authenticated())
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let services_str = if active_services.is_empty() {
+            "(none)".to_string()
+        } else {
+            active_services.join(", ")
+        };
+        let created = p.metadata.created_at.format("%Y-%m-%d").to_string();
+        println!("{:<16} {:<28} {}", p.name, services_str, created);
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// show
+// ---------------------------------------------------------------------------
+
+fn cmd_show(name: &str, json_output: bool) -> Result<()> {
+    let profile_dir = resolve_profile_dir(Some(name))?;
+    let profile =
+        load_profile(&profile_dir).with_context(|| format!("Failed to load profile '{name}'"))?;
+
+    let cookie_results = cookie_check::verify_profile_cookies(&profile.path, KNOWN_SERVICES);
+
+    if json_output {
+        let services: Vec<_> = cookie_results
+            .iter()
+            .map(|(svc, status)| {
+                json!({
+                    "service": svc,
+                    "authenticated": status.is_authenticated(),
+                    "status": format!("{:?}", status),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "name": profile.name,
+                "path": profile.path.display().to_string(),
+                "created_at": profile.metadata.created_at.to_rfc3339(),
+                "updated_at": profile.metadata.updated_at.to_rfc3339(),
+                "description": profile.metadata.description,
+                "created_by": profile.metadata.created_by,
+                "login_expectations": profile.metadata.login_expectations,
+                "services": services,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("Profile: {}", profile.name.as_str().green());
+    println!("Path:    {}", profile.path.display());
+    println!(
+        "Created: {}",
+        profile.metadata.created_at.format("%Y-%m-%dT%H:%M:%SZ")
+    );
+    if let Some(desc) = &profile.metadata.description {
+        println!("Desc:    {}", desc);
+    }
+
+    println!();
+    println!("Service cookies:");
+    for (service, status) in &cookie_results {
+        let (icon, label) = match status {
+            CookieVerification::Verified => ("✓".to_string().green().to_string(), "authenticated"),
+            CookieVerification::NoSessionCookies => {
+                ("✗".to_string().red().to_string(), "no session cookies")
+            }
+            CookieVerification::NoCookieDb => {
+                ("✗".to_string().red().to_string(), "no cookie database")
+            }
+            CookieVerification::CookieDbError(_) => {
+                ("✗".to_string().red().to_string(), "cookie db error")
+            }
+        };
+        println!("  {:<10} {} {}", service, icon, label);
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// create
+// ---------------------------------------------------------------------------
+
+fn cmd_create(name: &str, import_from: Option<&str>, json_output: bool) -> Result<()> {
+    validate_profile_name(name)?;
+
+    let profile_dir = resolve_profile_dir(Some(name))?;
+    if profile_dir.exists() {
+        anyhow::bail!(
+            "Profile '{}' already exists at {}",
+            name,
+            profile_dir.display()
+        );
+    }
+
+    // Create directory structure
+    let chromium_dir = profile_dir.join("browsers").join("chromium").join("Default");
+    std::fs::create_dir_all(&chromium_dir)?;
+
+    // Write metadata
+    let now = Utc::now();
+    let metadata = ProfileMetadata {
+        schema_version: 1,
+        profile_name: name.to_string(),
+        description: None,
+        created_at: now,
+        updated_at: now,
+        created_by: vec!["ah-cli".to_string(), env!("CARGO_PKG_VERSION").to_string()],
+        login_expectations: Vec::new(),
+    };
+    let metadata_path = profile_dir.join("metadata.json");
+    std::fs::write(&metadata_path, serde_json::to_string_pretty(&metadata)?)?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "created",
+                "name": name,
+                "path": profile_dir.display().to_string(),
+            }))?
+        );
+    } else {
+        println!(
+            "Created profile {} at {}",
+            name.green(),
+            profile_dir.display()
+        );
+    }
+
+    // Optionally import cookies
+    if let Some(source_spec) = import_from {
+        import_from_browser_spec(source_spec, &profile_dir, name, None, false, json_output)?;
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// delete
+// ---------------------------------------------------------------------------
+
+fn cmd_delete(name: &str, force: bool, json_output: bool) -> Result<()> {
+    let profile_dir = resolve_profile_dir(Some(name))?;
+    if !profile_dir.exists() {
+        anyhow::bail!("Profile '{}' not found", name);
+    }
+
+    if !force {
+        eprint!("Delete profile '{}' and all browser data? [y/N] ", name);
+        std::io::Write::flush(&mut std::io::stderr())?;
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf)?;
+        if !buf.trim().eq_ignore_ascii_case("y") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
+    std::fs::remove_dir_all(&profile_dir)?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "deleted",
+                "name": name,
+            }))?
+        );
+    } else {
+        println!("Deleted profile '{}'.", name);
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// login
+// ---------------------------------------------------------------------------
+
+async fn cmd_login(profile: &str, url: Option<&str>, services: Option<&[String]>) -> Result<()> {
+    let profile_dir = resolve_profile_dir(Some(profile))?;
+    if !profile_dir.exists() {
+        anyhow::bail!(
+            "Profile '{}' not found. Create it first with: ah browser-profiles create {}",
+            profile,
+            profile
+        );
+    }
+
+    let chromium_dir = profile_dir.join("browsers").join("chromium").join("Default");
+    std::fs::create_dir_all(&chromium_dir)?;
+
+    // Determine URLs to open
+    let urls: Vec<String> = if let Some(explicit_url) = url {
+        vec![explicit_url.to_string()]
+    } else if let Some(svc_list) = services {
+        svc_list.iter().filter_map(|s| service_login_url(s)).collect()
+    } else {
+        // Default: open a blank page
+        vec!["about:blank".to_string()]
+    };
+
+    // Build Chromium launch args using the profile's user data dir
+    let user_data_dir = profile_dir.join("browsers").join("chromium");
+
+    println!("Opening browser for profile \"{}\"...", profile.green());
+    println!("Log in to any AI services you need, then close the browser window.");
+    println!();
+
+    let browser_binary = find_chromium_binary();
+    let mut cmd = tokio::process::Command::new(&browser_binary);
+    cmd.arg(format!("--user-data-dir={}", user_data_dir.display()));
+    cmd.arg("--no-first-run");
+    cmd.arg("--no-default-browser-check");
+
+    for u in &urls {
+        cmd.arg(u);
+    }
+
+    let status = cmd.status().await.with_context(|| {
+        format!(
+            "Failed to launch browser (tried '{}'). \
+             Ensure Chromium or Chrome is installed.",
+            browser_binary
+        )
+    })?;
+
+    println!();
+    if status.success() {
+        println!("Browser closed. Checking cookies...");
+    } else {
+        println!("Browser exited with status: {}", status);
+    }
+
+    // Show cookie status after login
+    let cookie_results = cookie_check::verify_profile_cookies(&profile_dir, KNOWN_SERVICES);
+    println!();
+    println!("Service cookies after login:");
+    for (service, status) in &cookie_results {
+        let (icon, label) = match status {
+            CookieVerification::Verified => ("✓".to_string().green().to_string(), "authenticated"),
+            _ => ("✗".to_string().red().to_string(), "no cookies"),
+        };
+        println!("  {:<10} {} {}", service, icon, label);
+    }
+
+    Ok(())
+}
+
+/// Find a Chromium-family browser binary on the system.
+fn find_chromium_binary() -> String {
+    let candidates = [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium-browser",
+        "chromium",
+        "brave-browser",
+        // macOS
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ];
+
+    for candidate in candidates {
+        if which::which(candidate).is_ok() {
+            return candidate.to_string();
+        }
+    }
+
+    // Default fallback
+    "google-chrome".to_string()
+}
+
+/// Map service name to its login URL.
+fn service_login_url(service: &str) -> Option<String> {
+    match service.to_lowercase().as_str() {
+        "chatgpt" => Some("https://chatgpt.com".to_string()),
+        "claude" => Some("https://claude.ai".to_string()),
+        "gemini" => Some("https://gemini.google.com".to_string()),
+        "grok" => Some("https://grok.com".to_string()),
+        _ => {
+            eprintln!("Unknown service: {}", service);
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// import-cookies
+// ---------------------------------------------------------------------------
+
+fn cmd_import_cookies(
+    profile: &str,
+    from: Option<&str>,
+    services: Option<&[String]>,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    let profile_dir = resolve_profile_dir(Some(profile))?;
+    if !profile_dir.exists() {
+        anyhow::bail!(
+            "Profile '{}' not found. Create it first with: ah browser-profiles create {}",
+            profile,
+            profile
+        );
+    }
+
+    if let Some(source_spec) = from {
+        // Non-interactive: import from specified source
+        import_from_browser_spec(
+            source_spec,
+            &profile_dir,
+            profile,
+            services,
+            dry_run,
+            json_output,
+        )
+    } else {
+        // Interactive: discover browsers and let user choose
+        import_interactive(&profile_dir, profile, services, dry_run, json_output)
+    }
+}
+
+/// Parse a "Browser:Profile" spec and perform the import.
+fn import_from_browser_spec(
+    spec: &str,
+    target_profile_dir: &std::path::Path,
+    target_name: &str,
+    services: Option<&[String]>,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    let (browser_name, profile_name) = parse_browser_spec(spec)?;
+    let browsers = discover_browsers();
+
+    let installation = browsers
+        .iter()
+        .find(|b| b.name.to_lowercase().contains(&browser_name.to_lowercase()))
+        .with_context(|| format!("Browser '{}' not found on this system", browser_name))?;
+
+    let source_profile = installation
+        .profiles
+        .iter()
+        .find(|p| p.name.to_lowercase() == profile_name.to_lowercase())
+        .with_context(|| {
+            let available: Vec<&str> =
+                installation.profiles.iter().map(|p| p.name.as_str()).collect();
+            format!(
+                "Profile '{}' not found in {}. Available: {}",
+                profile_name,
+                installation.name,
+                available.join(", ")
+            )
+        })?;
+
+    perform_import(&ImportParams {
+        source_path: &source_profile.path,
+        source_family: installation.family,
+        source_label: &format!("{}/{}", installation.name, source_profile.name),
+        target_profile_dir,
+        target_name,
+        services,
+        dry_run,
+        json_output,
+    })
+}
+
+/// Interactive browser selection for import.
+fn import_interactive(
+    target_profile_dir: &std::path::Path,
+    target_name: &str,
+    services: Option<&[String]>,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    println!("Discovering browsers...");
+    println!();
+
+    let browsers = discover_browsers();
+    let domains = build_domain_filter(services);
+    let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
+
+    // Collect browser profiles that have AI service cookies
+    let mut candidates: Vec<(String, PathBuf, BrowserFamily, Vec<String>)> = Vec::new();
+
+    for install in &browsers {
+        for profile_info in &install.profiles {
+            let reader: Box<dyn CookieReader> = match install.family {
+                BrowserFamily::Chromium => Box::new(ChromiumCookieStore::new(&profile_info.path)),
+                BrowserFamily::Firefox => Box::new(FirefoxCookieStore::new(&profile_info.path)),
+                BrowserFamily::Safari => continue,
+            };
+
+            if let Ok(cookies) = reader.read_cookies(&domain_refs) {
+                if !cookies.is_empty() {
+                    let active_services = detect_services_from_cookies(&cookies);
+                    candidates.push((
+                        format!("{} / {}", install.name, profile_info.name),
+                        profile_info.path.clone(),
+                        install.family,
+                        active_services,
+                    ));
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        println!("No browsers found with AI service cookies.");
+        println!(
+            "  Use {} to log in directly.",
+            "ah browser-profiles login".green()
+        );
+        return Ok(());
+    }
+
+    println!("SOURCE BROWSERS WITH AI SERVICE COOKIES:");
+    for (i, (label, _, _, services)) in candidates.iter().enumerate() {
+        println!("  [{}] {:<30} — {}", i + 1, label, services.join(", "));
+    }
+    println!();
+
+    eprint!("Select source [1]: ");
+    std::io::Write::flush(&mut std::io::stderr())?;
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    let selection: usize = buf.trim().parse().unwrap_or(1);
+
+    if selection < 1 || selection > candidates.len() {
+        anyhow::bail!("Invalid selection");
+    }
+
+    let (label, path, family, _) = &candidates[selection - 1];
+
+    perform_import(&ImportParams {
+        source_path: path,
+        source_family: *family,
+        source_label: label,
+        target_profile_dir,
+        target_name,
+        services,
+        dry_run,
+        json_output,
+    })
+}
+
+/// Parameters for a cookie import operation.
+struct ImportParams<'a> {
+    source_path: &'a std::path::Path,
+    source_family: BrowserFamily,
+    source_label: &'a str,
+    target_profile_dir: &'a std::path::Path,
+    target_name: &'a str,
+    services: Option<&'a [String]>,
+    dry_run: bool,
+    json_output: bool,
+}
+
+/// Perform the actual cookie import from a browser profile to an agent profile.
+fn perform_import(params: &ImportParams<'_>) -> Result<()> {
+    let domains = build_domain_filter(params.services);
+    let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
+
+    let reader: Box<dyn CookieReader> = match params.source_family {
+        BrowserFamily::Chromium => Box::new(ChromiumCookieStore::new(params.source_path)),
+        BrowserFamily::Firefox => Box::new(FirefoxCookieStore::new(params.source_path)),
+        BrowserFamily::Safari => anyhow::bail!("Safari cookie import is not yet supported"),
+    };
+
+    let cookies = reader.read_cookies(&domain_refs)?;
+
+    if params.dry_run {
+        if params.json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "source": params.source_label,
+                    "target": params.target_name,
+                    "cookies_found": cookies.len(),
+                }))?
+            );
+        } else {
+            println!(
+                "Dry run: would import {} cookies from {} → {}",
+                cookies.len(),
+                params.source_label,
+                params.target_name
+            );
+        }
+        return Ok(());
+    }
+
+    // Ensure target Chromium directory exists
+    let target_chromium_dir =
+        params.target_profile_dir.join("browsers").join("chromium").join("Default");
+    std::fs::create_dir_all(&target_chromium_dir)?;
+
+    let target = ChromiumCookieStore::new(&target_chromium_dir);
+    let report = migrate_cookies(reader.as_ref(), &target, &domain_refs)?;
+
+    if params.json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "imported",
+                "source": params.source_label,
+                "target": params.target_name,
+                "cookies_written": report.cookies_written,
+                "cookies_skipped": report.cookies_skipped,
+                "warnings": report.warnings,
+            }))?
+        );
+    } else {
+        println!(
+            "Imported {} cookies ({} skipped) from {} → {}.",
+            report.cookies_written,
+            report.cookies_skipped,
+            params.source_label,
+            params.target_name.green()
+        );
+        for warning in &report.warnings {
+            eprintln!("  Warning: {}", warning);
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// copy-cookies
+// ---------------------------------------------------------------------------
+
+fn cmd_copy_cookies(
+    from: &str,
+    to: &str,
+    services: Option<&[String]>,
+    dry_run: bool,
+    json_output: bool,
+) -> Result<()> {
+    let from_dir = resolve_profile_dir(Some(from))?;
+    let to_dir = resolve_profile_dir(Some(to))?;
+
+    if !from_dir.exists() {
+        anyhow::bail!("Source profile '{}' not found", from);
+    }
+    if !to_dir.exists() {
+        anyhow::bail!("Target profile '{}' not found", to);
+    }
+
+    let from_chromium = from_dir.join("browsers").join("chromium").join("Default");
+    let to_chromium = to_dir.join("browsers").join("chromium").join("Default");
+    std::fs::create_dir_all(&to_chromium)?;
+
+    let domains = build_domain_filter(services);
+    let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
+
+    let source = ChromiumCookieStore::new(&from_chromium);
+    let cookies = source.read_cookies(&domain_refs)?;
+
+    if dry_run {
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "from": from,
+                    "to": to,
+                    "cookies_found": cookies.len(),
+                }))?
+            );
+        } else {
+            println!(
+                "Dry run: would copy {} cookies from \"{}\" → \"{}\"",
+                cookies.len(),
+                from,
+                to
+            );
+        }
+        return Ok(());
+    }
+
+    let target = ChromiumCookieStore::new(&to_chromium);
+    let report = migrate_cookies(&source, &target, &domain_refs)?;
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "copied",
+                "from": from,
+                "to": to,
+                "cookies_written": report.cookies_written,
+                "cookies_skipped": report.cookies_skipped,
+            }))?
+        );
+    } else {
+        println!(
+            "Copied {} cookies ({} skipped) from \"{}\" → \"{}\".",
+            report.cookies_written,
+            report.cookies_skipped,
+            from,
+            to.green()
+        );
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// discover
+// ---------------------------------------------------------------------------
+
+fn cmd_discover(json_output: bool) -> Result<()> {
+    let browsers = discover_browsers();
+    let all_domains: Vec<&str> = AI_SERVICE_DOMAINS
+        .iter()
+        .flat_map(|(_, domains)| domains.iter().copied())
+        .collect();
+
+    if json_output {
+        let mut entries = Vec::new();
+        for install in &browsers {
+            for profile_info in &install.profiles {
+                let reader: Box<dyn CookieReader> = match install.family {
+                    BrowserFamily::Chromium => {
+                        Box::new(ChromiumCookieStore::new(&profile_info.path))
+                    }
+                    BrowserFamily::Firefox => Box::new(FirefoxCookieStore::new(&profile_info.path)),
+                    BrowserFamily::Safari => continue,
+                };
+
+                let services = if let Ok(cookies) = reader.read_cookies(&all_domains) {
+                    detect_services_from_cookies(&cookies)
+                } else {
+                    Vec::new()
+                };
+
+                entries.push(json!({
+                    "browser": install.name,
+                    "family": format!("{}", install.family),
+                    "profile": profile_info.name,
+                    "path": profile_info.path.display().to_string(),
+                    "services": services,
+                }));
+            }
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "browsers": entries }))?
+        );
+        return Ok(());
+    }
+
+    if browsers.is_empty() {
+        println!("No supported browsers found.");
+        return Ok(());
+    }
+
+    println!("{:<24} {:<20} AI SERVICES", "BROWSER", "PROFILE");
+    for install in &browsers {
+        for profile_info in &install.profiles {
+            let reader: Box<dyn CookieReader> = match install.family {
+                BrowserFamily::Chromium => Box::new(ChromiumCookieStore::new(&profile_info.path)),
+                BrowserFamily::Firefox => Box::new(FirefoxCookieStore::new(&profile_info.path)),
+                BrowserFamily::Safari => continue,
+            };
+
+            let services_str = if let Ok(cookies) = reader.read_cookies(&all_domains) {
+                let services = detect_services_from_cookies(&cookies);
+                if services.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    services.join(", ")
+                }
+            } else {
+                "(error reading cookies)".to_string()
+            };
+
+            println!(
+                "{:<24} {:<20} {}",
+                install.name, profile_info.name, services_str
+            );
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Parse a "Browser:Profile" specification.
+fn parse_browser_spec(spec: &str) -> Result<(String, String)> {
+    let parts: Vec<&str> = spec.splitn(2, ':').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        anyhow::bail!(
+            "Invalid browser spec '{}'. Expected format: \"Browser:Profile\" (e.g. \"Chrome:Default\")",
+            spec
+        );
+    }
+    Ok((parts[0].to_string(), parts[1].to_string()))
+}
+
+/// Build domain filter from optional service list, or use all services.
+fn build_domain_filter(services: Option<&[String]>) -> Vec<String> {
+    match services {
+        Some(svc_list) => {
+            let mut domains = Vec::new();
+            for svc in svc_list {
+                for (name, svc_domains) in AI_SERVICE_DOMAINS {
+                    if name.to_lowercase() == svc.to_lowercase() {
+                        domains.extend(svc_domains.iter().map(|d| d.to_string()));
+                    }
+                }
+            }
+            if domains.is_empty() {
+                // Fallback to all if no matches
+                all_domains()
+            } else {
+                domains
+            }
+        }
+        None => all_domains(),
+    }
+}
+
+fn all_domains() -> Vec<String> {
+    AI_SERVICE_DOMAINS
+        .iter()
+        .flat_map(|(_, domains)| domains.iter().map(|d| d.to_string()))
+        .collect()
+}
+
+/// Detect which AI services have cookies present.
+fn detect_services_from_cookies(cookies: &[browser_credentials_migration::Cookie]) -> Vec<String> {
+    let mut services = Vec::new();
+    for (service_name, domains) in AI_SERVICE_DOMAINS {
+        let has_match = cookies.iter().any(|cookie| {
+            domains
+                .iter()
+                .any(|d| cookie.domain.ends_with(d) || cookie.domain == d.trim_start_matches('.'))
+        });
+        if has_match {
+            services.push(service_name.to_string());
+        }
+    }
+    services
+}

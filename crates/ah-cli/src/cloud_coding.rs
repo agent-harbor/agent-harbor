@@ -13,7 +13,7 @@ use agent_browser_profiles::{
     self, DiscoveredProfile, ProfileError, load_profile, resolve_profile_dir, resolve_profile_name,
 };
 use ah_config_types::research::{ResearchConfig, ResearchService};
-use ah_core::nodejs_interpreter::find_electron_binary;
+use ah_core::nodejs_interpreter::{ElectronLaunchConfig, find_electron_for_automation};
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ use tracing::{debug, trace, warn};
 /// the terminal supports ANSI escape sequences.
 ///
 /// Reference: https://en.wikipedia.org/wiki/ANSI_escape_code#SGR_parameters
-mod ansi {
+pub(crate) mod ansi {
     /// Reset all formatting
     pub const RESET: &str = "\x1b[0m";
 
@@ -66,7 +66,7 @@ mod ansi {
 ///
 /// Tracks state during streaming to provide proper formatting
 /// and handle multi-line content appropriately.
-struct StreamFormatter {
+pub(crate) struct StreamFormatter {
     /// Whether terminal supports ANSI colors
     use_colors: bool,
     /// Whether we're currently in a thinking block
@@ -84,7 +84,7 @@ impl StreamFormatter {
     ///
     /// Automatically detects whether the terminal supports colors
     /// by checking if stderr is a TTY.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // Check if stderr is a TTY to determine color support
         // We use stderr because that's where streaming output goes
         let use_colors = atty::is(atty::Stream::Stderr);
@@ -99,7 +99,7 @@ impl StreamFormatter {
     }
 
     /// Format a prefix label with optional color.
-    fn format_label(&self, label: &str, color: &str) -> String {
+    pub(crate) fn format_label(&self, label: &str, color: &str) -> String {
         if self.use_colors {
             format!("{}{}{}{}", ansi::BOLD, color, label, ansi::RESET)
         } else {
@@ -108,7 +108,7 @@ impl StreamFormatter {
     }
 
     /// Format text with dim style (for thinking content).
-    fn format_dim(&self, text: &str) -> String {
+    pub(crate) fn format_dim(&self, text: &str) -> String {
         if self.use_colors {
             format!("{}{}{}", ansi::DIM, text, ansi::RESET)
         } else {
@@ -117,7 +117,7 @@ impl StreamFormatter {
     }
 
     /// Format a URL as a clickable link (if supported).
-    fn format_url(&self, url: &str) -> String {
+    pub(crate) fn format_url(&self, url: &str) -> String {
         if self.use_colors {
             // Use blue underlined for URLs
             format!("{}{}{}", ansi::BLUE, url, ansi::RESET)
@@ -127,7 +127,7 @@ impl StreamFormatter {
     }
 
     /// Format a research step status with appropriate color.
-    fn format_step_status(&self, status: ResearchStepStatus) -> String {
+    pub(crate) fn format_step_status(&self, status: ResearchStepStatus) -> String {
         if !self.use_colors {
             return status.to_string();
         }
@@ -248,7 +248,7 @@ pub struct FollowCloudTaskArgs {
 }
 
 /// Chat service types for ask-expert command
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum ChatService {
     /// ChatGPT (OpenAI)
     #[value(name = "chatgpt")]
@@ -280,7 +280,7 @@ impl std::fmt::Display for ChatService {
 /// Configuration precedence (highest to lowest):
 /// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`, `--deep-research`)
 /// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
-///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AGENT_RESEARCH_BROWSER_EXECUTABLE`,
+///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AH_AGENT_BROWSER_EXECUTABLE`,
 ///    `AGENT_RESEARCH_DEEP_RESEARCH`)
 /// 3. Configuration file (`[research]` section in ah.toml or ~/.config/agent-harbor/config.toml)
 /// 4. Built-in defaults (chatgpt, 300s timeout, no streaming, Electron browser, no deep research)
@@ -330,7 +330,7 @@ pub struct AskExpertArgs {
     /// Path to a browser executable (Chromium, Chrome, or Edge) to use instead of Electron.
     /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
     /// This is useful for testing without Electron installed or in CI/CD environments.
-    /// Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var and config file.
+    /// Overrides AH_AGENT_BROWSER_EXECUTABLE env var and config file.
     #[arg(long, value_name = "PATH")]
     pub browser_executable: Option<std::path::PathBuf>,
 
@@ -358,7 +358,7 @@ pub mod env_vars {
     /// Enable streaming output ("true" or "false")
     pub const AGENT_RESEARCH_STREAM: &str = "AGENT_RESEARCH_STREAM";
     /// Path to alternative browser executable (Chromium, Chrome, or Edge)
-    pub const AGENT_RESEARCH_BROWSER_EXECUTABLE: &str = "AGENT_RESEARCH_BROWSER_EXECUTABLE";
+    pub const AH_AGENT_BROWSER_EXECUTABLE: &str = "AH_AGENT_BROWSER_EXECUTABLE";
     /// Enable deep research mode ("true" or "false")
     pub const AGENT_RESEARCH_DEEP_RESEARCH: &str = "AGENT_RESEARCH_DEEP_RESEARCH";
 }
@@ -505,16 +505,16 @@ impl AskExpertArgs {
         }
     }
 
-    /// Parse AGENT_RESEARCH_BROWSER_EXECUTABLE environment variable
+    /// Parse AH_AGENT_BROWSER_EXECUTABLE environment variable
     fn env_browser_executable() -> Option<std::path::PathBuf> {
-        let val = std::env::var(env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE).ok()?;
+        let val = std::env::var(env_vars::AH_AGENT_BROWSER_EXECUTABLE).ok()?;
         let path = std::path::PathBuf::from(&val);
 
         // Validate the path exists and is executable
         if !path.exists() {
             warn!(
                 "Browser executable specified in {} does not exist: {}",
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 val
             );
             return None;
@@ -541,7 +541,7 @@ impl AskExpertArgs {
     }
 
     /// Convert config ResearchService to CLI ChatService
-    fn config_service_to_cli(service: ResearchService) -> ChatService {
+    pub(crate) fn config_service_to_cli(service: ResearchService) -> ChatService {
         match service {
             ResearchService::Chatgpt => ChatService::ChatGpt,
             ResearchService::Claude => ChatService::Claude,
@@ -558,15 +558,15 @@ impl AskExpertArgs {
 /// JSON-RPC 2.0 request object for Electron automation.
 /// Reference: https://www.jsonrpc.org/specification#request_object
 #[derive(Debug, Serialize)]
-struct JsonRpcRequest {
-    jsonrpc: &'static str,
-    method: String,
-    params: serde_json::Value,
-    id: u64,
+pub(crate) struct JsonRpcRequest {
+    pub(crate) jsonrpc: &'static str,
+    pub(crate) method: String,
+    pub(crate) params: serde_json::Value,
+    pub(crate) id: u64,
 }
 
 impl JsonRpcRequest {
-    fn new(method: impl Into<String>, params: serde_json::Value, id: u64) -> Self {
+    pub(crate) fn new(method: impl Into<String>, params: serde_json::Value, id: u64) -> Self {
         Self {
             jsonrpc: "2.0",
             method: method.into(),
@@ -579,73 +579,71 @@ impl JsonRpcRequest {
 /// JSON-RPC 2.0 response object from Electron automation.
 /// Reference: https://www.jsonrpc.org/specification#response_object
 #[derive(Debug, Deserialize)]
-struct JsonRpcResponse {
+pub(crate) struct JsonRpcResponse {
     #[allow(dead_code)]
-    jsonrpc: String,
+    pub(crate) jsonrpc: String,
     #[serde(default)]
-    result: Option<serde_json::Value>,
+    pub(crate) result: Option<serde_json::Value>,
     #[serde(default)]
-    error: Option<JsonRpcErrorObject>,
-    id: Option<u64>,
+    pub(crate) error: Option<JsonRpcErrorObject>,
+    pub(crate) id: Option<u64>,
 }
 
 /// JSON-RPC 2.0 error object.
 #[derive(Debug, Deserialize)]
-struct JsonRpcErrorObject {
-    code: i32,
-    message: String,
+pub(crate) struct JsonRpcErrorObject {
+    pub(crate) code: i32,
+    pub(crate) message: String,
     #[serde(default)]
-    data: Option<serde_json::Value>,
+    pub(crate) data: Option<serde_json::Value>,
 }
 
 /// JSON-RPC 2.0 notification (no id field).
 #[derive(Debug, Deserialize)]
-struct JsonRpcNotification {
+pub(crate) struct JsonRpcNotification {
     #[allow(dead_code)]
-    jsonrpc: String,
-    method: String,
+    pub(crate) jsonrpc: String,
+    pub(crate) method: String,
     #[serde(default)]
-    params: Option<serde_json::Value>,
+    pub(crate) params: Option<serde_json::Value>,
 }
 
 /// Submit research brief request parameters (matching TypeScript SubmitResearchBriefRequest).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SubmitResearchBriefParams {
-    provider: String,
-    profile_path: String,
-    research_brief: String,
+pub(crate) struct SubmitResearchBriefParams {
+    pub(crate) provider: String,
+    pub(crate) profile_path: String,
+    pub(crate) research_brief: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    options: Option<SubmitResearchBriefOptions>,
+    pub(crate) options: Option<SubmitResearchBriefOptions>,
 }
 
 /// Options for submit research brief request.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SubmitResearchBriefOptions {
-    timeout: u64,
-    stream: bool,
+pub(crate) struct SubmitResearchBriefOptions {
+    pub(crate) timeout: u64,
+    pub(crate) stream: bool,
     /// Path to alternative browser executable (Chromium, Chrome, or Edge).
     /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
     #[serde(skip_serializing_if = "Option::is_none")]
-    browser_executable: Option<String>,
+    pub(crate) browser_executable: Option<String>,
     /// Enable deep research mode for more thorough research with multi-step web searches.
     /// Supported by ChatGPT and Gemini.
     #[serde(skip_serializing_if = "Option::is_none")]
-    deep_research: Option<bool>,
+    pub(crate) deep_research: Option<bool>,
 }
 
 /// Response from submitResearchBrief RPC method.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SubmitResearchBriefResponse {
+pub(crate) struct SubmitResearchBriefResponse {
     #[allow(dead_code)]
-    session_id: String,
-    content: String,
-    #[allow(dead_code)]
-    model: Option<String>,
-    #[allow(dead_code)]
-    duration_ms: Option<u64>,
+    pub(crate) session_id: String,
+    pub(crate) content: String,
+    pub(crate) model: Option<String>,
+    pub(crate) duration_ms: Option<u64>,
 }
 
 /// Streaming event from Electron RPC server.
@@ -906,7 +904,7 @@ pub(crate) enum ChatStreamEventJson {
 // =============================================================================
 
 /// Client for communicating with Electron automation RPC server over stdio.
-struct ElectronRpcClient {
+pub(crate) struct ElectronRpcClient {
     child: Child,
     next_id: AtomicU64,
 }
@@ -915,22 +913,77 @@ impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
     /// # Arguments
-    /// * `electron_path` - Path to the Electron binary
+    /// * `config` - Electron launch configuration (binary path and optional pre-args)
     /// * `profile_path` - Path to the browser profile directory
-    fn spawn(electron_path: &std::path::Path, profile_path: &std::path::Path) -> Result<Self> {
-        let child = Command::new(electron_path)
+    /// * `display_session` - Display session providing a Wayland display in headless envs
+    pub(crate) fn spawn(
+        config: &ElectronLaunchConfig,
+        profile_path: &std::path::Path,
+        display_session: &crate::display_session::DisplaySession,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(&config.binary_path);
+        for arg in &config.pre_args {
+            cmd.arg(arg);
+        }
+
+        // Apply display session env vars (sets WAYLAND_DISPLAY when a nested
+        // compositor was launched for headless operation).
+        display_session.apply_env(&mut cmd);
+
+        // Tell the TypeScript PlaywrightManager where to find the Electron
+        // binary and app entry for launching the automation BrowserWindow.
+        // In nix devshells there's no node_modules/electron, so the binary
+        // path must be passed explicitly. We also set ELECTRON_APP_ROOT and
+        // ELECTRON_APP_ENTRY because the TypeScript __dirname-based repo
+        // root calculation can be incorrect depending on the checkout path.
+        cmd.env("ELECTRON_EXECUTABLE", &config.binary_path);
+        if let Some(app_dir) = config.pre_args.first() {
+            cmd.env("ELECTRON_APP_ROOT", app_dir);
+            let entry = std::path::Path::new(app_dir).join("dist-electron").join("index.js");
+            cmd.env("ELECTRON_APP_ENTRY", &entry);
+        }
+
+        // Enable Chrome DevTools Protocol so Playwright can connect to this
+        // Electron instance via connectOverCDP() — no second Electron needed.
+        cmd.arg("--remote-debugging-port=0");
+
+        // Pass system Chromium path so the Electron process uses the same
+        // browser binary as `ah browser-profiles login`. This ensures cookie
+        // encryption keys (GNOME Keyring on Linux) are compatible.
+        if let Ok(chromium) = which::which("chromium")
+            .or_else(|_| which::which("google-chrome"))
+            .or_else(|_| which::which("google-chrome-stable"))
+        {
+            cmd.env("AH_CHROMIUM_PATH", chromium);
+        }
+
+        let mut child = cmd
             .arg("--automation-mode")
             .arg(format!("--profile-path={}", profile_path.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| {
                 format!(
                     "Failed to spawn Electron at {}. Is the Agent Harbor GUI installed?",
-                    electron_path.display()
+                    config.binary_path.display()
                 )
             })?;
+
+        // Drain Electron's stderr in a background thread so noisy
+        // Chromium/Electron diagnostics don't clutter the terminal.
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines() {
+                    match line {
+                        Ok(l) => debug!(target: "electron_stderr", "{}", l),
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
 
         Ok(Self {
             child,
@@ -939,7 +992,7 @@ impl ElectronRpcClient {
     }
 
     /// Wait for the "ready" notification from the RPC server.
-    fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
+    pub(crate) fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
         let stdout = self.child.stdout.as_mut().ok_or_else(|| anyhow!("No stdout available"))?;
         let reader = BufReader::new(stdout);
 
@@ -981,7 +1034,7 @@ impl ElectronRpcClient {
     /// this is the designed user-facing behavior (streaming to stderr) rather than
     /// a logging concern that should go through tracing.
     #[allow(clippy::disallowed_methods)]
-    fn call_submit_research_brief(
+    pub(crate) fn call_submit_research_brief(
         &mut self,
         params: SubmitResearchBriefParams,
         stream_to_stderr: bool,
@@ -1109,7 +1162,7 @@ impl ElectronRpcClient {
     /// - **Artifact events**: Type and title indicators
     /// - **Citation/source events**: URL and title formatting
     #[allow(clippy::disallowed_methods)]
-    fn handle_stream_event(
+    pub(crate) fn handle_stream_event(
         event: &ChatStreamEventJson,
         stream_to_stderr: bool,
         accumulated_content: &mut String,
@@ -1368,7 +1421,7 @@ impl ElectronRpcClient {
     }
 
     /// Gracefully shutdown the Electron process.
-    fn shutdown(mut self) -> Result<()> {
+    pub(crate) fn shutdown(mut self) -> Result<()> {
         // Send shutdown request
         if let Some(stdin) = self.child.stdin.as_mut() {
             let request = JsonRpcRequest::new(
@@ -1399,6 +1452,112 @@ impl Drop for ElectronRpcClient {
         let _ = self.child.kill();
     }
 }
+
+// =============================================================================
+// Shared Chat Service Query Function
+// =============================================================================
+
+/// Result from querying a single provider.
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderResult {
+    /// Provider name (e.g., "chatgpt", "claude")
+    pub provider: String,
+    /// Response content
+    pub content: String,
+    /// Model used (if reported)
+    pub model: Option<String>,
+    /// Duration in milliseconds
+    pub duration_ms: Option<u64>,
+    /// Error message (if failed)
+    pub error: Option<String>,
+}
+
+/// Query a chat service via browser automation and return the result.
+///
+/// This encapsulates the full spawn→ready→submit→collect pattern.
+/// A `DisplaySession` must be provided to ensure a display is available
+/// (on headless Linux, this launches a nested Wayland compositor).
+#[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+pub(crate) fn query_chat_service(
+    question: &str,
+    service: ChatService,
+    profile_path: &std::path::Path,
+    timeout_secs: u64,
+    stream: bool,
+    browser_executable: Option<&std::path::Path>,
+    deep_research: bool,
+    display_session: &crate::display_session::DisplaySession,
+) -> Result<ProviderResult> {
+    let start = std::time::Instant::now();
+
+    // Find Electron binary
+    let electron_config = find_electron_for_automation().map_err(|e| {
+        anyhow!(
+            "Could not find Electron: {}\n\
+             The command requires the Agent Harbor GUI to be installed,\n\
+             or to be run from a dev workspace with a built electron-app.",
+            e
+        )
+    })?;
+
+    // Spawn Electron RPC client with the display session providing the
+    // Wayland display (nested compositor in headless, native display otherwise).
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
+
+    // Wait for RPC server to be ready
+    let ready_timeout = Duration::from_secs(30);
+    client.wait_for_ready(ready_timeout)?;
+
+    // Prepare RPC request parameters
+    let params = SubmitResearchBriefParams {
+        provider: service.to_provider_string(),
+        profile_path: profile_path.to_string_lossy().to_string(),
+        research_brief: question.trim().to_string(),
+        options: Some(SubmitResearchBriefOptions {
+            timeout: timeout_secs,
+            stream,
+            browser_executable: browser_executable.map(|p| p.to_string_lossy().to_string()),
+            deep_research: if deep_research { Some(true) } else { None },
+        }),
+    };
+
+    // Call RPC method
+    let timeout = Duration::from_secs(timeout_secs);
+    let result = client.call_submit_research_brief(params, stream, timeout);
+
+    // Shutdown Electron gracefully
+    if let Err(e) = client.shutdown() {
+        debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+    }
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    match result {
+        Ok(response) => Ok(ProviderResult {
+            provider: service.to_string(),
+            content: response.content,
+            model: response.model,
+            duration_ms: Some(response.duration_ms.unwrap_or(elapsed_ms)),
+            error: None,
+        }),
+        Err(e) => Ok(ProviderResult {
+            provider: service.to_string(),
+            content: String::new(),
+            model: None,
+            duration_ms: Some(elapsed_ms),
+            error: Some(e.to_string()),
+        }),
+    }
+}
+
+// =============================================================================
+// Display Session (nested compositor for headless environments)
+// =============================================================================
+
+// Display session management is in crate::display_session.
+// When no display server is available (headless Linux), a nested Wayland
+// compositor is launched instead of using standalone Playwright/Chromium.
+// See display_session.rs for the rationale (bot-detection, fingerprinting).
 
 // =============================================================================
 // Response Types (matching TypeScript interfaces)
@@ -2015,25 +2174,29 @@ impl AskExpertArgs {
                 service = %resolved.service,
                 expected_origin = %expected_origin,
                 "Profile may not be authenticated for {}. \
-                 Consider running 'ah agent setup-browser-profile' first.",
+                 Consider running 'ah browser-profiles login' first.",
                 resolved.service
             );
         }
 
         // Find Electron binary
-        let electron_path = find_electron_binary().map_err(|e| {
+        let electron_config = find_electron_for_automation().map_err(|e| {
             anyhow!(
-                "Could not find Electron binary: {}\n\n\
-                 The ask-expert command requires the Agent Harbor GUI to be installed.\n\
-                 Please install the GUI application or ensure Electron is available.",
+                "Could not find Electron: {}\n\n\
+                 The ask-expert command requires the Agent Harbor GUI to be installed,\n\
+                 or to be run from a dev workspace with a built electron-app.",
                 e
             )
         })?;
 
-        debug!(electron_path = %electron_path.display(), "Found Electron binary");
+        debug!(electron_path = %electron_config.binary_path.display(), "Found Electron binary");
 
-        // Spawn Electron RPC client
-        let mut client = ElectronRpcClient::spawn(&electron_path, &profile.path)?;
+        // Ensure a display is available (launches nested compositor on headless Linux)
+        let display_session = crate::display_session::DisplaySession::ensure()?;
+
+        // Spawn Electron RPC client with display session
+        let mut client =
+            ElectronRpcClient::spawn(&electron_config, &profile.path, &display_session)?;
 
         // Wait for RPC server to be ready
         let ready_timeout = Duration::from_secs(30);
@@ -2087,8 +2250,9 @@ impl AskExpertArgs {
                 {
                     anyhow::bail!(
                         "Authentication failed for {}. \
-                         Please run 'ah agent setup-browser-profile' and log in to {}.",
+                         Please run 'ah browser-profiles login --services {}' to log in to {}.",
                         resolved.service,
+                        resolved.service.to_string().to_lowercase(),
                         resolved.service.expected_origin()
                     );
                 }
@@ -2160,13 +2324,14 @@ impl AskExpertArgs {
                 anyhow!(
                     "Browser profile '{}' not found at: {}\n\n\
                      To create this profile:\n\
-                     1. Run: ah agent setup-browser-profile {}\n\
-                     2. Log in to the required service in the opened browser\n\
-                     3. Close the browser when done\n\n\
+                     1. Run: ah browser-profiles create {}\n\
+                     2. Run: ah browser-profiles login --profile {}\n\
+                     3. Log in to the required service in the opened browser\n\n\
                      Or set {} to use a different profile, \
                      or set {} to use a custom profiles directory.",
                     name,
                     path.display(),
+                    name,
                     name,
                     agent_browser_profiles::ENV_DEFAULT_PROFILE,
                     agent_browser_profiles::ENV_BASE_DIR
@@ -2179,10 +2344,11 @@ impl AskExpertArgs {
                      The profile directory exists but is missing its metadata file. \
                      This may indicate a corrupted or manually created profile.\n\n\
                      To fix:\n\
-                     1. Delete the profile directory and recreate it: ah agent setup-browser-profile {}\n\
+                     1. Delete and recreate: ah browser-profiles delete {} && ah browser-profiles create {}\n\
                      2. Or manually create a valid metadata.json file",
                     name,
                     path.display(),
+                    name,
                     name
                 )
             }
@@ -2224,7 +2390,7 @@ impl ChatService {
     ///
     /// Used to validate that a browser profile has login expectations
     /// for the requested service.
-    fn expected_origin(&self) -> &'static str {
+    pub(crate) fn expected_origin(&self) -> &'static str {
         match self {
             ChatService::ChatGpt => "chatgpt.com",
             ChatService::Claude => "claude.ai",
@@ -2236,7 +2402,7 @@ impl ChatService {
     /// Convert to the provider string expected by the Electron RPC server.
     ///
     /// These strings must match the `ProviderType` in automation-rpc.ts.
-    fn to_provider_string(self) -> String {
+    pub(crate) fn to_provider_string(self) -> String {
         match self {
             ChatService::ChatGpt => "chatgpt".to_string(),
             ChatService::Claude => "claude".to_string(),
@@ -2317,7 +2483,7 @@ mod profile_resolution_tests {
             created_by: vec!["test-suite".to_string(), "v0".to_string()],
             login_expectations: vec![LoginExpectation {
                 origins: vec![origin.to_string()],
-                username: username.to_string(),
+                username: Some(username.to_string()),
             }],
         }
     }
@@ -2374,8 +2540,8 @@ mod profile_resolution_tests {
         assert_eq!(profile.name, "my-profile");
         assert_eq!(profile.path, profile_dir);
         assert_eq!(
-            profile.metadata.login_expectations[0].username,
-            "alice@example.com"
+            profile.metadata.login_expectations[0].username.as_deref(),
+            Some("alice@example.com")
         );
     }
 
@@ -2451,7 +2617,7 @@ mod profile_resolution_tests {
             error_msg
         );
         assert!(
-            error_msg.contains("setup-browser-profile"),
+            error_msg.contains("browser-profiles create"),
             "Error should suggest how to create the profile: {}",
             error_msg
         );
@@ -2718,7 +2884,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("600")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
         ]);
 
@@ -2730,6 +2896,7 @@ mod research_config_tests {
             stream: Some(false),
             browser_executable: None,
             deep_research: Some(false),
+            ..Default::default()
         };
 
         // CLI args override everything
@@ -2763,7 +2930,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("450")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
         ]);
 
@@ -2774,6 +2941,7 @@ mod research_config_tests {
             stream: Some(false),
             browser_executable: None,
             deep_research: Some(false),
+            ..Default::default()
         };
 
         // No CLI args set
@@ -2808,7 +2976,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, None),
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -2819,6 +2987,7 @@ mod research_config_tests {
             stream: Some(true),
             browser_executable: Some(PathBuf::from("/usr/bin/chromium")),
             deep_research: Some(true),
+            ..Default::default()
         };
 
         let args = AskExpertArgs {
@@ -2855,7 +3024,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, None),
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -2894,7 +3063,7 @@ mod research_config_tests {
                 agent_browser_profiles::ENV_DEFAULT_PROFILE,
                 Some("fallback-profile"),
             ),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -2927,7 +3096,7 @@ mod research_config_tests {
                 agent_browser_profiles::ENV_DEFAULT_PROFILE,
                 Some("fallback-profile"),
             ),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -2958,7 +3127,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_SERVICE, Some("invalid-service")),
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("not-a-number")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("maybe")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("maybe")), // Invalid
         ]);
 
@@ -2978,6 +3147,7 @@ mod research_config_tests {
             browser_profile: None,
             browser_executable: None,
             deep_research: Some(true),
+            ..Default::default()
         };
 
         // Invalid env values should be ignored, config values should be used
@@ -2997,7 +3167,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_STREAM, Some("false")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3052,7 +3222,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 Some(env_exe.to_str().unwrap()),
             ),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
@@ -3095,7 +3265,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 Some(env_exe.to_str().unwrap()),
             ),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
@@ -3133,7 +3303,7 @@ mod research_config_tests {
         std::fs::write(&config_exe, "mock").unwrap();
 
         let _guard = EnvGuard::set(&[
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3165,7 +3335,7 @@ mod research_config_tests {
         // Set env var to a non-existent path
         let _guard = EnvGuard::set(&[
             (
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 Some("/nonexistent/path/to/chromium"),
             ),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
@@ -3204,7 +3374,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("false")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3234,7 +3404,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3264,7 +3434,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3293,7 +3463,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3322,7 +3492,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("false")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {

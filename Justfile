@@ -12,8 +12,12 @@
 
 root-dir := justfile_directory()
 
+# Ensure flake-related experimental features are available regardless of how
+# Nix was installed (classic vs Determinate installer).
+nix := "nix --extra-experimental-features 'nix-command flakes'"
+
 set shell := ["./scripts/nix-env.sh", "-c"]
-set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./scripts/env.ps1"]
+set windows-shell := ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "./env.ps1"]
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
@@ -127,15 +131,19 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_FS_SNAPSHOTS_HARNESS + " " + \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENT_ACTIVITY_INTEGRATION + " " + \
+  CARGO_BUILD_AGENTFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_E2E_CALL_REAL_SHIM + " " + \
   CARGO_BUILD_E2E_SHIM_A + " " + \
   CARGO_BUILD_E2E_SHIM_B + " " + \
-  CARGO_BUILD_AH_COMMAND_TRACE_SHIM
+  CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_LLM_API_PROXY
 
-# Windows test exclusions: ah-tui and ah-cli are too large for the MSVC
-# toolchain to compile their test binaries without running out of memory,
-# even with -j 1 and debug=0.
-RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli"
+# Windows test exclusions:
+# - ah-tui and ah-cli are too large for the MSVC toolchain to compile their
+#   test binaries without running out of memory, even with -j 1 and debug=0.
+# - ah-mux-ah is Unix-only (uses PTY, fork, and other POSIX APIs).
+RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli --exclude ah-mux-ah"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -160,6 +168,10 @@ RUST_TEST_EXCLUDES_LINUX := \
 # consume several GB during compilation/linking with MSVC, so serialise
 # rustc processes to stay within memory budget.
 CARGO_BUILD_JOBS := if os_family() == "windows" { "-j 1" } else { "" }
+
+# For nextest, -j means --test-threads (test parallelism), NOT build jobs.
+# Use --build-jobs to serialise compilation while keeping tests concurrent.
+NEXTEST_BUILD_JOBS := if os_family() == "windows" { "--build-jobs 1" } else { "" }
 
 # Reduce debug info on Windows to lower LLVM memory usage.
 # Full debug info (level 2) causes rustc to OOM on large crates like
@@ -208,13 +220,13 @@ ci-lint-test-catalog:
 
 # Build the dev shell cache the same way CI does
 ci-build-devshell:
-    system=$(nix eval --impure --expr 'builtins.currentSystem' --raw)
-    nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#devShells.${system}.default
+    system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+    {{nix}} run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#devShells.${system}.default
 
 # Build the main Agent Harbor package as in CI
 ci-build-package:
-    system=$(nix eval --impure --expr 'builtins.currentSystem' --raw)
-    nix run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${system}.default
+    system=$({{nix}} eval --impure --expr 'builtins.currentSystem' --raw)
+    {{nix}} run nixpkgs#nix-fast-build -L -- --no-nom --skip-cached --flake .#packages.${system}.default
 
 # Reproduce the Rust test job from CI
 ci-test:
@@ -297,7 +309,7 @@ test-nix-install-update:
     set -euo pipefail
     INSTALL_NIX="{{root-dir}}/tests/nix-install-test/install.nix"
     echo "Building .#ah and extracting store path..."
-    STORE_PATH=$(nix build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
+    STORE_PATH=$({{nix}} build .#ah --print-out-paths 2>/dev/null | head -1 || echo "")
     if [[ -z "$STORE_PATH" ]]; then
         echo "Warning: No store path available (package not built yet)"
         STORE_PATH="null"
@@ -308,7 +320,7 @@ test-nix-install-update:
     fi
 
     # Detect system and determine which param to update
-    SYSTEM=$(nix eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
+    SYSTEM=$({{nix}} eval --impure --expr 'builtins.currentSystem' 2>/dev/null || echo "unknown")
     case "$SYSTEM" in
         x86_64-linux)
             PARAM="x86_64_linux_path"
@@ -348,6 +360,96 @@ test-nix-install-reset:
     done
     echo "Reset all store paths to null in $INSTALL_NIX"
     git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
+
+# ============================================================================
+# Local Nix Profile Installation
+# ============================================================================
+# Build and install Agent Harbor from the local source tree into the current
+# user's Nix profile, then set up the privileged snapshot daemon as a systemd
+# system service (requires sudo for the service unit installation).
+#
+# This is useful for developers on non-NixOS Linux who want to test a local
+# build without going through the full release/installer flow.
+#
+# On NixOS, use the declarative NixOS module instead:
+#   services.agent-harbor.enable = true;
+#
+# What it does:
+#   1. `nix profile install .#agent-harbor` — builds from local source and
+#      links binaries (ah, ah-fs-snapshots-daemon, agentfs-fuse) into the
+#      user's Nix profile (~/.nix-profile/bin/).
+#   2. Installs a systemd system unit at /etc/systemd/system/ (via sudo)
+#      pointing ExecStart at the Nix-profile binary. The snapshot daemon
+#      requires root for CAP_SYS_ADMIN (mount operations), so it must be a
+#      system service, not a user service.
+#   3. Runs `sudo systemctl daemon-reload` so systemd picks up the new unit.
+#
+# After running this, enable and start the daemon with:
+#   sudo systemctl enable --now ah-fs-snapshots-daemon
+
+[doc('Build and install Agent Harbor into the local Nix profile')]
+install-to-local-nix-profile:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    echo "==> Installing Agent Harbor to Nix profile from local source..."
+    nix profile install .#agent-harbor
+
+    # Resolve the daemon binary from the freshly installed profile
+    DAEMON_BIN="$(command -v ah-fs-snapshots-daemon 2>/dev/null || true)"
+    if [[ -z "$DAEMON_BIN" ]]; then
+        echo "Warning: ah-fs-snapshots-daemon not found in PATH after install."
+        echo "You may need to restart your shell or add ~/.nix-profile/bin to PATH."
+        exit 0
+    fi
+    # Resolve through symlinks to get the Nix store path (stable across GC)
+    DAEMON_BIN="$(readlink -f "$DAEMON_BIN")"
+    echo "==> Daemon binary: $DAEMON_BIN"
+
+    # Only set up the systemd unit on Linux
+    if [[ "$(uname -s)" != "Linux" ]]; then
+        echo "==> Not Linux — skipping systemd setup."
+        echo "    On macOS, run: sudo ah-fs-snapshots-daemon install"
+        exit 0
+    fi
+
+    # Generate the unit file — using printf to avoid just heredoc parsing issues
+    UNIT_FILE="$(mktemp)"
+    printf '%s\n' \
+        "[Unit]" \
+        "Description=Agent Harbor Filesystem Snapshots Daemon" \
+        "After=network.target local-fs.target" \
+        "Wants=zfs.target" \
+        "" \
+        "[Service]" \
+        "Type=simple" \
+        "ExecStart=$DAEMON_BIN" \
+        "Restart=on-failure" \
+        "RestartSec=5" \
+        "TimeoutStopSec=30" \
+        "NoNewPrivileges=no" \
+        "ProtectSystem=strict" \
+        "ProtectHome=read-only" \
+        "PrivateTmp=yes" \
+        "ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor" \
+        "RestrictAddressFamilies=AF_UNIX AF_LOCAL" \
+        "StandardOutput=journal" \
+        "StandardError=journal" \
+        "SyslogIdentifier=ah-fs-snapshots-daemon" \
+        "" \
+        "[Install]" \
+        "WantedBy=multi-user.target" \
+        > "$UNIT_FILE"
+
+    UNIT_PATH="/etc/systemd/system/ah-fs-snapshots-daemon.service"
+    echo "==> Installing systemd unit to $UNIT_PATH (requires sudo)..."
+    sudo cp "$UNIT_FILE" "$UNIT_PATH"
+    sudo chmod 0644 "$UNIT_PATH"
+    rm -f "$UNIT_FILE"
+    sudo systemctl daemon-reload
+
+    echo "==> Done. Enable and start the daemon with:"
+    echo "    sudo systemctl enable --now ah-fs-snapshots-daemon"
 
 
 [doc('Run a command to clean the repository of untracked files')]
@@ -510,6 +612,32 @@ user-setup:
     IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
 
     if [ -z "$IDENTITIES" ]; then
+        # Check if certificates exist but are invalid (missing intermediate cert).
+        # This commonly happens when a new Apple Development certificate is created
+        # but the Apple WWDR G3 intermediate certificate is not in the keychain.
+        ALL_IDENTITIES=$(security find-identity -p codesigning 2>/dev/null || true)
+        if echo "$ALL_IDENTITIES" | grep -q '"Apple Development'; then
+            echo "⚠️  Found Apple Development certificate(s) but they are not valid."
+            echo "   Installing Apple WWDR G3 intermediate certificate..."
+            WWDR_CERT=$(mktemp /tmp/AppleWWDRCAG3.XXXXXX.cer)
+            if curl -sfSL -o "$WWDR_CERT" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer; then
+                security add-certificates "$WWDR_CERT" 2>/dev/null || true
+                rm -f "$WWDR_CERT"
+                echo "✅ Intermediate certificate installed."
+                echo ""
+                # Re-check for valid identities
+                IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+            else
+                rm -f "$WWDR_CERT"
+                echo "❌ Failed to download WWDR certificate."
+                echo "   Download manually from: https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer"
+                echo "   Then run: security add-certificates AppleWWDRCAG3.cer"
+                exit 1
+            fi
+        fi
+    fi
+
+    if [ -z "$IDENTITIES" ]; then
         echo "❌ No valid codesigning identities found in your keychain."
         echo ""
         echo "To create one:"
@@ -575,9 +703,9 @@ user-setup:
     # Create config directory
     mkdir -p "$CONFIG_DIR"
 
-    # Preserve existing non-CODESIGN_IDENTITY settings if the file exists
+    # Preserve existing non-signing settings if the file exists
     if [ -f "$CONFIG_FILE" ]; then
-        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
+        EXISTING=$(grep -v '^CODESIGN_IDENTITY=' "$CONFIG_FILE" | grep -v '^CSC_NAME=' "$CONFIG_FILE" | grep -v '^# Auto-detected by' | grep -v '^# Certificate:' || true)
         if [ -n "$EXISTING" ]; then
             echo "$EXISTING" > "$CONFIG_FILE"
         else
@@ -585,16 +713,254 @@ user-setup:
         fi
     fi
 
-    # Append the detected identity
+    # Append the detected identity.
+    # CSC_NAME is the certificate common name — electron-builder uses it to
+    # select the signing identity. Without it, electron-builder auto-discovers
+    # from keychain and may pick a different cert type (e.g. Developer ID)
+    # than CODESIGN_IDENTITY, causing a host/extension signing mismatch that
+    # prevents FSKit extension activation.
     {
         echo "# Auto-detected by 'just user-setup' on $(date -Iseconds)"
         echo "# Certificate: $CERT_NAME"
         echo "CODESIGN_IDENTITY=$SHA1"
+        echo "CSC_NAME=$CERT_NAME"
     } >> "$CONFIG_FILE"
 
     echo ""
     echo "📝 Written to $CONFIG_FILE:"
     echo "   CODESIGN_IDENTITY=$SHA1"
+    echo "   CSC_NAME=$CERT_NAME"
+
+    # ---- Verify provisioning profiles ----
+    # Xcode 16+ stores profiles in a new directory with UUID-based filenames.
+    # The build system searches by the profile's internal Name field.
+    #
+    # We check three things for each expected profile:
+    #   1. The profile exists on disk
+    #   2. The developer's certificate is included in the profile's
+    #      DeveloperCertificates list (AMFI enforces this at launch time)
+    #   3. This Mac's Provisioning UDID is in the profile's ProvisionedDevices
+    #      list (development profiles are device-bound)
+    echo ""
+    echo "🔍 Checking provisioning profiles..."
+
+    PROFILE_DIRS=(
+        "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+        "$HOME/Library/MobileDevice/Provisioning Profiles"
+    )
+
+    # Get the developer's certificate SHA-1 fingerprint in colon-separated format
+    # for comparison with profile certificate fingerprints.
+    CERT_FP=$(security find-certificate -c "Apple Development" -a -p 2>/dev/null | \
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [ "$line" = "-----BEGIN CERTIFICATE-----" ]; then
+                CERT_PEM="$line"$'\n'
+            elif [ "$line" = "-----END CERTIFICATE-----" ]; then
+                CERT_PEM="$CERT_PEM$line"$'\n'
+                FP=$(echo "$CERT_PEM" | openssl x509 -noout -fingerprint -sha1 2>/dev/null | sed 's/sha1 Fingerprint=//')
+                # Check if this is the selected certificate
+                FP_NOCOLON=$(echo "$FP" | tr -d ':')
+                if [ "$FP_NOCOLON" = "$SHA1" ]; then
+                    echo "$FP"
+                    break
+                fi
+            else
+                CERT_PEM="$CERT_PEM$line"$'\n'
+            fi
+        done)
+
+    # Get the Mac's Provisioning UDID (different from Hardware UUID on Apple Silicon).
+    # This is the device identifier that Apple uses in provisioning profiles.
+    PROV_UDID=$(system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/{print $NF}')
+    if [ -n "$PROV_UDID" ]; then
+        echo "   Device Provisioning UDID: $PROV_UDID"
+    fi
+
+    # Expected profiles, identified by application-identifier (not name, since
+    # Xcode automatic signing uses different names like "Mac Team Provisioning
+    # Profile: <bundle-id>"). We search all installed profiles for ones whose
+    # com.apple.application-identifier matches, then pick the best candidate
+    # (preferring profiles that include both the developer's cert and device).
+    EXPECTED_APPIDS=(
+        "22N368X833.com.agentharbor.AgentHarbor:host app"
+        "22N368X833.com.agentharbor.AgentHarbor.AgentHarborFS:FSKit extension"
+    )
+
+    PROFILE_ISSUES=false
+    CERT_MISMATCH=false
+    DEVICE_MISSING=false
+
+    # Extract all SHA-1 fingerprints from a profile's DeveloperCertificates array.
+    # Uses plutil by-index extraction to handle multi-line base64 data correctly.
+    _profile_cert_fps() {
+        local plist="$1"
+        local count
+        count=$(echo "$plist" | plutil -extract DeveloperCertificates raw -o - - 2>/dev/null || echo 0)
+        for (( ci=0; ci<count; ci++ )); do
+            local data
+            data=$(echo "$plist" | plutil -extract "DeveloperCertificates.$ci" raw -o - - 2>/dev/null || true)
+            [ -n "$data" ] || continue
+            echo "$data" | base64 -d 2>/dev/null | \
+                openssl x509 -inform DER -noout -fingerprint -sha1 2>/dev/null | \
+                sed 's/sha1 Fingerprint=//'
+        done
+    }
+
+    # Collect all profiles into parallel arrays for efficient lookup.
+    # We also pre-compute cert fingerprints (newline-separated) per profile.
+    ALL_PROFILE_FILES=()
+    ALL_PROFILE_PLISTS=()
+    ALL_PROFILE_APPIDS=()
+    ALL_PROFILE_CERTFPS=()
+    for dir in "${PROFILE_DIRS[@]}"; do
+        [ -d "$dir" ] || continue
+        for f in "$dir"/*.provisionprofile; do
+            [ -f "$f" ] || continue
+            PLIST=$(security cms -D -i "$f" 2>/dev/null || true)
+            [ -n "$PLIST" ] || continue
+            APPID=$(echo "$PLIST" | plutil -extract 'Entitlements.com\.apple\.application-identifier' raw -o - - 2>/dev/null || true)
+            [ -n "$APPID" ] || continue
+            ALL_PROFILE_FILES+=("$f")
+            ALL_PROFILE_PLISTS+=("$PLIST")
+            ALL_PROFILE_APPIDS+=("$APPID")
+            ALL_PROFILE_CERTFPS+=("$(_profile_cert_fps "$PLIST")")
+        done
+    done
+
+    for entry in "${EXPECTED_APPIDS[@]}"; do
+        TARGET_APPID="${entry%%:*}"
+        PDESC="${entry#*:}"
+        FOUND=false
+
+        # Find the best matching profile for this app-id.
+        # If multiple profiles match, prefer the one with both cert + device.
+        BEST_IDX=-1
+        BEST_SCORE=-1
+        for i in "${!ALL_PROFILE_APPIDS[@]}"; do
+            [ "${ALL_PROFILE_APPIDS[$i]}" = "$TARGET_APPID" ] || continue
+            SCORE=0
+            PLIST="${ALL_PROFILE_PLISTS[$i]}"
+
+            # Score: +2 for matching cert, +1 for matching device
+            if [ -n "$CERT_FP" ]; then
+                if echo "${ALL_PROFILE_CERTFPS[$i]}" | grep -qF "$CERT_FP"; then
+                    SCORE=$((SCORE + 2))
+                fi
+            fi
+            if [ -n "$PROV_UDID" ]; then
+                PDEVS=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
+                if echo "$PDEVS" | grep -qF "$PROV_UDID"; then
+                    SCORE=$((SCORE + 1))
+                fi
+            fi
+
+            if [ "$SCORE" -gt "$BEST_SCORE" ]; then
+                BEST_SCORE=$SCORE
+                BEST_IDX=$i
+            fi
+        done
+
+        if [ "$BEST_IDX" -ge 0 ]; then
+            FOUND=true
+            PLIST="${ALL_PROFILE_PLISTS[$BEST_IDX]}"
+            PNAME=$(echo "$PLIST" | plutil -extract Name raw -o - - 2>/dev/null || echo "$TARGET_APPID")
+
+            STATUS_PARTS=()
+            THIS_CERT_OK=true
+            THIS_DEV_OK=true
+
+            # Check certificate (uses pre-cached fingerprints)
+            if [ -n "$CERT_FP" ]; then
+                if echo "${ALL_PROFILE_CERTFPS[$BEST_IDX]}" | grep -qF "$CERT_FP"; then
+                    STATUS_PARTS+=("cert ✅")
+                else
+                    STATUS_PARTS+=("cert ❌")
+                    CERT_MISMATCH=true
+                    THIS_CERT_OK=false
+                fi
+            fi
+
+            # Check device
+            if [ -n "$PROV_UDID" ]; then
+                PROFILE_DEVICES=$(echo "$PLIST" | plutil -extract ProvisionedDevices json -o - - 2>/dev/null || echo "[]")
+                if echo "$PROFILE_DEVICES" | grep -qF "$PROV_UDID"; then
+                    STATUS_PARTS+=("device ✅")
+                elif [ "$PROFILE_DEVICES" = "[]" ]; then
+                    STATUS_PARTS+=("device n/a")
+                else
+                    STATUS_PARTS+=("device ❌")
+                    DEVICE_MISSING=true
+                    THIS_DEV_OK=false
+                fi
+            fi
+
+            STATUS=$(IFS=', '; echo "${STATUS_PARTS[*]}")
+            if [ "$THIS_CERT_OK" = true ] && [ "$THIS_DEV_OK" = true ]; then
+                echo "   ✅ $PDESC — $PNAME ($STATUS)"
+            else
+                echo "   ⚠️  $PDESC — $PNAME ($STATUS)"
+            fi
+        fi
+
+        if [ "$FOUND" = false ]; then
+            echo "   ❌ $PDESC — no profile with app-id $TARGET_APPID"
+            PROFILE_ISSUES=true
+        fi
+    done
+
+    if [ "$DEVICE_MISSING" = true ]; then
+        echo ""
+        echo "⚠️  This Mac is not registered in one or more provisioning profiles."
+        echo "   Provisioning UDID: $PROV_UDID"
+        echo ""
+        echo "   Quickest fix — register via Xcode (handles device + profile automatically):"
+        echo "   1. Run: just setup-agent-harbor-xcode"
+        echo "   2. Open the project: open apps/macos/AgentHarbor/AgentHarbor.xcodeproj"
+        echo "   3. Select the AgentHarbor target > Signing & Capabilities"
+        echo "   4. Check 'Automatically manage signing', select team 22N368X833"
+        echo "   5. Xcode registers this Mac and regenerates profiles automatically"
+        echo "   6. Re-run: just user-setup"
+        echo ""
+        echo "   Manual alternative — via the Apple Developer portal:"
+        echo "   1. Go to https://developer.apple.com/account/resources/devices/list"
+        echo "   2. Click '+' to register a new device (Platform: macOS)"
+        echo "   3. Enter this Mac's Provisioning UDID: $PROV_UDID"
+        echo "   4. Then regenerate each affected profile at:"
+        echo "      https://developer.apple.com/account/resources/profiles/list"
+        echo "   5. Download the updated .provisionprofile(s) and double-click to install"
+        echo ""
+        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    fi
+    if [ "$CERT_MISMATCH" = true ]; then
+        echo ""
+        echo "⚠️  One or more provisioning profiles do not include your certificate."
+        echo "   macOS will refuse to launch the app (AMFI error -413)."
+        echo ""
+        echo "   To fix this, a team Admin must regenerate the profile(s):"
+        echo "   1. Go to https://developer.apple.com/account/resources/profiles/list"
+        echo "   2. Edit each affected profile"
+        echo "   3. Ensure your certificate is checked, then click Generate"
+        echo "   4. Download the updated .provisionprofile and double-click to install"
+        echo ""
+        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    fi
+    if [ "$PROFILE_ISSUES" = true ]; then
+        echo ""
+        echo "⚠️  Some provisioning profiles are missing."
+        echo ""
+        echo "   To install profiles, either:"
+        echo "   a) Open the Xcode project with automatic signing:"
+        echo "      just setup-agent-harbor-xcode"
+        echo "      Then open in Xcode, select team 22N368X833, enable automatic signing."
+        echo "   b) Download from the Apple Developer portal and double-click to install."
+        echo ""
+        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    fi
+    if [ "$CERT_MISMATCH" = false ] && [ "$DEVICE_MISSING" = false ] && [ "$PROFILE_ISSUES" = false ]; then
+        echo ""
+        echo "✅ All provisioning profiles valid (certificate + device included)."
+    fi
+
     echo ""
     echo "💡 Run 'direnv reload' or re-enter the directory to pick up the new value."
     echo "   Then you can build with: just build-fskit-test-host"
@@ -655,17 +1021,30 @@ test-results-failures *args:
 test-results-output name *args:
     python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} test-output "{{name}}"
 
+# Rerun only the tests that failed in the last nextest run.
+# Reads the JUnit XML (auto-detected) to build a nextest filter expression,
+# then runs those tests with the single profile.
+# Pass extra nextest args after the target name (e.g. --no-capture).
+test-rust-rerun-failed *args: build-rust-test-binaries
+    #!/usr/bin/env bash
+    set -euo pipefail
+    filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter)
+    echo "Rerunning failed tests with filter:"
+    echo "  $filter"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        bash -c "AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
+
 # Run Rust tests
 # AH_ENABLE_AGENTFS_PROVIDER enables the experimental AgentFS provider for tests that need it
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
 test-rust-package pkg *args: clean-ci-skipped-tests
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run -p {{pkg}} --profile single {{args}}
+    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run -p {{pkg}} --profile single {{args}}'
 
 # Run TUI in-process harness tests (fast, parallelizable)
 # Exercises the render→hit-test→click cycle via DashboardTestHarness
@@ -678,14 +1057,14 @@ test-tui-integration *args: build-rust-test-binaries
     cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -704,6 +1083,32 @@ test-llm-proxy-e2e:
 # Run all LLM API Proxy integration tests (unit tests + E2E)
 test-llm-proxy-all:
     cargo nextest run -p acp-client-runs-scenario
+
+# ── Windows Sandbox Test Targets ──────────────────────────────────────
+# These targets exercise the Windows sandbox stack specifically.
+# They can run on any Windows dev machine — no admin/elevation required.
+#
+# Test tiers:
+#   smoke       — Fast (~30s): launch, hooks, basic FS/net/proc isolation
+#   integration — Comprehensive (~2min): smoke + approval, network, resource,
+#                 cache, token tests, residue scan, and path bypass regressions
+#   stress      — Extended (~5min): integration + ignored stress scenarios
+#                 for race conditions and resource leaks
+
+# Tier 1: Windows sandbox smoke tests (fast: launch, hooks, basic isolation)
+# Covers: Job Objects, DLL injection, FS path rewriting, basic net/proc hooks
+test-windows-sandbox-smoke:
+    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests --test smoke_tests
+
+# Tier 2: Windows sandbox integration tests (comprehensive: all milestones)
+# Covers: smoke + approval, network, resource, cache, token, residue, regression tests
+test-windows-sandbox-integration:
+    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests
+
+# Tier 3: Windows sandbox stress tests (extended: repeated launch/teardown)
+# Covers: integration + stress scenarios for race conditions and resource leaks
+test-windows-sandbox-stress:
+    cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
 
 # Cloud automation mock pipeline (headless, provider streaming)
 test-cloud-automation-mock:
@@ -901,6 +1306,14 @@ dev-dashboard:
 # Run mock TUI dashboard (new MVVM architecture)
 run-mock-tui-dashboard: build-mock-tui-dashboard
     cd tests/tools/mock-tui-dashboard && cargo run --bin mock-tui-dashboard
+
+# Build session browser TUI
+build-session-browser:
+    cd tests/tools/session-browser && cargo build --bin session-browser
+
+# Run session browser TUI (for discovering and viewing coding agent sessions)
+run-session-browser: build-session-browser
+    cd tests/tools/session-browser && cargo run --bin session-browser
 
 # Snapshot Testing with Insta
 # ===========================
@@ -1111,11 +1524,9 @@ clean-restart-ah-fs-snapshots-daemon:
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
 
-# ===== Development Workflow Commands (macOS only) =====
-# These commands use passwordless sudo for rapid daemon iteration during development.
-# Run 'just setup-daemon-dev-sudo' once to configure passwordless sudo.
+# ===== Development Workflow Commands =====
 
-# Setup passwordless sudo for daemon development (ONE-TIME, requires your password)
+# Setup passwordless sudo for daemon development (ONE-TIME, macOS only, requires your password)
 setup-daemon-dev-sudo:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1125,39 +1536,15 @@ setup-daemon-dev-sudo:
     fi
     ./scripts/dev/setup-daemon-dev-sudo.sh
 
-# Restart daemon for development (stop, rebuild, start) - no password needed after setup
+# Restart daemon with debug build (stop, rebuild, start + mount)
 restart-daemon-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: Daemon dev commands are macOS-only"
-        exit 1
-    fi
-    ./scripts/dev/restart-daemon-sudo.sh
+    just stop-ah-fs-snapshots-daemon
+    scripts/start-ah-fs-snapshots-daemon.sh --debug
 
-# Restart daemon in release mode (for performance testing)
-restart-daemon-dev-release:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: Daemon dev commands are macOS-only"
-        exit 1
-    fi
-    ./scripts/dev/restart-daemon-sudo.sh --release
-
-# Stop daemon (development workflow)
-stop-daemon-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ "$(uname -s)" != "Darwin" ]; then
-        echo "Error: Daemon dev commands are macOS-only"
-        exit 1
-    fi
-    # Stop via launchctl if managed
-    sudo -n launchctl stop com.agent-harbor.fs-snapshots-daemon 2>/dev/null || true
-    # Kill any remaining processes
-    sudo -n pkill -f ah-fs-snapshots-daemon || true
-    echo "Daemon stopped"
+# Restart daemon with debug build, skip mount (useful for quick iteration)
+restart-daemon-dev-no-mount:
+    just stop-ah-fs-snapshots-daemon
+    scripts/start-ah-fs-snapshots-daemon.sh --debug --skip-mount
 
 # View daemon logs (development workflow)
 logs-daemon-dev:
@@ -2063,15 +2450,18 @@ electron-build-mock-server:
 
 # Build WebUI in static mode and copy to Electron resources
 electron-build-webui:
-    @echo "Building WebUI in static mode for Electron..."
-    @echo "Note: Using WEBUI_BUILD_MODE=static to build pure CSR (no SSR/hydration)"
-    WEBUI_BUILD_MODE=static yarn workspace ah-webui-ssr-sidecar run build:client
+    @echo "Building WebUI in CSR mode for Electron (via build-csr.sh)..."
+    cd webui/app && bash scripts/build-csr.sh
     @echo "Copying WebUI client bundle to Electron resources..."
     rm -rf electron-app/resources/webui-static
     mkdir -p electron-app/resources/webui-static
     cp -r webui/app/.vinxi/build/client/_build electron-app/resources/webui-static/
     @echo "Generating index.html with correct asset hashes..."
     ./scripts/generate-electron-index.sh
+    @echo "Preparing WebUI assets for Rust binary embedding..."
+    rm -rf webui/app/dist/client/_build && mkdir -p webui/app/dist/client/_build
+    cp -r webui/app/.vinxi/build/client/_build/* webui/app/dist/client/_build/ && cp -r webui/app/.vinxi/build/client/_build/.vite webui/app/dist/client/_build/
+    ./scripts/generate-embedded-webui-index.sh
     @echo "WebUI client bundle ready for Electron"
 
 # Run Electron GUI in development mode (with hot reload)
@@ -2108,7 +2498,7 @@ electron-test: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests..."
-    yarn workspace agent-harbor-gui run test
+    yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
 
 # Test Electron GUI with Playwright (headed mode for debugging)
 electron-test-headed: electron-build-webui electron-build-mock-server
@@ -2174,7 +2564,7 @@ electron-test-xvfb *args: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests in Xvfb..."
-    ./scripts/xvfb-run-test.sh {{args}} yarn workspace agent-harbor-gui run test
+    ./scripts/xvfb-run-test.sh {{args}} yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
 
 # Run Electron integration tests in CI (assumes builds are already done)
 # This is called from within xvfb-run-test.sh in the CI workflow
@@ -2182,6 +2572,26 @@ electron-test-integration-ci:
     @echo "Running Electron integration tests (CI mode)..."
     @# Playwright test fixtures start the Node.js mock server automatically on port 3001
     yarn workspace agent-harbor-gui playwright test --project=electron
+
+# Smoke test: verify `ah webui` serves embedded webui assets correctly
+# Builds CSR static files, compiles them into the ah binary via rust-embed,
+# then launches `ah webui` (without AH_WEBUI_DIR) and checks HTTP responses.
+# This catches bugs where packaged apps fail to serve the webui.
+test-webui-embedded-assets: webui-build-csr
+    @echo "Building ah CLI with embedded webui assets (debug)..."
+    @# Force recompilation so rust-embed picks up the new CSR files
+    touch crates/ah-rest-server/src/webui_assets.rs
+    cargo build -p ah-cli
+    @echo "Running embedded assets smoke test..."
+    ./scripts/test-webui-embedded-assets.sh
+
+# Same as test-webui-embedded-assets but uses a release build
+test-webui-embedded-assets-release: webui-build-csr
+    @echo "Building ah CLI with embedded webui assets (release)..."
+    touch crates/ah-rest-server/src/webui_assets.rs
+    cargo build -p ah-cli --release
+    @echo "Running embedded assets smoke test..."
+    AH_BINARY=target/release/ah ./scripts/test-webui-embedded-assets.sh
 
 # Run all Electron GUI checks (lint, type-check)
 electron-check:
@@ -2343,7 +2753,7 @@ build-fskit-test-host-release:
     # FSKit extensions should be in Extensions/, not PlugIns/
     cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
@@ -2387,7 +2797,7 @@ build-fskit-test-host-release-adhoc:
     @echo "📦 Copying extension to app bundle..."
     cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
@@ -2419,18 +2829,22 @@ build-fskit-test-host-release-dev:
     @echo "📦 Copying extension to app bundle..."
     cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @echo "📦 Embedding provisioning profile..."
-    @cp "$HOME/Library/MobileDevice/Provisioning Profiles/{{ APPLE_PROVISIONING_PROFILE }}.provisionprofile" \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile"
+    @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile" {{ APPLE_PROVISIONING_PROFILE }}
     @echo "🧹 Removing existing signature from extension..."
     @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex" || true
-    @echo "🔐 Signing extension bundle with Apple Development certificate..."
-    codesign --sign "{{ CODESIGN_IDENTITY }}" \
+    @echo "🔐 Signing extension binary (inside-out)..."
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+        --options runtime \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/AgentFSKitExtension"
+    @echo "🔐 Signing extension bundle..."
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --options runtime \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"
     @echo "🔐 Signing app bundle with Apple Development certificate..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
@@ -2522,18 +2936,23 @@ deploy-fskit-extension-dev:
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    -pkill -9 agent-harbor-gui 2>/dev/null || true
+    @echo "🗑️  Removing old versions from /Applications..."
+    -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
+    -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
-    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
-    @echo "✅ AgentHarbor (development signed) installed to /Applications"
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" "/Applications/Agent Harbor.app"
+    @echo "✅ AgentHarbor (development signed) installed to /Applications/Agent Harbor.app"
+    @echo "🔄 Registering app bundle with LaunchServices..."
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Agent Harbor.app"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
-    @echo "🔧 Next Steps - Activate the FSKit Extension:"
-    @echo "   1. Open System Settings → General → Login Items & Extensions"
-    @echo "   2. Find 'AgentFSKitExtension' under File Providers"
-    @echo "   3. Enable the extension toggle"
-    @echo ""
-    @echo "💡 Or run: just open-fskit-settings"
+    @echo "🔄 Restarting fskitd to clear extension blacklist..."
+    sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd
+    @sleep 2
+    @echo "🔧 Enabling FSKit extension..."
+    cargo run -p ah-cli -- system enable-extensions
     @echo ""
     @just verify-fskit-extension
 
@@ -2545,22 +2964,26 @@ deploy-fskit-extension:
     @echo "📦 Installing Agent Harbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 agent-harbor-gui 2>/dev/null || true
-    @echo "🗑️  Removing old version from /Applications..."
+    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
+    @echo "🗑️  Removing old versions from /Applications..."
     -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
+    -rm -rf "/Applications/AgentHarborFSKitTestHost.app" 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
     ./scripts/install-electron-app.sh
+    @echo "🔄 Registering app bundle with LaunchServices..."
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Agent Harbor.app"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
-    @echo "🔧 Next Steps - Activate the FSKit Extension:"
-    @echo "   1. Open System Settings → General → Login Items & Extensions"
-    @echo "   2. Find 'AgentFSKitExtension' under File Providers"
-    @echo "   3. Enable the extension toggle"
-    @echo ""
-    @echo "💡 Or run: just open-fskit-settings"
-    @echo ""
+    @echo "🔄 Restarting fskitd to clear extension blacklist..."
+    sudo /bin/launchctl kickstart -k system/com.apple.filesystems.fskitd
+    @sleep 2
     @echo "🚀 Launching Agent Harbor..."
     open "/Applications/Agent Harbor.app"
+    @echo "⏳ Waiting for app to register with LaunchServices..."
+    @sleep 3
+    @echo "🔧 Enabling FSKit extension..."
+    cargo run -p ah-cli -- system enable-extensions
 
 # Open System Settings to FSKit extension activation page
 open-fskit-settings:
@@ -3038,7 +3461,7 @@ test-darwin-vm-cached-boot-debug vm_dir:
 # This builds a fully automated macOS VM with SSH enabled
 # Note: Requires significant disk space and time
 build-macos-ventura-vm:
-    nix build .#macos-ventura-vm -L
+    {{nix}} build .#macos-ventura-vm -L
 
 # Build and test macOS VM in one command (CI integration)
 # Builds the VM if not cached, then runs the boot test
@@ -3046,12 +3469,12 @@ test-macos-ventura-vm-full:
     @echo "============================================"
     @echo "Building macOS Ventura VM (may take 30-60 min)..."
     @echo "============================================"
-    nix build .#macos-ventura-vm -L
+    {{nix}} build .#macos-ventura-vm -L
     @echo ""
     @echo "============================================"
     @echo "Running cached boot test..."
     @echo "============================================"
-    just test-darwin-vm-cached-boot $(nix build .#macos-ventura-vm --print-out-paths --no-link)
+    just test-darwin-vm-cached-boot $({{nix}} build .#macos-ventura-vm --print-out-paths --no-link)
 
 # ==========================================
 # Windows VM Testing (Multi-OS Fleet Infrastructure)
@@ -3092,7 +3515,7 @@ build-windows-vm:
         echo "  https://www.microsoft.com/software-download/windows11"; \
         exit 1; \
     fi
-    nix build .#windows-11-vm --arg windowsIsoPath "${WINDOWS_ISO_PATH}" -L
+    {{nix}} build .#windows-11-vm --arg windowsIsoPath "${WINDOWS_ISO_PATH}" -L
 
 # Build container enforcement test binaries (podman_container_tester, container_resource_tester, docker_socket_tester, container_test_orchestrator)
 build-container-test-binaries:
@@ -3133,7 +3556,7 @@ register-fskit-extension:
 
 # Download macOS sandbox documentation
 download-mac-sandbox-docs:
-    nix run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
+    {{nix}} run .#sosumi-docs-downloader -- fskit endpointsecurity -o resources
 
 # Run a program with MITM proxy capturing all HTTP(S) traffic
 # Usage: just mitm claude
@@ -4120,7 +4543,7 @@ test-install-script-e2e distro="ubuntu:24.04":
 
 # Build Docker image via Nix (outputs a tarball)
 build-docker:
-    nix build .#docker-image -o result-docker
+    {{nix}} build .#docker-image -o result-docker
     @echo "Docker image built: result-docker"
     @echo "Load with: docker load < result-docker"
 
@@ -4156,7 +4579,7 @@ push-docker version:
 
 # Build Admin API Docker image via Nix (outputs a tarball)
 build-docker-admin-api:
-    nix build .#docker-image-admin-api -o result-docker-admin-api
+    {{nix}} build .#docker-image-admin-api -o result-docker-admin-api
     @echo "Admin API Docker image built: result-docker-admin-api"
     @echo "Load with: docker load < result-docker-admin-api"
 
@@ -4227,7 +4650,7 @@ build-and-measure-binaries:
 
 # Build portable agentfs-fuse binary via Nix (Linux only)
 build-portable-agentfs-fuse:
-    nix build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
+    {{nix}} build .#agentfs-fuse-portable -o result-agentfs-fuse-portable
     @echo "Portable agentfs-fuse binary built: result-agentfs-fuse-portable/bin/agentfs-fuse"
     @echo "Test with: ./result-agentfs-fuse-portable/bin/agentfs-fuse --version"
 
@@ -4261,7 +4684,7 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
 
 # Build portable ah CLI binary via musl static linking in Nix (Linux only)
 build-portable-ah:
-    nix build .#ah-portable -o result-ah-portable
+    {{nix}} build .#ah-portable -o result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
@@ -4295,7 +4718,7 @@ verify-portable-ah binary_path="result-ah-portable":
 
 # Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
 build-portable-ah-fs-snapshots-daemon:
-    nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
+    {{nix}} build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
@@ -4319,7 +4742,7 @@ verify-portable-ah-fs-snapshots-daemon binary_path="result-ah-fs-snapshots-daemo
 
 # Build portable AI tools package
 build-portable-ai-tools:
-    nix build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
+    {{nix}} build .#ai-coding-agents-portable -o result-ai-coding-agents-portable
 
 # Verify portable AI tools work on Ubuntu 24.04 (without Nix)
 verify-portable-ai-tools package_path="result-ai-coding-agents-portable":
@@ -4396,14 +4819,14 @@ verify-package-deps-verbose package_path:
 
 # Build musl-static agentfs-fuse binary
 build-musl-agentfs-fuse:
-    nix build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
+    {{nix}} build .#agentfs-fuse-musl -o result-agentfs-fuse-musl
     @echo "Musl static agentfs-fuse built: result-agentfs-fuse-musl/bin/agentfs-fuse"
     @file result-agentfs-fuse-musl/bin/agentfs-fuse
     @ls -lh result-agentfs-fuse-musl/bin/agentfs-fuse
 
 # Build musl-static ah CLI binary
 build-musl-ah:
-    nix build .#ah-musl -o result-ah-musl
+    {{nix}} build .#ah-musl -o result-ah-musl
     @echo "Musl static ah built: result-ah-musl/bin/ah"
     @file result-ah-musl/bin/ah
     @ls -lh result-ah-musl/bin/ah
@@ -4562,10 +4985,13 @@ build-cli-darwin-current-arch:
         exit 1; \
     fi; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
-    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
+    echo "Fixing /nix/store dylib references..."; \
+    ./scripts/fix-macos-nix-refs.sh "target/$TRIPLE/release/ah" "target/$TRIPLE/release/ah-fs-snapshots-daemon" "target/$TRIPLE/release/llm-api-proxy"; \
     echo "CLI binaries built:"; \
     echo "  target/$TRIPLE/release/ah"; \
-    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"
+    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"; \
+    echo "  target/$TRIPLE/release/llm-api-proxy"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
 build-cli-darwin-universal:
@@ -4574,14 +5000,20 @@ build-cli-darwin-universal:
         exit 1; \
     fi
     @echo "Building CLI binaries for macOS arm64..."
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references (arm64)..."
+    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
     @echo "Building CLI binaries for macOS x64..."
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references (x64)..."
+    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
     @echo "CLI binaries built:"
     @echo "  target/aarch64-apple-darwin/release/ah"
     @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
+    @echo "  target/aarch64-apple-darwin/release/llm-api-proxy"
     @echo "  target/x86_64-apple-darwin/release/ah"
     @echo "  target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon"
+    @echo "  target/x86_64-apple-darwin/release/llm-api-proxy"
 
 # Build CLI binaries for macOS arm64 only
 build-cli-darwin-arm64:
@@ -4589,7 +5021,9 @@ build-cli-darwin-arm64:
         echo "Error: build-cli-darwin-arm64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references..."
+    ./scripts/fix-macos-nix-refs.sh target/aarch64-apple-darwin/release/ah target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon target/aarch64-apple-darwin/release/llm-api-proxy
 
 # Build CLI binaries for macOS x64 only
 build-cli-darwin-x64:
@@ -4597,7 +5031,9 @@ build-cli-darwin-x64:
         echo "Error: build-cli-darwin-x64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
+    @echo "Fixing /nix/store dylib references..."
+    ./scripts/fix-macos-nix-refs.sh target/x86_64-apple-darwin/release/ah target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon target/x86_64-apple-darwin/release/llm-api-proxy
 
 # Build AI agent binaries for macOS Electron packaging
 # These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake
@@ -4630,7 +5066,7 @@ build-ai-agents-darwin:
     fi; \
     echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
     echo "Building ai-coding-agents package..."; \
-    NIX_OUT=$(nix build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
+    NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
     if [ -z "$NIX_OUT" ]; then \
         echo "Error: nix build .#ai-coding-agents failed"; \
         exit 1; \
@@ -4641,10 +5077,16 @@ build-ai-agents-darwin:
     for BIN in codex codex-acp claude-code-acp; do \
         if [ -f "$NIX_OUT/bin/$BIN" ]; then \
             cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
-            chmod +x "$TARGET_DIR/$BIN"; \
+            chmod +wx "$TARGET_DIR/$BIN"; \
             echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
         else \
             echo "Warning: $NIX_OUT/bin/$BIN not found, skipping"; \
+        fi; \
+    done; \
+    echo "Fixing /nix/store dylib references..."; \
+    for BIN in codex codex-acp claude-code-acp; do \
+        if [ -f "$TARGET_DIR/$BIN" ]; then \
+            ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
@@ -4652,30 +5094,32 @@ build-ai-agents-darwin:
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
-# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon}
+# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy}
 build-cli-linux:
     @echo "Building CLI binaries for Linux x64..."
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     @echo "Building CLI binaries for Linux arm64..."
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     @echo "CLI binaries built:"
     @echo "  target/x86_64-unknown-linux-gnu/release/ah"
     @echo "  target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+    @echo "  target/x86_64-unknown-linux-gnu/release/llm-api-proxy"
     @echo "  target/aarch64-unknown-linux-gnu/release/ah"
     @echo "  target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+    @echo "  target/aarch64-unknown-linux-gnu/release/llm-api-proxy"
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build CLI binaries for Windows x64
-# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe}
+# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe,llm-api-proxy.exe}
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host --package llm-api-proxy
 
 # ============================================================================
 # Electron Windows Desktop Application
@@ -4722,7 +5166,7 @@ build-sandbox-tools-darwin:
     fi
     @echo "Building portable sandbox-tools for macOS..."
     @mkdir -p nix-out/sandbox-tools
-    @SANDBOX_TOOLS_PATH=$(nix build .#sandbox-tools-portable --print-out-paths --no-link) && \
+    @SANDBOX_TOOLS_PATH=$({{nix}} build .#sandbox-tools-portable --print-out-paths --no-link) && \
         echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
         rm -rf nix-out/sandbox-tools/* && \
         cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \

@@ -23,6 +23,7 @@ mod interpose;
 mod winfsp;
 
 pub use fskit::FSKitMode;
+pub use fskit::enable_fskit_extension;
 pub use fskit::is_fskit_extension_active;
 pub use fskit::is_macos_15_4_or_later;
 pub use fskit::supports_fskit;

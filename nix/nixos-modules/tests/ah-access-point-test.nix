@@ -38,11 +38,6 @@ in
 makeTest {
   name = "agent-harbor-access-point";
 
-  meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor Access Point NixOS module";
-    maintainers = with maintainers; [ ];
-  };
-
   nodes = {
     # Test single-user mode with SQLite
     singleUser =

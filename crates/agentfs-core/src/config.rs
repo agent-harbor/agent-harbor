@@ -72,19 +72,43 @@ impl Default for CachePolicy {
 }
 
 /// Main filesystem configuration
+///
+/// All fields support `#[serde(default)]` so that partial JSON configs
+/// (e.g. from `agentfs-winfsp-host --config`) only need to specify the
+/// fields they want to override.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FsConfig {
+    #[serde(default = "default_case_sensitivity")]
     pub case_sensitivity: CaseSensitivity,
+    #[serde(default)]
     pub memory: MemoryPolicy,
+    #[serde(default)]
     pub limits: FsLimits,
+    #[serde(default)]
     pub cache: CachePolicy,
+    #[serde(default = "default_true")]
     pub enable_xattrs: bool,
+    #[serde(default)]
     pub enable_ads: bool,
+    #[serde(default)]
     pub track_events: bool,
+    #[serde(default)]
     pub security: SecurityPolicy,
+    #[serde(default)]
     pub backstore: BackstoreMode,
+    #[serde(default)]
     pub overlay: OverlayConfig,
+    #[serde(default)]
     pub interpose: InterposeConfig,
+}
+
+fn default_case_sensitivity() -> CaseSensitivity {
+    CaseSensitivity::Sensitive
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for FsConfig {
@@ -107,6 +131,7 @@ impl Default for FsConfig {
 
 /// Security/permissions/ownership policy
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SecurityPolicy {
     /// If true, enforce POSIX permission checks (future)
     pub enforce_posix_permissions: bool,
@@ -137,6 +162,14 @@ pub enum BackstoreMode {
     RamDisk {
         /// Size of RAM disk in megabytes
         size_mb: u32,
+    },
+    /// Bump-pointer allocator on a memory-mapped file or block device.
+    /// Enables kernel-assisted I/O via physical extent reporting.
+    BumpAllocator {
+        /// Path to the backing file or block device.
+        device_path: PathBuf,
+        /// Block alignment size in bytes (typically 4096).
+        block_size: u64,
     },
 }
 
@@ -308,5 +341,127 @@ impl Default for InterposeConfig {
             require_reflink: false,
             allow_windows_reparse: false,
         }
+    }
+}
+
+/// Top-level AgentFS configuration, matching the `[agentfs]` TOML section.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentFsConfig {
+    pub backing_storage: BackingStorageConfig,
+    pub resource_pool: ResourcePoolConfig,
+    pub archival: ArchivalConfig,
+}
+
+/// Per-branch backing storage defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackingStorageConfig {
+    /// Maximum memory for in-memory upper layer before spilling to disk (bytes).
+    /// When set to 0, writes go directly to disk-backed storage.
+    pub memory_budget_bytes: u64,
+    /// Whether to use kernel-assisted I/O (FSKit blockmapFile, FUSE passthrough).
+    pub kernel_assisted_io: bool,
+    /// Maximum size of the sparse file-backed block device (e.g. "10G").
+    pub sparse_device_size: String,
+}
+
+impl Default for BackingStorageConfig {
+    fn default() -> Self {
+        Self {
+            memory_budget_bytes: 268_435_456, // 256 MB
+            kernel_assisted_io: true,
+            sparse_device_size: "10G".to_string(),
+        }
+    }
+}
+
+/// Resource pool configuration for pre-provisioned resources.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourcePoolConfig {
+    /// Target number of ready resources in the pool.
+    pub pool_size: u32,
+    /// Whether to populate the pool at system boot (via launchd).
+    pub pool_populate_on_boot: bool,
+    /// Whether to populate the pool when ah binary/TUI/REST server launches.
+    pub pool_populate_on_launch: bool,
+}
+
+impl Default for ResourcePoolConfig {
+    fn default() -> Self {
+        Self {
+            pool_size: 4,
+            pool_populate_on_boot: false,
+            pool_populate_on_launch: true,
+        }
+    }
+}
+
+/// Branch data archival configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchivalConfig {
+    pub pruning_policy: PruningPolicy,
+    pub compression: CompressionAlgorithm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PruningPolicy {
+    Aggressive,
+    #[default]
+    Conservative,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionAlgorithm {
+    #[default]
+    Zstd,
+    Gzip,
+    None,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_agentfs_config_toml_roundtrip() {
+        let config = AgentFsConfig::default();
+        let toml_str = toml::to_string_pretty(&config).unwrap();
+        let parsed: AgentFsConfig = toml::from_str(&toml_str).unwrap();
+
+        // Verify backing storage defaults
+        assert_eq!(parsed.backing_storage.memory_budget_bytes, 268_435_456);
+        assert!(parsed.backing_storage.kernel_assisted_io);
+        assert_eq!(parsed.backing_storage.sparse_device_size, "10G");
+
+        // Verify resource pool defaults
+        assert_eq!(parsed.resource_pool.pool_size, 4);
+        assert!(!parsed.resource_pool.pool_populate_on_boot);
+        assert!(parsed.resource_pool.pool_populate_on_launch);
+
+        // Verify archival defaults
+        assert_eq!(parsed.archival.pruning_policy, PruningPolicy::Conservative);
+        assert_eq!(parsed.archival.compression, CompressionAlgorithm::Zstd);
+    }
+
+    #[test]
+    fn test_agentfs_config_deserialize_partial_toml() {
+        let toml_str = r#"
+            [backing_storage]
+            memory_budget_bytes = 0
+        "#;
+        let parsed: AgentFsConfig = toml::from_str(toml_str).unwrap();
+
+        // Overridden field
+        assert_eq!(parsed.backing_storage.memory_budget_bytes, 0);
+        // Remaining fields use defaults
+        assert!(parsed.backing_storage.kernel_assisted_io);
+        assert_eq!(parsed.resource_pool.pool_size, 4);
+        assert_eq!(parsed.archival.compression, CompressionAlgorithm::Zstd);
     }
 }

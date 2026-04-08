@@ -137,6 +137,13 @@ pub struct AgentFsProvider {
     platform: PlatformSupport,
     mode: AgentFsMode,
     _state: Arc<Mutex<AgentFsState>>,
+    /// Whether to use kernel-assisted I/O (BumpAllocator backend) in FSKit mode.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    use_bump_allocator: bool,
+    /// Size of the sparse backing disk image in megabytes (FSKit mode).
+    /// Default: 50 MB. Set from `BackingStorageConfig.sparse_device_size`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    sparse_device_size_mb: u32,
 }
 
 impl AgentFsProvider {
@@ -151,6 +158,32 @@ impl AgentFsProvider {
             platform: PlatformSupport::detect(),
             mode,
             _state: Arc::new(Mutex::new(AgentFsState::default())),
+            use_bump_allocator: false,
+            sparse_device_size_mb: 50,
+        }
+    }
+
+    /// Create a new AgentFsProvider with backing storage configuration.
+    ///
+    /// # Parameters
+    /// - `mode`: The transport mode (Auto, Fuse, FSKit, etc.)
+    /// - `use_bump_allocator`: Whether to use BumpAllocator backend for kernel-assisted I/O
+    /// - `sparse_device_size_mb`: Size of the sparse backing image in megabytes
+    pub fn with_backing_config(
+        mode: AgentFsMode,
+        use_bump_allocator: bool,
+        sparse_device_size_mb: u32,
+    ) -> Self {
+        Self {
+            platform: PlatformSupport::detect(),
+            mode,
+            _state: Arc::new(Mutex::new(AgentFsState::default())),
+            use_bump_allocator,
+            sparse_device_size_mb: if sparse_device_size_mb > 0 {
+                sparse_device_size_mb
+            } else {
+                50
+            },
         }
     }
 
@@ -400,6 +433,15 @@ impl FsSnapshotProvider for AgentFsProvider {
                     any(target_os = "linux", target_os = "windows")
                 )))]
                 if !Self::experimental_flag_enabled() {
+                    // On macOS with FSKit, don't suggest the experimental env var
+                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                    if !agentfs::modes::supports_fskit() {
+                        notes.push(
+                            "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
+                                .into(),
+                        );
+                    }
+                    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
                     notes.push(
                         "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
                             .into(),
@@ -445,6 +487,23 @@ impl FsSnapshotProvider for AgentFsProvider {
                         let _ = repo;
                         score = 70;
                     }
+                } else {
+                    // Even without the experimental flag, score FSKit on macOS —
+                    // it's production-ready and doesn't need the env var.
+                    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                    {
+                        if agentfs::modes::supports_fskit() {
+                            notes.push(
+                                "FSKit available on macOS 15.4+ (native Apple framework)".into(),
+                            );
+                            let _ = repo;
+                            score = 80;
+                        }
+                    }
+                    #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                    {
+                        let _ = repo;
+                    }
                 }
 
                 ProviderCapabilities {
@@ -477,9 +536,24 @@ impl FsSnapshotProvider for AgentFsProvider {
             "AgentFS prepare_writable_workspace invoked"
         );
         if !Self::experimental_flag_enabled() {
-            return Err(Error::provider(
-                "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
-            ));
+            // On macOS with FSKit available, bypass the experimental gate —
+            // FSKit is production-ready and doesn't need the env var.
+            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            {
+                if agentfs::modes::supports_fskit() {
+                    tracing::info!("FSKit available on macOS 15.4+, bypassing experimental gate");
+                } else {
+                    return Err(Error::provider(
+                        "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                    ));
+                }
+            }
+            #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+            {
+                return Err(Error::provider(
+                    "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                ));
+            }
         }
 
         if !repo.exists() {
@@ -628,10 +702,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                     .ok()
                     .map(PathBuf::from)
                     .or_else(|| {
-                        std::env::var("HOME").ok().map(|home| {
-                            PathBuf::from(&home)
-                                .join("Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon")
-                        })
+                        Some(ah_domain_types::get_default_socket_path())
                     });
 
                 if let Some(daemon_socket) = daemon_socket {
@@ -805,12 +876,39 @@ impl FsSnapshotProvider for AgentFsProvider {
                         meta,
                     });
                 }
-                MacOsSession::FSKit(_) => {
+                MacOsSession::FSKit(fskit_session) => {
+                    let control = fskit_session.control.clone();
+                    let cleanup_token = fskit_session.cleanup_token.clone();
+                    let branch_id = fskit_session.branch_id.clone();
                     drop(state_guard);
-                    return Err(Error::provider(
-                        "Snapshot operations are not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
-                    ));
+
+                    let snapshot = control.snapshot_create(label, Some(&branch_id))?;
+
+                    if let Some(MacOsSession::FSKit(session)) = self
+                        ._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .get(&cleanup_token)
+                    {
+                        *session
+                            .current_snapshot
+                            .lock()
+                            .expect("FSKit session snapshot state poisoned") =
+                            Some(snapshot.id.clone());
+                    }
+
+                    let mut meta = HashMap::new();
+                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token);
+                    meta.insert(META_BRANCH_ID.into(), branch_id);
+                    meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+
+                    return Ok(SnapshotRef {
+                        id: snapshot.id,
+                        label: snapshot.label,
+                        provider: SnapshotProviderKind::AgentFs,
+                        meta,
+                    });
                 }
             }
         }
@@ -962,9 +1060,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                 }
                 MacOsSession::FSKit(_) => {
                     drop(state_guard);
+                    // FSKit snapshot exports are not yet supported (requires
+                    // SnapshotExport/SnapshotExportRelease in the FSKit control plane).
                     Err(Error::provider(
-                        "Read-only snapshot mounts are not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
+                        "Read-only snapshot mounts are not yet supported in FSKit mode",
                     ))
                 }
             }
@@ -1158,12 +1257,44 @@ impl FsSnapshotProvider for AgentFsProvider {
                         cleanup_token,
                     })
                 }
-                MacOsSession::FSKit(_) => {
+                MacOsSession::FSKit(fskit_session) => {
+                    let control = fskit_session.control.clone();
+                    let mount_point = fskit_session.mount_point.clone();
                     drop(state_guard);
-                    Err(Error::provider(
-                        "Branching from snapshots is not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
-                    ))
+
+                    let branch_name = format!("branch-{}", generate_unique_id());
+                    let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
+
+                    let cleanup_token = generate_unique_id();
+                    let branch_exec_path =
+                        compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
+
+                    // Create a new FSKit session for the branched workspace.
+                    // Reuse the control client (same mount) but track the new branch.
+                    let new_session = FSKitSession {
+                        fskit_mode: None,
+                        control: control.clone(),
+                        cleanup_token: cleanup_token.clone(),
+                        mount_point: mount_point.clone(),
+                        source_repo: mount_point.clone(),
+                        branch_id: branch.id.clone(),
+                        current_snapshot: Mutex::new(Some(snapshot_id)),
+                        owns_mount: false,
+                        pool_entry_id: None,
+                    };
+
+                    self._state
+                        .lock()
+                        .expect("AgentFS provider state poisoned")
+                        .sessions
+                        .insert(cleanup_token.clone(), MacOsSession::FSKit(new_session));
+
+                    Ok(PreparedWorkspace {
+                        exec_path: branch_exec_path,
+                        working_copy: requested_mode,
+                        provider: SnapshotProviderKind::AgentFs,
+                        cleanup_token,
+                    })
                 }
             }
         }
@@ -1360,12 +1491,33 @@ impl FsSnapshotProvider for AgentFsProvider {
                         .collect();
                     return Ok(results);
                 }
-                MacOsSession::FSKit(_) => {
+                MacOsSession::FSKit(fskit_session) => {
+                    let control = fskit_session.control.clone();
+                    let cleanup_token = fskit_session.cleanup_token.clone();
+                    let branch_id = fskit_session.branch_id.clone();
                     drop(state_guard);
-                    return Err(Error::provider(
-                        "Listing snapshots is not yet supported in FSKit mode. \
-                         The FSKit extension does not implement the snapshot protocol yet.",
-                    ));
+
+                    let snapshots = control.snapshot_list()?;
+                    let results = snapshots
+                        .into_iter()
+                        .map(|record| SnapshotInfo {
+                            snapshot: SnapshotRef {
+                                id: record.id.clone(),
+                                label: record.label.clone(),
+                                provider: SnapshotProviderKind::AgentFs,
+                                meta: {
+                                    let mut meta = HashMap::new();
+                                    meta.insert(META_SESSION_TOKEN.into(), cleanup_token.clone());
+                                    meta.insert(META_BRANCH_ID.into(), branch_id.clone());
+                                    meta.insert(META_SNAPSHOT_ID.into(), record.id);
+                                    meta
+                                },
+                            },
+                            created_at: 0,
+                            session_id: None,
+                        })
+                        .collect();
+                    return Ok(results);
                 }
             }
         }
@@ -1457,35 +1609,67 @@ impl FsSnapshotProvider for AgentFsProvider {
                         }
                     }
                     MacOsSession::FSKit(fskit_session) => {
-                        // FSKit cleanup: tear down the in-process mount.
-                        // FSKitMode::teardown() is async, so we use a blocking runtime
-                        // to drive it from this synchronous cleanup method.
-                        tracing::debug!(
-                            mount_point = %fskit_session.mount_point.display(),
-                            "Tearing down FSKit mount during cleanup"
-                        );
-                        let rt = tokio::runtime::Handle::try_current()
-                            .map(|handle| {
-                                // We're already inside a tokio runtime; use block_in_place
-                                // to avoid nesting Runtime::block_on calls.
-                                handle.block_on(fskit_session.fskit_mode.teardown())
-                            })
-                            .unwrap_or_else(|_| {
-                                // No runtime available; create a temporary one for teardown.
-                                let rt = tokio::runtime::Runtime::new()
-                                    .expect("Failed to create tokio runtime for FSKit teardown");
-                                rt.block_on(fskit_session.fskit_mode.teardown())
-                            });
-                        if let Err(err) = rt {
-                            tracing::warn!(
-                                error = %err,
-                                "FSKit teardown failed during cleanup (non-fatal)"
-                            );
+                        if fskit_session.owns_mount {
+                            // FSKit cleanup (owned mount): try to save the device to the
+                            // resource pool for reuse, otherwise tear down.
+                            let saved_to_pool = self.try_save_fskit_to_pool(&fskit_session);
+
+                            if !saved_to_pool {
+                                // Could not save to pool — tear down the in-process mount.
+                                // FSKitMode::teardown() is async, so we use a blocking runtime
+                                // to drive it from this synchronous cleanup method.
+                                tracing::debug!(
+                                    mount_point = %fskit_session.mount_point.display(),
+                                    "Tearing down FSKit mount during cleanup"
+                                );
+                                if let Some(fskit_mode) = fskit_session.fskit_mode {
+                                    let rt = tokio::runtime::Handle::try_current()
+                                        .map(|handle| {
+                                            // We're already inside a tokio runtime; use block_in_place
+                                            // to avoid nesting Runtime::block_on calls.
+                                            handle.block_on(fskit_mode.teardown())
+                                        })
+                                        .unwrap_or_else(|_| {
+                                            // No runtime available; create a temporary one for teardown.
+                                            let rt = tokio::runtime::Runtime::new().expect(
+                                                "Failed to create tokio runtime for FSKit teardown",
+                                            );
+                                            rt.block_on(fskit_mode.teardown())
+                                        });
+                                    if let Err(err) = rt {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "FSKit teardown failed during cleanup (non-fatal)"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            mount_point = %fskit_session.mount_point.display(),
+                                            "Successfully tore down FSKit mount during cleanup"
+                                        );
+                                    }
+                                }
+                            }
                         } else {
+                            // Reused mount: only delete the branch, don't tear down the mount.
                             tracing::debug!(
+                                branch_id = %fskit_session.branch_id,
                                 mount_point = %fskit_session.mount_point.display(),
-                                "Successfully tore down FSKit mount during cleanup"
+                                "Deleting FSKit branch during cleanup (reused mount)"
                             );
+                            if let Err(err) =
+                                fskit_session.control.branch_delete(&fskit_session.branch_id)
+                            {
+                                tracing::debug!(
+                                    branch_id = %fskit_session.branch_id,
+                                    error = %err,
+                                    "Failed to delete FSKit branch during cleanup (non-fatal)"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    branch_id = %fskit_session.branch_id,
+                                    "Successfully deleted FSKit branch during cleanup"
+                                );
+                            }
                         }
                     }
                 }
@@ -1629,6 +1813,152 @@ impl AgentFsProvider {
         })
     }
 
+    /// Discover an existing FSKit mount that can be reused.
+    ///
+    /// Checks (in order):
+    /// 1. `AGENTFS_FSKIT_MOUNT_POINT` environment variable
+    /// 2. Well-known path: `~/.cache/agent-harbor/fskit_mount`
+    ///
+    /// Returns `Some(path)` if a functional mount is found (verified via a
+    /// `snapshot_list` liveness probe), `None` otherwise.
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    fn discover_existing_fskit_mount() -> Option<PathBuf> {
+        let candidates: Vec<PathBuf> = {
+            let mut v = Vec::new();
+            if let Ok(env_path) = std::env::var("AGENTFS_FSKIT_MOUNT_POINT") {
+                let p = PathBuf::from(env_path);
+                if !p.as_os_str().is_empty() {
+                    v.push(p);
+                }
+            }
+            if let Some(home) = dirs::home_dir() {
+                v.push(home.join(".cache/agent-harbor/fskit_mount"));
+            }
+            v
+        };
+
+        for candidate in candidates {
+            if !candidate.is_dir() {
+                tracing::debug!(
+                    path = %candidate.display(),
+                    "FSKit mount candidate is not a directory, skipping"
+                );
+                continue;
+            }
+
+            // Verify mount is live by creating a control client and probing it.
+            match fskit_control::FSKitControlClient::new(&candidate) {
+                Ok(control) => match control.snapshot_list() {
+                    Ok(_) => {
+                        tracing::info!(
+                            path = %candidate.display(),
+                            "Discovered existing FSKit mount"
+                        );
+                        return Some(candidate);
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            path = %candidate.display(),
+                            error = %e,
+                            "FSKit mount candidate failed liveness probe, skipping"
+                        );
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!(
+                        path = %candidate.display(),
+                        error = %e,
+                        "Failed to create FSKit control client for candidate, skipping"
+                    );
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Try to save a FSKit session's device info to the resource pool.
+    ///
+    /// When an owned FSKit mount is being cleaned up, this method attempts to
+    /// save the backing device and image path to the resource pool instead of
+    /// tearing them down. This allows subsequent workspace creations to reuse
+    /// the pre-provisioned device, skipping the slow mkfile + hdiutil attach step.
+    ///
+    /// Returns `true` if the device was successfully saved to the pool,
+    /// `false` if saving was not possible (no pool, no device info, save error).
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    fn try_save_fskit_to_pool(&self, fskit_session: &FSKitSession) -> bool {
+        use agentfs::pool::{PoolEntry, PoolEntryState, PoolResourceType};
+
+        // Extract device info from the FSKitMode if available
+        let device_info = fskit_session.fskit_mode.as_ref().and_then(|mode| mode.device_info());
+
+        let (device_path, image_path) = match device_info {
+            Some(info) => info,
+            None => {
+                tracing::debug!("No device info available from FSKitMode, cannot save to pool");
+                return false;
+            }
+        };
+
+        // Access the resource pool from the provider state
+        let guard = self._state.lock().expect("AgentFS provider state poisoned");
+        let pool = match guard.resource_pool.as_ref() {
+            Some(pool) => pool,
+            None => {
+                tracing::debug!("Resource pool not available, skipping pool save");
+                return false;
+            }
+        };
+
+        // Create a pool entry for the device
+        let entry = PoolEntry {
+            id: generate_unique_id(),
+            resource_type: PoolResourceType::SparseDevice,
+            device_path: Some(device_path.clone()),
+            mount_point: Some(fskit_session.mount_point.clone()),
+            image_path: Some(image_path),
+            created_at: std::time::SystemTime::now(),
+            state: PoolEntryState::Ready,
+            // We don't know the exact size here; use 0 as a sentinel.
+            // The pool entry is primarily used for device reuse, not size tracking.
+            size_bytes: 0,
+        };
+
+        match pool.save_entry(&entry) {
+            Ok(()) => {
+                tracing::info!(
+                    pool_entry_id = %entry.id,
+                    device_path = %device_path,
+                    mount_point = %fskit_session.mount_point.display(),
+                    "Saved FSKit device to resource pool for reuse"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    device_path = %device_path,
+                    "Failed to save FSKit device to resource pool (will tear down instead)"
+                );
+                false
+            }
+        }
+    }
+
+    /// Execute a closure with access to the resource pool.
+    ///
+    /// This is the safe way to access the resource pool since it lives inside
+    /// a Mutex-guarded state. Returns `None` if the pool is not available.
+    #[cfg(all(feature = "agentfs", target_os = "macos"))]
+    pub fn resource_pool_with<F, R>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&agentfs::pool::ResourcePool) -> R,
+    {
+        let guard = self._state.lock().expect("AgentFS provider state poisoned");
+        guard.resource_pool.as_ref().map(f)
+    }
+
     /// Prepare a writable workspace using FSKit (macOS 15.4+).
     ///
     /// FSKit mode is fundamentally different from FUSE and Interpose because:
@@ -1639,6 +1969,11 @@ impl AgentFsProvider {
     /// The workspace provides a mounted filesystem where the agent can read/write
     /// files. Snapshot and branch operations are not yet supported through FSKit
     /// and will return errors if attempted.
+    ///
+    /// **Mount reuse**: Before creating a new mount, this function checks for an
+    /// existing FSKit mount via `discover_existing_fskit_mount()`. If found, it
+    /// reuses the mount (creating only a new branch), avoiding the overhead of
+    /// `hdiutil attach` + `mount -F` on every workspace preparation.
     #[cfg(all(feature = "agentfs", target_os = "macos"))]
     fn prepare_fskit_workspace(
         &self,
@@ -1661,44 +1996,93 @@ impl AgentFsProvider {
             ));
         }
 
-        // Step 2: Create and set up the FSKit mount.
-        // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
-        //
-        // When called from within a tokio runtime (e.g., from an async CLI handler),
-        // we use `block_in_place` to safely block the current thread without panicking.
-        // When no runtime is active, we create a new one.
-        let fskit_mode = agentfs::FSKitMode::new();
-        let config = agentfs::ModeConfig::default().with_base_dir(repo.to_path_buf());
+        // Step 2: Try to discover and reuse an existing FSKit mount.
+        // If found, we skip the expensive hdiutil + mount -F setup.
+        let (mount_point, fskit_mode, owns_mount) =
+            if let Some(existing_mount) = Self::discover_existing_fskit_mount() {
+                tracing::info!(
+                    mount_point = %existing_mount.display(),
+                    "Reusing existing FSKit mount"
+                );
+                (existing_mount, None, false)
+            } else {
+                // No existing mount found — create a new one.
+                // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
+                //
+                // When called from within a tokio runtime (e.g., from an async CLI handler),
+                // we use `block_in_place` to safely block the current thread without panicking.
+                // When no runtime is active, we create a new one.
+                let fskit_mode = agentfs::FSKitMode::new();
+                let config = agentfs::ModeConfig::default()
+                    .with_base_dir(repo.to_path_buf())
+                    .with_sparse_device_size_mb(self.sparse_device_size_mb)
+                    .with_bump_allocator(self.use_bump_allocator);
 
-        let setup_result = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                // We're inside a tokio runtime. `handle.block_on()` would panic here,
-                // so we use `block_in_place` which moves this blocking call off the
-                // async worker thread pool, allowing the future to be polled safely.
-                tokio::task::block_in_place(|| handle.block_on(fskit_mode.setup(&config)))
-            }
-            Err(_) => {
-                // No active runtime - create a temporary one to drive the async setup.
-                let rt = tokio::runtime::Runtime::new().map_err(|e| {
-                    Error::provider(format!(
-                        "Failed to create tokio runtime for FSKit setup: {}",
-                        e
-                    ))
-                })?;
-                rt.block_on(fskit_mode.setup(&config))
+                let setup_result = match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => {
+                        // We're inside a tokio runtime. `handle.block_on()` would panic here,
+                        // so we use `block_in_place` which moves this blocking call off the
+                        // async worker thread pool, allowing the future to be polled safely.
+                        tokio::task::block_in_place(|| handle.block_on(fskit_mode.setup(&config)))
+                    }
+                    Err(_) => {
+                        // No active runtime - create a temporary one to drive the async setup.
+                        let rt = tokio::runtime::Runtime::new().map_err(|e| {
+                            Error::provider(format!(
+                                "Failed to create tokio runtime for FSKit setup: {}",
+                                e
+                            ))
+                        })?;
+                        rt.block_on(fskit_mode.setup(&config))
+                    }
+                }
+                .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
+
+                (setup_result.working_dir, Some(fskit_mode), true)
+            };
+
+        // Step 3: Connect the control client to the FSKit extension's control file.
+        let control = fskit_control::FSKitControlClient::new(&mount_point)?;
+
+        // Step 3b: Configure the overlay root so the FsCore serves files
+        // from the source repo as the lower (read-only) layer.
+        control.set_overlay_root(repo)?;
+
+        // Step 3c: If BumpAllocator mode is requested, configure the FsCore backstore
+        // to use the backing device for data storage with kernel-assisted I/O.
+        if self.use_bump_allocator {
+            if let Some(ref fskit) = fskit_mode {
+                if let Some((device_path, _backing_image)) = fskit.device_info() {
+                    control.configure_backstore(
+                        std::path::Path::new(&device_path),
+                        4096, // block_size — standard 4K alignment
+                    )?;
+                } else {
+                    tracing::warn!(
+                        "BumpAllocator requested but device info not available from FSKitMode"
+                    );
+                }
+            } else {
+                tracing::warn!("BumpAllocator requested but FSKitMode not owned (reused mount)");
             }
         }
-        .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
 
-        let mount_point = setup_result.working_dir;
+        // Step 4: Create the initial snapshot and branch for workspace isolation.
+        let snapshot = control.snapshot_create(Some("initial"), None)?;
+        let branch = control.branch_create(&snapshot.id, Some("workspace"))?;
 
-        // Step 3: Register the session for cleanup tracking.
+        // Step 5: Register the session for cleanup tracking.
         let cleanup_token = generate_unique_id();
         let session = FSKitSession {
             fskit_mode,
+            control: control.clone(),
             cleanup_token: cleanup_token.clone(),
             mount_point: mount_point.clone(),
             source_repo: repo.to_path_buf(),
+            branch_id: branch.id.clone(),
+            current_snapshot: Mutex::new(Some(snapshot.id.clone())),
+            owns_mount,
+            pool_entry_id: None,
         };
 
         self._state
@@ -1707,19 +2091,19 @@ impl AgentFsProvider {
             .sessions
             .insert(cleanup_token.clone(), MacOsSession::FSKit(session));
 
+        let branch_exec_path = compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
+
         tracing::info!(
             provider = "AgentFS",
             mode = "FSKit",
             mount_point = %mount_point.display(),
+            branch_exec_path = %branch_exec_path.display(),
             source_repo = %repo.display(),
             "Successfully prepared FSKit workspace"
         );
 
-        // Return the repo path as exec_path. The FSKit mount provides the
-        // underlying filesystem support, but the agent executes against the
-        // original repo path (similar to interpose mode behavior).
         Ok(PreparedWorkspace {
-            exec_path: repo.to_path_buf(),
+            exec_path: branch_exec_path,
             working_copy: requested_mode,
             provider: SnapshotProviderKind::AgentFs,
             cleanup_token,
@@ -1870,10 +2254,16 @@ enum MacOsSession {
 /// FSKit mounts are in-process (no daemon IPC). The session holds the
 /// `FSKitMode` instance whose async `teardown()` method must be called
 /// during cleanup to unmount the filesystem and detach the backing device.
+///
+/// When reusing an existing mount (`owns_mount == false`), the session does
+/// not own the `FSKitMode` lifecycle — cleanup only deletes the branch.
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
 struct FSKitSession {
     /// The FSKitMode instance managing the mount lifecycle.
-    fskit_mode: agentfs::FSKitMode,
+    /// `None` when reusing an existing mount (we don't own the mount).
+    fskit_mode: Option<agentfs::FSKitMode>,
+    /// Control client for SSZ control plane operations (snapshots, branches).
+    control: fskit_control::FSKitControlClient,
     /// Cleanup token for this session (used as the HashMap key;
     /// retained here for consistency with other session types).
     #[allow(dead_code)]
@@ -1882,12 +2272,53 @@ struct FSKitSession {
     mount_point: PathBuf,
     /// The original repository path passed to prepare_fskit_workspace.
     source_repo: PathBuf,
+    /// Branch ID for this workspace.
+    branch_id: String,
+    /// Current snapshot tracked for this session.
+    current_snapshot: Mutex<Option<String>>,
+    /// Whether this session created (and owns) the mount.
+    /// If `true`, teardown will unmount the filesystem.
+    /// If `false`, cleanup only deletes the branch.
+    owns_mount: bool,
+    /// If this session was acquired from the resource pool, the pool entry ID.
+    /// Used during cleanup to release the device back to the pool.
+    #[allow(dead_code)]
+    pool_entry_id: Option<String>,
 }
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
-#[derive(Default)]
 struct AgentFsState {
     sessions: HashMap<String, MacOsSession>,
+    /// Resource pool for pre-provisioned block devices (FSKit).
+    /// When present, owned FSKit sessions may return their device to the pool
+    /// on cleanup instead of tearing it down, enabling faster subsequent workspace creation.
+    resource_pool: Option<agentfs::pool::ResourcePool>,
+}
+
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+impl Default for AgentFsState {
+    fn default() -> Self {
+        let pool = match agentfs::pool::ResourcePool::try_default() {
+            Ok(pool) => {
+                tracing::debug!(
+                    pool_dir = %agentfs::pool::ResourcePool::default_pool_dir().display(),
+                    "Initialized FSKit resource pool"
+                );
+                Some(pool)
+            }
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    "Failed to initialize FSKit resource pool (non-fatal, pool disabled)"
+                );
+                None
+            }
+        };
+        Self {
+            sessions: HashMap::new(),
+            resource_pool: pool,
+        }
+    }
 }
 
 #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
@@ -2401,13 +2832,315 @@ mod fuse {
         }
     }
 
-    fn utf8_from_vec(bytes: Vec<u8>) -> Result<String> {
+    pub(super) fn utf8_from_vec(bytes: Vec<u8>) -> Result<String> {
         String::from_utf8(bytes).map_err(|err| {
             Error::provider(format!(
                 "invalid UTF-8 returned by AgentFS control plane: {}",
                 err
             ))
         })
+    }
+}
+
+/// FSKit control client — sends SSZ control messages via the `.agentfs/control`
+/// pseudo-file on the mounted FSKit filesystem.
+///
+/// Protocol: write framed SSZ request (4-byte LE length + payload), then read
+/// framed SSZ response. The FSKit extension intercepts these operations and
+/// routes them through `af_control_request` to the in-process FsCore.
+#[cfg(all(feature = "agentfs", target_os = "macos"))]
+mod fskit_control {
+    use super::fuse::{BranchRecord, SnapshotRecord};
+    use super::*;
+    use agentfs_proto::{Request, Response};
+    use ssz::{Decode, Encode};
+
+    #[derive(Clone)]
+    pub struct FSKitControlClient {
+        /// The mount point root directory, used as the xattr RPC target.
+        control_path: PathBuf,
+    }
+
+    impl FSKitControlClient {
+        pub fn new(mount_point: &Path) -> Result<Self> {
+            // Use the mount point root directory as the xattr RPC target.
+            // We verify the mount point exists and is a directory.
+            if !mount_point.is_dir() {
+                return Err(Error::provider(format!(
+                    "FSKit mount point is not a directory: {}",
+                    mount_point.display()
+                )));
+            }
+            Ok(Self {
+                control_path: mount_point.to_path_buf(),
+            })
+        }
+
+        fn send_request(&self, request: Request) -> Result<Response> {
+            use std::os::unix::ffi::OsStrExt;
+
+            let payload = request.as_ssz_bytes();
+
+            // Frame: [4-byte LE length][SSZ payload]
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&payload);
+
+            // Use xattrs for the RPC protocol to bypass FSKit's VFS data cache.
+            // The write+seek+read approach doesn't work because FSKit caches
+            // written data and serves it for subsequent reads without calling
+            // the volume's read handler.
+            let xattr_name = std::ffi::CString::new("user.afs.rpc").unwrap();
+            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
+                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+            // Set the request xattr (triggers processing in the extension)
+            let rc = unsafe {
+                libc::setxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    frame.as_ptr() as *const libc::c_void,
+                    frame.len(),
+                    0, // position (macOS-specific, 0 for normal)
+                    0, // options
+                )
+            };
+            if rc != 0 {
+                return Err(Error::provider(format!(
+                    "failed to set FSKit control xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            // Get the response xattr
+            let resp_size = unsafe {
+                libc::getxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    0, // position
+                    0, // options
+                )
+            };
+            if resp_size < 0 {
+                return Err(Error::provider(format!(
+                    "failed to get FSKit control xattr size: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            let mut response_frame = vec![0u8; resp_size as usize];
+            let actual_size = unsafe {
+                libc::getxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    response_frame.as_mut_ptr() as *mut libc::c_void,
+                    response_frame.len(),
+                    0, // position
+                    0, // options
+                )
+            };
+            if actual_size < 0 {
+                return Err(Error::provider(format!(
+                    "failed to read FSKit control xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            response_frame.truncate(actual_size as usize);
+
+            if response_frame.len() < 4 {
+                return Err(Error::provider(
+                    "FSKit control response truncated".to_string(),
+                ));
+            }
+
+            let mut len_bytes = [0u8; 4];
+            len_bytes.copy_from_slice(&response_frame[..4]);
+            let resp_len = u32::from_le_bytes(len_bytes) as usize;
+            if resp_len == 0 || 4 + resp_len > response_frame.len() {
+                return Err(Error::provider(format!(
+                    "invalid FSKit control response length {}",
+                    resp_len
+                )));
+            }
+
+            let resp_bytes = &response_frame[4..4 + resp_len];
+            tracing::debug!(
+                total_frame_len = response_frame.len(),
+                resp_len = resp_len,
+                resp_hex = %resp_bytes.iter().take(32).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
+                "FSKit control response bytes"
+            );
+            let response =
+                Response::from_ssz_bytes(resp_bytes).map_err(|err| {
+                    tracing::error!(
+                        resp_len = resp_len,
+                        resp_hex = %resp_bytes.iter().take(64).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
+                        "Failed to decode FSKit control response"
+                    );
+                    Error::provider(format!(
+                        "failed to decode FSKit control response: {:?}",
+                        err
+                    ))
+                })?;
+
+            if let Response::Error(err) = &response {
+                return Err(Error::provider(format!(
+                    "FSKit control error: {} (errno={})",
+                    String::from_utf8_lossy(&err.error),
+                    err.code.unwrap_or_default()
+                )));
+            }
+
+            Ok(response)
+        }
+
+        pub fn snapshot_create(
+            &self,
+            label: Option<&str>,
+            branch_id: Option<&str>,
+        ) -> Result<SnapshotRecord> {
+            let request = Request::snapshot_create(
+                label.map(|s| s.to_string()),
+                branch_id.map(|s| s.to_string()),
+            );
+            match self.send_request(request)? {
+                Response::SnapshotCreate(resp) => Ok(SnapshotRecord {
+                    id: fuse::utf8_from_vec(resp.snapshot.id)?,
+                    label: resp.snapshot.name.map(fuse::utf8_from_vec).transpose()?,
+                }),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_create: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        pub fn branch_create(&self, from: &str, name: Option<&str>) -> Result<BranchRecord> {
+            let request = Request::branch_create(from.to_string(), name.map(|v| v.to_string()));
+            match self.send_request(request)? {
+                Response::BranchCreate(resp) => Ok(BranchRecord {
+                    id: fuse::utf8_from_vec(resp.branch.id)?,
+                    label: resp.branch.name.map(fuse::utf8_from_vec).transpose()?,
+                }),
+                other => Err(Error::provider(format!(
+                    "unexpected response to branch_create: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        /// Set the overlay root directory on the FSKit extension.
+        /// This configures the FsCore to serve files from the given host
+        /// directory as the lower (read-only) layer of the overlay filesystem.
+        pub fn set_overlay_root(&self, path: &Path) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+
+            let xattr_name = std::ffi::CString::new("user.afs.overlay").unwrap();
+            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
+                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+            let path_bytes = path.as_os_str().as_bytes();
+
+            let rc = unsafe {
+                libc::setxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    path_bytes.as_ptr() as *const libc::c_void,
+                    path_bytes.len(),
+                    0, // position (macOS-specific)
+                    0, // options
+                )
+            };
+            if rc != 0 {
+                return Err(Error::provider(format!(
+                    "failed to set overlay root via xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            tracing::info!(
+                overlay_root = %path.display(),
+                "Set FSKit overlay root"
+            );
+            Ok(())
+        }
+
+        /// Configure the FsCore backstore to use BumpAllocator mode with the given
+        /// device path. This switches from InMemory to BumpAllocator, enabling
+        /// kernel-assisted I/O via physical extent reporting.
+        ///
+        /// The value is sent as a JSON payload via the `user.afs.backstore` xattr.
+        pub fn configure_backstore(&self, device_path: &Path, block_size: u64) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+
+            let xattr_name = std::ffi::CString::new("user.afs.backstore").unwrap();
+            let path_cstr = std::ffi::CString::new(self.control_path.as_os_str().as_bytes())
+                .map_err(|e| Error::provider(format!("invalid control path: {}", e)))?;
+
+            let json_str = format!(
+                r#"{{"device_path":"{}","block_size":{}}}"#,
+                device_path.to_str().unwrap_or(""),
+                block_size,
+            );
+            let json_bytes = json_str.as_bytes();
+
+            let rc = unsafe {
+                libc::setxattr(
+                    path_cstr.as_ptr(),
+                    xattr_name.as_ptr(),
+                    json_bytes.as_ptr() as *const libc::c_void,
+                    json_bytes.len(),
+                    0, // position (macOS-specific)
+                    0, // options
+                )
+            };
+            if rc != 0 {
+                return Err(Error::provider(format!(
+                    "failed to configure backstore via xattr: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            tracing::info!(
+                device_path = %device_path.display(),
+                block_size = block_size,
+                "Configured FSKit backstore to BumpAllocator mode"
+            );
+            Ok(())
+        }
+
+        pub fn snapshot_list(&self) -> Result<Vec<SnapshotRecord>> {
+            match self.send_request(Request::snapshot_list())? {
+                Response::SnapshotList(resp) => resp
+                    .snapshots
+                    .into_iter()
+                    .map(|info| {
+                        Ok(SnapshotRecord {
+                            id: fuse::utf8_from_vec(info.id)?,
+                            label: info.name.map(fuse::utf8_from_vec).transpose()?,
+                        })
+                    })
+                    .collect(),
+                other => Err(Error::provider(format!(
+                    "unexpected response to snapshot_list: {:?}",
+                    other
+                ))),
+            }
+        }
+
+        #[allow(dead_code)] // Will be used in M3 (mount reuse)
+        pub fn branch_delete(&self, branch: &str) -> Result<()> {
+            let request = Request::branch_delete(branch.to_string(), false);
+            match self.send_request(request)? {
+                Response::BranchDelete(_) => Ok(()),
+                other => Err(Error::provider(format!(
+                    "unexpected response to branch_delete: {:?}",
+                    other
+                ))),
+            }
+        }
     }
 }
 
@@ -2591,10 +3324,21 @@ mod runtime {
                 })
             };
 
+            // Use the workspace directory's owner uid/gid, not the daemon's euid.
+            // When the daemon runs as root, geteuid() returns 0, but the
+            // workspace should be owned by the actual user for correct
+            // permission checks in the overlay VFS.
+            let (owner_uid, owner_gid) = {
+                use std::os::unix::fs::MetadataExt;
+                match std::fs::metadata(repo) {
+                    Ok(meta) => (meta.uid(), meta.gid()),
+                    Err(_) => unsafe { (geteuid(), getegid()) },
+                }
+            };
             let request = AgentfsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
-                uid: unsafe { geteuid() },
-                gid: unsafe { getegid() },
+                uid: owner_uid,
+                gid: owner_gid,
                 mount_timeout_ms: 5_000,
             };
 

@@ -1,0 +1,47 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-mux-ah"
+description = "Native 'ah' multiplexer implementation for Agent Harbor TUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Testing feature for relaxed configuration checks
+testing = []
+
+[dependencies]
+ah-mux-core = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = "1.0"
+tokio = { workspace = true, features = [
+  "process",
+  "io-util",
+  "sync",
+  "macros",
+  "rt",
+] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+vt100 = { workspace = true }
+
+[dev-dependencies]
+insta = { version = "1.40", features = ["json"] }
+tokio-test = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = [
+  "term",
+  "process",
+  "signal",
+  "ioctl",
+  "fs",
+] }

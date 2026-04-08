@@ -327,7 +327,7 @@ mod tests {
             created_by: vec!["cloud-worker-tests".into()],
             login_expectations: vec![LoginExpectation {
                 origins: vec!["https://chatgpt.com".into()],
-                username: "alice@example.com".into(),
+                username: Some("alice@example.com".into()),
             }],
         };
         let metadata_path = default_dir.join(METADATA_FILE_NAME);

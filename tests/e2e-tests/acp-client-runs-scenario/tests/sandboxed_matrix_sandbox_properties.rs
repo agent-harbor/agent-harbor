@@ -38,9 +38,6 @@ fn scenarios_dir() -> PathBuf {
 /// Reference: T16.5 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_network_isolation() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 
@@ -70,13 +67,9 @@ async fn test_network_isolation() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -117,9 +110,6 @@ async fn test_network_isolation() {
 /// Reference: T16.6 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_secrets_protection() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
 
     if !caps.sandbox_ready {
@@ -148,13 +138,9 @@ async fn test_secrets_protection() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -184,9 +170,6 @@ async fn test_secrets_protection() {
 /// is independent of the agent type - what matters is the sandbox configuration.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sandbox_with_working_copy_modes() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
 
     if !caps.sandbox_ready {
@@ -222,13 +205,9 @@ async fn test_sandbox_with_working_copy_modes() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -252,9 +231,6 @@ async fn test_sandbox_with_working_copy_modes() {
 /// Reference: T16.7 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_process_isolation() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
 
     if !caps.sandbox_ready {
@@ -283,13 +259,9 @@ async fn test_process_isolation() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -319,9 +291,6 @@ async fn test_process_isolation() {
 /// is independent of the agent type - what matters is the sandbox configuration.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_disabled_sandbox_allows_all() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let _caps = TestFilesystemCapabilities::detect();
 
     let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
@@ -344,13 +313,9 @@ async fn test_disabled_sandbox_allows_all() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            warn!("Matrix test infrastructure error: {}", e);
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 
@@ -393,9 +358,6 @@ async fn test_disabled_sandbox_allows_all() {
 ///
 #[tokio::test(flavor = "multi_thread")]
 async fn test_combined_fs_and_sandbox_via_rest_api() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     use acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode;
 
     // Skip in CI - this test times out due to missing daemon/filesystem infrastructure
@@ -440,18 +402,9 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
         ..Default::default()
     };
 
-    let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
-        Ok(results) => results,
-        Err(e) => {
-            // If the matrix runner itself fails, log and skip rather than panic
-            warn!(
-                "Combined FS+sandbox matrix test infrastructure error: {:#}",
-                e
-            );
-            warn!("SKIP: Test environment may not support this configuration");
-            return;
-        }
-    };
+    let results = run_sandboxed_matrix_test(&scenario_path, &config)
+        .await
+        .expect("Matrix test infrastructure should not fail");
 
     info!("{}", results.detailed_report());
 

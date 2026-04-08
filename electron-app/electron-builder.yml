@@ -1,7 +1,7 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-appId: com.agentharbor.gui
+appId: com.agentharbor.AgentHarbor
 productName: Agent Harbor
 copyright: Copyright © 2025 Schelling Point Labs Inc
 directories:
@@ -20,6 +20,16 @@ files:
 asarUnpack:
   - 'node_modules/playwright'
 
+# macOS FSKit extension signing — inside-out order (Apple TN2206):
+#   1. afterPack.cjs signs the extension with extension-specific entitlements
+#      (app-sandbox + fskit.fsmodule) and embeds provisioning profiles
+#   2. signIgnore prevents electron-builder from re-signing the extension
+#      with entitlementsInherit (which would strip FSKit capabilities)
+#   3. electron-builder signs the host app with host entitlements
+#   4. The extension's correct signature is preserved inside the sealed host app
+# Removing afterPack or signIgnore will break FSKit extension activation.
+afterPack: ./build-resources/afterPack.cjs
+
 # macOS configuration
 # We build arch-specific bundles (one for arm64, one for x64) rather than
 # universal binaries. Each bundle only contains binaries for its target arch.
@@ -33,7 +43,17 @@ mac:
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build-resources/entitlements.mac.plist
-  entitlementsInherit: build-resources/entitlements.mac.plist
+  # Entitlements for Electron helper processes (Renderer, GPU, Plugin).
+  # These need JIT + unsigned-executable-memory for Chromium's V8, but must NOT
+  # include FSKit or system-extension entitlements. A separate file from
+  # entitlements.mac.plist because the host app and helpers need different sets.
+  entitlementsInherit: build-resources/entitlements.mac.inherit.plist
+  # Exclude the FSKit extension from electron-builder's signing pass.
+  # Without this, @electron/osx-sign would sign it with entitlementsInherit,
+  # replacing its required app-sandbox + fskit.fsmodule entitlements and
+  # preventing macOS from activating it. The extension is signed in afterPack.cjs.
+  signIgnore:
+    - "AgentFSKitExtension\\.appex"
   # Declare embedded FSKit extension so macOS can discover it
   extendInfo:
     NSSystemExtensionUsageDescription: 'Agent Harbor uses a filesystem extension to provide snapshot-based isolated workspaces'
@@ -41,61 +61,61 @@ mac:
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
   #
   # Bundle CLI and AI agent binaries for the current architecture.
-  # The arch suffix (arm64/x64) is kept in filenames because the runtime
-  # resolver (ah-webui-subprocess.ts, cli-symlink.ts) uses process.arch
-  # to select the correct binary.
+  # Each DMG is single-arch (arm64 or x64), so binaries use their original
+  # names without arch suffixes. electron-builder silently skips entries
+  # whose source file doesn't exist, so both arch entries can coexist.
   # Built by: just build-cli-darwin-arm64 (or build-cli-darwin-x64)
   extraResources:
     - from: ../target/aarch64-apple-darwin/release/ah
-      to: cli/ah-arm64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/ah
-      to: cli/ah-x64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex
-      to: cli/codex-arm64
+      to: cli/codex
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/codex
-      to: cli/codex-x64
+      to: cli/codex
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex-acp
-      to: cli/codex-acp-arm64
+      to: cli/codex-acp
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/codex-acp
-      to: cli/codex-acp-x64
+      to: cli/codex-acp
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/claude-code-acp
-      to: cli/claude-code-acp-arm64
+      to: cli/claude-code-acp
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/claude-code-acp
-      to: cli/claude-code-acp-x64
+      to: cli/claude-code-acp
       filter:
         - '**/*'
     # Privileged sandbox daemon (required for chroot-based isolation)
     # Built by: cargo build --release --target aarch64-apple-darwin -p ah-fs-snapshots-daemon
     - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-arm64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
     - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-x64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
-    # System extension activator utility for FSKit extension activation
-    # Built by: cd adapters/macos/system-extension-activator && make
-    - from: ../adapters/macos/system-extension-activator/activate-system-extension-arm64
-      to: cli/activate-system-extension-arm64
+    # LLM API proxy for request routing, metrics, and scenario playback
+    # Built by: cargo build --release --target aarch64-apple-darwin -p llm-api-proxy
+    - from: ../target/aarch64-apple-darwin/release/llm-api-proxy
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
-    - from: ../adapters/macos/system-extension-activator/activate-system-extension-x64
-      to: cli/activate-system-extension-x64
+    - from: ../target/x86_64-apple-darwin/release/llm-api-proxy
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
     # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
@@ -171,9 +191,8 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
-    # Keep arch-suffixed alias for current runtime resolver in ah-webui-subprocess.ts
-    - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
-      to: cli/ah-x64.exe
+    - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
+      to: cli/llm-api-proxy.exe
       filter:
         - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/agentfs-winfsp-host.exe
@@ -218,19 +237,27 @@ linux:
   # Built by: cargo build --release -p ah-cli
   extraResources:
     - from: ../target/x86_64-unknown-linux-gnu/release/ah
-      to: cli/ah-x64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah
-      to: cli/ah-arm64
+      to: cli/ah
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-x64
+      to: cli/ah-fs-snapshots-daemon
       filter:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-arm64
+      to: cli/ah-fs-snapshots-daemon
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-unknown-linux-gnu/release/llm-api-proxy
+      to: cli/llm-api-proxy
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/llm-api-proxy
+      to: cli/llm-api-proxy
       filter:
         - '**/*'
   maintainer: Agent Harbor Team <support@agent-harbor.com>

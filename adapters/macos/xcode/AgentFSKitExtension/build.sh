@@ -158,49 +158,14 @@ else
   cp "$BINARY_PATH" "$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/MacOS/"
 fi
 
-# Create Info.plist for the extension
-cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
-	<key>CFBundleExecutable</key>
-	<string>AgentFSKitExtension</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.agentharbor.AgentHarbor.AgentHarborFS</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>AgentFSKitExtension</string>
-	<key>CFBundlePackageType</key>
-	<string>XPC!</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>EXAppExtensionAttributes</key>
-	<dict>
-		<key>EXExtensionPointIdentifier</key>
-		<string>com.apple.fskit.fsmodule</string>
-		<key>EXExtensionPrincipalClass</key>
-		<string>AgentFSKitExtension.AgentFSKitExtension</string>
-		<key>FSShortName</key>
-		<string>AgentHarborFS</string>
-		<key>FSSupportsBlockResources</key>
-		<true/>
-		<key>FSPersonalities</key>
-		<dict>
-			<key>AgentHarborFSPersonality</key>
-			<dict>
-				<key>FSName</key>
-				<string>AgentHarborFS</string>
-			</dict>
-		</dict>
-	</dict>
-</dict>
-</plist>
-EOF
+# Copy Info.plist from the source tree and resolve Xcode build variables.
+# The source plist uses $(VARIABLE) placeholders that Xcode resolves at build
+# time. Since we build with SwiftPM, we resolve them here.
+sed -e 's/$(DEVELOPMENT_LANGUAGE)/en/g' \
+  -e 's/$(EXECUTABLE_NAME)/AgentFSKitExtension/g' \
+  -e 's/$(PRODUCT_NAME)/AgentFSKitExtension/g' \
+  -e 's/$(PRODUCT_MODULE_NAME)/AgentFSKitExtension/g' \
+  "$SCRIPT_DIR/AgentFSKitExtension/Info.plist" \
+  >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist"
 
 echo "Extension build complete. Bundle created at: $SCRIPT_DIR/AgentFSKitExtension.appex"

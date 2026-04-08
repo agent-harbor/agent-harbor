@@ -243,6 +243,26 @@ impl AgentType {
         !matches!(self, AgentType::MockAgent)
     }
 
+    /// Detect the agent version from the installed binary's nix store path.
+    ///
+    /// Parses the version from paths like `/nix/store/...-codex-acp-0.10.0/bin/codex-acp`.
+    /// Returns `None` if the binary is not found or the version cannot be extracted.
+    pub fn detect_agent_version(&self) -> Option<String> {
+        let binary = which::which(self.binary_name()).ok()?;
+        let path_str = binary.to_str()?;
+        // Extract version from nix store path: .../name-VERSION/bin/...
+        // The binary name component in the nix path is "{pname}-{version}"
+        let bin_name = self.binary_name();
+        let needle = format!("{}-", bin_name);
+        let after = path_str.split(&needle).nth(1)?;
+        let version = after.split('/').next()?;
+        if version.is_empty() {
+            None
+        } else {
+            Some(format!("v{}-acp", version))
+        }
+    }
+
     /// Get the agent type identifier for the LLM API Proxy
     ///
     /// The proxy uses this to understand which agent it's serving and adjust

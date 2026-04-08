@@ -13,7 +13,7 @@
 use agentfs_e2e_tests::macos;
 
 // Use filesystem-agnostic test commands from agentfs-test-helper (all platforms)
-use agentfs_test_helper::{attr_ops, dir_ops, file_ops, special};
+use agentfs_test_helper::{attr_ops, dir_ops, file_ops, overlay_ops, special};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -37,6 +37,181 @@ fn main() {
         "readlink-test" => attr_ops::test_readlink(test_args),
         "metadata-ops" => attr_ops::test_metadata_operations(test_args),
         "namespace-ops" => special::test_namespace_operations(test_args),
+        "symlink-ops" => special::test_symlink_ops(test_args),
+        "rename-ops" => special::test_rename_ops(test_args),
+        "unlink-ops" => special::test_unlink_ops(test_args),
+        "truncate-ops" => special::test_truncate_ops(test_args),
+        "chmod-ops" => special::test_chmod_ops(test_args),
+        "chown-ops" => special::test_chown_ops(test_args),
+        "time-ops" => special::test_time_ops(test_args),
+        "statfs-ops" => special::test_statfs_ops(test_args),
+        "open-modes-ops" => special::test_open_modes_ops(test_args),
+        "ftruncate-ops" => special::test_ftruncate_ops(test_args),
+        "rmdir-ops" => special::test_rmdir_ops(test_args),
+        "mkdir-ops" => special::test_mkdir_ops(test_args),
+        "link-ops" => special::test_link_ops(test_args),
+        "write-read-ops" => special::test_write_read_ops(test_args),
+        "rename-cross-dir-ops" => special::test_rename_cross_dir_ops(test_args),
+        "deep-tree-ops" => special::test_deep_tree_ops(test_args),
+        "fd-ops" => special::test_fd_ops(test_args),
+        "append-ops" => special::test_append_ops(test_args),
+        "readlink-ops" => special::test_readlink_ops(test_args),
+        "unlink-open-fd-ops" => special::test_unlink_open_fd_ops(test_args),
+        "error-path-ops" => special::test_error_path_ops(test_args),
+        "fd-lifecycle-ops" => special::test_fd_lifecycle_ops(test_args),
+        "sparse-file-ops" => special::test_sparse_file_ops(test_args),
+        "chmod-perm-ops" => special::test_chmod_perm_ops(test_args),
+        "large-dir-ops" => special::test_large_dir_ops(test_args),
+        "atomic-rename-ops" => special::test_atomic_rename_ops(test_args),
+        "symlink-edge-ops" => special::test_symlink_edge_ops(test_args),
+        "open-flags-ops" => special::test_open_flags_ops(test_args),
+        "timestamp-ops" => special::test_timestamp_ops(test_args),
+        "nlink-count-ops" => special::test_nlink_count_ops(test_args),
+        "access-check-ops" => special::test_access_check_ops(test_args),
+        "rename-edge-ops" => special::test_rename_edge_ops(test_args),
+        "scatter-gather-ops" => special::test_scatter_gather_ops(test_args),
+        "lseek-ops" => special::test_lseek_ops(test_args),
+        "fcntl-lock-ops" => special::test_fcntl_lock_ops(test_args),
+        "readdir-ops" => special::test_readdir_ops(test_args),
+        "multi-open-ops" => special::test_multi_open_ops(test_args),
+        "mmap-consistency-ops" => special::test_mmap_consistency_ops(test_args),
+        "concurrent-fd-ops" => special::test_concurrent_fd_ops(test_args),
+        "file-type-ops" => special::test_file_type_ops(test_args),
+        "utimensat-ops" => special::test_utimensat_ops(test_args),
+        "dup-ops" => special::test_dup_ops(test_args),
+        "path-resolution-ops" => special::test_path_resolution_ops(test_args),
+        "eloop-ops" => special::test_eloop_ops(test_args),
+        "enametoolong-ops" => special::test_enametoolong_ops(test_args),
+        "suid-sgid-clear-ops" => special::test_suid_sgid_clear_ops(test_args),
+        "eisdir-ops" => special::test_eisdir_ops(test_args),
+        "sticky-bit-ops" => special::test_sticky_bit_ops(test_args),
+        "posix-fallocate-ops" => special::test_posix_fallocate_ops(test_args),
+        "umask-ops" => special::test_umask_ops(test_args),
+        "rename-self-ops" => special::test_rename_self_ops(test_args),
+        "write-after-unlink-ops" => special::test_write_after_unlink_ops(test_args),
+        "dir-nlink-ops" => special::test_dir_nlink_ops(test_args),
+        "nofollow-ops" => special::test_nofollow_ops(test_args),
+        "truncate-error-ops" => special::test_truncate_error_ops(test_args),
+        "unlink-error-ops" => special::test_unlink_error_ops(test_args),
+        "link-error-ops" => special::test_link_error_ops(test_args),
+        "large-file-ops2" => special::test_large_file_ops2(test_args),
+        "enotempty-ops" => special::test_enotempty_ops(test_args),
+        "open-creat-ops" => special::test_open_creat_ops(test_args),
+        "rename-overwrite-ops" => special::test_rename_overwrite_ops(test_args),
+        "ftruncate-error-ops" => special::test_ftruncate_error_ops(test_args),
+        "chown-suid-clear-ops" => special::test_chown_suid_clear_ops(test_args),
+        "fchmod-fd-ops" => special::test_fchmod_fd_ops(test_args),
+        "dup2-replace-ops" => special::test_dup2_replace_ops(test_args),
+        "pread-error-ops" => special::test_pread_error_ops(test_args),
+        "o-directory-ops" => special::test_o_directory_ops(test_args),
+        "close-reuse-ops" => special::test_close_reuse_ops(test_args),
+        "mkdir-error-ops" => special::test_mkdir_error_ops(test_args),
+        "symlink-error-ops" => special::test_symlink_error_ops(test_args),
+        "stat-symlink-ops" => special::test_stat_symlink_ops(test_args),
+        "open-dir-error-ops" => special::test_open_dir_error_ops(test_args),
+        "creat-semantics-ops" => special::test_creat_semantics_ops(test_args),
+        "rename-notempty-ops" => special::test_rename_notempty_ops(test_args),
+        "link-nofollow-ops" => special::test_link_nofollow_ops(test_args),
+        "unlink-eisdir-ops" => special::test_unlink_eisdir_ops(test_args),
+        "write-boundary-ops" => special::test_write_boundary_ops(test_args),
+        "readdir-complete-ops" => special::test_readdir_complete_ops(test_args),
+        "fstat-types-ops" => special::test_fstat_types_ops(test_args),
+        "cross-dev-ops" => special::test_cross_dev_ops(test_args),
+        "truncate-perm-ops" => special::test_truncate_perm_ops(test_args),
+        "open-many-ops" => special::test_open_many_ops(test_args),
+        "mtime-update-ops" => special::test_mtime_update_ops(test_args),
+        "chmod-error-ops" => special::test_chmod_error_ops(test_args),
+        "truncate-follow-ops" => special::test_truncate_follow_ops(test_args),
+        "lchown-ops" => special::test_lchown_ops(test_args),
+        "hardlink-unlink-ops" => special::test_hardlink_unlink_ops(test_args),
+        "file-hole-ops" => special::test_file_hole_ops(test_args),
+        "mkfifo-ops" => special::test_mkfifo_ops(test_args),
+        "flock-ops" => special::test_flock_ops(test_args),
+        "fsync-ops" => special::test_fsync_ops(test_args),
+        "open-path-edge-ops" => special::test_open_path_edge_ops(test_args),
+        "dir-perm-enforce-ops" => special::test_dir_perm_enforce_ops(test_args),
+        "pwrite-pread-ops" => special::test_pwrite_pread_ops(test_args),
+        "open-excl-ops" => special::test_open_excl_ops(test_args),
+        "ctime-update-ops" => special::test_ctime_update_ops(test_args),
+        "rename-open-fd-ops" => special::test_rename_open_fd_ops(test_args),
+        "nlink-rename-ops" => special::test_nlink_rename_ops(test_args),
+        "writev-readv-ops" => special::test_writev_readv_ops(test_args),
+        "rename-dir-ops" => special::test_rename_dir_ops(test_args),
+        "chmod-symlink-ops" => special::test_chmod_symlink_ops(test_args),
+        "stat-nlink-file-ops" => special::test_stat_nlink_file_ops(test_args),
+        "open-trunc-append-ops" => special::test_open_trunc_append_ops(test_args),
+        "rename-file-over-file-ops" => special::test_rename_file_over_file_ops(test_args),
+        "unlink-nlink-zero-ops" => special::test_unlink_nlink_zero_ops(test_args),
+        "mkdir-nlink-ops" => special::test_mkdir_nlink_ops(test_args),
+        "open-rdonly-write-ops" => special::test_open_rdonly_write_ops(test_args),
+        "stat-dev-ino-ops" => special::test_stat_dev_ino_ops(test_args),
+        "openat-ops" => special::test_openat_ops(test_args),
+        "unlinkat-ops" => special::test_unlinkat_ops(test_args),
+        "at-family-ops" => special::test_at_family_ops(test_args),
+        "fcntl-flags-ops" => special::test_fcntl_flags_ops(test_args),
+        "fcntl-dupfd-ops" => special::test_fcntl_dupfd_ops(test_args),
+        "fstatat-ops" => special::test_fstatat_ops(test_args),
+        "fchown-fd-ops" => special::test_fchown_fd_ops(test_args),
+        "rename-file-over-dir-ops" => special::test_rename_file_over_dir_ops(test_args),
+        "multi-fd-seek-ops" => special::test_multi_fd_seek_ops(test_args),
+        "truncate-extend-ops" => special::test_truncate_extend_ops(test_args),
+        "rmdir-error-ops" => special::test_rmdir_error_ops(test_args),
+        "mmap-rw-ops" => special::test_mmap_rw_ops(test_args),
+        "link-perm-error-ops" => special::test_link_perm_error_ops(test_args),
+        "symlink-target-ops" => special::test_symlink_target_ops(test_args),
+        "chdir-getcwd-ops" => special::test_chdir_getcwd_ops(test_args),
+        "enotdir-matrix-ops" => special::test_enotdir_matrix_ops(test_args),
+        "enametoolong-matrix-ops" => special::test_enametoolong_matrix_ops(test_args),
+        "eloop-matrix-ops" => special::test_eloop_matrix_ops(test_args),
+        "eacces-search-prefix-ops" => special::test_eacces_search_prefix_ops(test_args),
+        "eacces-write-parent-ops" => special::test_eacces_write_parent_ops(test_args),
+        "eperm-non-owner-matrix-ops" => special::test_eperm_non_owner_matrix_ops(test_args),
+        "sticky-bit-matrix-ops" => special::test_sticky_bit_matrix_ops(test_args),
+        "rename-einval-parent-ops" => special::test_rename_einval_parent_ops(test_args),
+        "rename-dotdot-update-ops" => special::test_rename_dotdot_update_ops(test_args),
+        "rename-hardlink-dest-ops" => special::test_rename_hardlink_dest_ops(test_args),
+        "rename-ctime-ops" => special::test_rename_ctime_ops(test_args),
+        "rename-eisdir-ops" => special::test_rename_eisdir_ops(test_args),
+        "open-trunc-eacces-ops" => special::test_open_trunc_eacces_ops(test_args),
+        "open-creat-eacces-parent-ops" => special::test_open_creat_eacces_parent_ops(test_args),
+        "open-fifo-nonblock-ops" => special::test_open_fifo_nonblock_ops(test_args),
+        "large-file-2gb-ops" => special::test_large_file_2gb_ops(test_args),
+        "utimensat-symlink-follow-ops" => special::test_utimensat_symlink_follow_ops(test_args),
+        "timestamp-ordering-ops" => special::test_timestamp_ordering_ops(test_args),
+        "timestamp-subsecond-ops" => special::test_timestamp_subsecond_ops(test_args),
+        "timestamp-y2038-ops" => special::test_timestamp_y2038_ops(test_args),
+        "ctime-no-update-on-failure-ops" => special::test_ctime_no_update_on_failure_ops(test_args),
+        "link-to-dir-eperm-ops" => special::test_link_to_dir_eperm_ops(test_args),
+        "link-exdev-ops" => special::test_link_exdev_ops(test_args),
+        "link-emlink-ops" => special::test_link_emlink_ops(test_args),
+        "mkfifo-error-matrix-ops" => special::test_mkfifo_error_matrix_ops(test_args),
+        "rmdir-dot-dotdot-ops" => special::test_rmdir_dot_dotdot_ops(test_args),
+        "rmdir-ebusy-mountpoint-ops" => special::test_rmdir_ebusy_mountpoint_ops(test_args),
+        "unlink-dir-eperm-ops" => special::test_unlink_dir_eperm_ops(test_args),
+        "unlink-eacces-parent-ops" => special::test_unlink_eacces_parent_ops(test_args),
+        "suid-sgid-write-clear-ops" => special::test_suid_sgid_write_clear_ops(test_args),
+        "suid-sgid-truncate-clear-ops" => special::test_suid_sgid_truncate_clear_ops(test_args),
+        "suid-sgid-chown-clear-ops" => special::test_suid_sgid_chown_clear_ops(test_args),
+        "parent-dir-timestamp-ops" => special::test_parent_dir_timestamp_ops(test_args),
+        "ctime-comprehensive-ops" => special::test_ctime_comprehensive_ops(test_args),
+        "chown-enoent-ops" => special::test_chown_enoent_ops(test_args),
+        "open-perm-eacces-ops" => special::test_open_perm_eacces_ops(test_args),
+        "truncate-timestamp-perm-ops" => special::test_truncate_timestamp_perm_ops(test_args),
+        "symlink-as-target-ops" => special::test_symlink_as_target_ops(test_args),
+        "eisdir-write-ops" => special::test_eisdir_write_ops(test_args),
+        "fifo-link-attr-ops" => special::test_fifo_link_attr_ops(test_args),
+        "mkfifo-umask-ops" => special::test_mkfifo_umask_ops(test_args),
+        "chown-noop-ctime-ops" => special::test_chown_noop_ctime_ops(test_args),
+        "ftruncate-rdonly-ops" => special::test_ftruncate_rdonly_ops(test_args),
+        "sticky-bit-nondir-ops" => special::test_sticky_bit_nondir_ops(test_args),
+        // Overlay filesystem tests (require populated lower layer)
+        "overlay-read-lower" => overlay_ops::test_overlay_read_lower(test_args),
+        "overlay-copy-up" => overlay_ops::test_overlay_copy_up(test_args),
+        "overlay-whiteout" => overlay_ops::test_overlay_whiteout(test_args),
+        "overlay-readdir-merge" => overlay_ops::test_overlay_readdir_merge(test_args),
+        "overlay-recreate" => overlay_ops::test_overlay_recreate(test_args),
+        "overlay-comprehensive" => overlay_ops::test_overlay_comprehensive(test_args),
+        "overlay-metadata-mutation" => overlay_ops::test_overlay_metadata_mutation(test_args),
         "dummy" => {
             // Do nothing, just exit successfully
             println!("Dummy command executed");
@@ -68,6 +243,50 @@ fn print_usage(program: &str) {
     eprintln!("  readlink-test   - Test symlink reading");
     eprintln!("  metadata-ops    - Test file metadata operations");
     eprintln!("  namespace-ops   - Test namespace operations (link, rename, etc.)");
+    eprintln!("  symlink-ops     - Test symlink operations (create, read, readlink, remove)");
+    eprintln!("  rename-ops      - Test rename operations (file and directory)");
+    eprintln!("  unlink-ops      - Test unlink operations (create, unlink, verify gone)");
+    eprintln!("  truncate-ops    - Test truncate operations (shrink, truncate to 0)");
+    eprintln!("  chmod-ops       - Test chmod/fchmod operations");
+    eprintln!("  chown-ops       - Test chown/fchown operations");
+    eprintln!("  time-ops        - Test utimes/futimes operations");
+    eprintln!("  statfs-ops      - Test statfs/fstatfs operations");
+    eprintln!("  open-modes-ops  - Test open flag combinations (O_EXCL, O_APPEND, O_TRUNC)");
+    eprintln!("  ftruncate-ops   - Test ftruncate via file descriptor");
+    eprintln!("  rmdir-ops       - Test rmdir with edge cases");
+    eprintln!("  mkdir-ops       - Test mkdir with mode preservation");
+    eprintln!("  link-ops        - Test hard link operations (nlink, inode sharing)");
+    eprintln!("  write-read-ops  - Test write/read patterns (pwrite, seek, multi-write)");
+    eprintln!("  rename-cross-dir-ops - Test cross-directory rename and atomic replace");
+    eprintln!("  deep-tree-ops   - Test nested directory tree operations");
+    eprintln!("  fd-ops          - Test file descriptor operations (dup, multi-fd)");
+    eprintln!("  append-ops      - Test O_APPEND write semantics");
+    eprintln!("  readlink-ops    - Test readlink and symlink target verification");
+    eprintln!("  unlink-open-fd-ops - Test open-unlink-read pattern (fd survives unlink)");
+    eprintln!("  error-path-ops     - Test POSIX error conditions for path operations");
+    eprintln!("  fd-lifecycle-ops   - Test fd lifecycle edge cases (dup2, shared positions)");
+    eprintln!("  sparse-file-ops    - Test sparse file and truncation edge cases");
+    eprintln!("  chmod-perm-ops     - Test chmod permission bits affect file access");
+    eprintln!("  large-dir-ops      - Test directory operations with many entries and edge cases");
+    eprintln!("  atomic-rename-ops  - Test rename atomicity and edge case properties");
+    eprintln!(
+        "  symlink-edge-ops   - Test symlink edge cases (dangling, chains, write-through, EEXIST)"
+    );
+    eprintln!(
+        "  open-flags-ops     - Test advanced open(2) flag combinations (O_EXCL, O_TRUNC, O_DIRECTORY, O_NOFOLLOW, umask, O_RDWR)"
+    );
+    eprintln!(
+        "  timestamp-ops      - Test timestamp manipulation (mtime on create/write/utimes/chmod/rename)"
+    );
+    eprintln!(
+        "  nlink-count-ops    - Test hard link count (st_nlink) behavior (pjdfstest inspired)"
+    );
+    eprintln!(
+        "  access-check-ops   - Test access(2) F_OK/R_OK/W_OK/X_OK checks (pjdfstest inspired)"
+    );
+    eprintln!(
+        "  scatter-gather-ops - Test pread/pwrite and readv/writev scatter/gather I/O (pjdfstest inspired)"
+    );
     #[cfg(target_os = "macos")]
     {
         eprintln!("\nmacOS-specific commands:");

@@ -11,14 +11,9 @@ on:
 
 jobs:
   test-backstore-macos:
-    runs-on: ghcr.io/cirruslabs/macos-runner:tahoe
+    runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
     steps:
-      - name: List Installed Xcodes
-        run: xcodes installed
-      - name: Select Xcode 26.3
-        run: sudo xcodes select 26.3
-
       - uses: actions/checkout@v4
 
       - name: Install Rust

@@ -196,7 +196,8 @@ def determine_core_command(args, repo_dir, user_home_dir, prompt=None):
             return cmd
     else:
         # For real agents, the core command is ah agent start
-        cmd = [str(project_root / "target" / binary_dir / "ah"), "agent", "start"]
+        ah_bin = "ah.exe" if sys.platform == "win32" else "ah"
+        cmd = [str(project_root / "target" / binary_dir / ah_bin), "agent", "start"]
 
         # Handle ACP wrapper agents (claude-code-acp, codex-acp)
         if args.agent_type == "claude-code-acp":
@@ -249,13 +250,14 @@ def wrap_with_record_if_needed(args, core_cmd, user_home_dir):
     project_root = find_project_root()
     # Determine binary path based on release flag
     binary_dir = "release" if getattr(args, 'release', False) else "debug"
+    ah_bin = "ah.exe" if sys.platform == "win32" else "ah"
     ahr_file_path = user_home_dir / "session.ahr"
     print(f"Recording will be saved to: {ahr_file_path}")
 
     # ah agent record accepts COMMAND [ARGS]... so we can always pass the command directly
     # Use -- to separate ah agent record arguments from the command to record
     record_cmd = [
-        str(project_root / "target" / binary_dir / "ah"),
+        str(project_root / "target" / binary_dir / ah_bin),
         "agent",
         "record",
         "--out-file", str(ahr_file_path),
@@ -842,8 +844,9 @@ def create_process_compose_config(args, working_dir, repo_dir, user_home_dir, ag
     server_command = " ".join(f"'{arg}'" if "'" not in arg and " " in arg else f'"{arg}"' if " " in arg else arg for arg in server_cmd)
 
     # Build ah agent command (start or record)
+    ah_bin = "ah.exe" if sys.platform == "win32" else "ah"
     ah_cmd = [
-        str(project_root / "target" / binary_dir / "ah"),
+        str(project_root / "target" / binary_dir / ah_bin),
         "agent",
     ]
 

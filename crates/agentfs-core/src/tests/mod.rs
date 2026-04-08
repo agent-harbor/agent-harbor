@@ -1575,13 +1575,15 @@ fn test_u11_copy_up_on_first_write() {
     // Initially no upper entry
     assert!(!core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
 
-    // Write to create upper entry
-    let h = core.create(&pid, "/file.txt".as_ref(), &rw_create()).unwrap();
+    // Open the lower file for writing — triggers copy-up to upper layer
+    let h = core.open(&pid, "/file.txt".as_ref(), &rw()).unwrap();
+
+    // After open, the file should have been copied up to the upper layer
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+
+    // Write new content — this modifies the upper copy, not the lower original
     core.write(&pid, h, 0, b"UPPER").unwrap();
     core.close(&pid, h).unwrap();
-
-    // Now upper entry should exist
-    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
 
     // Read should return upper content
     let h = core.open(&pid, "/file.txt".as_ref(), &ro()).unwrap();
@@ -1619,13 +1621,244 @@ fn test_u12_metadata_only_overlay() {
     let attrs_before = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
     assert_eq!(attrs_before.len, 5);
 
-    // Change mode to create metadata overlay - this should fail since there's no upper entry
-    // In the current simplified implementation, set_mode requires an upper entry
-    assert!(core.set_mode(&pid, "/file.txt".as_ref(), 0o600).is_err());
+    // set_mode on a lower-only file triggers automatic copy-up
+    core.set_mode(&pid, "/file.txt".as_ref(), 0o600).unwrap();
 
-    // For now, just verify that lower file attributes are accessible
+    // File should now be in the upper layer with the new mode
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
     let attrs_after = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
-    assert_eq!(attrs_after.len, 5); // Still shows lower file attributes
+    assert_eq!(attrs_after.len, 5); // Content preserved from lower
+    assert_eq!(attrs_after.mode_bits & 0o7777, 0o600); // Mode updated
+}
+
+/// U12a. set_owner (chown) on lower-only file triggers copy-up
+/// Verifies the bug where chown on lower-only files failed with NotFound
+/// because FsCore didn't copy-up before mutation.
+#[test]
+fn test_u12a_chown_lower_only_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"LOWER").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Not yet in upper
+    assert!(!core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+
+    // chown on lower-only file should trigger copy-up
+    core.set_owner(&pid, "/file.txt".as_ref(), 2000, 2000).unwrap();
+
+    // File should now be in the upper layer
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 5); // Content preserved
+    assert_eq!(attrs.uid, 2000);
+    assert_eq!(attrs.gid, 2000);
+
+    // Verify content is actually readable after copy-up
+    let opts = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    let h = core.open(&pid, "/file.txt".as_ref(), &opts).unwrap();
+    let mut buf = vec![0u8; 64];
+    let n = core.read(&pid, h, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"LOWER");
+    core.close(&pid, h).unwrap();
+}
+
+/// U12b. set_times (utimes) on lower-only file triggers copy-up
+#[test]
+fn test_u12b_utimes_lower_only_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"LOWER").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    assert!(!core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+
+    let custom_times = FileTimes {
+        atime: 1000000,
+        atime_nsec: 0,
+        mtime: 2000000,
+        mtime_nsec: 0,
+        ctime: 0,
+        ctime_nsec: 0,
+        birthtime: 0,
+        birthtime_nsec: 0,
+    };
+    core.set_times(&pid, "/file.txt".as_ref(), custom_times).unwrap();
+
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 5); // Content preserved
+    assert_eq!(attrs.times.atime, 1000000);
+    assert_eq!(attrs.times.mtime, 2000000);
+}
+
+/// U12c. truncate on lower-only file triggers copy-up
+#[test]
+fn test_u12c_truncate_lower_only_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"LOWER CONTENT HERE").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    assert!(!core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+
+    // Truncate to 5 bytes
+    core.truncate(&pid, "/file.txt".as_ref(), 5).unwrap();
+
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 5); // Truncated to 5
+
+    // Read back - should be first 5 bytes of original
+    let opts = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    let h = core.open(&pid, "/file.txt".as_ref(), &opts).unwrap();
+    let mut buf = vec![0u8; 64];
+    let n = core.read(&pid, h, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"LOWER");
+    core.close(&pid, h).unwrap();
+}
+
+/// U12d. Truncate-to-extend on lower-only file
+#[test]
+fn test_u12d_truncate_extend_lower_only_file() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"ABC").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Truncate to larger size (extend)
+    core.truncate(&pid, "/file.txt".as_ref(), 10).unwrap();
+
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 10);
+
+    // First 3 bytes should be original, rest zero-filled
+    let opts = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    let h = core.open(&pid, "/file.txt".as_ref(), &opts).unwrap();
+    let mut buf = vec![0u8; 10];
+    let n = core.read(&pid, h, 0, &mut buf).unwrap();
+    assert_eq!(n, 10);
+    assert_eq!(&buf[..3], b"ABC");
+    assert_eq!(&buf[3..], &[0u8; 7]);
+    core.close(&pid, h).unwrap();
+}
+
+/// U12e. Metadata sequence: multiple metadata ops on lower-only file
+/// Verifies that the first op triggers copy-up and subsequent ops work
+/// on the already-copied-up file.
+#[test]
+fn test_u12e_metadata_sequence_lower_only() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"SEQ").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // First op: chmod (triggers copy-up)
+    core.set_mode(&pid, "/file.txt".as_ref(), 0o755).unwrap();
+    let a1 = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(a1.mode_bits & 0o7777, 0o755);
+
+    // Second op: chown (operates on already copied-up file)
+    core.set_owner(&pid, "/file.txt".as_ref(), 3000, 3000).unwrap();
+    let a2 = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(a2.uid, 3000);
+    assert_eq!(a2.gid, 3000);
+    // Mode should still be what we set
+    assert_eq!(a2.mode_bits & 0o7777, 0o755);
+
+    // Third op: set_times
+    let times = FileTimes {
+        atime: 999999,
+        atime_nsec: 0,
+        mtime: 888888,
+        mtime_nsec: 0,
+        ctime: 0,
+        ctime_nsec: 0,
+        birthtime: 0,
+        birthtime_nsec: 0,
+    };
+    core.set_times(&pid, "/file.txt".as_ref(), times).unwrap();
+    let a3 = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(a3.times.atime, 999999);
+    assert_eq!(a3.uid, 3000); // Previous changes preserved
+
+    // Content still intact
+    assert_eq!(a3.len, 3);
+}
+
+/// U12f. Metadata op then unlink on lower-only file
+/// Verifies that copy-up'd metadata entries are properly unlinked.
+#[test]
+fn test_u12f_metadata_then_unlink() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"DEL").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // chmod triggers copy-up
+    core.set_mode(&pid, "/file.txt".as_ref(), 0o600).unwrap();
+    assert!(core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
+
+    // unlink should remove the copied-up entry and record a whiteout
+    core.unlink(&pid, "/file.txt".as_ref()).unwrap();
+    assert!(core.getattr(&pid, "/file.txt".as_ref()).is_err());
+
+    // Re-create should work (whiteout is cleared)
+    let h = core.create(&pid, "/file.txt".as_ref(), &rw_create()).unwrap();
+    core.write(&pid, h, 0, b"NEW").unwrap();
+    core.close(&pid, h).unwrap();
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 3);
+}
+
+/// U12g. open (read-only) on lower-only file triggers copy-up via VFS path
+/// Verifies that FsCore::open() handles lower-only files.
+#[test]
+fn test_u12g_open_readonly_lower_only() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("file.txt"), b"READ_ME").unwrap();
+
+    let core = test_core_with_overlay(&temp_dir);
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    let opts = OpenOptions {
+        read: true,
+        ..OpenOptions::default()
+    };
+    let h = core.open(&pid, "/file.txt".as_ref(), &opts).unwrap();
+    let mut buf = vec![0u8; 64];
+    let n = core.read(&pid, h, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"READ_ME");
+    core.close(&pid, h).unwrap();
 }
 
 /// U13. Whiteout on Unlink
@@ -1645,17 +1878,29 @@ fn test_u13_whiteout_on_unlink() {
     let core = test_core_with_overlay(&temp_dir);
     let pid = core.register_process(1000, 1000, 0, 0);
 
-    // Initially the file should be visible
+    // Initially the file should be visible via lower fallback
     let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
     assert_eq!(attrs.len, 5);
 
-    // Unlink should fail since we don't have proper upper layer management yet
-    assert!(core.unlink(&pid, "/file.txt".as_ref()).is_err());
+    // Unlink records a whiteout — the file disappears from the overlay view
+    core.unlink(&pid, "/file.txt".as_ref()).unwrap();
 
-    // Lower file should still exist
+    // getattr should now return NotFound (whiteout hides the lower file)
+    assert!(core.getattr(&pid, "/file.txt".as_ref()).is_err());
+
+    // Lower file should still exist on disk (overlay doesn't touch lower)
     assert!(lower_file.exists());
     let lower_content = std::fs::read_to_string(&lower_file).unwrap();
     assert_eq!(lower_content, "LOWER");
+
+    // Re-creating the file at the same path should succeed (clears the whiteout)
+    let h = core.create(&pid, "/file.txt".as_ref(), &rw_create()).unwrap();
+    core.write(&pid, h, 0, b"NEW").unwrap();
+    core.close(&pid, h).unwrap();
+
+    // The new file should be visible with new content
+    let attrs = core.getattr(&pid, "/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.len, 3);
 }
 
 /// U14. Merged Directory Listing
@@ -1780,4 +2025,93 @@ fn test_u17_copy_active_snapshot_fallback() {
     // while lower files are referenced but not copied
 
     assert!(!snap.0.is_empty()); // Snapshot was created
+}
+
+/// Regression test: file created in a specific branch must survive
+/// snapshot → branch_create_from_snapshot round-trip.
+/// This mirrors the exact FSKit flow: prepare workspace branch,
+/// create file in branch, snapshot the branch, create new branch
+/// from snapshot, verify file exists in new branch.
+#[test]
+fn test_branch_snapshot_roundtrip_file_visibility() {
+    let core = test_core();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Step 1: Create a workspace branch (like prepare_fskit_workspace does)
+    let initial_snap = core.snapshot_create(Some("initial")).unwrap();
+    let workspace_branch =
+        core.branch_create_from_snapshot(initial_snap, Some("workspace")).unwrap();
+
+    // Verify workspace branch root exists and is empty (no files yet)
+    let _root_nid = core.branch_root_node_id(workspace_branch).unwrap();
+
+    // Step 2: Create a file in the workspace branch (like FSKit createItem does)
+    let h = core
+        .create_in_branch(
+            workspace_branch,
+            &pid,
+            std::path::Path::new("/marker.txt"),
+            &rw_create(),
+        )
+        .unwrap();
+    core.write(&pid, h, 0, b"marker content").unwrap();
+    core.close(&pid, h).unwrap();
+
+    // Verify file exists in workspace branch
+    let resolve_result = core.resolve_path_in_branch_public(
+        workspace_branch,
+        &pid,
+        std::path::Path::new("/marker.txt"),
+    );
+    assert!(
+        resolve_result.is_ok(),
+        "marker.txt should be resolvable in workspace branch"
+    );
+
+    // Verify via opendir
+    let dir_handle = core
+        .opendir_in_branch(workspace_branch, &pid, std::path::Path::new("/"))
+        .unwrap();
+    let mut found_marker = false;
+    while let Ok(Some(entry)) = core.readdir(&pid, dir_handle) {
+        // entry.name checked below
+        if entry.name == "marker.txt" {
+            found_marker = true;
+        }
+    }
+    assert!(
+        found_marker,
+        "marker.txt should appear in workspace branch readdir"
+    );
+
+    // Step 3: Snapshot the workspace branch
+    let snap = core
+        .snapshot_create_for_branch(workspace_branch, Some("matrix-snapshot"))
+        .unwrap();
+
+    // Step 4: Create a new branch from the snapshot
+    let new_branch = core.branch_create_from_snapshot(snap, Some("new-branch")).unwrap();
+
+    // Step 5: Verify file exists in the new branch
+    let new_resolve =
+        core.resolve_path_in_branch_public(new_branch, &pid, std::path::Path::new("/marker.txt"));
+    assert!(
+        new_resolve.is_ok(),
+        "marker.txt should be resolvable in new branch created from snapshot"
+    );
+
+    // Also verify via opendir on new branch
+    let new_dir_handle =
+        core.opendir_in_branch(new_branch, &pid, std::path::Path::new("/")).unwrap();
+    let mut found_in_new = false;
+    while let Ok(Some(entry)) = core.readdir(&pid, new_dir_handle) {
+        // entry.name checked below
+        if entry.name == "marker.txt" {
+            found_in_new = true;
+        }
+    }
+    assert!(
+        found_in_new,
+        "marker.txt should appear in new branch readdir after snapshot roundtrip"
+    );
 }

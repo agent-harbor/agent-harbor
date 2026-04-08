@@ -195,6 +195,7 @@ impl AgentLauncher {
         cmd.arg("acp")
             .arg("--print-logs")
             .env("OPENCODE_CONFIG", &config_path)
+            .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
             .env("HOME", &self.working_dir)
             .current_dir(&self.working_dir);
 
@@ -438,6 +439,7 @@ impl AgentLauncher {
             .arg("--print-logs")
             .env("OPENCODE_CONFIG", &config_path)
             .env("OPENCODE_SESSION_FILE", session_file_path)
+            .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
             .env("HOME", &self.working_dir)
             .current_dir(&self.working_dir);
 

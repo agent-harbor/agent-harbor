@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     interpose: agentfs_core::config::InterposeConfig::default(),
                 },
                 mount_point: mount_point.to_string_lossy().to_string(),
-                xpc_service_name: Some("com.agentfs.control".to_string()),
+                xpc_service_name: Some("com.agentharbor.AgentHarborFS.control".to_string()),
             };
 
             let adapter = FsKitAdapter::new(config)?;
@@ -139,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     interpose: agentfs_core::config::InterposeConfig::default(),
                 },
                 mount_point: test_dir.join("mount").to_string_lossy().to_string(),
-                xpc_service_name: Some("com.agentfs.test".to_string()),
+                xpc_service_name: Some("com.agentharbor.AgentHarborFS.test".to_string()),
             };
 
             run_smoke_tests(config).await?;

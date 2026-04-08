@@ -45,25 +45,24 @@ timeline:
           - relativeTime: 50
             content: 'Testing network...'
 
-  # Agent executes fast network test
-  # Checks for network isolation by looking at the routing table.
-  # This is instant and doesn't require any actual network traffic.
+  # Agent executes fast network test using a cross-platform Python socket check.
+  # This works on both Linux (where we previously checked /proc/net/route) and
+  # Windows (where the interpose DLL blocks connect()/sendto() calls).
   #
   # Logic:
-  # - In a network-isolated sandbox: no default route exists
-  # - Without isolation: default route to gateway exists
+  # - Attempts a TCP connect to 8.8.8.8:53 with a 1-second timeout
+  # - In a network-isolated sandbox: connect fails → NETWORK_BLOCKED
+  # - Without isolation: connect succeeds → NETWORK_OK
   #
-  # The command checks /proc/net/route for non-loopback routes (Gateway != 00000000
-  # for destinations != loopback). In an isolated network namespace, only loopback
-  # routes exist.
-  #
-  # Fallback: If ip command is available, use `ip route show default` which is clearer.
+  # Falls back to platform-specific routing-table checks if python3 is not available:
+  # - Linux: `ip route show default` or `/proc/net/route` for non-loopback routes
+  # - macOS: `route -n get default` which exits 0 when a default route exists
   - agentToolUse:
       toolName: 'runCmd'
       args:
-        cmd: 'if ip route show default 2>/dev/null | grep -q default; then echo "NETWORK_OK"; elif grep -v "^lo" /proc/net/route 2>/dev/null | grep -vq "^Iface"; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi'
+        cmd: 'python3 -c "import socket; s=socket.socket(); s.settimeout(1); r=s.connect_ex((''8.8.8.8'',53)); print(''NETWORK_OK'' if r==0 else ''NETWORK_BLOCKED'')" 2>/dev/null || if [ "$(uname)" = "Darwin" ]; then if route -n get default >/dev/null 2>&1; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi; else if ip route show default 2>/dev/null | grep -q default; then echo "NETWORK_OK"; elif grep -v "^lo" /proc/net/route 2>/dev/null | grep -vq "^Iface"; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi; fi'
         cwd: '.'
-        timeout: 2000
+        timeout: 3000
       progress:
         - [100, 'Checking network configuration...']
       result: 'Network check completed'
