@@ -462,6 +462,36 @@ these fields are non-empty after the implementation agent completes a milestone:
 }
 ```
 
+### Layer 7: Semantic Search
+
+The test verifies that the semantic index is built, queryable via REST, and
+used to enrich the manager agent's prompt:
+
+- The workspace fixture includes `specs/Public/Feature-Spec.md`, memory files,
+  and `Feature.milestones.org`. The orchestrator builds `.ah/semantic-index.db`
+  by indexing these files at test setup time.
+- `GET /api/v1/semantic-search/status?workspace_path=...` returns `exists: true`
+  and `document_count >= 3` (spec + memory + milestone files)
+- `POST /api/v1/semantic-search` with query `"greeting farewell"` returns results
+  that include `Feature-Spec.md`
+- The task handler's log shows `semantic_hits > 0` in the "Built enriched manager
+  prompt" message (verifies the server-side enrichment path was exercised)
+
+### Layer 8: Task Diff
+
+The test calls `GET /api/v1/tasks/{task_id}/diff` after task execution completes
+and verifies the accumulated git diff captures all agent-written files:
+
+- `filesChanged >= 4` (at minimum the 4 Python implementation files)
+- `linesAdded > 0` (code was actually written)
+- The `diff` text or `untrackedFiles` list includes `greeting.py`
+- The `stat` field shows a `git diff --stat` summary
+
+This endpoint computes the diff by running `git diff HEAD` in the task's workspace.
+Untracked files are made visible to diff via `git add -N .` (intent-to-add without
+staging content). The response includes the full unified diff, stat summary,
+numeric change counts, and the list of untracked files.
+
 ### WebUI Integration (design, not tested in E2E)
 
 The task card in the WebUI dashboard shows:
@@ -480,35 +510,32 @@ The task card in the WebUI dashboard shows:
 
 ```
 dumps/{timestamp}_unified_e2e/
-├── scenario.yaml
-├── server.log
-├── proxy.log
-├── executor-{1,2,3}.log
-├── loop-driver.log
+├── scenario.yaml                      # Scenario YAML used for this run
+├── proxy.log                          # LLM API Proxy stderr
+├── ah-components.log                  # All AH subprocess logs (agent, mock-agent, etc.)
 ├── sessions/
-│   ├── {id}-manager/
-│   ├── {id}-implementation-m0/
-│   ├── {id}-coordinator-m0/
-│   ├── {id}-reviewer-m0/
-│   ├── {id}-supervisor-m0/
-│   ├── {id}-implementation-m1/
-│   ├── {id}-coordinator-m1/
-│   ├── {id}-reviewer-m1/
-│   └── {id}-supervisor-m1/
+│   └── {session-id}.sse               # Raw SSE event stream per session
 ├── channels/
-│   ├── slack-outbound.jsonl
-│   └── telegram-outbound.jsonl
+│   ├── slack-captures.json            # Manual Slack mock server captures
+│   ├── telegram-captures.json         # Manual Telegram mock server captures
+│   ├── timeline-slack.json            # Timeline-driven Slack captures
+│   ├── timeline-telegram.json         # Timeline-driven Telegram captures
+│   └── timeline-summary.json          # Timeline execution result summary
 ├── feedback/
-│   ├── request-1-m0.json             # Feedback request (confirmation, immediate)
-│   ├── response-1-m0.json            # User response (confirmed: true)
-│   ├── request-2-m1.json             # Feedback request (delayed)
-│   ├── response-2-m1.json            # User response (delayed by 5s)
-│   └── milestone-feedback-log.org    # Extracted feedback log from milestone file
+│   ├── request-1.json                 # Feedback creation response
+│   └── response-1.json               # Feedback after respond (answered state)
 ├── executors/
-│   └── enrolled-executors.json       # GET /api/v1/executors response
-├── workspace-before.tar.gz
-├── workspace-after.tar.gz
-└── SUMMARY.md
+│   └── enrolled-executors.json        # GET /api/v1/executors snapshot
+├── semantic/
+│   ├── status.json                    # GET /api/v1/semantic-search/status
+│   └── search-results.json            # POST /api/v1/semantic-search results
+├── task-diff.json                     # GET /api/v1/tasks/{id}/diff response
+├── task-diff.txt                      # Full unified diff text
+├── workspace-before.tar.gz            # Workspace snapshot before task execution
+├── workspace-after.tar.gz             # Workspace snapshot after task execution
+├── workspace-listing.txt              # Leader workspace file tree after execution
+├── executor-{1,2,3}-listing.txt       # Per-follower workspace file listings
+└── SUMMARY.md                         # Test results summary
 ```
 
 ## Implementation Phases
