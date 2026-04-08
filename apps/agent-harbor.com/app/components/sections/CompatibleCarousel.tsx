@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import Icon from '../ui/Icon';
+
 const tools = [
   { icon: 'terminal', name: 'Codex' },
   { icon: 'auto_fix', name: 'Claude Code' },
@@ -21,7 +23,7 @@ function ToolList() {
           key={tool.name}
           className="flex items-center gap-2 opacity-50 hover:opacity-100 transition-opacity"
         >
-          <span className="material-symbols-outlined">{tool.icon}</span> {tool.name}
+          <Icon name={tool.icon} className="w-6 h-6" /> {tool.name}
         </div>
       ))}
     </div>

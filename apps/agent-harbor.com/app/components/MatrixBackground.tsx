@@ -135,6 +135,7 @@ export default function MatrixBackground() {
   const clickBoostRef = useRef(0);
   const clickDecayTimerRef = useRef(0);
   const clickPendingRef = useRef(false);
+  const visibleRef = useRef(true);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -217,7 +218,22 @@ export default function MatrixBackground() {
     };
     document.addEventListener('mousedown', handleMouseDown);
 
+    // Pause RAF loop when canvas is not visible
+    const visibilityObserver = new IntersectionObserver(
+      ([entry]) => {
+        const wasVisible = visibleRef.current;
+        visibleRef.current = entry.isIntersecting;
+        // Restart the loop when becoming visible again
+        if (!wasVisible && entry.isIntersecting) {
+          rafRef.current = requestAnimationFrame(draw);
+        }
+      },
+      { threshold: 0 },
+    );
+    visibilityObserver.observe(canvas);
+
     const draw = () => {
+      if (!visibleRef.current) return;
       const states = statesRef.current;
       if (!states) {
         rafRef.current = requestAnimationFrame(draw);
@@ -402,6 +418,7 @@ export default function MatrixBackground() {
       document.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('scroll', handleScroll);
       resizeObserver.disconnect();
+      visibilityObserver.disconnect();
     };
   }, []);
 
