@@ -30,7 +30,7 @@ function ToolList() {
 
 export default function CompatibleCarousel() {
   return (
-    <section className="bg-surface-container-lowest py-20 overflow-hidden relative border-y border-outline-variant/20">
+    <section className="bg-surface-container-lowest py-5 overflow-hidden relative border-y border-outline-variant/20">
       <div className="max-w-7xl mx-auto px-8 mb-8">
         <span className="font-label text-xs tracking-widest uppercase text-on-surface-variant">
           Compatible with:

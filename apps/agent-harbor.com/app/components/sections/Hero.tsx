@@ -5,7 +5,7 @@
 
 export default function Hero() {
   return (
-    <section className="pt-32 pb-0 px-8 max-w-7xl mx-auto flex flex-col items-center text-center">
+    <section className="pt-24 pb-0 px-8 max-w-7xl mx-auto flex flex-col items-center text-center">
       <div className="inline-block px-4 py-1.5 mb-6 border border-outline-variant/40 rounded-full bg-surface-container-low">
         <span className="font-label text-xs tracking-widest uppercase text-on-surface-variant">
           Long horizon agent orchestration layer
@@ -21,23 +21,14 @@ export default function Hero() {
         performant than git worktrees.
       </p>
 
-      {/* Terminal Demo */}
-      <div className="w-full max-w-5xl aspect-video rounded-xl bg-surface-container-lowest border border-outline-variant/30 shadow-2xl overflow-hidden relative group">
-        <div className="absolute top-0 w-full h-8 bg-surface-container-high px-4 flex items-center gap-2">
-          <div className="w-2.5 h-2.5 rounded-full bg-red-500/50" />
-          <div className="w-2.5 h-2.5 rounded-full bg-amber-500/50" />
-          <div className="w-2.5 h-2.5 rounded-full bg-emerald-500/50" />
-          <div className="ml-4 text-[10px] font-mono text-on-surface-variant uppercase tracking-widest">
-            agent_session_primary
-          </div>
-        </div>
-        <div className="p-8 pt-12 font-mono text-sm text-primary/80 overflow-hidden h-full flex items-start">
-          <div className="flex gap-3">
-            <span className="text-secondary">$</span>
-            <span className="border-r-2 border-primary animate-pulse pr-1"> </span>
-          </div>
-        </div>
-      </div>
+      <video
+        autoPlay
+        loop
+        muted
+        playsInline
+        className="w-full max-w-3xl rounded-xl shadow-2xl block"
+        src="/demo-web.mp4"
+      />
     </section>
   );
 }
