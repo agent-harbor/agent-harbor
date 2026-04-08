@@ -7,7 +7,7 @@
 
 import { useState, useRef, useEffect } from 'react';
 
-type Phase = 'idle' | 'sent' | 'spawning' | 'result';
+type Phase = 'idle' | 'sent' | 'spawning' | 'ready' | 'result';
 
 const USER_MESSAGE =
   'Find and fix bugs in the latest release on MacOS and Windows. Spawn agents in copy on write sandbox locally';
@@ -27,7 +27,8 @@ export default function Workflow() {
     if (phase !== 'idle') return;
     setPhase('sent');
     setTimeout(() => setPhase('spawning'), 600);
-    setTimeout(() => setPhase('result'), 1800);
+    setTimeout(() => setPhase('ready'), 1800);
+    setTimeout(() => setPhase('result'), 3300);
   };
 
   return (
@@ -40,42 +41,48 @@ export default function Workflow() {
         </p>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-20 items-center">
-        {/* Mobile Phone UI */}
-        <div className="relative mx-auto lg:mx-0">
-          <div className="w-[300px] h-[600px] bg-black rounded-[3rem] border-[8px] border-surface-container-high shadow-2xl relative overflow-hidden">
-            {/* Screen Header */}
-            <div className="bg-surface-container py-6 px-4 flex items-center gap-3 border-b border-outline-variant/10">
-              <div className="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center">
-                <span className="material-symbols-outlined text-primary text-lg">robot_2</span>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-12 items-center">
+        {/* Mobile Phone UI — Telegram style */}
+        <div className="relative mx-auto">
+          <div className="w-[300px] h-[600px] bg-[#0e1621] rounded-[3rem] border-[8px] border-surface-container-high shadow-2xl relative overflow-hidden">
+            {/* Telegram-style Header */}
+            <div className="bg-[#17212b] py-4 px-3 flex items-center gap-2.5 border-b border-white/5">
+              <span className="material-symbols-outlined text-on-surface-variant text-lg">
+                arrow_back
+              </span>
+              <div className="w-8 h-8 rounded-full bg-[#5ca0d3] flex items-center justify-center">
+                <span className="text-white text-xs font-bold">AH</span>
               </div>
-              <div>
-                <div className="text-xs font-bold text-on-surface">Agent Harbor Bot</div>
-                <div className="text-[10px] text-emerald-400">Online</div>
+              <div className="flex-1">
+                <div className="text-[13px] font-medium text-on-surface">Agent Harbor Bot</div>
+                <div className="text-[10px] text-[#5ca0d3]">online</div>
               </div>
+              <span className="material-symbols-outlined text-on-surface-variant text-lg">
+                more_vert
+              </span>
             </div>
 
             {/* Chat Body */}
             <div
               ref={chatBodyRef}
-              className="p-4 space-y-4 font-body text-xs overflow-y-auto h-[480px] scrollbar-hide"
+              className="p-3 space-y-3 font-body text-[11px] overflow-y-auto h-[470px] scrollbar-hide"
             >
               {/* Bot greeting */}
-              <div className="bg-surface-container-high p-3 rounded-2xl rounded-tl-none mr-8">
+              <div className="bg-[#182533] text-on-surface p-2.5 rounded-xl rounded-tl-sm mr-12 leading-relaxed">
                 Hello! I&apos;m ready to monitor your deployment. Send me a command.
               </div>
 
               {/* User message — appears after send */}
               {phase !== 'idle' && (
-                <div className="bg-primary text-on-primary p-3 rounded-2xl rounded-tr-none ml-8 animate-fade-in">
+                <div className="bg-[#2b5278] text-on-surface p-2.5 rounded-xl rounded-tr-sm ml-10 leading-relaxed animate-fade-in">
                   {USER_MESSAGE}
                 </div>
               )}
 
               {/* Spawning message */}
-              {(phase === 'spawning' || phase === 'result') && (
-                <div className="bg-surface-container-high p-3 rounded-2xl rounded-tl-none mr-8 animate-fade-in">
-                  <div className="flex items-center gap-2 text-primary font-bold">
+              {(phase === 'spawning' || phase === 'ready' || phase === 'result') && (
+                <div className="bg-[#182533] text-on-surface p-2.5 rounded-xl rounded-tl-sm mr-12 animate-fade-in">
+                  <div className="flex items-center gap-2 text-[#5ca0d3] font-bold text-[10px]">
                     {phase === 'spawning' ? (
                       <span className="animate-spin text-[10px] material-symbols-outlined">
                         sync
@@ -97,11 +104,11 @@ export default function Workflow() {
 
               {/* Result message */}
               {phase === 'result' && (
-                <div className="bg-surface-container-high p-3 rounded-2xl rounded-tl-none mr-8 animate-fade-in">
-                  <div className="text-on-surface font-bold mb-1">Bug found</div>
-                  <div className="text-on-surface-variant">
-                    <span className="text-primary">Fix:</span> email form validation logic in{' '}
-                    <code className="bg-surface-container px-1 text-on-surface">
+                <div className="bg-[#182533] text-on-surface p-2.5 rounded-xl rounded-tl-sm mr-12 animate-fade-in">
+                  <div className="font-bold mb-1">Bug found</div>
+                  <div className="text-on-surface-variant leading-relaxed">
+                    <span className="text-[#5ca0d3]">Fix:</span> email form validation logic in{' '}
+                    <code className="bg-[#0e1621] px-1 text-on-surface text-[10px]">
                       auth/signup.ts
                     </code>
                   </div>
@@ -116,29 +123,35 @@ export default function Workflow() {
               )}
             </div>
 
-            {/* Input Bar */}
+            {/* Telegram-style Input Bar */}
             <div
-              className={`absolute bottom-4 left-4 right-4 bg-surface-container py-3 px-4 rounded-full flex items-center justify-between gap-2 ${phase === 'idle' ? 'cursor-pointer' : ''}`}
+              className={`absolute bottom-4 left-3 right-3 bg-[#17212b] py-2.5 px-3 rounded-full flex items-center gap-2 ${phase === 'idle' ? 'cursor-pointer' : ''}`}
               onClick={handleSend}
             >
               {phase === 'idle' ? (
                 <>
-                  <span className="text-on-surface text-xs truncate">
+                  <span className="material-symbols-outlined text-on-surface-variant/40 text-lg shrink-0">
+                    attach_file
+                  </span>
+                  <span className="text-on-surface text-[11px] truncate flex-1">
                     {USER_MESSAGE}
-                    <span className="inline-block w-[2px] h-3 bg-primary ml-0.5 align-middle animate-pulse" />
+                    <span className="inline-block w-[2px] h-3 bg-[#5ca0d3] ml-0.5 align-middle animate-pulse" />
                   </span>
                   <button
-                    className="shrink-0 w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center animate-send-ping cursor-pointer"
+                    className="shrink-0 w-8 h-8 rounded-full bg-[#5ca0d3]/20 flex items-center justify-center animate-send-ping cursor-pointer"
                     onClick={handleSend}
                   >
-                    <span className="material-symbols-outlined text-primary text-lg">send</span>
+                    <span className="material-symbols-outlined text-[#5ca0d3] text-lg">send</span>
                   </button>
                 </>
               ) : (
                 <>
-                  <span className="text-on-surface-variant/40 text-xs">Message...</span>
-                  <span className="material-symbols-outlined text-on-surface-variant/40 shrink-0">
-                    send
+                  <span className="material-symbols-outlined text-on-surface-variant/40 text-lg shrink-0">
+                    attach_file
+                  </span>
+                  <span className="text-on-surface-variant/40 text-[11px] flex-1">Message</span>
+                  <span className="material-symbols-outlined text-on-surface-variant/40 text-lg shrink-0">
+                    mic
                   </span>
                 </>
               )}
@@ -161,7 +174,7 @@ export default function Workflow() {
               </h4>
               <p className="text-on-surface-variant leading-relaxed">
                 Spawn agents locally, in Agent Harbor managed instances, or on your own cluster with
-                delegated tasking. You pick the environment &mdash; they handle the rest.
+                delegated tasking. You pick the environment; they handle the rest.
               </p>
             </div>
           </div>
