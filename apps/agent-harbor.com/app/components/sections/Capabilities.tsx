@@ -36,14 +36,14 @@ const capabilities = [
     ],
   },
   {
-    label: 'Built for professional development',
-    title: 'Enterprise-Grade Workflows',
+    label: 'Enterprise-Grade Workflows',
+    title: 'Built for professional development',
     description:
       'Advanced leader-follower orchestration for multi-OS testing. Team and agent level monitoring. Ship confidently knowing every agent action is tracked, reproducible, and verifiable across platforms.',
     checks: ['Multi-OS Validation', 'Full Session Recording', 'Audit Trail', 'Reproducible Builds'],
   },
   {
-    label: 'Control plane',
+    label: 'Control plane orchestration',
     title: 'Fleet Management',
     description:
       'A unified dashboard to orchestrate, monitor, and debug your entire fleet of coding agents. Route tasks, inspect outputs, and manage resources from a single pane of glass.',
