@@ -131,7 +131,7 @@ export default function CTASection() {
         className="mt-8 text-xs font-label uppercase tracking-widest text-on-surface-variant"
         data-no-matrix-hover
       >
-        Early access programme live. apply now.
+        Early access programme. apply now.
       </p>
     </section>
   );

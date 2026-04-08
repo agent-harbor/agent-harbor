@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 
-const VH_PER_PANEL = 50;
+const VH_PER_PANEL = 30;
 
 const capabilities = [
   {
@@ -19,7 +19,7 @@ const capabilities = [
       'Ephemeral Containerization',
       'State Persistence Layers',
       'Resource Quota Policing',
-      'Zero-Trust Agent Access',
+      'Filesystem- and network-level control',
     ],
   },
   {
@@ -30,7 +30,7 @@ const capabilities = [
     checks: [
       'Automatic Stall Detection',
       'Context Recovery',
-      'Supervisor Escalation',
+      'Deep research enabled',
       'Graceful Degradation',
     ],
   },
@@ -38,8 +38,8 @@ const capabilities = [
     label: 'Built for professional development',
     title: 'Enterprise-Grade Workflows',
     description:
-      'Multi-OS validation, full task recording, and audit trails. Ship confidently knowing every agent action is tracked, reproducible, and verifiable across platforms.',
-    checks: ['Multi-OS Validation', 'Full Task Recording', 'Audit Trail', 'Reproducible Builds'],
+      'Advanced leader-follower orchestration for multi-OS testing. Team and agent level monitoring. Ship confidently knowing every agent action is tracked, reproducible, and verifiable across platforms.',
+    checks: ['Multi-OS Validation', 'Full Session Recording', 'Audit Trail', 'Reproducible Builds'],
   },
   {
     label: 'Control plane',
@@ -53,12 +53,15 @@ const capabilities = [
 export default function Capabilities() {
   const sectionRef = useRef<HTMLDivElement>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const scrollLockRef = useRef(false);
 
   useEffect(() => {
     const section = sectionRef.current;
     if (!section) return;
 
     const handleScroll = () => {
+      if (scrollLockRef.current) return;
+
       const rect = section.getBoundingClientRect();
       const sectionHeight = section.offsetHeight;
       const viewportHeight = window.innerHeight;
@@ -81,14 +84,22 @@ export default function Capabilities() {
     const section = sectionRef.current;
     if (!section) return;
 
+    // Immediately show the target panel, suppress scroll handler during animation
+    setActiveIndex(index);
+    scrollLockRef.current = true;
+
     const sectionTop = section.offsetTop;
     const sectionHeight = section.offsetHeight;
     const viewportHeight = window.innerHeight;
     const scrollableRange = sectionHeight - viewportHeight;
 
-    // Scroll to the position that maps to this panel index
     const targetScroll = sectionTop + (index / capabilities.length) * scrollableRange;
     window.scrollTo({ top: targetScroll, behavior: 'smooth' });
+
+    // Re-enable scroll handler after animation settles
+    setTimeout(() => {
+      scrollLockRef.current = false;
+    }, 600);
   }, []);
 
   const active = capabilities[activeIndex];
@@ -100,7 +111,7 @@ export default function Capabilities() {
       style={{ height: `${capabilities.length * VH_PER_PANEL}vh` }}
       className="relative"
     >
-      <div className="sticky top-0 h-screen flex items-center">
+      <div className="sticky top-0 h-[60vh] flex items-start pt-[10vh]">
         <div
           className="max-w-7xl mx-auto px-8 w-full grid grid-cols-1 md:grid-cols-12 gap-16"
           data-no-matrix-hover
