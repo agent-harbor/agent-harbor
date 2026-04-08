@@ -344,17 +344,48 @@ pub async fn create_task(
             })?
         }
         TaskExecutorEngineConfig::AgentHarbor => {
-            // Agent-harbor executor: Spawn the TypeScript loop driver in a background
-            // task. The loop driver will create its own sessions via the REST API, so
+            // Agent-harbor executor: Enrich the prompt with semantic search results
+            // and agent memory, then spawn the loop driver in a background task.
+            // The loop driver will create its own sessions via the REST API, so
             // we return an empty session_ids list — the client should use the task_id
             // to discover sessions as they are created.
 
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
+            // Step 1: Query semantic index for relevant specs
+            let semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path, &request.prompt, 5,
+            ).await;
+
+            // Step 2: Load agent memory files
+            let memory_files = super::manager_agent::load_memory_files(
+                std::path::Path::new(&workspace_path),
+            );
+
+            // Step 3: Build enriched manager agent prompt
+            let manager_prompt = super::manager_agent::build_manager_prompt(
+                &workspace_path, &request.prompt, &semantic_results, &memory_files,
+            );
+
+            tracing::info!(
+                semantic_hits = semantic_results.len(),
+                memory_files = memory_files.len(),
+                prompt_len = manager_prompt.len(),
+                "Built enriched manager prompt for AgentHarbor executor"
+            );
+
             // Determine server port: prefer AppState, fall back to AH_SERVER_PORT env var.
             let server_port: Option<u16> = state
                 .server_port
                 .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+
+            // NOTE: The enriched manager_prompt will be used when we wire the
+            // manager agent as a separate ACP session (before the loop driver).
+            // For now, pass the original user prompt to the loop driver, which
+            // still runs its own startup phase.
+            // TODO: Run manager agent ACP session with manager_prompt, read
+            // strategy decision, then launch loop driver with --skip-startup.
+            let _ = &manager_prompt; // suppress unused warning
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
