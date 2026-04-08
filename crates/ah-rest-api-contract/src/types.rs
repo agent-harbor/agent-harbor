@@ -3094,3 +3094,34 @@ pub struct PendingFeedbackSummary {
     /// Feedback status (e.g., "pending", "responded").
     pub status: String,
 }
+
+// =============================================================================
+// Task Diff Response
+// =============================================================================
+
+/// Response for `GET /api/v1/tasks/{id}/diff`.
+///
+/// Returns the accumulated git diff for a task's workspace, comparing
+/// the working tree against HEAD. This captures all files written by
+/// agents during task execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDiffResponse {
+    /// The task ID.
+    pub task_id: String,
+    /// Absolute path to the task's workspace directory.
+    pub workspace_path: String,
+    /// Full unified diff (output of `git diff HEAD`).
+    pub diff: String,
+    /// Short stat summary (output of `git diff --stat HEAD`).
+    pub stat: String,
+    /// Number of files changed (tracked + untracked).
+    pub files_changed: usize,
+    /// Total lines added across all changed files.
+    pub lines_added: usize,
+    /// Total lines removed across all changed files.
+    pub lines_removed: usize,
+    /// List of untracked files not yet staged.
+    pub untracked_files: Vec<String>,
+}

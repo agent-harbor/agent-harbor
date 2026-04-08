@@ -31,8 +31,8 @@ use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FleetAssignment, LlmApiStyle, LlmProviderConfig,
     LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest, ResumeTaskRequest,
-    SessionStatus, TaskControlResponse, TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks,
-    TaskSessionsResponse,
+    SessionStatus, TaskControlResponse, TaskDiffResponse, TaskExecutorEngineConfig,
+    TaskFilterQuery, TaskLinks, TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
@@ -621,4 +621,132 @@ pub async fn get_task_sessions(
     Err(ServerError::NotImplemented(
         "Task sessions are now managed by the loop driver.".to_string(),
     ))
+}
+
+// =============================================================================
+// Task Diff Endpoint
+// =============================================================================
+
+/// Get the accumulated git diff for a task's workspace.
+///
+/// `GET /api/v1/tasks/{id}/diff`
+///
+/// Looks up the task by ID to find its workspace path, then runs git commands
+/// to produce a unified diff of all changes (tracked and untracked) relative
+/// to HEAD. This captures every file written by agents during task execution.
+pub async fn get_task_diff(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<TaskDiffResponse>> {
+    tracing::debug!(task_id = %task_id, "Fetching task diff");
+
+    // 1. Look up the task to get its workspace_path
+    let task_store = ah_local_db::TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_id_typed = ah_local_db::TaskId(task_id.clone());
+    let task = task_store
+        .get(&task_id_typed)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    let workspace_path = task.workspace_path.ok_or_else(|| {
+        ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
+    })?;
+
+    let workspace_dir = FilePath::new(&workspace_path);
+    if !workspace_dir.is_dir() {
+        return Err(ServerError::BadRequest(format!(
+            "Workspace path '{}' does not exist or is not a directory",
+            workspace_path
+        )));
+    }
+
+    // 2. Get untracked files
+    let untracked_output = tokio::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git ls-files: {e}")))?;
+
+    let untracked_files: Vec<String> = String::from_utf8_lossy(&untracked_output.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+
+    // 3. Stage all files (including untracked) so we can diff them
+    //    We use `git add -N` (intent-to-add) so untracked files appear in diff
+    //    without actually staging their content.
+    if !untracked_files.is_empty() {
+        let _ = tokio::process::Command::new("git")
+            .args(["add", "-N", "."])
+            .current_dir(&workspace_path)
+            .output()
+            .await;
+    }
+
+    // 4. Run `git diff HEAD` for the full unified diff
+    let diff_output = tokio::process::Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git diff: {e}")))?;
+
+    let diff = String::from_utf8_lossy(&diff_output.stdout).to_string();
+
+    // 5. Run `git diff --stat HEAD` for the summary
+    let stat_output = tokio::process::Command::new("git")
+        .args(["diff", "--stat", "HEAD"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git diff --stat: {e}")))?;
+
+    let stat = String::from_utf8_lossy(&stat_output.stdout).to_string();
+
+    // 6. Run `git diff --numstat HEAD` to get precise line counts
+    let numstat_output = tokio::process::Command::new("git")
+        .args(["diff", "--numstat", "HEAD"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git diff --numstat: {e}")))?;
+
+    let numstat = String::from_utf8_lossy(&numstat_output.stdout);
+    let mut files_changed: usize = 0;
+    let mut lines_added: usize = 0;
+    let mut lines_removed: usize = 0;
+
+    for line in numstat.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            files_changed += 1;
+            // Binary files show "-" instead of numbers
+            lines_added += parts[0].parse::<usize>().unwrap_or(0);
+            lines_removed += parts[1].parse::<usize>().unwrap_or(0);
+        }
+    }
+
+    tracing::debug!(
+        task_id = %task_id,
+        files_changed,
+        lines_added,
+        lines_removed,
+        untracked = untracked_files.len(),
+        "Task diff computed"
+    );
+
+    Ok(Json(TaskDiffResponse {
+        task_id,
+        workspace_path,
+        diff,
+        stat,
+        files_changed,
+        lines_added,
+        lines_removed,
+        untracked_files,
+    }))
 }

@@ -934,6 +934,33 @@ Endpoints for tracking task progress through milestones parsed from `.milestones
   - `summary` provides aggregate counts across all milestones.
   - `pendingFeedback` lists feedback requests that are blocking milestone progress.
 
+#### Task Diff
+
+Returns the accumulated git diff for a task's workspace, comparing the working
+tree against HEAD. This captures all files written by agents during task execution.
+
+- `GET /api/v1/tasks/{id}/diff` - Get accumulated workspace diff.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "taskId": "abc-123",
+    "workspacePath": "/tmp/workspace",
+    "diff": "diff --git a/src/greeting.py b/src/greeting.py\nnew file mode 100644\n...",
+    "stat": " src/greeting.py | 5 +++++\n 1 file changed, 5 insertions(+)",
+    "filesChanged": 4,
+    "linesAdded": 20,
+    "linesRemoved": 0,
+    "untrackedFiles": []
+  }
+  ```
+
+  Notes:
+  - The workspace must be a git repository with at least one commit (HEAD).
+  - Untracked files are included via `git add -N` (intent-to-add) so they appear in the diff.
+  - `filesChanged`, `linesAdded`, and `linesRemoved` are parsed from `git diff --numstat`.
+
 #### Executor Fleet
 
 Endpoints for querying registered executor hosts and fleet availability.

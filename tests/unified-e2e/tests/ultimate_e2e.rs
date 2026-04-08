@@ -17,6 +17,7 @@
 //! 3. **Workspace File State**: Seeded fixture files present, milestone file readable.
 //! 4. **Feedback Round-Trip**: Create → list → respond → verify lifecycle via REST API.
 //! 5. **Milestone Progress API**: Task milestones parsed, structure validated.
+//! 8. **Task Diff**: Accumulated git diff for workspace changes via REST API.
 //!
 //! ## Architecture
 //!
@@ -1183,6 +1184,69 @@ async fn test_ultimate_e2e() {
     );
 
     // =========================================================================
+    // Layer 8: Task Diff — accumulated workspace changes via git
+    //
+    // Verifies the GET /api/v1/tasks/{id}/diff endpoint returns a structured
+    // diff showing the files written by the mock-agent during task execution.
+    // The workspace is a git repo with an initial commit of the fixture files;
+    // the 4 Python files (greeting, farewell + tests) appear as new changes.
+    // =========================================================================
+
+    let resp = http
+        .get(format!("{}/tasks/{}/diff", api_url, task_id))
+        .send()
+        .await
+        .expect("GET /tasks/{id}/diff");
+    assert!(
+        resp.status().is_success(),
+        "Task diff endpoint failed: {}",
+        resp.status()
+    );
+    let diff_body: serde_json::Value = resp.json().await.unwrap();
+
+    // The diff should show at least 4 new Python files.
+    let diff_files_changed = diff_body["filesChanged"].as_u64().unwrap_or(0);
+    assert!(
+        diff_files_changed >= 4,
+        "Diff should show at least 4 changed files, got {}",
+        diff_files_changed
+    );
+
+    let diff_lines_added = diff_body["linesAdded"].as_u64().unwrap_or(0);
+    assert!(
+        diff_lines_added > 0,
+        "Diff should show lines added, got 0"
+    );
+
+    // Check the diff text or untracked files contain our expected files.
+    let diff_text = diff_body["diff"].as_str().unwrap_or("");
+    let untracked = diff_body["untrackedFiles"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .any(|f| f.as_str().map(|s| s.contains("greeting")).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    assert!(
+        diff_text.contains("greeting.py") || untracked,
+        "Diff should mention greeting.py in diff text or untracked files"
+    );
+
+    // Dump diff evidence.
+    let _ = std::fs::write(orch.dump_dir.join("task-diff.txt"), diff_text);
+    let _ = std::fs::write(
+        orch.dump_dir.join("task-diff.json"),
+        serde_json::to_string_pretty(&diff_body).unwrap_or_default(),
+    );
+
+    info!(
+        "Layer 8: Task diff verified — {} files changed, {} lines added, {} lines removed",
+        diff_files_changed,
+        diff_lines_added,
+        diff_body["linesRemoved"].as_u64().unwrap_or(0),
+    );
+
+    // =========================================================================
     // Evidence Capture
     // =========================================================================
 
@@ -1248,7 +1312,8 @@ async fn test_ultimate_e2e() {
          | 4. Feedback | Create/list/respond/withdraw round-trip verified |\n\
          | 5. Milestones | 2 milestones (M0={m0} deliverables, M1={m1} deliverables) |\n\
          | 6. Channels | Slack/Telegram routing verified, timeline: {tl_in} inbound, {tl_pc} presence changes |\n\
-         | 7. Semantic | Index exists ({doc_count} docs), search returns Feature-Spec.md |\n\n\
+         | 7. Semantic | Index exists ({doc_count} docs), search returns Feature-Spec.md |\n\
+         | 8. Task Diff | {diff_files} files changed, {diff_added} lines added |\n\n\
          ## Sessions\n\n{sessions}\n\n\
          ## Dump Directory\n\n`{dump}`\n",
         sess = session_ids.len(),
@@ -1258,6 +1323,8 @@ async fn test_ultimate_e2e() {
         tl_in = timeline_result.inbound_messages.len(),
         tl_pc = timeline_result.presence_changes.len(),
         doc_count = doc_count,
+        diff_files = diff_files_changed,
+        diff_added = diff_lines_added,
         sessions = sessions_list,
         dump = orch.dump_dir.display(),
     );
@@ -1281,6 +1348,7 @@ async fn test_ultimate_e2e() {
         timeline_result.outbound_assertions_verified,
     );
     info!("  Layer 7 (Semantic):  Index exists ({} docs), search verified, log_hits={}", doc_count, semantic_log_hits);
+    info!("  Layer 8 (Diff):     {} files changed, {} lines added", diff_files_changed, diff_lines_added);
     info!("  Evidence:  {}", orch.dump_dir.display());
     info!("=================================");
 
