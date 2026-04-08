@@ -3,7 +3,32 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+'use client';
+
+import { useEffect, useRef } from 'react';
+
 export default function Hero() {
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          video.play();
+        } else {
+          video.pause();
+        }
+      },
+      { threshold: 0.1 },
+    );
+
+    observer.observe(video);
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <section className="pt-24 pb-0 px-8 max-w-7xl mx-auto flex flex-col items-center text-center">
       <div className="inline-block px-4 py-1.5 mb-6 border border-outline-variant/40 rounded-full bg-surface-container-low">
@@ -22,10 +47,11 @@ export default function Hero() {
       </p>
 
       <video
-        autoPlay
+        ref={videoRef}
         loop
         muted
         playsInline
+        preload="none"
         className="w-full max-w-3xl rounded-xl shadow-2xl block"
         src="/demo-web.mp4"
       />

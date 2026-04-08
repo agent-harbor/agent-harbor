@@ -6,6 +6,7 @@
 'use client';
 
 import { useEffect, useRef, useState, useCallback } from 'react';
+import Icon from '../ui/Icon';
 
 const VH_PER_PANEL = 30;
 
@@ -156,9 +157,7 @@ export default function Capabilities() {
               <ul className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {active.checks.map(check => (
                   <li key={check} className="flex items-center gap-2 text-on-surface">
-                    <span className="material-symbols-outlined text-primary text-sm">
-                      check_circle
-                    </span>
+                    <Icon name="check_circle" className="w-4 h-4 text-primary" />
                     <span className="font-body text-sm">{check}</span>
                   </li>
                 ))}

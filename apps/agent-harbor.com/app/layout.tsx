@@ -4,19 +4,13 @@
  */
 
 import type { Metadata } from 'next';
-import { Space_Grotesk, Inter, Manrope } from 'next/font/google';
+import { Space_Grotesk, Manrope } from 'next/font/google';
 import './globals.css';
 import { siteName, siteUrl, opengraphImageUrl, xUrl } from './lib/constants';
 
 const spaceGrotesk = Space_Grotesk({
   subsets: ['latin'],
   variable: '--font-space-grotesk',
-  display: 'swap',
-});
-
-const inter = Inter({
-  subsets: ['latin'],
-  variable: '--font-inter',
   display: 'swap',
 });
 
@@ -58,14 +52,9 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`dark ${spaceGrotesk.variable} ${inter.variable} ${manrope.variable}`}
+      className={`dark ${spaceGrotesk.variable} ${manrope.variable}`}
     >
-      <head>
-        <link
-          href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap"
-          rel="stylesheet"
-        />
-      </head>
+      <head></head>
       <body className="selection:bg-primary selection:text-on-primary">{children}</body>
     </html>
   );
