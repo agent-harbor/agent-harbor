@@ -133,6 +133,11 @@
 
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
+
+          # libclang for whisper-rs-sys (ah-voice local-whisper feature)
+          # The whisper-rs crate uses bindgen which needs libclang to generate
+          # Rust FFI bindings from whisper.cpp C headers.
+          pkgs.llvmPackages.libclang
         ];
 
       # Linux-specific packages
@@ -367,6 +372,9 @@
       # environment configuration — only the package set differs.
       mkDevShellHook = variant: ''
         export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
+
+        # libclang for bindgen (used by whisper-rs-sys in ah-voice)
+        export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
 
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.
