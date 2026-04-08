@@ -3315,6 +3315,7 @@ mod tests {
             },
             executor_policy: ExecutorPolicyArgs::default(),
             fs_snapshots: FsSnapshotsType::Auto,
+            default_llm_provider_url: None,
         };
 
         let result = args.load_fleet_config();
@@ -3343,6 +3344,7 @@ mod tests {
             },
             executor_policy: ExecutorPolicyArgs::default(),
             fs_snapshots: FsSnapshotsType::Auto,
+            default_llm_provider_url: None,
         };
 
         let result = args.load_fleet_config();

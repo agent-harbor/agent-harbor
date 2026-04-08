@@ -2634,6 +2634,8 @@ Ensure MFA is enforced
             mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
             starting_point: None,
             from_snapshot: None,
+            voice_input: false,
+            voice_prompt_file: None,
         };
 
         // Change to repo directory
@@ -2773,6 +2775,8 @@ Ensure MFA is enforced
             mcp_config: Some(config_path.clone()),
             starting_point: None,
             from_snapshot: None,
+            voice_input: false,
+            voice_prompt_file: None,
         };
 
         // Change to repo directory
