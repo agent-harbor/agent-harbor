@@ -123,7 +123,7 @@ pub enum AgentFsMode {
     Auto,
     /// Use FUSE mode (requires libfuse on Linux or macFUSE on macOS)
     Fuse,
-    /// Use interpose mode (macOS only, uses DYLD injection)
+    /// Use interpose mode (macOS uses DYLD injection, Windows uses Detours DLL injection)
     Interpose,
     /// Use FSKit mode (macOS 15.4+ only, uses Apple's native filesystem framework).
     ///

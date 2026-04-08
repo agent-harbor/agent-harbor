@@ -45,7 +45,7 @@ enum FsProviderArg {
     Agentfs,
     /// AgentFS using FUSE mode (requires libfuse on Linux or macFUSE on macOS)
     AgentfsFuse,
-    /// AgentFS using interpose mode (macOS only)
+    /// AgentFS using interpose mode (macOS and Windows)
     AgentfsInterpose,
     /// AgentFS using FSKit mode (macOS 15.4+ only)
     AgentfsFskit,
@@ -1602,7 +1602,7 @@ pub async fn prepare_workspace_with_fallback(
             }
         }
         FsProviderArg::AgentfsInterpose => {
-            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "windows")))]
             {
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
@@ -1653,10 +1653,10 @@ pub async fn prepare_workspace_with_fallback(
                      Ensure the AgentFS daemon is running: just start-ah-fs-snapshots-daemon"
                 ));
             }
-            #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+            #[cfg(all(feature = "agentfs", not(any(target_os = "macos", target_os = "windows"))))]
             {
                 return Err(anyhow::anyhow!(
-                    "AgentFS interpose mode is only supported on macOS. \
+                    "AgentFS interpose mode is only supported on macOS and Windows. \
                      Use --fs-snapshots=agentfs-fuse on Linux."
                 ));
             }
@@ -3590,11 +3590,11 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Locate the AgentFS interpose shim dylib produced by the workspace build.
-/// We mirror the search strategy used by the interpose e2e tests: prefer
-/// `target/<profile>/libagentfs_interpose_shim.dylib`, then fall back to
-/// `target/<profile>/deps/`.
-#[cfg(target_os = "macos")]
+/// Locate the AgentFS interpose shim library produced by the workspace build.
+///
+/// On macOS: looks for `libagentfs_interpose_shim.dylib`
+/// On Windows: looks for `agentfs_interpose_shim.dll`
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
@@ -3605,7 +3605,12 @@ fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
         .join("target")
         .join(&profile);
 
-    let direct = root.join("libagentfs_interpose_shim.dylib");
+    #[cfg(target_os = "macos")]
+    let (prefix, suffix) = ("libagentfs_interpose_shim", ".dylib");
+    #[cfg(target_os = "windows")]
+    let (prefix, suffix) = ("agentfs_interpose_shim", ".dll");
+
+    let direct = root.join(format!("{}{}", prefix, suffix));
     if direct.exists() {
         return Some(direct);
     }
@@ -3615,7 +3620,7 @@ fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-                if name.starts_with("libagentfs_interpose_shim") && name.ends_with(".dylib") {
+                if name.starts_with(prefix) && name.ends_with(suffix) {
                     return Some(path);
                 }
             }

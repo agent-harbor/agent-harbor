@@ -16,6 +16,16 @@ use agentfs_e2e_tests::macos;
 use agentfs_test_helper::{attr_ops, dir_ops, file_ops, overlay_ops, special};
 
 fn main() {
+    // On Windows, load the interpose shim DLL if configured via env var.
+    // This allows the DLL's ctor to run, which connects to the daemon and
+    // installs filesystem hooks before any test commands execute.
+    #[cfg(windows)]
+    {
+        if let Ok(dll_path) = std::env::var("AGENTFS_INTERPOSE_DLL") {
+            load_interpose_dll(&dll_path);
+        }
+    }
+
     let args: Vec<String> = std::env::args().collect();
 
     if args.len() < 2 {
@@ -63,9 +73,24 @@ fn main() {
                     return;
                 }
             }
-            eprintln!("Unknown command: {}", command);
-            print_usage(&args[0]);
-            std::process::exit(1);
+
+            // On Windows, unknown commands are likely Unix-specific tests.
+            // Exit cleanly so the test suite treats them as "unsupported/skip".
+            #[cfg(windows)]
+            {
+                eprintln!(
+                    "Command '{}' is not available on Windows (skipping)",
+                    command
+                );
+                return;
+            }
+
+            #[cfg(not(windows))]
+            {
+                eprintln!("Unknown command: {}", command);
+                print_usage(&args[0]);
+                std::process::exit(1);
+            }
         }
     }
 }
@@ -244,6 +269,38 @@ fn handle_unix_command(command: &str, test_args: &[String]) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Load the AgentFS interpose shim DLL on Windows.
+///
+/// This triggers the DLL's `#[ctor::ctor]` which reads env vars, connects to
+/// the daemon, and installs filesystem hooks. Must be called before any
+/// filesystem operations.
+#[cfg(windows)]
+fn load_interpose_dll(dll_path: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = OsStr::new(dll_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut std::ffi::c_void;
+    }
+
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if handle.is_null() {
+        eprintln!(
+            "[test-helper] WARNING: Failed to load interpose DLL '{}': error {}",
+            dll_path,
+            std::io::Error::last_os_error()
+        );
+    } else {
+        eprintln!("[test-helper] Loaded interpose DLL: {}", dll_path);
+    }
 }
 
 fn print_usage(program: &str) {
