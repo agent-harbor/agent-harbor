@@ -12,6 +12,7 @@ publish = false
 ah-core = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-scenario-format = { workspace = true }
+ah-semantic-index = { workspace = true }
 anyhow = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

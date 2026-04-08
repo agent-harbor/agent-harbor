@@ -12,6 +12,7 @@
 //!   workspace copied from a fixture directory.
 
 use ah_rest_server::fleet_assignment::DynamicHostRegistry;
+use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex, SqliteSemanticIndex};
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -331,6 +332,10 @@ impl UltimateTestOrchestrator {
         copy_workspace_fixture(workspace_fixture, &workspace_dir)?;
         info!("Leader workspace seeded at {}", workspace_dir.display());
 
+        // 3b. Build semantic index for the workspace fixture files
+        build_semantic_index(&workspace_dir).await?;
+        info!("Semantic index built for workspace");
+
         // 4. Create per-follower workspaces, fleet config, and start Mutagen sync.
         //
         // Each follower gets its own directory synced from the leader workspace
@@ -615,6 +620,67 @@ fn create_dump_dir() -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create dump directory: {}", dir.display()))?;
     Ok(dir)
+}
+
+/// Build a semantic index for the workspace, indexing all fixture documents.
+///
+/// Creates `.ah/semantic-index.db` and indexes:
+/// - `specs/Public/Feature-Spec.md` as `DocType::Spec`
+/// - `.ah/memory/preferences.md` as `DocType::Memory`
+/// - `.ah/memory/decisions.md` as `DocType::Memory`
+/// - `Feature.milestones.org` as `DocType::Milestone`
+async fn build_semantic_index(workspace_dir: &Path) -> Result<()> {
+    let db_path = workspace_dir.join(".ah/semantic-index.db");
+    let index = SqliteSemanticIndex::open(&db_path)
+        .await
+        .context("Failed to create semantic index")?;
+
+    let files_to_index: &[(&str, DocType)] = &[
+        ("specs/Public/Feature-Spec.md", DocType::Spec),
+        (".ah/memory/preferences.md", DocType::Memory),
+        (".ah/memory/decisions.md", DocType::Memory),
+        ("Feature.milestones.org", DocType::Milestone),
+    ];
+
+    for (rel_path, doc_type) in files_to_index {
+        let full_path = workspace_dir.join(rel_path);
+        let content = std::fs::read_to_string(&full_path)
+            .with_context(|| format!("Failed to read fixture file: {}", rel_path))?;
+
+        let title = Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel_path)
+            .to_string();
+
+        let meta = DocumentMeta {
+            id: rel_path.to_string(),
+            source_path: rel_path.to_string(),
+            doc_type: *doc_type,
+            title,
+            last_modified: String::new(),
+            tags: Vec::new(),
+        };
+
+        index
+            .index_document(&meta, &content)
+            .await
+            .with_context(|| format!("Failed to index: {}", rel_path))?;
+
+        debug!("Indexed {} as {:?}", rel_path, doc_type);
+    }
+
+    let count = index
+        .document_count()
+        .await
+        .context("Failed to get document count")?;
+    info!(
+        "Semantic index built: {} documents in {}",
+        count,
+        db_path.display()
+    );
+
+    Ok(())
 }
 
 /// Copy a workspace fixture directory to a target path and initialize a git repo.

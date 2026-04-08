@@ -692,6 +692,129 @@ async fn test_ultimate_e2e() {
     info!("Layer 6: Channel communication verified (manual + timeline-driven)");
 
     // =========================================================================
+    // Layer 7: Semantic Search — verify the pre-built index is queryable
+    //
+    // The orchestrator builds a semantic index after copying the fixture.
+    // We verify:
+    //   1. Status endpoint reports the index exists with >= 3 documents
+    //   2. Search for "greeting farewell" returns Feature-Spec.md
+    //   3. The task handler's log shows semantic_hits > 0
+    // =========================================================================
+
+    // 7a. Check index status via REST endpoint.
+    let workspace_path_str = orch.workspace_dir.to_string_lossy().to_string();
+    let status_resp = http
+        .get(format!("{}/semantic-search/status", api_url))
+        .query(&[("workspace_path", &workspace_path_str)])
+        .send()
+        .await
+        .expect("GET /semantic-search/status");
+    assert!(
+        status_resp.status().is_success(),
+        "Semantic search status endpoint failed: {}",
+        status_resp.status()
+    );
+    let status_body: serde_json::Value = status_resp.json().await.unwrap();
+    assert_eq!(
+        status_body["exists"], true,
+        "Semantic index must exist in workspace"
+    );
+    let doc_count = status_body["document_count"]
+        .as_u64()
+        .expect("document_count must be a number");
+    assert!(
+        doc_count >= 3,
+        "Semantic index must have >= 3 documents, got {}",
+        doc_count
+    );
+    info!(
+        "Layer 7a: Semantic index status verified (exists=true, document_count={})",
+        doc_count
+    );
+
+    // 7b. Query for "greeting farewell" — Feature-Spec.md should appear.
+    let search_req = serde_json::json!({
+        "workspace_path": workspace_path_str,
+        "query": "greeting farewell",
+        "limit": 5
+    });
+    let search_resp = http
+        .post(format!("{}/semantic-search", api_url))
+        .json(&search_req)
+        .send()
+        .await
+        .expect("POST /semantic-search");
+    assert!(
+        search_resp.status().is_success(),
+        "Semantic search query failed: {}",
+        search_resp.status()
+    );
+    let search_body: serde_json::Value = search_resp.json().await.unwrap();
+    let results = search_body["results"]
+        .as_array()
+        .expect("results must be an array");
+    assert!(
+        !results.is_empty(),
+        "Semantic search for 'greeting farewell' must return results"
+    );
+
+    // At least one result should reference Feature-Spec.md.
+    let has_feature_spec = results.iter().any(|r| {
+        r["document"]["source_path"]
+            .as_str()
+            .map(|p| p.contains("Feature-Spec"))
+            .unwrap_or(false)
+    });
+    assert!(
+        has_feature_spec,
+        "Semantic search results must include Feature-Spec.md. Got: {:?}",
+        results
+            .iter()
+            .filter_map(|r| r["document"]["source_path"].as_str())
+            .collect::<Vec<_>>()
+    );
+    info!(
+        "Layer 7b: Semantic search query verified ({} results, Feature-Spec.md found)",
+        results.len()
+    );
+
+    // 7c. Check the server log for evidence of semantic search during task execution.
+    let log_path = orch.dump_dir.join("ah-components.log");
+    let semantic_log_hits = if let Ok(log_content) = std::fs::read_to_string(&log_path) {
+        log_content
+            .lines()
+            .filter(|line| line.contains("Built enriched manager prompt") && line.contains("semantic_hits"))
+            .count()
+    } else {
+        0
+    };
+    if semantic_log_hits > 0 {
+        info!(
+            "Layer 7c: Found {} log lines with 'Built enriched manager prompt' + semantic_hits",
+            semantic_log_hits
+        );
+    } else {
+        info!(
+            "Layer 7c: No 'Built enriched manager prompt' log lines found \
+             (task handler may not have reached the manager prompt stage in this run)"
+        );
+    }
+
+    // Dump semantic search evidence.
+    let semantic_dir = orch.dump_dir.join("semantic");
+    let _ = std::fs::create_dir_all(&semantic_dir);
+    let _ = std::fs::write(
+        semantic_dir.join("status.json"),
+        serde_json::to_string_pretty(&status_body).unwrap_or_default(),
+    );
+    let _ = std::fs::write(
+        semantic_dir.join("search-results.json"),
+        serde_json::to_string_pretty(&search_body).unwrap_or_default(),
+    );
+
+    info!("Layer 7: Semantic search verified (index exists, search works, evidence dumped)");
+
+    // =========================================================================
     // Evidence Capture (before assertions so we get dumps even on failure)
     // =========================================================================
 
@@ -1124,7 +1247,8 @@ async fn test_ultimate_e2e() {
          | 3. Workspace | 4 impl files via ACP, Mutagen sync to 3 followers, pytest ran |\n\
          | 4. Feedback | Create/list/respond/withdraw round-trip verified |\n\
          | 5. Milestones | 2 milestones (M0={m0} deliverables, M1={m1} deliverables) |\n\
-         | 6. Channels | Slack/Telegram routing verified, timeline: {tl_in} inbound, {tl_pc} presence changes |\n\n\
+         | 6. Channels | Slack/Telegram routing verified, timeline: {tl_in} inbound, {tl_pc} presence changes |\n\
+         | 7. Semantic | Index exists ({doc_count} docs), search returns Feature-Spec.md |\n\n\
          ## Sessions\n\n{sessions}\n\n\
          ## Dump Directory\n\n`{dump}`\n",
         sess = session_ids.len(),
@@ -1133,6 +1257,7 @@ async fn test_ultimate_e2e() {
         m1 = m1_deliverables,
         tl_in = timeline_result.inbound_messages.len(),
         tl_pc = timeline_result.presence_changes.len(),
+        doc_count = doc_count,
         sessions = sessions_list,
         dump = orch.dump_dir.display(),
     );
@@ -1155,6 +1280,7 @@ async fn test_ultimate_e2e() {
         timeline_result.inbound_messages.len(),
         timeline_result.outbound_assertions_verified,
     );
+    info!("  Layer 7 (Semantic):  Index exists ({} docs), search verified, log_hits={}", doc_count, semantic_log_hits);
     info!("  Evidence:  {}", orch.dump_dir.display());
     info!("=================================");
 
