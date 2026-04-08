@@ -207,8 +207,10 @@ dependencies = [
  "agentfs-client",
  "agentfs-concurrency-stress-tests",
  "agentfs-core",
+ "agentfs-daemon",
  "agentfs-proto",
  "ah-fs-snapshots-daemon",
+ "ah-ipc",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
@@ -245,6 +247,7 @@ version = "0.2.0"
 dependencies = [
  "agentfs-daemon",
  "agentfs-proto",
+ "ah-ipc",
  "ah-logging",
  "anyhow",
  "libc",
@@ -314,6 +317,7 @@ dependencies = [
  "agentfs-core",
  "agentfs-e2e-tests",
  "agentfs-proto",
+ "ah-ipc",
  "ah-logging",
  "anyhow",
  "clap",
@@ -331,6 +335,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -511,10 +516,13 @@ version = "0.2.0"
 dependencies = [
  "agentfs-client",
  "agentfs-core",
+ "agentfs-daemon",
  "agentfs-proto",
+ "ah-ipc",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "ctor",
+ "detours-rs",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
@@ -526,6 +534,7 @@ dependencies = [
  "stackable-hooks",
  "tempfile",
  "thiserror 1.0.69",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

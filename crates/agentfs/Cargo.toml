@@ -45,3 +45,7 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+agentfs-daemon = { workspace = true }
+ah-ipc = { workspace = true }

@@ -13,13 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tracing::{error, info};
 
-#[cfg(not(unix))]
-use std::net::TcpListener as UnixListener;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 
 use agentfs_daemon::AgentFsDaemon;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use agentfs_daemon::handle_client_connection;
 use ah_logging::{CliLogLevel, CliLoggingArgs};
 use clap::Parser;
@@ -31,7 +29,7 @@ const COMPONENT: &str = "agentfs-daemon";
 #[command(about = "AgentFS Daemon - Production-ready filesystem daemon with interpose support")]
 #[command(version, author, long_about = None)]
 struct Cli {
-    /// Unix socket path for client connections
+    /// IPC endpoint path (Unix socket on macOS/Linux, named pipe path on Windows)
     socket_path: String,
 
     /// Lower directory for overlay filesystem
@@ -109,15 +107,6 @@ fn main() {
 
     let socket_path = cli.socket_path.clone();
 
-    // Clean up any existing socket
-    let _ = std::fs::remove_file(&socket_path);
-
-    let listener = UnixListener::bind(&socket_path).expect("failed to bind socket");
-    info!(
-        component = COMPONENT,
-        "AgentFS Daemon: listening on {}", socket_path
-    );
-
     // Create the daemon instance
     let daemon = match AgentFsDaemon::new_with_backstore(
         cli.lower_dir.as_ref().map(PathBuf::from),
@@ -141,19 +130,58 @@ fn main() {
         "AgentFS Daemon: initialized successfully"
     );
 
-    // Accept connections and delegate to the library
-    for stream in listener.incoming() {
+    // Platform-specific listener setup and accept loop
+    #[cfg(unix)]
+    {
+        // Clean up any existing socket file
+        let _ = std::fs::remove_file(&socket_path);
+
+        let listener = UnixListener::bind(&socket_path).expect("failed to bind socket");
+        info!(
+            component = COMPONENT,
+            "AgentFS Daemon: listening on {}", socket_path
+        );
+
+        accept_loop(listener.incoming(), daemon);
+    }
+
+    #[cfg(windows)]
+    {
+        let pipe_name = ah_ipc::to_pipe_name(std::path::Path::new(&socket_path));
+        let listener = agentfs_daemon::named_pipe::SyncNamedPipeListener::bind(&pipe_name)
+            .expect("failed to bind named pipe");
+        info!(
+            component = COMPONENT,
+            "AgentFS Daemon: listening on {}", pipe_name
+        );
+
+        accept_loop(listener.incoming(), daemon);
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        error!(
+            component = COMPONENT,
+            "AgentFS Daemon is not supported on this platform"
+        );
+        std::process::exit(1);
+    }
+
+    info!(component = COMPONENT, "AgentFS Daemon: shutting down");
+}
+
+/// Accept loop for Unix domain sockets.
+#[cfg(unix)]
+fn accept_loop(
+    incoming: impl Iterator<Item = std::io::Result<std::os::unix::net::UnixStream>>,
+    daemon: Arc<Mutex<AgentFsDaemon>>,
+) {
+    for stream in incoming {
         match stream {
             Ok(stream) => {
                 let daemon_clone = daemon.clone();
                 thread::spawn(move || {
-                    #[cfg(unix)]
                     handle_client_connection(stream, daemon_clone);
-                    #[cfg(not(unix))]
-                    {
-                        let _ = (stream, daemon_clone);
-                        error!(component = COMPONENT, "Client connections not supported on this platform");
-                    }
                 });
             }
             Err(e) => {
@@ -162,6 +190,26 @@ fn main() {
             }
         }
     }
+}
 
-    info!(component = COMPONENT, "AgentFS Daemon: shutting down");
+/// Accept loop for Windows named pipes.
+#[cfg(windows)]
+fn accept_loop(
+    incoming: impl Iterator<Item = std::io::Result<agentfs_daemon::named_pipe::SyncNamedPipeStream>>,
+    daemon: Arc<Mutex<AgentFsDaemon>>,
+) {
+    for stream in incoming {
+        match stream {
+            Ok(stream) => {
+                let daemon_clone = daemon.clone();
+                thread::spawn(move || {
+                    handle_client_connection(stream, daemon_clone);
+                });
+            }
+            Err(e) => {
+                error!(component = COMPONENT, "AgentFS Daemon: accept error: {}", e);
+                break;
+            }
+        }
+    }
 }

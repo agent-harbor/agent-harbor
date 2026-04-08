@@ -100,9 +100,27 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tracing::{debug, error, info, trace, warn};
 
+// Cross-platform errno constants used in error responses.
+// On Unix these come from libc; on Windows we define them as POSIX numeric values
+// since the interpose protocol uses POSIX errno numbers on all platforms.
+mod posix_errno {
+    #[cfg(unix)]
+    pub const EIO: u32 = libc::EIO as u32;
+    #[cfg(unix)]
+    pub const EBADF: u32 = libc::EBADF as u32;
+    #[cfg(unix)]
+    pub const EINVAL: u32 = libc::EINVAL as u32;
+
+    #[cfg(not(unix))]
+    pub const EIO: u32 = 5;
+    #[cfg(not(unix))]
+    pub const EBADF: u32 = 9;
+    #[cfg(not(unix))]
+    pub const EINVAL: u32 = 22;
+}
+
 #[cfg(unix)]
 use std::ffi::CString;
-#[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -113,11 +131,14 @@ use std::os::unix::net::UnixStream;
 #[cfg(not(unix))]
 type RawFd = i32;
 #[cfg(not(unix))]
+#[allow(dead_code)]
 type UnixStream = std::net::TcpStream;
 
 #[cfg(unix)]
 type ConnectionStream = UnixStream;
-#[cfg(not(unix))]
+#[cfg(windows)]
+type ConnectionStream = crate::named_pipe::SyncNamedPipeStream;
+#[cfg(not(any(unix, windows)))]
 type ConnectionStream = ();
 
 // AgentFS core imports
@@ -217,6 +238,35 @@ fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
     }
 }
 
+/// Map FsError variants to POSIX errno values (portable version for non-Unix).
+#[cfg(not(unix))]
+fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
+    use agentfs_core::error::FsError;
+    match e {
+        FsError::NotFound => 2,            // ENOENT
+        FsError::AlreadyExists => 17,      // EEXIST
+        FsError::AccessDenied => 13,       // EACCES
+        FsError::OperationNotPermitted => 1, // EPERM
+        FsError::InvalidArgument => 22,    // EINVAL
+        FsError::InvalidName => 22,        // EINVAL
+        FsError::NotADirectory => 20,      // ENOTDIR
+        FsError::IsADirectory => 21,       // EISDIR
+        FsError::Busy => 16,              // EBUSY
+        FsError::DirectoryNotEmpty => 39,  // ENOTEMPTY
+        FsError::TooManyOpenFiles => 24,   // EMFILE
+        FsError::BadFileDescriptor => 9,   // EBADF
+        FsError::NoSpace => 28,           // ENOSPC
+        FsError::Unsupported => 95,       // ENOTSUP
+        FsError::NotImplemented => 38,    // ENOSYS
+        FsError::PathOutsideWorkspace => 13, // EACCES
+        FsError::ReadOnlyFilesystem => 30,   // EROFS
+        FsError::TooManySymlinks => 40,      // ELOOP
+        FsError::NameTooLong => 36,          // ENAMETOOLONG
+        FsError::CrossDeviceLink => 18,      // EXDEV
+        FsError::Io(_) => 5,                // EIO
+    }
+}
+
 /// Map a string-based error (from fd_open) to an errno value.
 #[cfg(unix)]
 fn string_error_to_errno(msg: &str) -> u32 {
@@ -264,6 +314,103 @@ fn string_error_to_errno(msg: &str) -> u32 {
         libc::EINVAL as u32
     } else {
         libc::EIO as u32
+    }
+}
+
+/// Cross-platform error-string-to-errno mapper.
+///
+/// On Unix this returns POSIX errno values. On Windows it returns the same
+/// POSIX-style values (the interpose protocol uses POSIX errno numbers even on
+/// Windows — the shim translates them to Win32 error codes locally).
+#[cfg(not(unix))]
+fn string_error_to_errno(msg: &str) -> u32 {
+    // Use numeric constants directly since libc on Windows doesn't export
+    // the full POSIX errno set.
+    string_error_to_errno_portable(msg)
+}
+
+/// Portable errno mapping using numeric constants (no libc dependency).
+#[cfg(not(unix))]
+fn string_error_to_errno_portable(msg: &str) -> u32 {
+    // POSIX errno numeric values (portable across platforms in the protocol):
+    const ENOENT: u32 = 2;
+    const EACCES: u32 = 13;
+    const EEXIST: u32 = 17;
+    const ENOTDIR: u32 = 20;
+    const EISDIR: u32 = 21;
+    const EINVAL: u32 = 22;
+    const ENAMETOOLONG: u32 = 36;
+    const ENOTEMPTY: u32 = 39;  // macOS value; Linux=39 too
+    const ELOOP: u32 = 40;     // macOS value
+    const EXDEV: u32 = 18;
+    const EROFS: u32 = 30;
+    const EIO: u32 = 5;
+
+    if msg.contains("File exists") || msg.contains("already exists") || msg.contains("AlreadyExists") {
+        EEXIST
+    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file") {
+        ENOENT
+    } else if msg.contains("Permission denied")
+        || msg.contains("Access denied")
+        || msg.contains("access denied")
+        || msg.contains("AccessDenied")
+        || msg.contains("PathOutsideWorkspace")
+    {
+        EACCES
+    } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
+        EROFS
+    } else if msg.contains("not a directory") || msg.contains("NotADirectory") || msg.contains("Parent is not a directory") {
+        ENOTDIR
+    } else if msg.contains("name too long") || msg.contains("File name too long") || msg.contains("NameTooLong") {
+        ENAMETOOLONG
+    } else if msg.contains("cross-device") || msg.contains("CrossDeviceLink") {
+        EXDEV
+    } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
+        EISDIR
+    } else if msg.contains("Not empty") || msg.contains("NotEmpty") || msg.contains("Directory not empty") {
+        ENOTEMPTY
+    } else if msg.contains("TooManySymlinks") || msg.contains("too many levels of symbolic links") {
+        ELOOP
+    } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
+        EINVAL
+    } else {
+        EIO
+    }
+}
+
+/// Map a string-based error to a Windows error code.
+///
+/// Windows error codes: ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3),
+/// ERROR_ACCESS_DENIED (5), ERROR_INVALID_HANDLE (6), ERROR_INVALID_PARAMETER (87),
+/// ERROR_ALREADY_EXISTS (183), ERROR_DIRECTORY (267), ERROR_DIR_NOT_EMPTY (145).
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn string_error_to_win32_errno(msg: &str) -> u32 {
+    if msg.contains("File exists") || msg.contains("already exists") || msg.contains("AlreadyExists") {
+        183 // ERROR_ALREADY_EXISTS
+    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file") {
+        2 // ERROR_FILE_NOT_FOUND
+    } else if msg.contains("Permission denied")
+        || msg.contains("Access denied")
+        || msg.contains("access denied")
+        || msg.contains("AccessDenied")
+        || msg.contains("PathOutsideWorkspace")
+    {
+        5 // ERROR_ACCESS_DENIED
+    } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
+        19 // ERROR_WRITE_PROTECT
+    } else if msg.contains("not a directory") || msg.contains("NotADirectory") || msg.contains("Parent is not a directory") {
+        267 // ERROR_DIRECTORY
+    } else if msg.contains("name too long") || msg.contains("File name too long") || msg.contains("NameTooLong") {
+        206 // ERROR_FILENAME_EXCED_RANGE
+    } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
+        5 // ERROR_ACCESS_DENIED (Windows uses this for "is a directory" on file ops)
+    } else if msg.contains("Not empty") || msg.contains("NotEmpty") || msg.contains("Directory not empty") {
+        145 // ERROR_DIR_NOT_EMPTY
+    } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
+        87 // ERROR_INVALID_PARAMETER
+    } else {
+        1 // ERROR_INVALID_FUNCTION (generic)
     }
 }
 
@@ -601,13 +748,13 @@ impl AgentFsDaemon {
     }
 
     /// Register a connection for sending unsolicited messages to a process
-    #[cfg(unix)]
-    pub fn register_connection(&mut self, pid: u32, stream: UnixStream) {
+    #[cfg(any(unix, windows))]
+    pub fn register_connection(&mut self, pid: u32, stream: ConnectionStream) {
         self.connections.insert(pid, std::sync::Mutex::new(stream));
     }
 
-    #[cfg(not(unix))]
-    pub fn register_connection(&mut self, pid: u32, _stream: UnixStream) {
+    #[cfg(not(any(unix, windows)))]
+    pub fn register_connection(&mut self, pid: u32, _stream: ConnectionStream) {
         self.connections.insert(pid, std::sync::Mutex::new(()));
     }
 
@@ -652,20 +799,20 @@ impl AgentFsDaemon {
     }
 
     /// Send an unsolicited message to a specific process
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn send_to_process(&self, pid: u32, response: Response) -> Result<(), String> {
         if let Some(stream_mutex) = self.connections.get(&pid) {
-            let mut stream = stream_mutex
+            let mut guard = stream_mutex
                 .lock()
                 .map_err(|e| format!("Failed to lock stream for pid {}: {}", pid, e))?;
-            send_response(&mut stream, &response);
+            send_response(&mut *guard, &response);
             Ok(())
         } else {
             Err(format!("No connection registered for pid {}", pid))
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn send_to_process(&self, pid: u32, _response: Response) -> Result<(), String> {
         if self.connections.contains_key(&pid) {
             Err("send_to_process is not supported on this platform".to_string())
@@ -1954,11 +2101,11 @@ fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io:
 /// standalone binary and the library use this single implementation to ensure
 /// all request types are handled consistently.
 ///
-/// The caller is responsible only for accepting the raw `UnixStream` from the
+/// The caller is responsible only for accepting the raw stream from the
 /// listener — everything else (handshake, process registration, request dispatch,
 /// cleanup) is handled here.
-#[cfg(unix)]
-pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentFsDaemon>>) {
+#[cfg(any(unix, windows))]
+pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<AgentFsDaemon>>) {
     use crate::HandshakeMessage;
 
     // --- Handshake phase ---
@@ -2202,21 +2349,32 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                 interpose_handle_paths.insert(handle_token, path);
                                 interpose_handle_flags.insert(handle_token, fd_open_req.flags);
 
-                                // Send the fd via SCM_RIGHTS, with handle_token in the response
                                 let response = Response::fd_open(handle_token);
-                                if let Err(e) = send_fd_response(&stream, &response, fd) {
-                                    tracing::warn!("send_fd_response failed: {}", e);
-                                    interpose_handle_paths.remove(&handle_token);
-                                    interpose_handle_flags.remove(&handle_token);
-                                    let error_response = Response::error(
-                                        format!("fd_open failed to send fd: {}", e),
-                                        Some(libc::EIO as u32),
-                                    );
-                                    send_response(&mut stream, &error_response);
+
+                                // On Unix, send the fd via SCM_RIGHTS alongside the response.
+                                // On Windows, just send the handle token — the shim opens
+                                // the file locally using the path.
+                                #[cfg(unix)]
+                                {
+                                    if let Err(e) = send_fd_response(&stream, &response, fd) {
+                                        tracing::warn!("send_fd_response failed: {}", e);
+                                        interpose_handle_paths.remove(&handle_token);
+                                        interpose_handle_flags.remove(&handle_token);
+                                        let error_response = Response::error(
+                                            format!("fd_open failed to send fd: {}", e),
+                                            Some(posix_errno::EIO),
+                                        );
+                                        send_response(&mut stream, &error_response);
+                                    }
+                                    // Close our copy of the fd
+                                    unsafe {
+                                        libc::close(fd);
+                                    }
                                 }
-                                // Close our copy of the fd
-                                unsafe {
-                                    libc::close(fd);
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = fd; // fd not used on Windows
+                                    send_response(&mut stream, &response);
                                 }
                             }
                             Err(e) => {
@@ -2383,7 +2541,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                 );
                                 let response = Response::error(
                                     format!("fd_dup failed: {}", e),
-                                    Some(libc::EIO as u32),
+                                    Some(posix_errno::EIO),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -2978,7 +3136,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         if reject_dot(&old_path) || reject_dot(&new_path) {
                             let response = Response::error(
                                 "rename failed: Invalid argument".to_string(),
-                                Some(libc::EINVAL as u32),
+                                Some(posix_errno::EINVAL),
                             );
                             send_response(&mut stream, &response);
                             continue;
@@ -3087,17 +3245,9 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                 "truncate",
                             ) {
                                 Ok(fd) => {
-                                    let truncate_result =
-                                        unsafe { libc::ftruncate(fd, truncate_req.length as i64) };
-                                    unsafe { libc::close(fd) };
-                                    if truncate_result == 0 {
-                                        Ok(())
-                                    } else {
-                                        Err(format!(
-                                            "truncate failed: {}",
-                                            std::io::Error::last_os_error()
-                                        ))
-                                    }
+                                    let truncate_result = truncate_fd(fd, truncate_req.length as i64);
+                                    close_fd(fd);
+                                    truncate_result
                                 }
                                 Err(e) => Err(e),
                             }
@@ -3146,7 +3296,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                 // Opened read-only: ftruncate should fail with EBADF
                                 let response = Response::error(
                                     "ftruncate failed: bad file descriptor".to_string(),
-                                    Some(libc::EBADF as u32),
+                                    Some(posix_errno::EBADF),
                                 );
                                 send_response(&mut stream, &response);
                                 continue;
@@ -3163,18 +3313,9 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                                     "ftruncate",
                                 ) {
                                     Ok(fd) => {
-                                        let truncate_result = unsafe {
-                                            libc::ftruncate(fd, ftruncate_req.length as i64)
-                                        };
-                                        unsafe { libc::close(fd) };
-                                        if truncate_result == 0 {
-                                            Ok(())
-                                        } else {
-                                            Err(format!(
-                                                "ftruncate failed: {}",
-                                                std::io::Error::last_os_error()
-                                            ))
-                                        }
+                                        let truncate_result = truncate_fd(fd, ftruncate_req.length as i64);
+                                        close_fd(fd);
+                                        truncate_result
                                     }
                                     Err(e) => Err(e),
                                 }
@@ -3282,7 +3423,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         match daemon.handle_dirfd_open_dir(
                             dirfd_open_dir_req.pid,
                             path,
-                            dirfd_open_dir_req.fd as std::os::fd::RawFd,
+                            dirfd_open_dir_req.fd as RawFd,
                         ) {
                             Ok(()) => {
                                 let response = Response::dirfd_open_dir();
@@ -3291,7 +3432,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_open_dir failed: {}", e),
-                                    Some(libc::EIO as u32),
+                                    Some(posix_errno::EIO),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -3301,7 +3442,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         let mut daemon = daemon.lock().unwrap();
                         match daemon.handle_dirfd_close_fd(
                             dirfd_close_fd_req.pid,
-                            dirfd_close_fd_req.fd as std::os::fd::RawFd,
+                            dirfd_close_fd_req.fd as RawFd,
                         ) {
                             Ok(()) => {
                                 let response = Response::dirfd_close_fd();
@@ -3310,7 +3451,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_close_fd failed: {}", e),
-                                    Some(libc::EIO as u32),
+                                    Some(posix_errno::EIO),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -3320,8 +3461,8 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         let mut daemon = daemon.lock().unwrap();
                         match daemon.handle_dirfd_dup_fd(
                             dirfd_dup_fd_req.pid,
-                            dirfd_dup_fd_req.old_fd as std::os::fd::RawFd,
-                            dirfd_dup_fd_req.new_fd as std::os::fd::RawFd,
+                            dirfd_dup_fd_req.old_fd as RawFd,
+                            dirfd_dup_fd_req.new_fd as RawFd,
                         ) {
                             Ok(()) => {
                                 let response = Response::dirfd_dup_fd();
@@ -3330,7 +3471,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_dup_fd failed: {}", e),
-                                    Some(libc::EIO as u32),
+                                    Some(posix_errno::EIO),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -3347,7 +3488,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_set_cwd failed: {}", e),
-                                    Some(libc::EIO as u32),
+                                    Some(posix_errno::EIO),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -3360,7 +3501,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                         let mut daemon = daemon.lock().unwrap();
                         match daemon.handle_dirfd_resolve_path(
                             dirfd_resolve_path_req.pid,
-                            dirfd_resolve_path_req.dirfd as std::os::fd::RawFd,
+                            dirfd_resolve_path_req.dirfd as RawFd,
                             relative_path,
                         ) {
                             Ok(resolved_path) => {
@@ -3370,7 +3511,7 @@ pub fn handle_client_connection(mut stream: UnixStream, daemon: Arc<Mutex<AgentF
                             Err(e) => {
                                 let response = Response::error(
                                     format!("dirfd_resolve_path failed: {}", e),
-                                    Some(libc::EIO as u32),
+                                    Some(posix_errno::EIO),
                                 );
                                 send_response(&mut stream, &response);
                             }
@@ -3583,8 +3724,34 @@ fn send_fd_via_scmsg(_stream: &UnixStream, _fd: RawFd) -> Result<(), String> {
     Err("send_fd_via_scmsg is not supported on this platform".to_string())
 }
 
+/// Truncate a file descriptor to the given length.
 #[cfg(unix)]
-fn send_response(stream: &mut UnixStream, response: &Response) {
+fn truncate_fd(fd: RawFd, length: i64) -> Result<(), String> {
+    let result = unsafe { libc::ftruncate(fd, length) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!("truncate failed: {}", std::io::Error::last_os_error()))
+    }
+}
+
+/// Truncate a file descriptor to the given length (Windows: not yet implemented).
+#[cfg(not(unix))]
+fn truncate_fd(_fd: RawFd, _length: i64) -> Result<(), String> {
+    Err("truncate_fd is not implemented on this platform".to_string())
+}
+
+/// Close a file descriptor.
+#[cfg(unix)]
+fn close_fd(fd: RawFd) {
+    unsafe { libc::close(fd) };
+}
+
+/// Close a file descriptor (Windows: no-op, fd operations not supported).
+#[cfg(not(unix))]
+fn close_fd(_fd: RawFd) {}
+
+fn send_response(stream: &mut impl Write, response: &Response) {
     let encoded = encode_ssz_message(&response);
     let len_bytes = (encoded.len() as u32).to_le_bytes();
 
