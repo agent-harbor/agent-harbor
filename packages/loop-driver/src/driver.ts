@@ -50,6 +50,7 @@ import {
   type Strategy,
   type SupervisorDecision,
   LoopConfigSchema,
+  StartupDecisionSchema,
 } from './types.js';
 
 // =============================================================================
@@ -564,11 +565,43 @@ export class LoopDriver {
   private async executeLoop(): Promise<void> {
     this.log('Starting loop execution');
 
-    // Transition to startup phase
-    await this.transitionTo('startup', 'Loop started');
+    let startupDecision: StartupDecision;
 
-    // Execute the Start-Up Agent to select strategy
-    const startupDecision = await this.executeStartupPhase();
+    if (this.config.skipStartup) {
+      // Skip the startup phase - use pre-computed decision or fall back to config
+      this.log('Skipping startup phase (--skip-startup)');
+
+      if (this.config.startupDecisionPath) {
+        // Read and parse the pre-computed startup decision file
+        this.log(`Reading startup decision from: ${this.config.startupDecisionPath}`);
+        const decisionJson = await fs.readFile(this.config.startupDecisionPath, 'utf-8');
+        const parsed = JSON.parse(decisionJson);
+        startupDecision = StartupDecisionSchema.parse(parsed);
+        this.log(`Pre-computed strategy: ${startupDecision.strategy}`);
+      } else if (this.config.forceStrategy) {
+        // No decision file, but --strategy was provided
+        this.log(`Using forced strategy for skipped startup: ${this.config.forceStrategy}`);
+        startupDecision = {
+          strategy: this.config.forceStrategy,
+          reasoning: 'Strategy forced via --strategy flag with --skip-startup',
+        };
+      } else {
+        // No decision file and no forced strategy - default to ONE_OFF
+        this.log('No startup decision file or strategy flag; defaulting to ONE_OFF');
+        startupDecision = {
+          strategy: 'ONE_OFF',
+          reasoning: 'Default strategy for --skip-startup without decision file',
+        };
+      }
+
+      if (this.recorder) {
+        await this.recorder.recordStartupDecision(startupDecision);
+      }
+    } else {
+      // Normal path: transition to startup phase and run the Start-Up Agent
+      await this.transitionTo('startup', 'Loop started');
+      startupDecision = await this.executeStartupPhase();
+    }
 
     // Store the strategy in state
     this.state.strategy = startupDecision.strategy;

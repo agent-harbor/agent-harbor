@@ -63,6 +63,8 @@ program
     '--acp-agent-cmd <cmd>',
     'ACP agent launch command (e.g., "mock-agent --scenario foo.yaml")',
   )
+  .option('--skip-startup', 'Skip the startup phase (strategy already decided by REST server)')
+  .option('--startup-decision <path>', 'Path to pre-computed startup decision JSON file')
   .option('--llm-api-style <style>', 'LLM provider API style (openai or anthropic)')
   .option('--llm-base-url <url>', 'LLM provider base URL')
   .option('--llm-api-key <key>', 'LLM provider API key')
@@ -171,6 +173,8 @@ interface RunOptions {
   workingCopyMode: string;
   parallelReviews?: boolean;
   acpAgentCmd?: string;
+  skipStartup?: boolean;
+  startupDecision?: string;
   llmApiStyle?: string;
   llmBaseUrl?: string;
   llmApiKey?: string;
@@ -220,6 +224,11 @@ async function runCommand(options: RunOptions): Promise<void> {
         }
       : undefined;
 
+  // Resolve startup decision path if provided
+  const startupDecisionPath = options.startupDecision
+    ? path.resolve(options.startupDecision)
+    : undefined;
+
   // Build configuration
   const config: LoopConfig = {
     apiBaseUrl: options.apiUrl,
@@ -228,6 +237,8 @@ async function runCommand(options: RunOptions): Promise<void> {
     dumpDir,
     statusFilePath,
     forceStrategy,
+    skipStartup: options.skipStartup ?? false,
+    startupDecisionPath,
     agentType: options.agent,
     model: options.model,
     maxIterations: parseInt(options.maxIterations, 10),
@@ -252,6 +263,12 @@ async function runCommand(options: RunOptions): Promise<void> {
   }
   if (config.forceStrategy) {
     console.log(`  Forced Strategy: ${config.forceStrategy}`);
+  }
+  if (config.skipStartup) {
+    console.log(`  Skip Startup: true`);
+  }
+  if (config.startupDecisionPath) {
+    console.log(`  Startup Decision: ${config.startupDecisionPath}`);
   }
   if (config.acpAgentCmd) {
     console.log(`  ACP Agent Cmd: ${config.acpAgentCmd}`);
