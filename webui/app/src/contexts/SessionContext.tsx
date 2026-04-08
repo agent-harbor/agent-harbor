@@ -51,7 +51,7 @@ interface SessionContextValue {
   cancelSession: (sessionId: string) => void;
 }
 
-const SessionContext = createContext<SessionContextValue>();
+export const SessionContext = createContext<SessionContextValue>();
 
 interface SessionProviderProps {
   children: JSX.Element;

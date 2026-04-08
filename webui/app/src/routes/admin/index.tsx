@@ -64,7 +64,7 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-white px-4 py-5 shadow-sm sm:p-6">
+    <div class="overflow-hidden rounded-lg bg-gray-900 px-4 py-5 shadow-sm sm:p-6">
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
           <svg class="h-6 w-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -73,17 +73,17 @@ function StatCard(props: {
         </div>
         <div class="ml-5 w-0 flex-1">
           <dl>
-            <dt class="truncate text-sm font-medium text-gray-500">{props.title}</dt>
+            <dt class="truncate text-sm font-medium text-gray-400">{props.title}</dt>
             <dd class="flex items-baseline">
-              <div class="text-2xl font-semibold text-gray-900">{props.value}</div>
+              <div class="text-2xl font-semibold text-white">{props.value}</div>
               <Show when={props.change}>
                 <div
                   class={`ml-2 flex items-baseline text-sm font-semibold ${
                     props.changeType === 'positive'
-                      ? 'text-green-600'
+                      ? 'text-green-400'
                       : props.changeType === 'negative'
-                        ? 'text-red-600'
-                        : 'text-gray-500'
+                        ? 'text-red-400'
+                        : 'text-gray-400'
                   }`}
                 >
                   {props.change}
@@ -104,10 +104,10 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-gray-300 bg-white px-6 py-5 shadow-sm hover:border-blue-500"
+      class="group relative flex items-center space-x-3 rounded-lg border border-gray-700 bg-gray-900 px-6 py-5 shadow-sm hover:border-brand/40"
     >
       <div class="flex-shrink-0">
-        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-blue-500 text-white group-hover:bg-blue-600">
+        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-black group-hover:bg-brand-hover">
           <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
@@ -115,8 +115,8 @@ function QuickAction(props: { title: string; description: string; href: string; 
       </div>
       <div class="min-w-0 flex-1">
         <span class="absolute inset-0" aria-hidden="true" />
-        <p class="text-sm font-medium text-gray-900">{props.title}</p>
-        <p class="truncate text-sm text-gray-500">{props.description}</p>
+        <p class="text-sm font-medium text-white">{props.title}</p>
+        <p class="truncate text-sm text-gray-400">{props.description}</p>
       </div>
     </A>
   );
@@ -132,8 +132,8 @@ export default function AdminDashboard() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-gray-900">Dashboard</h1>
-          <p class="mt-1 text-sm text-gray-500">
+          <h1 class="text-2xl font-bold text-white">Dashboard</h1>
+          <p class="mt-1 text-sm text-gray-400">
             Overview of your Agent Harbor multi-tenant deployment.
           </p>
         </div>
@@ -141,8 +141,8 @@ export default function AdminDashboard() {
         <Suspense
           fallback={
             <div class="flex items-center justify-center py-12">
-              <div class="h-8 w-8 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
-              <span class="ml-2 text-gray-600">Loading dashboard...</span>
+              <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
+              <span class="ml-2 text-gray-400">Loading dashboard...</span>
             </div>
           }
         >
@@ -150,7 +150,7 @@ export default function AdminDashboard() {
             when={!data.error}
             fallback={
               <div
-                class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+                class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
                 role="alert"
               >
                 Failed to load dashboard data. Please try again later.
@@ -166,7 +166,7 @@ export default function AdminDashboard() {
                       title="Active Tenants"
                       value={dashboardData().summary.total_active_tenants}
                       icon="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
-                      color="bg-blue-500"
+                      color="bg-brand"
                     />
                     <StatCard
                       title="Suspended Tenants"
@@ -190,7 +190,7 @@ export default function AdminDashboard() {
 
                   {/* Quick Actions */}
                   <div>
-                    <h2 class="text-lg font-medium text-gray-900">Quick Actions</h2>
+                    <h2 class="text-lg font-medium text-white">Quick Actions</h2>
                     <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                       <QuickAction
                         title="Create Tenant"
@@ -216,48 +216,48 @@ export default function AdminDashboard() {
                   {/* Recent Tenants */}
                   <div>
                     <div class="flex items-center justify-between">
-                      <h2 class="text-lg font-medium text-gray-900">Recent Tenants</h2>
+                      <h2 class="text-lg font-medium text-white">Recent Tenants</h2>
                       <A
                         href="/admin/tenants"
-                        class="text-sm font-medium text-blue-600 hover:text-blue-500"
+                        class="text-sm font-medium text-brand hover:text-brand"
                       >
                         View all
                       </A>
                     </div>
-                    <div class="mt-4 overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
+                    <div class="mt-4 overflow-hidden rounded-lg border border-gray-800 bg-gray-900 shadow-sm">
                       <Show
                         when={dashboardData().recentTenants.length > 0}
                         fallback={
-                          <div class="p-6 text-center text-gray-500">
+                          <div class="p-6 text-center text-gray-400">
                             No tenants yet.{' '}
-                            <A href="/admin/tenants/new" class="text-blue-600 hover:underline">
+                            <A href="/admin/tenants/new" class="text-brand hover:underline">
                               Create one
                             </A>
                           </div>
                         }
                       >
-                        <ul class="divide-y divide-gray-200">
+                        <ul class="divide-y divide-gray-800">
                           <For each={dashboardData().recentTenants}>
                             {tenant => (
                               <li>
                                 <A
                                   href={`/admin/tenants/${tenant.id}`}
-                                  class="block hover:bg-gray-50"
+                                  class="block hover:bg-gray-800"
                                 >
                                   <div class="flex items-center px-4 py-4 sm:px-6">
                                     <div class="flex min-w-0 flex-1 items-center">
                                       <div class="flex-shrink-0">
-                                        <div class="flex h-10 w-10 items-center justify-center rounded-full bg-blue-100 text-blue-600">
+                                        <div class="flex h-10 w-10 items-center justify-center rounded-full bg-brand/20 text-brand">
                                           {tenant.name.charAt(0).toUpperCase()}
                                         </div>
                                       </div>
                                       <div class="min-w-0 flex-1 px-4">
                                         <div>
-                                          <p class="truncate text-sm font-medium text-gray-900">
+                                          <p class="truncate text-sm font-medium text-white">
                                             {tenant.name}
                                           </p>
-                                          <p class="mt-1 text-sm text-gray-500">
-                                            <code class="rounded bg-gray-100 px-1 py-0.5">
+                                          <p class="mt-1 text-sm text-gray-400">
+                                            <code class="rounded bg-gray-800 px-1 py-0.5">
                                               {tenant.slug}
                                             </code>
                                           </p>
@@ -268,10 +268,10 @@ export default function AdminDashboard() {
                                       <span
                                         class={`inline-flex rounded-full px-2 py-1 text-xs font-semibold ${
                                           tenant.status === 'active'
-                                            ? 'bg-green-100 text-green-800'
+                                            ? 'bg-green-900/30 text-green-400'
                                             : tenant.status === 'suspended'
-                                              ? 'bg-yellow-100 text-yellow-800'
-                                              : 'bg-red-100 text-red-800'
+                                              ? 'bg-yellow-900/30 text-yellow-400'
+                                              : 'bg-red-900/30 text-red-400'
                                         }`}
                                       >
                                         {tenant.status}

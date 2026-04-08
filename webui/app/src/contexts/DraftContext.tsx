@@ -68,7 +68,7 @@ interface DraftContextValue {
   onDraftChanged?: () => void; // Callback for components to refetch after changes
 }
 
-const DraftContext = createContext<DraftContextValue>();
+export const DraftContext = createContext<DraftContextValue>();
 
 interface DraftProviderProps {
   children: JSX.Element;

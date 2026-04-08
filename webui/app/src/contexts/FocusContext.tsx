@@ -42,7 +42,7 @@ interface FocusContextValue {
   }) => void;
 }
 
-const FocusContext = createContext<FocusContextValue>();
+export const FocusContext = createContext<FocusContextValue>();
 
 export const FocusProvider: Component<{ children: JSX.Element }> = props => {
   // Load LiveStore as the single source of truth for focus state (client-only - skip during SSR)

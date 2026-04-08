@@ -26,9 +26,9 @@ export interface TenantListProps {
  * Status badge colors for visual distinction.
  */
 const STATUS_COLORS: Record<TenantStatus, string> = {
-  active: 'bg-green-100 text-green-800',
-  suspended: 'bg-yellow-100 text-yellow-800',
-  deleted: 'bg-red-100 text-red-800',
+  active: 'bg-green-900/30 text-green-400',
+  suspended: 'bg-yellow-900/30 text-yellow-400',
+  deleted: 'bg-red-900/30 text-red-400',
 };
 
 export function TenantList(props: TenantListProps) {
@@ -153,7 +153,7 @@ export function TenantList(props: TenantListProps) {
               placeholder="Search tenants by name or slug..."
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
-              class="w-full rounded-lg border border-gray-300 py-2 pl-10 pr-4 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              class="w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 py-2 pl-10 pr-4 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               aria-label="Search tenants"
             />
             <svg
@@ -176,7 +176,7 @@ export function TenantList(props: TenantListProps) {
           <select
             value={statusFilter()}
             onChange={e => setStatusFilter(e.currentTarget.value as TenantStatus | '')}
-            class="rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
             aria-label="Filter by status"
           >
             <option value="">All Statuses</option>
@@ -189,7 +189,7 @@ export function TenantList(props: TenantListProps) {
         {/* Create Tenant Button */}
         <A
           href="/admin/tenants/new"
-          class="inline-flex items-center justify-center rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+          class="inline-flex items-center justify-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
         >
           <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
@@ -204,14 +204,14 @@ export function TenantList(props: TenantListProps) {
       </div>
 
       {/* Results Count */}
-      <div class="text-sm text-gray-500">
+      <div class="text-sm text-gray-400">
         Showing {filteredTenants().length} of {total()} tenants
       </div>
 
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
           role="alert"
         >
           {error()}
@@ -221,38 +221,38 @@ export function TenantList(props: TenantListProps) {
       {/* Loading State */}
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
-          <div class="h-8 w-8 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
-          <span class="ml-2 text-gray-600">Loading tenants...</span>
+          <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
+          <span class="ml-2 text-gray-400">Loading tenants...</span>
         </div>
       </Show>
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
-          <table class="min-w-full divide-y divide-gray-200">
-            <thead class="bg-gray-50">
+        <div class="overflow-hidden rounded-lg border border-gray-800 bg-gray-900 shadow-sm">
+          <table class="min-w-full divide-y divide-gray-800">
+            <thead class="bg-gray-800">
               <tr>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
                 >
                   Tenant
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
                 >
                   Slug
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
                 >
                   Status
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
                 >
                   Created
                 </th>
@@ -261,27 +261,27 @@ export function TenantList(props: TenantListProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-200 bg-white">
+            <tbody class="divide-y divide-gray-800 bg-gray-900">
               <For each={filteredTenants()}>
                 {tenant => (
                   <tr
-                    class="hover:bg-gray-50 cursor-pointer"
+                    class="hover:bg-gray-800/50 cursor-pointer"
                     onClick={() => props.onTenantSelect?.(tenant)}
                     data-testid="tenant-row"
                   >
                     <td class="whitespace-nowrap px-6 py-4">
                       <div class="flex items-center">
-                        <div class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 text-gray-600">
+                        <div class="flex h-10 w-10 items-center justify-center rounded-full bg-gray-800 text-gray-400">
                           {tenant.name.charAt(0).toUpperCase()}
                         </div>
                         <div class="ml-4">
-                          <div class="text-sm font-medium text-gray-900">{tenant.name}</div>
-                          <div class="text-sm text-gray-500">{tenant.id.slice(0, 8)}...</div>
+                          <div class="text-sm font-medium text-white">{tenant.name}</div>
+                          <div class="text-sm text-gray-400">{tenant.id.slice(0, 8)}...</div>
                         </div>
                       </div>
                     </td>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <code class="rounded bg-gray-100 px-2 py-1 text-sm text-gray-800">
+                      <code class="rounded bg-gray-800 px-2 py-1 text-sm text-gray-200">
                         {tenant.slug}
                       </code>
                     </td>
@@ -292,13 +292,13 @@ export function TenantList(props: TenantListProps) {
                         {tenant.status}
                       </span>
                     </td>
-                    <td class="whitespace-nowrap px-6 py-4 text-sm text-gray-500">
+                    <td class="whitespace-nowrap px-6 py-4 text-sm text-gray-400">
                       {formatDate(tenant.created_at)}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-right text-sm font-medium">
                       <A
                         href={`/admin/tenants/${tenant.id}`}
-                        class="text-blue-600 hover:text-blue-900"
+                        class="text-brand hover:text-brand"
                         onClick={e => e.stopPropagation()}
                       >
                         View
@@ -314,7 +314,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Empty State */}
       <Show when={!loading() && filteredTenants().length === 0}>
-        <div class="rounded-lg border-2 border-dashed border-gray-300 p-12 text-center">
+        <div class="rounded-lg border-2 border-dashed border-gray-700 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-gray-400"
             fill="none"
@@ -328,8 +328,8 @@ export function TenantList(props: TenantListProps) {
               d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-gray-900">No tenants found</h3>
-          <p class="mt-1 text-sm text-gray-500">
+          <h3 class="mt-2 text-sm font-medium text-white">No tenants found</h3>
+          <p class="mt-1 text-sm text-gray-400">
             {searchQuery() || statusFilter()
               ? 'Try adjusting your search or filter criteria.'
               : 'Get started by creating a new tenant.'}
@@ -338,7 +338,7 @@ export function TenantList(props: TenantListProps) {
             <div class="mt-6">
               <A
                 href="/admin/tenants/new"
-                class="inline-flex items-center rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
+                class="inline-flex items-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover"
               >
                 <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
@@ -357,26 +357,26 @@ export function TenantList(props: TenantListProps) {
 
       {/* Pagination Controls */}
       <Show when={!loading() && (currentCursor() || nextCursor())}>
-        <div class="flex items-center justify-between border-t border-gray-200 bg-white px-4 py-3 sm:px-6">
+        <div class="flex items-center justify-between border-t border-gray-800 bg-gray-900 px-4 py-3 sm:px-6">
           <div class="flex flex-1 justify-between sm:hidden">
             <button
               onClick={loadFirstPage}
               disabled={!currentCursor()}
-              class="relative inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative inline-flex items-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               First
             </button>
             <button
               onClick={loadNextPage}
               disabled={!nextCursor()}
-              class="relative ml-3 inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative ml-3 inline-flex items-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Next
             </button>
           </div>
           <div class="hidden sm:flex sm:flex-1 sm:items-center sm:justify-between">
             <div>
-              <p class="text-sm text-gray-700">
+              <p class="text-sm text-gray-300">
                 Showing page with <span class="font-medium">{filteredTenants().length}</span>{' '}
                 results of <span class="font-medium">{total()}</span> total
               </p>
@@ -389,14 +389,14 @@ export function TenantList(props: TenantListProps) {
                 <button
                   onClick={loadFirstPage}
                   disabled={!currentCursor()}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-gray-900 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-gray-200 ring-1 ring-inset ring-gray-700 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   First
                 </button>
                 <button
                   onClick={loadNextPage}
                   disabled={!nextCursor()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-gray-900 ring-1 ring-inset ring-gray-300 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-gray-200 ring-1 ring-inset ring-gray-700 hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Next
                 </button>

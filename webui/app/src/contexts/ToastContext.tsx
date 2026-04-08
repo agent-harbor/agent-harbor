@@ -18,7 +18,7 @@ interface ToastContextValue {
   removeToast: (id: string) => void;
 }
 
-const ToastContext = createContext<ToastContextValue>();
+export const ToastContext = createContext<ToastContextValue>();
 
 export const useToast = () => {
   const context = useContext(ToastContext);

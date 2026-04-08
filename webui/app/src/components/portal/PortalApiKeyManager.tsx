@@ -202,7 +202,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-gray-900">Your API Keys</h2>
+          <h2 class="text-lg font-medium text-white">Your API Keys</h2>
           <p class="mt-1 text-sm text-gray-500">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.
@@ -210,7 +210,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         </div>
         <button
           onClick={() => setShowCreateForm(true)}
-          class="inline-flex items-center rounded-md bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2"
+          class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
         >
           <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
@@ -227,13 +227,13 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
           role="alert"
         >
           {error()}
           <button
             onClick={() => setError(null)}
-            class="ml-2 text-red-600 underline hover:text-red-700"
+            class="ml-2 text-red-400 underline hover:text-red-300"
           >
             Dismiss
           </button>
@@ -243,12 +243,12 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Create Key Form Modal */}
       <Show when={showCreateForm()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-          <div class="w-full max-w-md rounded-lg bg-white p-6 shadow-xl">
-            <h3 class="text-lg font-medium text-gray-900">Create New API Key</h3>
+          <div class="w-full max-w-md rounded-lg bg-gray-900 border border-gray-700 p-6 shadow-xl">
+            <h3 class="text-lg font-medium text-white">Create New API Key</h3>
 
             <form onSubmit={handleCreateKey} class="mt-4 space-y-4">
               <div>
-                <label class="block text-sm font-medium text-gray-700">
+                <label class="block text-sm font-medium text-gray-300">
                   Description (optional)
                 </label>
                 <input
@@ -257,12 +257,12 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                   onInput={e => setDescription(e.currentTarget.value)}
                   placeholder="e.g., Production API"
                   maxLength={255}
-                  class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+                  class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                 />
               </div>
 
               <div>
-                <label class="block text-sm font-medium text-gray-700">
+                <label class="block text-sm font-medium text-gray-300">
                   Expiration Date (optional)
                 </label>
                 <input
@@ -270,7 +270,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                   value={expiresAt()}
                   onInput={e => setExpiresAt(e.currentTarget.value)}
                   min={new Date().toISOString().slice(0, 16)}
-                  class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500"
+                  class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                 />
                 <p class="mt-1 text-xs text-gray-500">Leave empty for a non-expiring key.</p>
               </div>
@@ -279,14 +279,14 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 <button
                   type="button"
                   onClick={() => setShowCreateForm(false)}
-                  class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                  class="rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creating()}
-                  class="inline-flex items-center rounded-md bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                  class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover disabled:opacity-50"
                 >
                   <Show when={creating()}>
                     <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
@@ -302,11 +302,11 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* New Key Display Modal */}
       <Show when={newKey()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-          <div class="w-full max-w-lg rounded-lg bg-white p-6 shadow-xl">
+          <div class="w-full max-w-lg rounded-lg bg-gray-900 border border-gray-700 p-6 shadow-xl">
             <div class="flex items-start">
-              <div class="flex h-10 w-10 items-center justify-center rounded-full bg-green-100">
+              <div class="flex h-10 w-10 items-center justify-center rounded-full bg-green-900/30">
                 <svg
-                  class="h-6 w-6 text-green-600"
+                  class="h-6 w-6 text-green-400"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -320,7 +320,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 </svg>
               </div>
               <div class="ml-4 flex-1">
-                <h3 class="text-lg font-medium text-gray-900">API Key Created</h3>
+                <h3 class="text-lg font-medium text-white">API Key Created</h3>
                 <p class="mt-1 text-sm text-gray-500">
                   Copy this key now. You won't be able to see it again!
                 </p>
@@ -328,20 +328,20 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             </div>
 
             <div class="mt-4">
-              <label class="block text-sm font-medium text-gray-700">Your API Key</label>
+              <label class="block text-sm font-medium text-gray-300">Your API Key</label>
               <div class="mt-1 flex">
                 <input
                   type="text"
                   value={newKey()!.key}
                   readonly
-                  class="block w-full rounded-l-md border border-gray-300 bg-gray-50 px-3 py-2 font-mono text-sm"
+                  class="block w-full rounded-l-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 font-mono text-sm"
                 />
                 <button
                   onClick={() => void copyKeyToClipboard()}
                   class={`inline-flex items-center rounded-r-md border border-l-0 px-4 py-2 text-sm font-medium ${
                     keyCopied()
-                      ? 'border-green-500 bg-green-50 text-green-700'
-                      : 'border-gray-300 bg-gray-50 text-gray-700 hover:bg-gray-100'
+                      ? 'border-green-500/30 bg-green-900/20 text-green-400'
+                      : 'border-gray-700 bg-gray-800 text-gray-300 hover:bg-gray-800'
                   }`}
                 >
                   {keyCopied() ? (
@@ -383,7 +383,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               </div>
             </div>
 
-            <div class="mt-4 rounded-md bg-yellow-50 p-3">
+            <div class="mt-4 rounded-md bg-yellow-900/20 p-3">
               <div class="flex">
                 <svg
                   class="h-5 w-5 text-yellow-400"
@@ -398,7 +398,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                     d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
                   />
                 </svg>
-                <p class="ml-2 text-sm text-yellow-700">
+                <p class="ml-2 text-sm text-yellow-400">
                   Store this key securely. It provides access to your resources.
                 </p>
               </div>
@@ -409,8 +409,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 onClick={dismissNewKey}
                 class={`rounded-md px-4 py-2 text-sm font-medium ${
                   keyCopied()
-                    ? 'bg-teal-600 text-white hover:bg-teal-700'
-                    : 'border border-gray-300 bg-white text-gray-700 hover:bg-gray-50'
+                    ? 'bg-brand text-black hover:bg-brand-hover'
+                    : 'border border-gray-700 bg-gray-800 text-gray-300 hover:bg-gray-800'
                 }`}
               >
                 {keyCopied() ? 'Done' : 'Close Anyway'}
@@ -423,11 +423,11 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Revoke Confirmation Modal */}
       <Show when={keyToRevoke()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-          <div class="w-full max-w-md rounded-lg bg-white p-6 shadow-xl">
+          <div class="w-full max-w-md rounded-lg bg-gray-900 border border-gray-700 p-6 shadow-xl">
             <div class="flex items-start">
-              <div class="flex h-10 w-10 items-center justify-center rounded-full bg-red-100">
+              <div class="flex h-10 w-10 items-center justify-center rounded-full bg-red-900/30">
                 <svg
-                  class="h-6 w-6 text-red-600"
+                  class="h-6 w-6 text-red-400"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -441,7 +441,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 </svg>
               </div>
               <div class="ml-4">
-                <h3 class="text-lg font-medium text-gray-900">Revoke API Key</h3>
+                <h3 class="text-lg font-medium text-white">Revoke API Key</h3>
                 <p class="mt-1 text-sm text-gray-500">
                   Are you sure you want to revoke this API key? Any applications using this key will
                   immediately lose access.
@@ -452,7 +452,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             <div class="mt-6 flex justify-end space-x-3">
               <button
                 onClick={() => setKeyToRevoke(null)}
-                class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                class="rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
               >
                 Cancel
               </button>
@@ -474,16 +474,16 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Loading State */}
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
-          <div class="h-8 w-8 animate-spin rounded-full border-4 border-teal-600 border-t-transparent" />
-          <span class="ml-2 text-gray-600">Loading API keys...</span>
+          <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
+          <span class="ml-2 text-gray-400">Loading API keys...</span>
         </div>
       </Show>
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
-          <table class="min-w-full divide-y divide-gray-200">
-            <thead class="bg-gray-50">
+        <div class="overflow-hidden rounded-lg border border-gray-800 bg-gray-900 shadow-sm">
+          <table class="min-w-full divide-y divide-gray-800">
+            <thead class="bg-gray-800">
               <tr>
                 <th
                   scope="col"
@@ -520,12 +520,12 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-200 bg-white">
+            <tbody class="divide-y divide-gray-800 bg-gray-900">
               <For each={keys()}>
                 {key => (
-                  <tr class={!key.is_active ? 'bg-gray-50' : ''}>
+                  <tr class={!key.is_active ? 'bg-gray-800/50' : ''}>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <code class="rounded bg-gray-100 px-2 py-1 font-mono text-sm">
+                      <code class="rounded bg-gray-800 px-2 py-1 font-mono text-sm">
                         {key.key_prefix}
                       </code>
                     </td>
@@ -536,7 +536,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       <Show
                         when={key.is_active}
                         fallback={
-                          <span class="inline-flex rounded-full bg-red-100 px-2 py-1 text-xs font-semibold text-red-800">
+                          <span class="inline-flex rounded-full bg-red-900/30 px-2 py-1 text-xs font-semibold text-red-400">
                             Revoked
                           </span>
                         }
@@ -544,12 +544,12 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                         <Show
                           when={!isExpired(key.expires_at)}
                           fallback={
-                            <span class="inline-flex rounded-full bg-yellow-100 px-2 py-1 text-xs font-semibold text-yellow-800">
+                            <span class="inline-flex rounded-full bg-yellow-900/30 px-2 py-1 text-xs font-semibold text-yellow-400">
                               Expired
                             </span>
                           }
                         >
-                          <span class="inline-flex rounded-full bg-green-100 px-2 py-1 text-xs font-semibold text-green-800">
+                          <span class="inline-flex rounded-full bg-green-900/30 px-2 py-1 text-xs font-semibold text-green-400">
                             Active
                           </span>
                         </Show>
@@ -565,7 +565,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-red-600 hover:text-red-900"
+                          class="text-red-400 hover:text-red-300"
                         >
                           Revoke
                         </button>
@@ -581,7 +581,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Empty State */}
       <Show when={!loading() && keys().length === 0}>
-        <div class="rounded-lg border-2 border-dashed border-gray-300 p-12 text-center">
+        <div class="rounded-lg border-2 border-dashed border-gray-700 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-gray-400"
             fill="none"
@@ -595,12 +595,12 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-gray-900">No API keys</h3>
+          <h3 class="mt-2 text-sm font-medium text-white">No API keys</h3>
           <p class="mt-1 text-sm text-gray-500">Create an API key to enable programmatic access.</p>
           <div class="mt-6">
             <button
               onClick={() => setShowCreateForm(true)}
-              class="inline-flex items-center rounded-lg bg-teal-600 px-4 py-2 text-sm font-medium text-white hover:bg-teal-700"
+              class="inline-flex items-center rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover"
             >
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path

@@ -58,7 +58,7 @@ function calculatePercentage(used: number, limit: number | undefined): number {
 function getProgressColor(percentage: number): string {
   if (percentage >= 90) return 'bg-red-500';
   if (percentage >= 70) return 'bg-yellow-500';
-  return 'bg-blue-500';
+  return 'bg-brand';
 }
 
 /**
@@ -72,14 +72,14 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
   return (
     <div class="space-y-2">
       <div class="flex items-center justify-between text-sm">
-        <span class="font-medium text-gray-700">{props.label}</span>
-        <span class="text-gray-500">
+        <span class="font-medium text-gray-300">{props.label}</span>
+        <span class="text-gray-400">
           {formatNumber(props.value)}
           {isUnlimited() ? '' : ` / ${formatNumber(props.max!)}`}
           {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
         </span>
       </div>
-      <div class="h-3 w-full overflow-hidden rounded-full bg-gray-200">
+      <div class="h-3 w-full overflow-hidden rounded-full bg-gray-800">
         <Show when={!isUnlimited()}>
           <div
             class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
@@ -87,13 +87,13 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
           />
         </Show>
         <Show when={isUnlimited()}>
-          <div class="h-full w-full bg-gray-300" />
+          <div class="h-full w-full bg-gray-700" />
         </Show>
       </div>
       <Show when={!isUnlimited()}>
-        <div class="text-xs text-gray-500">
+        <div class="text-xs text-gray-400">
           {percentage().toFixed(1)}% used
-          {percentage() >= 90 && <span class="ml-2 font-medium text-red-600">Near limit!</span>}
+          {percentage() >= 90 && <span class="ml-2 font-medium text-red-400">Near limit!</span>}
         </div>
       </Show>
     </div>
@@ -121,14 +121,14 @@ function StatCard(props: {
   };
 
   const iconColors: Record<string, string> = {
-    requests: 'bg-blue-100 text-blue-600',
-    storage: 'bg-purple-100 text-purple-600',
-    sessions: 'bg-green-100 text-green-600',
-    executors: 'bg-orange-100 text-orange-600',
+    requests: 'bg-brand/20 text-brand',
+    storage: 'bg-purple-900/30 text-purple-400',
+    sessions: 'bg-green-900/30 text-green-400',
+    executors: 'bg-orange-900/30 text-orange-400',
   };
 
   return (
-    <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+    <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}
@@ -143,10 +143,10 @@ function StatCard(props: {
           </svg>
         </div>
         <div class="ml-4 flex-1">
-          <p class="text-sm font-medium text-gray-500">{props.title}</p>
-          <p class="text-2xl font-semibold text-gray-900">{props.value}</p>
+          <p class="text-sm font-medium text-gray-400">{props.title}</p>
+          <p class="text-2xl font-semibold text-white">{props.value}</p>
           <Show when={props.subtitle}>
-            <p class="text-xs text-gray-500">{props.subtitle}</p>
+            <p class="text-xs text-gray-400">{props.subtitle}</p>
           </Show>
         </div>
       </div>
@@ -231,9 +231,9 @@ export function UsageChart(props: UsageChartProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-gray-900">Usage Analytics</h2>
+          <h2 class="text-lg font-medium text-white">Usage Analytics</h2>
           <Show when={usage()}>
-            <p class="mt-1 text-sm text-gray-500">
+            <p class="mt-1 text-sm text-gray-400">
               Last updated: {formatComputedAt(usage()!.computed_at)}
             </p>
           </Show>
@@ -241,7 +241,7 @@ export function UsageChart(props: UsageChartProps) {
         <button
           onClick={handleRefresh}
           disabled={loading()}
-          class="inline-flex items-center rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+          class="inline-flex items-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:opacity-50"
         >
           <svg
             class={`mr-2 h-4 w-4 ${loading() ? 'animate-spin' : ''}`}
@@ -263,7 +263,7 @@ export function UsageChart(props: UsageChartProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
           role="alert"
         >
           {error()}
@@ -273,8 +273,8 @@ export function UsageChart(props: UsageChartProps) {
       {/* Loading State */}
       <Show when={loading()}>
         <div class="flex items-center justify-center py-12">
-          <div class="h-8 w-8 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
-          <span class="ml-2 text-gray-600">Loading usage data...</span>
+          <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
+          <span class="ml-2 text-gray-400">Loading usage data...</span>
         </div>
       </Show>
 
@@ -311,8 +311,8 @@ export function UsageChart(props: UsageChartProps) {
             </div>
 
             {/* Quota Progress Bars */}
-            <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-gray-900">Quota Usage</h3>
+            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-white">Quota Usage</h3>
               <div class="space-y-6">
                 <ProgressBar
                   label="Daily Requests"
@@ -338,10 +338,10 @@ export function UsageChart(props: UsageChartProps) {
             </div>
 
             {/* Historical Chart Placeholder */}
-            <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-gray-900">Usage Trend (Last 7 Days)</h3>
-              <div class="flex h-48 items-center justify-center rounded-lg bg-gray-50">
-                <div class="text-center text-gray-500">
+            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-white">Usage Trend (Last 7 Days)</h3>
+              <div class="flex h-48 items-center justify-center rounded-lg bg-gray-800">
+                <div class="text-center text-gray-400">
                   <svg
                     class="mx-auto h-12 w-12 text-gray-400"
                     fill="none"
@@ -364,28 +364,28 @@ export function UsageChart(props: UsageChartProps) {
             </div>
 
             {/* Raw Data Table */}
-            <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-gray-900">Raw Statistics</h3>
+            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-white">Raw Statistics</h3>
               <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div class="rounded-lg bg-gray-50 p-4">
-                  <dt class="text-sm font-medium text-gray-500">Tenant ID</dt>
-                  <dd class="mt-1 font-mono text-sm text-gray-900">{currentUsage().tenant_id}</dd>
+                <div class="rounded-lg bg-gray-800 p-4">
+                  <dt class="text-sm font-medium text-gray-400">Tenant ID</dt>
+                  <dd class="mt-1 font-mono text-sm text-white">{currentUsage().tenant_id}</dd>
                 </div>
-                <div class="rounded-lg bg-gray-50 p-4">
-                  <dt class="text-sm font-medium text-gray-500">Data Freshness</dt>
-                  <dd class="mt-1 text-sm text-gray-900">
+                <div class="rounded-lg bg-gray-800 p-4">
+                  <dt class="text-sm font-medium text-gray-400">Data Freshness</dt>
+                  <dd class="mt-1 text-sm text-white">
                     {formatComputedAt(currentUsage().computed_at)}
                   </dd>
                 </div>
-                <div class="rounded-lg bg-gray-50 p-4">
-                  <dt class="text-sm font-medium text-gray-500">Storage (Bytes)</dt>
-                  <dd class="mt-1 font-mono text-sm text-gray-900">
+                <div class="rounded-lg bg-gray-800 p-4">
+                  <dt class="text-sm font-medium text-gray-400">Storage (Bytes)</dt>
+                  <dd class="mt-1 font-mono text-sm text-white">
                     {currentUsage().storage_bytes_used.toLocaleString()}
                   </dd>
                 </div>
-                <div class="rounded-lg bg-gray-50 p-4">
-                  <dt class="text-sm font-medium text-gray-500">API Requests (Today)</dt>
-                  <dd class="mt-1 font-mono text-sm text-gray-900">
+                <div class="rounded-lg bg-gray-800 p-4">
+                  <dt class="text-sm font-medium text-gray-400">API Requests (Today)</dt>
+                  <dd class="mt-1 font-mono text-sm text-white">
                     {currentUsage().requests_today.toLocaleString()}
                   </dd>
                 </div>

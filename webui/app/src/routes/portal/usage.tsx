@@ -19,8 +19,8 @@ export default function PortalUsagePage() {
       <Title>Usage - Agent Harbor Portal</Title>
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-bold text-gray-900">Usage Statistics</h1>
-          <p class="mt-1 text-sm text-gray-500">
+          <h1 class="text-2xl font-bold text-white">Usage Statistics</h1>
+          <p class="mt-1 text-sm text-gray-400">
             Monitor your resource usage and quota consumption.
           </p>
         </div>
