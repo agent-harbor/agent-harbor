@@ -333,22 +333,29 @@
 
 ** M1.c: Artifact manifest schema
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1.a1
    :END:
 
 *** Deliverables
-    - [ ] Define the artifact manifest schema for screenshots, videos, and OCR output.
-    - [ ] Each artifact entry includes type, path, dimensions/duration where applicable, and session context.
+    - [X] Define the artifact manifest schema for screenshots, videos, and OCR output.
+    - [X] Each artifact entry includes type, path, dimensions/duration where applicable, and session context.
 
 *** Verification
     - test_name: test_artifact_manifest_schema_validates
       description: Unit test. Construct artifact manifests for screenshots, videos, and OCR results and assert they validate against the provisional schema.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    - =ArtifactType= enum with =screenshot=, =video=, =ocr= variants (snake_case serialization).
+    - =ArtifactEntry= struct with type, path, mime_type, created_at, optional dimensions/duration_secs/frame_count, and size_bytes. Serialized as camelCase JSON with the =type= field renamed from =artifact_type=.
+    - =ArtifactManifest= struct with session_id, host_id, artifacts_dir, and a list of entries. Serialized as camelCase JSON.
+    - =ArtifactEntry::validate()= enforces non-empty required fields and type-specific constraints: screenshots must have dimensions; videos must have dimensions and duration_secs.
+    - =ArtifactManifest::validate()= checks top-level fields and delegates to each entry's validate, reporting the entry index on failure.
+    - 25 unit tests covering round-trip serde, camelCase output, optional field handling, invalid payload rejection, and validation constraint violations.
 
 *** Key Source Files
+    - =crates/ah-domain-types/src/desktop_artifacts.rs=
 
 ** M1.d: Remote-view contract and RustDesk baseline smoke
    :PROPERTIES:

@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub mod cli;
+pub mod desktop_artifacts;
 pub mod desktop_protocol;
 pub mod desktop_session;
 pub mod experimental_features;
