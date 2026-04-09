@@ -5,6 +5,7 @@
 
 pub mod doctor;
 pub mod linux_substrate;
+pub mod rustdesk_provider;
 pub mod session_supervisor;
 
 use clap::{Args, Subcommand};

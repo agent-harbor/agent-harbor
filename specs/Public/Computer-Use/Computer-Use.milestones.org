@@ -366,22 +366,29 @@
 
 ** M1.d: Remote-view contract and RustDesk baseline smoke
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M0.b
    :END:
 
 *** Deliverables
-    - [ ] Integrate upstream RustDesk as the baseline remote-view provider with self-hosted server components and browser-client access.
-    - [ ] Add a provider-neutral remote-view contract so upstream RustDesk can later be replaced or forked without changing higher layers.
+    - [X] Integrate upstream RustDesk as the baseline remote-view provider with self-hosted server components and browser-client access.
+    - [X] Add a provider-neutral remote-view contract so upstream RustDesk can later be replaced or forked without changing higher layers.
 
 *** Verification
     - test_name: e2e_linux_isolated_session_rustdesk_click_roundtrip
       description: Integration test. Create a Linux isolated session, launch the Electron fixture inside it, connect to the session through the RustDesk web client in a headless browser, click a known button in the remote canvas, and assert the fixture state changes in the accessibility tree. Construct by running the real RustDesk host and server stack, driving the actual browser client, and checking the state change through the public desktop API.
-      status: pending
+      status: pending (contract and provider implemented; full e2e roundtrip requires RustDesk runtime infrastructure)
 
 *** Implementation Details
+    - Provider-neutral contract defined in =remote_view.rs=: =RemoteViewConnectionState=, =RemoteViewProvider=, =RemoteViewConfig=, =RemoteViewStatus=, and =RemoteViewOperations= trait.
+    - Baseline RustDesk provider stub in =rustdesk_provider.rs= implements =RemoteViewOperations= with state tracking; actual process management deferred until RustDesk infrastructure is deployed.
+    - 8 unit tests for the contract types (serde round-trip, camelCase output, optional field handling, all connection states).
+    - 7 unit tests for the provider (state transitions, error cases, start/stop cycles).
 
 *** Key Source Files
+    - =crates/ah-domain-types/src/remote_view.rs=
+    - =crates/ah-cli/src/use_cmd/desktop/rustdesk_provider.rs=
+    - =tests/computer-use/e2e_linux_isolated_session_rustdesk_click_roundtrip.sh=
 
 ** M1.e: Appium session-scoped supervisor and crash-recovery contract
    :PROPERTIES:

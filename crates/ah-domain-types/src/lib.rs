@@ -19,6 +19,7 @@ pub mod experimental_features;
 pub mod fs_snapshots;
 pub mod mcp;
 pub mod multi_os;
+pub mod remote_view;
 pub mod repository;
 pub mod session;
 pub mod starting_point;
