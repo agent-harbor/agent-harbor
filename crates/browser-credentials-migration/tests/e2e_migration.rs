@@ -74,9 +74,7 @@ impl CookieTestServer {
         let script = test_harness_dir().join("cookie-test-server.ts");
 
         let mut cmd = npx_command(&["tsx", script.to_str().unwrap()]);
-        cmd.current_dir(repo_root())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.current_dir(repo_root()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         // On Windows, create the server in a new process group so that cargo
         // test / cargo nextest don't wait for it to exit (they track child
@@ -87,9 +85,8 @@ impl CookieTestServer {
             cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
         }
 
-        let mut child = cmd
-            .spawn()
-            .expect("Failed to start cookie test server. Is Node.js installed?");
+        let mut child =
+            cmd.spawn().expect("Failed to start cookie test server. Is Node.js installed?");
 
         let stdout = child.stdout.take().expect("no stdout");
         let mut reader = BufReader::new(stdout);
@@ -203,7 +200,7 @@ fn verify_profile(browser: &str, profile_dir: &Path, server_url: &str) -> Option
     ])
     .current_dir(repo_root())
     .output()
-        .expect("Failed to run verify-profile.ts");
+    .expect("Failed to run verify-profile.ts");
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

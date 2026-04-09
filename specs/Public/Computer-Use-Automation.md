@@ -103,6 +103,44 @@ Both commands:
 - Support `--json` for machine-readable output.
 - Support `--session <name>` to target a specific agent desktop session.
 
+#### Executor and OS Targeting
+
+When Agent Harbor is connected to a server with enrolled executors (see [Executor-Enrollment](Executor-Enrollment.md)), automation scripts can be dispatched to a specific executor or operating system. This enables cross-platform workflows — e.g., running a macOS GUI automation from a Linux host.
+
+```bash
+# Run on a specific executor
+ah use desktop --executor macos-build-01 path/to/script.ts
+
+# Run on any available executor matching an OS
+ah use desktop --os macos path/to/script.ts
+ah use desktop --os windows path/to/script.ts
+
+# Combine with labels for finer targeting
+ah use desktop --os linux --label gpu=true path/to/script.ts
+
+# Browser automation also supports executor targeting
+ah use browser --os windows path/to/browser-script.ts
+```
+
+**Flags:**
+
+| Flag                           | Description                                                                                                                                    |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--executor <NAME\|ID>`        | Target a specific enrolled executor by name or ID. The script runs on that executor's desktop session.                                         |
+| `--os <linux\|macos\|windows>` | Auto-select an available executor running the specified OS. If multiple match, the server picks the least loaded one.                          |
+| `--label <KEY=VALUE>`          | Filter executors by label (repeatable). Combined with `--os` for finer selection. Uses the same label system as `ah executor enroll --labels`. |
+
+When none of these flags are provided, the script runs locally on the current machine.
+
+The executor targeting reuses the existing fleet infrastructure: `GET /api/v1/executors` for discovery, `POST /api/v1/tasks` with `executionHostId` for dispatch, and the QUIC control plane for secure communication (see [REST-Service/API](REST-Service/API.md) and [Executor-Enrollment](Executor-Enrollment.md)).
+
+For MCP tools, the same targeting is available via optional parameters on every tool:
+
+| Parameter           | Description             |
+| ------------------- | ----------------------- |
+| `executor?: string` | Target executor name/ID |
+| `os?: string`       | Target operating system |
+
 #### Convenience Subcommands
 
 For interactive exploration and simple one-off operations, convenience subcommands wrap pre-packaged scripts:

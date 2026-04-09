@@ -24,10 +24,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tracing::debug;
 
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use agentfs_daemon::named_pipe::SyncNamedPipeStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 #[cfg(not(any(unix, windows)))]
 type UnixStream = std::net::TcpStream;
 

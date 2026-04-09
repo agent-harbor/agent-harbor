@@ -15,13 +15,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_IO_PENDING,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, TRUE,
-    WAIT_OBJECT_0,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
+    GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -44,10 +43,8 @@ impl SyncNamedPipeListener {
     ///
     /// `pipe_name` should be in `\\.\pipe\<name>` format.
     pub fn bind(pipe_name: &str) -> io::Result<Self> {
-        let wide: Vec<u16> = OsStr::new(pipe_name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide: Vec<u16> =
+            OsStr::new(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
 
         // Verify the pipe can be created by making and immediately closing an instance.
         // This validates the name and ensures no conflicts.
@@ -124,8 +121,9 @@ impl SyncNamedPipeListener {
                     }
                     // Confirm the overlapped operation completed.
                     let mut bytes_transferred = 0u32;
-                    let ok =
-                        unsafe { GetOverlappedResult(handle, &mut overlapped, &mut bytes_transferred, 0) };
+                    let ok = unsafe {
+                        GetOverlappedResult(handle, &mut overlapped, &mut bytes_transferred, 0)
+                    };
                     if ok == 0 {
                         unsafe { CloseHandle(handle) };
                         return Err(io::Error::last_os_error());
@@ -178,10 +176,8 @@ pub struct SyncNamedPipeStream {
 impl SyncNamedPipeStream {
     /// Open a named pipe as a client (for testing/client use).
     pub fn connect(pipe_name: &str) -> io::Result<Self> {
-        let wide: Vec<u16> = OsStr::new(pipe_name)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide: Vec<u16> =
+            OsStr::new(pipe_name).encode_wide().chain(std::iter::once(0)).collect();
 
         let handle = unsafe {
             CreateFileW(

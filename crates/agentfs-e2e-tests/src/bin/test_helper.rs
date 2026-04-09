@@ -281,10 +281,7 @@ fn load_interpose_dll(dll_path: &str) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    let wide: Vec<u16> = OsStr::new(dll_path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = OsStr::new(dll_path).encode_wide().chain(std::iter::once(0)).collect();
 
     #[link(name = "kernel32")]
     unsafe extern "system" {

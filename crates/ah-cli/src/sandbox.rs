@@ -1653,7 +1653,10 @@ pub async fn prepare_workspace_with_fallback(
                      Ensure the AgentFS daemon is running: just start-ah-fs-snapshots-daemon"
                 ));
             }
-            #[cfg(all(feature = "agentfs", not(any(target_os = "macos", target_os = "windows"))))]
+            #[cfg(all(
+                feature = "agentfs",
+                not(any(target_os = "macos", target_os = "windows"))
+            ))]
             {
                 return Err(anyhow::anyhow!(
                     "AgentFS interpose mode is only supported on macOS and Windows. \
