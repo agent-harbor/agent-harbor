@@ -5,6 +5,7 @@
 
 pub mod appium_manager;
 pub mod doctor;
+pub mod elements;
 pub mod linux_substrate;
 pub mod rustdesk_provider;
 pub mod session_supervisor;
@@ -24,4 +25,12 @@ pub enum DesktopCommands {
     Doctor(doctor::DoctorArgs),
     /// Query the accessibility tree via Appium WebDriver
     Tree(tree::TreeArgs),
+    /// Find elements matching role, name, or state filters
+    Find(elements::FindElementsArgs),
+    /// Get details about a specific element by path
+    Element(elements::GetElementArgs),
+    /// Get text content of an element
+    Text(elements::GetTextArgs),
+    /// Wait for a condition to be met in the accessibility tree
+    Wait(elements::WaitArgs),
 }

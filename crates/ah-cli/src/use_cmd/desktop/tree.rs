@@ -123,7 +123,7 @@ fn render_human(node: &AccessibilityNode, depth: usize) {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-mod appium_client {
+pub(crate) mod appium_client {
     use anyhow::{Context, Result};
 
     /// Lightweight Appium WebDriver client.
@@ -247,7 +247,10 @@ mod appium_client {
 ///
 /// We walk the XML and build the tree up to `max_depth` levels.
 #[cfg(target_os = "linux")]
-fn parse_atspi_source(source: &str, max_depth: u32) -> anyhow::Result<AccessibilityNode> {
+pub(crate) fn parse_atspi_source(
+    source: &str,
+    max_depth: u32,
+) -> anyhow::Result<AccessibilityNode> {
     // If the source looks like JSON, try parsing it directly.
     let trimmed = source.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
