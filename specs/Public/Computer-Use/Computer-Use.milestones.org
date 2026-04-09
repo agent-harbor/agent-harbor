@@ -301,28 +301,35 @@
 
 ** M1.b: Request/response/error schema and canonical read-node contract
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1.a1
    :END:
 
 *** Deliverables
-    - [ ] Define provisional JSON schemas for CLI result payloads, MCP tool result payloads, and machine-readable error payloads.
-    - [ ] Error payloads must include `sessionId`, failure source, capability key, and recovery hint.
-    - [ ] All public commands declare which capabilities they require.
-    - [ ] Define the canonical read-node JSON contract used by every OS (tree node shape, element properties, state encoding).
+    - [X] Define provisional JSON schemas for CLI result payloads, MCP tool result payloads, and machine-readable error payloads.
+    - [X] Error payloads must include `sessionId`, failure source, capability key, and recovery hint.
+    - [X] All public commands declare which capabilities they require.
+    - [X] Define the canonical read-node JSON contract used by every OS (tree node shape, element properties, state encoding).
 
 *** Verification
     - test_name: test_error_payload_schema_validates
       description: Unit test. Construct error payloads for each known failure mode and assert they validate against the provisional error schema.
-      status: pending
+      status: passing
 
     - test_name: test_read_node_contract_validates
       description: Unit test. Construct read-node JSON payloads for each platform's fixture and assert they validate against the canonical read-node schema.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Implemented in =crates/ah-domain-types/src/desktop_protocol.rs=:
+    - =AccessibilityNode=: canonical read-node contract with path, role, name, states, value, text, bounds, actions, and recursive children.
+    - =DesktopError=: machine-readable error payload with sessionId, source, capability, code, message, and recoveryHint.
+    - =DesktopResult=: CLI/MCP result wrapper with session_id, command, success, optional data and error.
+    - =CommandCapabilityRequirement= + =command_requirements()=: declares capability keys required by each public command.
+    - =capabilities= module: constants for all known capability feature keys.
 
 *** Key Source Files
+    - =crates/ah-domain-types/src/desktop_protocol.rs=
 
 ** M1.c: Artifact manifest schema
    :PROPERTIES:
