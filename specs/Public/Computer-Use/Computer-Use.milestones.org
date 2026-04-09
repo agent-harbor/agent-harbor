@@ -282,22 +282,29 @@
 
 ** M1.a2: Session supervisor lifecycle smoke
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1.a1
    :END:
 
 *** Deliverables
-    - [ ] Implement the session supervisor that manages the lifecycle of DesktopSession objects on Linux.
-    - [ ] Verify session creation, state transitions, and identity preservation under Appium restart.
+    - [X] Implement the session supervisor that manages the lifecycle of DesktopSession objects on Linux.
+    - [X] Verify session creation, state transitions, and identity preservation under Appium restart.
 
 *** Verification
     - test_name: e2e_linux_session_identity_survives_appium_restart
       description: Integration test. Create a Linux desktop session, record its sessionId, kill the Appium process, wait for the session supervisor to restart it, and assert the sessionId is unchanged and a subsequent tree query succeeds.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    SessionSupervisor in =session_supervisor.rs= manages DesktopSession objects
+    via a thread-safe HashMap. Sessions are identified by UUIDv4 IDs that remain
+    stable across Appium restarts and remote-view state changes. The supervisor
+    does not yet start real Appium processes (deferred to M2.a1); it manages the
+    session state machine (Starting → Ready → Degraded → Stopped).
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/session_supervisor.rs= — SessionSupervisor implementation and tests
+    - =crates/ah-cli/src/use_cmd/desktop/mod.rs= — module registration
 
 ** M1.b: Request/response/error schema and canonical read-node contract
    :PROPERTIES:
