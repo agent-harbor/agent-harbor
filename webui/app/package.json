@@ -93,7 +93,7 @@
     "eslint-plugin-tailwindcss": "^4.0.0-beta.0",
     "jsdom": "^27.0.0",
     "knip": "^5.64.1",
-    "playwright": "1.57.0",
+    "playwright": "1.58.2",
     "prettier": "3.6.2",
     "solid-devtools": "^0.34.4",
     "storybook": "^10.1.9",

@@ -27,11 +27,11 @@
   },
   "dependencies": {
     "electron-store": "^10.0.0",
-    "playwright": "1.57.0",
+    "playwright": "1.58.2",
     "solid-js": "^1.8.15"
   },
   "devDependencies": {
-    "@playwright/test": "1.57.0",
+    "@playwright/test": "1.58.2",
     "@types/node": "^22.10.2",
     "@typescript-eslint/eslint-plugin": "^8.18.1",
     "@typescript-eslint/parser": "^8.18.1",
