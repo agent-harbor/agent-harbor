@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform {
     use std::ffi::CString;
     use std::path::{Path, PathBuf};
@@ -988,7 +988,7 @@ while true; do sleep 1; done
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use std::path::Path;
 
@@ -999,7 +999,7 @@ mod platform {
 
     #[derive(Debug, thiserror::Error)]
     pub enum InterposeError {
-        #[error("AgentFS interpose mounts are only supported on macOS")]
+        #[error("AgentFS interpose mounts are only supported on macOS and Linux")]
         Unsupported,
     }
 
@@ -1034,7 +1034,8 @@ mod platform {
                 restart_count: 0,
                 log_path: Vec::new(),
                 runtime_dir: Vec::new(),
-                last_error: b"AgentFS interpose mounts are only supported on macOS".to_vec(),
+                last_error: b"AgentFS interpose mounts are only supported on macOS and Linux"
+                    .to_vec(),
                 repo_root: Vec::new(),
             }
         }

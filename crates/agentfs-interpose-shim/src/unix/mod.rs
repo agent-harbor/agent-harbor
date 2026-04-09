@@ -10,7 +10,6 @@ use libc::c_int;
 use libc::c_void;
 #[cfg(any(target_os = "macos", test))]
 use once_cell::sync::Lazy;
-#[cfg(target_os = "macos")]
 use once_cell::sync::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
@@ -550,18 +549,15 @@ static FSEVENTS_STREAM_ID_COUNTER: std::sync::atomic::AtomicU64 =
 /// This distinguishes between "never connected" (should fall back to native syscalls)
 /// and "was connected but connection lost" (should fail with EIO for security).
 /// Default is `false` - set to `true` only after successful handshake.
-#[cfg(target_os = "macos")]
 static EVER_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const LOG_PREFIX: &str = "[agentfs-interpose]";
-#[cfg(target_os = "macos")]
 const ENV_ENABLED: &str = "AGENTFS_INTERPOSE_ENABLED";
 const ENV_SOCKET: &str = "AGENTFS_INTERPOSE_SOCKET";
 const ENV_ALLOWLIST: &str = "AGENTFS_INTERPOSE_ALLOWLIST";
 const ENV_LOG_LEVEL: &str = "AGENTFS_INTERPOSE_LOG";
 const ENV_FAIL_FAST: &str = "AGENTFS_INTERPOSE_FAIL_FAST";
 const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
-#[cfg(target_os = "macos")]
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 
 /// Check if the socket environment variable is configured.
@@ -1355,7 +1351,6 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     })
 }
 
-#[cfg(target_os = "macos")]
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
@@ -1422,7 +1417,6 @@ fn remove_env_var(key: &str) {
     unsafe { std::env::remove_var(key) };
 }
 
-#[cfg(target_os = "macos")]
 #[ctor::ctor]
 fn initialize() {
     if INIT_GUARD.set(()).is_err() {
@@ -1509,11 +1503,6 @@ fn initialize() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-#[ctor::ctor]
-fn initialize() {}
-
-#[cfg(target_os = "macos")]
 fn is_enabled() -> bool {
     match std::env::var(ENV_ENABLED) {
         Ok(value) => matches!(value.as_str(), "1" | "true" | "TRUE" | "True"),

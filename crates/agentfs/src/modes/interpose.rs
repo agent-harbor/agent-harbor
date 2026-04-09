@@ -1,15 +1,15 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! InterposeMode - DYLD_INSERT_LIBRARIES injection backend for AgentFS.
+//! InterposeMode - library injection backend for AgentFS.
 //!
-//! This mode intercepts filesystem syscalls at the library level on macOS using
-//! DYLD_INSERT_LIBRARIES to inject a shim library. The shim redirects filesystem
-//! operations to the AgentFS daemon via a Unix socket.
+//! This mode intercepts filesystem syscalls at the library level using
+//! DYLD_INSERT_LIBRARIES (macOS) or LD_PRELOAD (Linux) to inject a shim library.
+//! The shim redirects filesystem operations to the AgentFS daemon via a Unix socket.
 //!
 //! # Platform Support
 //!
-//! This mode is only supported on macOS. On Linux, use `FuseMode` instead.
+//! This mode is supported on macOS, Linux, and Windows.
 //!
 //! # Usage
 //!
@@ -37,8 +37,8 @@ use crate::error::AgentFsError;
 use crate::mode::AgentFsMode;
 use crate::output::{CommandOutput, SetupResult};
 
-#[cfg(target_os = "macos")]
-mod macos_impl {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix_impl {
     use super::*;
     use std::collections::HashMap;
     use std::ffi::OsStr;
@@ -51,6 +51,17 @@ mod macos_impl {
     use tracing::{debug, info, warn};
 
     use crate::config::BackstoreSpec;
+
+    // Platform-specific constants for library injection
+    #[cfg(target_os = "macos")]
+    const SHIM_EXT: &str = "dylib";
+    #[cfg(target_os = "macos")]
+    const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+
+    #[cfg(target_os = "linux")]
+    const SHIM_EXT: &str = "so";
+    #[cfg(target_os = "linux")]
+    const PRELOAD_ENV: &str = "LD_PRELOAD";
 
     /// Internal state for an active InterposeMode session.
     pub(super) struct InterposeState {
@@ -66,10 +77,10 @@ mod macos_impl {
         working_dir: PathBuf,
         /// Temporary directory holding the socket and backstore (kept alive)
         _temp_dir: TempDir,
-        /// Path to the interpose shim dylib.
+        /// Path to the interpose shim library (.dylib on macOS, .so on Linux).
         /// Kept for debugging and potential future use.
         #[allow(dead_code)]
-        dylib_path: PathBuf,
+        shim_path: PathBuf,
         /// Environment variables to set when running commands
         env_vars: HashMap<String, String>,
     }
@@ -125,10 +136,10 @@ mod macos_impl {
         )))
     }
 
-    /// Find the interpose shim dylib path.
+    /// Find the interpose shim library path (.dylib on macOS, .so on Linux).
     ///
     /// Searches in target/{profile}/ and target/{profile}/deps/ directories.
-    pub fn find_dylib_path() -> Result<PathBuf, AgentFsError> {
+    pub fn find_shim_path() -> Result<PathBuf, AgentFsError> {
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -137,7 +148,7 @@ mod macos_impl {
             .join(&profile);
 
         // Check direct path first
-        let direct = root.join("libagentfs_interpose_shim.dylib");
+        let direct = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
         if direct.exists() {
             return Ok(direct);
         }
@@ -148,7 +159,9 @@ mod macos_impl {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-                    if name.starts_with("libagentfs_interpose_shim") && name.ends_with(".dylib") {
+                    if name.starts_with("libagentfs_interpose_shim")
+                        && name.ends_with(&format!(".{}", SHIM_EXT))
+                    {
                         return Ok(path);
                     }
                 }
@@ -156,7 +169,7 @@ mod macos_impl {
         }
 
         Err(AgentFsError::DaemonError(format!(
-            "Interpose shim dylib not found. Expected at: {:?}. \
+            "Interpose shim library not found. Expected at: {:?}. \
             Build with: cargo build -p agentfs-interpose-shim",
             direct
         )))
@@ -275,7 +288,7 @@ mod macos_impl {
 
         pub async fn setup(&self, config: &ModeConfig) -> Result<SetupResult, AgentFsError> {
             // Find required binaries first to fail fast
-            let dylib_path = find_dylib_path()?;
+            let shim_path = find_shim_path()?;
             find_daemon_path()?;
 
             // Create temp directory for socket and backstore
@@ -312,8 +325,8 @@ mod macos_impl {
             // Build environment variables for command execution
             let mut env_vars = HashMap::new();
             env_vars.insert(
-                "DYLD_INSERT_LIBRARIES".to_string(),
-                dylib_path.to_string_lossy().to_string(),
+                PRELOAD_ENV.to_string(),
+                shim_path.to_string_lossy().to_string(),
             );
             env_vars.insert(
                 "AGENTFS_INTERPOSE_SOCKET".to_string(),
@@ -329,7 +342,7 @@ mod macos_impl {
                 socket_path: socket_path.clone(),
                 working_dir: working_dir.clone(),
                 _temp_dir: temp_dir,
-                dylib_path,
+                shim_path,
                 env_vars: env_vars.clone(),
             };
 
@@ -766,6 +779,7 @@ mod windows_impl {
 /// InterposeMode intercepts filesystem syscalls at the library level.
 ///
 /// On macOS, uses DYLD_INSERT_LIBRARIES to inject a shim dylib.
+/// On Linux, uses LD_PRELOAD to inject a shim shared library.
 /// On Windows, uses Detours-based DLL injection.
 /// Provides the most complete syscall coverage, supporting all capabilities.
 ///
@@ -781,35 +795,35 @@ mod windows_impl {
 /// let output = mode.execute_command("cat", &["test.txt"], &result.working_dir).await?;
 /// mode.teardown().await?;
 /// ```
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub struct InterposeMode {
-    inner: macos_impl::InterposeModeImpl,
+    inner: unix_impl::InterposeModeImpl,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl InterposeMode {
     pub fn new() -> Self {
         Self {
-            inner: macos_impl::InterposeModeImpl::new(),
+            inner: unix_impl::InterposeModeImpl::new(),
         }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Default for InterposeMode {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl std::fmt::Debug for InterposeMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InterposeMode").finish()
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[async_trait]
 impl AgentFsMode for InterposeMode {
     fn name(&self) -> &'static str {
@@ -897,18 +911,18 @@ impl AgentFsMode for InterposeMode {
 }
 
 // Stub for platforms without interpose support
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[derive(Debug, Default)]
 pub struct InterposeMode;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 impl InterposeMode {
     pub fn new() -> Self {
         Self
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[async_trait]
 impl AgentFsMode for InterposeMode {
     fn name(&self) -> &'static str {
@@ -942,8 +956,8 @@ impl AgentFsMode for InterposeMode {
 }
 
 // Re-export utility functions for use by other crates
-#[cfg(target_os = "macos")]
-pub use macos_impl::{find_daemon_path, find_dylib_path};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use unix_impl::{find_daemon_path, find_shim_path};
 
 #[cfg(target_os = "windows")]
 pub use windows_impl::{find_daemon_path, find_dll_path};
@@ -951,7 +965,7 @@ pub use windows_impl::{find_daemon_path, find_dll_path};
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use ci_skip_tracker::skip_in_ci;
 
     /// Verifies that InterposeMode returns the correct mode name "interpose".
@@ -965,36 +979,30 @@ mod tests {
     #[test]
     fn test_interpose_mode_supports_ioctl() {
         let mode = InterposeMode::new();
-        // On macOS and Windows, interpose mode supports ioctl (native syscall interception)
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        // On macOS, Linux, and Windows, interpose mode supports ioctl (native syscall interception)
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             assert!(mode.supports(Capability::Ioctl));
         }
         // On other platforms, interpose mode is not supported
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             assert!(!mode.supports(Capability::Ioctl));
         }
     }
 
-    /// Verifies that daemon and dylib path lookups return existing files when built.
-    #[cfg(target_os = "macos")]
+    /// Verifies that daemon and shim path lookups return existing files when built.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn test_find_binaries() {
         skip_in_ci!("interpose binaries may not be built in CI");
 
-        match macos_impl::find_daemon_path() {
-            Ok(path) => {
-                assert!(path.exists(), "Daemon path exists: {}", path.display());
-            }
-            Err(_) => {}
+        if let Ok(path) = unix_impl::find_daemon_path() {
+            assert!(path.exists(), "Daemon path exists: {}", path.display());
         }
 
-        match macos_impl::find_dylib_path() {
-            Ok(path) => {
-                assert!(path.exists(), "Dylib path exists: {}", path.display());
-            }
-            Err(_) => {}
+        if let Ok(path) = unix_impl::find_shim_path() {
+            assert!(path.exists(), "Shim path exists: {}", path.display());
         }
     }
 }

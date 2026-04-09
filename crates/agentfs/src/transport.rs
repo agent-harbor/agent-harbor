@@ -15,7 +15,7 @@ pub const ENV_TRANSPORT: &str = "AGENTFS_TRANSPORT";
 /// Requested AgentFS transport backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Transport {
-    /// Interpose mode - uses DYLD_INSERT_LIBRARIES injection on macOS.
+    /// Interpose mode - uses DYLD_INSERT_LIBRARIES (macOS) or LD_PRELOAD (Linux).
     ///
     /// This mode intercepts filesystem syscalls at the library level and
     /// redirects them to the AgentFS daemon via a Unix socket.
@@ -59,7 +59,7 @@ impl Transport {
 /// Valid values are "interpose", "fuse", or "fskit" (case-insensitive). If the variable
 /// is not set, falls back to the platform default:
 ///
-/// - Linux: FUSE (interpose not supported)
+/// - Linux: FUSE (default; interpose is available via `AGENTFS_TRANSPORT=interpose`)
 /// - macOS 15.4+ with FSKit extension: FSKit (native Apple framework)
 /// - macOS (other): Interpose (native syscall interception)
 pub fn requested_transport() -> Transport {
@@ -86,7 +86,7 @@ pub fn requested_transport() -> Transport {
 
 /// Returns the default transport for the current platform.
 ///
-/// - Linux: FUSE (interpose not supported due to different library loading mechanism)
+/// - Linux: FUSE (default; interpose is selectable via env var or CLI flag)
 /// - macOS 15.4+ with FSKit extension: FSKit (native Apple framework, no kernel extensions)
 /// - macOS (other): Interpose (uses DYLD_INSERT_LIBRARIES)
 fn default_transport_for_platform() -> Transport {
