@@ -158,10 +158,15 @@ if [ "$(uname)" = "Darwin" ]; then
   fi
   if [ -n "$HEADLESS_SHELL_DIR" ] && [ -x "$HEADLESS_SHELL_DIR/chrome-headless-shell" ]; then
     export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$HEADLESS_SHELL_DIR/chrome-headless-shell"
+    # CRITICAL: Also clear PLAYWRIGHT_BROWSERS_PATH because Playwright's browser
+    # discovery from this path finds the FULL Chrome binary (which crashes) and
+    # uses it instead of our executablePath override for certain operations.
+    unset PLAYWRIGHT_BROWSERS_PATH
     echo "ℹ️  macOS: using headless shell at $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
   else
     echo "⚠️  macOS: could not find chrome-headless-shell, tests may fail"
     unset PLAYWRIGHT_CHROMIUM_EXECUTABLE
+    unset PLAYWRIGHT_BROWSERS_PATH
   fi
   unset PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH
 fi

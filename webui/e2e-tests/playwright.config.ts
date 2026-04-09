@@ -79,6 +79,8 @@ const chromiumArgs = [
 ];
 
 // Shared Nix browser launch options - used by all projects that need the Nix-provided Chromium
+// Debug: uncomment to trace browser discovery
+// console.log(`Config: CHROMIUM_EXE=${process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || '(unset)'}`);
 const nixBrowserLaunchOptions = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
   ? {
       launchOptions: {
