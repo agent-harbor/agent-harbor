@@ -74,9 +74,12 @@ impl Notifier {
                             let _ = conn.notify(msg.method.clone(), msg.params.clone());
                             // Sleep briefly to allow io_task and outgoing_loop to process the
                             // notification. A sleep (vs yield_now) guarantees the scheduler runs
-                            // all ready tasks to completion on this single-threaded runtime,
-                            // regardless of how many async steps the SDK needs internally.
-                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            // all ready tasks to completion on this single-threaded runtime.
+                            // Multiple sleeps are needed because the SDK may require several
+                            // async steps (notify → io_task → outgoing_loop → broadcast).
+                            for _ in 0..3 {
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
                         }
 
                         // Drop the subscription task once the channel closes.
