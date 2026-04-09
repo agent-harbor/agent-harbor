@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC -->
 
 ## Computer Use Automation
 
@@ -57,11 +57,13 @@ This reduces round-trips and gives the agent more control over execution flow. S
 
 #### Appium as the Automation Engine
 
-[Appium](https://github.com/appium/appium) is the most mature cross-platform desktop automation framework using accessibility APIs. It provides:
+[Appium](https://github.com/appium/appium) is the most mature cross-platform desktop automation framework using accessibility APIs. Agent Harbor uses **Appium 3** as the pinned server version, with a thin internal driver-adapter layer that normalizes platform quirks while still speaking Appium/WebDriver everywhere. This is not an alternate automation engine; it is a compatibility layer around Appium sessions.
 
-- A unified WebDriver-based API across platforms.
-- Platform-specific drivers: [Selenium AT-SPI](https://develop.kde.org/docs/apps/tests/appium/) (Linux), WinAppDriver (Windows), XCUITest/mac2 (macOS).
-- Node.js server architecture — aligns with Agent Harbor's Electron/Node.js pattern.
+Driver selection per platform:
+
+- **Linux**: Vendored and flake-pinned KDE `selenium-webdriver-at-spi` runtime, exposed through the Appium-facing Linux backend contract.
+- **macOS**: Appium Mac2 driver.
+- **Windows**: NovaWindows Appium driver by default; Appium Windows Driver compatibility remains optional for environments that already depend on it.
 
 Appium is the sole automation engine for this system. Where Appium's drivers fall short (e.g., missing accessibility features, incomplete Wayland support), the approach is to **extend Appium** — contribute to existing drivers or develop new ones — rather than building a parallel implementation.
 
@@ -247,11 +249,55 @@ When automating desktop applications, follow this priority order:
    gives you transactional control.
 ```
 
+### Execution Modes
+
+The system defines two execution modes:
+
+- **`current_user`**: Automation runs in the currently logged-in interactive desktop of the target account.
+- **`isolated_executor_session`**: Automation runs in a dedicated agent-owned desktop session on a managed executor or managed local host.
+
 ### Isolated Agent Desktop Sessions
 
 Agents run in **separate desktop sessions** to avoid interfering with the user's normal work. This extends the nested compositor pattern already used for headless browser automation (see [Browser-Automation — Headless Operation](Browser-Automation/README.md#headless-operation--nested-compositors)) to all agent desktop work, including when a display is available.
 
+#### Session Creation Options by Platform
+
+The central challenge for isolated sessions is _creating_ a second interactive desktop session programmatically. The answer is different on each OS. The M0 milestone includes feasibility probes that evaluate each viable approach before feature work begins.
+
+##### Linux Options
+
+| Approach                                 | How it works                                                                                                                                           | Evaluation                                                                                                                                                                        |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Nested Wayland compositor** (selected) | Run a headless sway instance (`WLR_BACKENDS=headless`) as a subprocess. No second OS user or login required. AT-SPI bus can be private per compositor. | **Best option.** Zero-touch, no elevated privileges, full isolation, works identically headless and with a display. Already proven in KDE CI and Agent Harbor browser automation. |
+| Nested X11 server (Xvfb/Xephyr)          | Run a nested X11 server.                                                                                                                               | Viable fallback but Wayland is the primary target. X11 lacks per-compositor clipboard isolation without extra work.                                                               |
+| Second OS user + login                   | Create a second Linux user and use `loginctl` or `systemd-run --user` to get a session.                                                                | Unnecessary complexity — the nested compositor approach is strictly superior for Linux.                                                                                           |
+
+##### macOS Options
+
+| Approach                                                        | How it works                                                                                                                                                                   | Evaluation                                                                                                                                                                                          |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Apple Remote Management virtual-display** (primary candidate) | Enable Remote Management, initiate a localhost ARD connection authenticating as `agent-harbor` with "Connect to a virtual display." macOS creates a real Aqua desktop session. | **Most promising public-API path.** Creates a genuine interactive session. Caveats: enablement may require MDM since macOS 12.1; session persistence after disconnect needs probe. Evaluated in M0. |
+| **Fast User Switching — manual one-time login** (fallback)      | User does Switch User → log in as `agent-harbor` → switch back. Session persists indefinitely while logged in. `launchctl asuser`/`bootstrap` manage services.                 | **Reliable but not zero-touch.** Requires one manual step at first use. Acceptable fallback if ARD proves unviable.                                                                                 |
+| `CGSCreateLoginSession` (private API)                           | Calls a private CoreGraphics API to create a background login session.                                                                                                         | **Rejected.** Private API, may break across macOS versions, not App Store compatible, no documentation.                                                                                             |
+| `launchctl asuser <uid>` alone                                  | Execute commands in an existing user's bootstrap context.                                                                                                                      | **Insufficient.** Does not create a GUI session — only works after one already exists.                                                                                                              |
+| VNC/Screen Sharing localhost session                            | Use macOS built-in Screen Sharing to create a virtual display session.                                                                                                         | **Worth probing alongside ARD.** Uses the same underlying mechanism. May be simpler to automate via `open vnc://localhost` or the Screen Sharing framework. Evaluated in M0.                        |
+| Headless Quartz compositor                                      | Attempt to run a headless compositor similar to Linux's approach.                                                                                                              | **Not feasible.** macOS has no supported mechanism for user-space Quartz compositor instances.                                                                                                      |
+
+##### Windows Options
+
+| Approach                                           | How it works                                                                                                                   | Evaluation                                                                                                                                                                        |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **RDP logon** (primary candidate)                  | Initiate a localhost RDP session for `agent-harbor`. Each RDP session gets its own session ID and interactive `WinSta0`.       | **Best option on supported editions.** Creates a genuinely isolated interactive desktop. Requires Pro/Enterprise/Server — Windows Home is not an RDP host. Evaluated in M0.       |
+| **`CreateProcessAsUser` + `LogonUser`** (fallback) | Get a primary token via `LogonUser`, launch a process with `CreateProcessAsUser` targeting `winsta0\default` with proper ACLs. | **Partially viable.** Can launch interactive UI, but by default uses a noninteractive window station. Full session parity with RDP is conditional. Evaluated in M0 alongside RDP. |
+| `CreateProcessWithLogonW`                          | Authenticate and launch directly. Simpler API than LogonUser + CreateProcessAsUser.                                            | **Worth probing.** Same fundamental limitations regarding window station interactivity.                                                                                           |
+| Automatic logon + logon-triggered scheduled task   | Configure `agent-harbor` for automatic logon and use a scheduled task triggered at logon to bootstrap the session.             | **Viable for managed images.** Less dynamic than RDP — requires image pre-configuration. Good for CI/executor fleets.                                                             |
+| Fast User Switching (manual)                       | User switches to `agent-harbor` at the Windows lock screen.                                                                    | **Fallback of last resort.** Disrupts user session on Windows Home (only one interactive session). On Pro/Enterprise, equivalent to RDP but manual.                               |
+
 #### Linux: Nested Wayland Compositor
+
+Version 1 Linux support is defined only for Agent Harbor managed Wayland sessions running in the bundled sway/wlroots compositor. This removes the unresolved compositor-fragmentation problem from the core path. GNOME/KWin host-session automation is explicitly deferred.
+
+Linux supports both `current_user` and `isolated_executor_session` modes in version 1 because the isolated session is created on demand with a nested sway compositor. No second OS login is needed — first-use session creation is **fully automated and zero-touch**.
 
 On Linux, each agent session runs in its own nested Wayland compositor (sway with `WLR_BACKENDS=headless`). This requires no elevated privileges and provides full isolation:
 
@@ -268,32 +314,58 @@ WAYLAND_DISPLAY=wayland-0 sway -Sagent-session-1 &
 WAYLAND_DISPLAY=agent-session-1 firefox &
 ```
 
-#### macOS: Fast User Switching
+#### macOS: Managed Executor Sessions
 
-On macOS, agent sessions use a dedicated `agent-harbor` user account with Fast User Switching:
+macOS supports `current_user` mode everywhere. `isolated_executor_session` mode is supported only on managed executor images that are provisioned specifically for Agent Harbor.
 
-- The user's session remains fully active and undisrupted — their apps continue running normally.
-- The agent session runs in parallel with its own independent desktop environment.
-- Processes are launched in the agent's session via `launchctl asuser <UID>`.
-- Account creation is automated via `sysadminctl`:
-  ```bash
-  sysadminctl -addUser agent-harbor -fullName "Agent Harbor" -password - -shell /bin/zsh
-  ```
+##### Session Creation Primitive
 
-**Limitation**: While Fast User Switching preserves the user's session, the exact mechanism for programmatically creating and activating a background GUI session (without briefly showing the login screen) needs further investigation. `CGSCreateLoginSession` is a private API. The practical approach may be to create the user account once during Agent Harbor setup and use `launchctl asuser` for process management within that session.
+The hard problem on macOS is _creating_ a second logged-in interactive desktop session. Apple's `launchctl` GUI/login domains (`gui/<uid>`, `login/<asid>`) are tied to an already-existing GUI login — `launchctl asuser` executes in an existing user's bootstrap context but does not create a GUI login session. Private APIs such as `CGSCreateLoginSession` are not used.
 
-#### Windows: Separate User Account + Desktop Session
+The primary session creation path for managed executors is **Apple Remote Management virtual-display login**. When Remote Management is enabled and a connection authenticates as a different user with "Connect to a virtual display," macOS creates a real interactive Aqua desktop session for that user while the primary user's session continues undisrupted. This is documented Apple behavior and does not require private APIs.
 
-On Windows, agent sessions use a dedicated `agent-harbor` user account:
+The session creation flow on managed executor images is:
 
-- Account creation is automated via PowerShell:
-  ```powershell
-  New-LocalUser -Name "agent-harbor" -Password $SecurePassword -FullName "Agent Harbor"
-  ```
-- **Windows Pro/Enterprise/Server**: The agent session can run as a concurrent RDP session or via `CreateProcessAsUser` with a separate Window Station/Desktop.
-- **Windows Home**: Only one interactive user session at a time. The agent must run in a background Window Station (`CreateProcessAsUser` with `winsta0\default` targeting the agent's session). This provides process isolation but may limit GUI interaction for applications that require an interactive desktop.
+1. The `agent-harbor` account is created during image provisioning.
+2. Remote Management is enabled on the managed image (via MDM or `kickstart` where supported).
+3. Agent Harbor initiates a localhost Apple Remote Management session authenticated as `agent-harbor`, requesting a virtual display.
+4. macOS creates an interactive Aqua session for `agent-harbor` with its own `gui/<uid>` domain.
+5. A per-user LaunchAgent inside the `agent-harbor` account starts the Agent Harbor bridge service and publishes a heartbeat.
+6. Once the session exists, `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>` are used for ongoing service management.
+7. RustDesk is attached to that session for user-facing remote intervention.
 
-**Limitation**: Windows Home does not support concurrent interactive desktop sessions. RDP loopback (`mstsc /v:localhost`) causes the current user to be disconnected on non-Server editions. The `CreateProcessAsUser` approach with separate Window Stations provides isolation but needs verification for full GUI automation capability.
+The session persists as long as the `agent-harbor` account remains logged in (even when switched out). Whether the Remote Management connection must stay attached for the session to persist is validated by an early feasibility probe (see milestones).
+
+##### First-Use Experience
+
+- **Managed executor images**: Fully automated — the image is pre-provisioned with Remote Management enabled and the `agent-harbor` account.
+- **Unmanaged local macOS hosts**: Zero-touch isolated session creation is **not a supported v1 guarantee**. On general-purpose local macOS hosts, version 1 support is `current_user` mode only. Since macOS 12.1, full Remote Management enablement is not fully scriptable with `kickstart` — Apple points to MDM for managed enablement.
+
+> **Note:** If the Apple Remote Management virtual-display approach proves unviable or too restrictive for the target macOS versions, the fallback is requiring a one-time manual Fast User Switching login for the `agent-harbor` account, after which Agent Harbor can keep targeting that still-logged-in session. This is validated by the M0 feasibility probes.
+
+#### Windows: Managed Executor Sessions
+
+Windows supports `current_user` mode on all Windows editions where the selected Appium driver works. `isolated_executor_session` mode is supported only on managed Windows Pro, Enterprise, or Server executor images.
+
+##### Session Creation Primitive
+
+The primary session creation path is **RDP logon** for the `agent-harbor` account. Each Remote Desktop session gets its own session ID and its own interactive `WinSta0`, providing genuine desktop isolation. This is a stronger foundation than `CreateProcessAsUser` alone, which by default uses a noninteractive window station.
+
+The session creation flow on managed executor images is:
+
+1. The `agent-harbor` local user is created during image provisioning.
+2. Agent Harbor initiates a localhost RDP session authenticated as `agent-harbor`.
+3. Windows creates an interactive desktop session with its own `WinSta0\Default`.
+4. A per-user startup task or Run entry inside the `agent-harbor` account starts the Agent Harbor bridge service.
+5. Automation is launched into that session's interactive desktop.
+6. RustDesk is attached to that session for user-facing remote intervention.
+
+`CreateProcessAsUser` with `LogonUser` remains available as the fallback/bootstrap path. When targeting `winsta0\default` with proper ACLs, it can launch interactive UI processes, but full session parity with RDP-created sessions is conditional and validated by an early feasibility probe (see milestones).
+
+##### First-Use Experience
+
+- **Managed Pro/Enterprise/Server executor images**: Fully automated — RDP host capability is built-in on supported editions.
+- **Windows Home**: Explicitly out of scope for isolated executor sessions in version 1. Windows Home is not a supported Remote Desktop host. If later proven by dedicated tests, it can be added in a new milestone.
 
 #### Agent Harbor Account Setup
 
@@ -301,29 +373,33 @@ On macOS and Windows, Agent Harbor creates a dedicated OS user account (`agent-h
 
 1. **Account creation**: Automated via `sysadminctl` (macOS) or `New-LocalUser` (Windows). Requires admin/elevated privileges — the user is prompted once during setup.
 2. **AgentFS access**: The `agent-harbor` account is granted filesystem permissions to access AgentFS branches created for development tasks, enabling the agent to work on the same codebase across sessions.
-3. **Browser profile sharing**: See [Shared Browser Profiles](#shared-browser-profiles) below.
+3. **Browser profiles**: See [Agent-Owned Browser Profiles](#agent-owned-browser-profiles) below.
 
-### Shared Browser Profiles
+### Agent-Owned Browser Profiles
 
-Agent browser profiles must be accessible from both the user's account and the `agent-harbor` account. This is complicated by Chromium's per-user cookie encryption:
+Cross-account browser profile sharing is removed from the core design. Sharing a browser profile created by one OS account with another OS account conflicts with per-user Keychain/DPAPI encryption on macOS and Windows and is not a reliable core design.
 
-| Platform | Encryption                       | Key Scope                 |
-| -------- | -------------------------------- | ------------------------- |
-| Linux    | GNOME Keyring / KWallet          | Per-user keyring          |
-| macOS    | Keychain ("Chrome Safe Storage") | Per-user Keychain         |
-| Windows  | DPAPI + App-Bound encryption     | Per-user DPAPI master key |
+Each desktop session uses profiles owned by the OS account that runs that session. For isolated macOS and Windows sessions, the `agent-harbor` account owns its own Chromium/Electron profile store.
 
-On all platforms, cookie encryption keys are tied to the OS user account. A browser profile created by user A cannot have its cookies decrypted by user B.
+#### Authentication Acquisition
 
-#### Approach: Shared Encryption Context
+When an agent-owned browser profile needs authentication, the user authenticates inside that exact agent-owned session through the existing remote-intervention mechanism (RustDesk). No cookie export, DPAPI transfer, or Keychain sharing is required for the core system.
 
-The recommended approach is to ensure both accounts use the same encryption context for browser profiles:
+#### Login Continuation Contract
 
-- **Linux**: Store profiles in a shared location (e.g., `/opt/agent-harbor/profiles/`) and configure both the user's and agent's Electron/Chromium instances to use the same keyring. Alternatively, use `--password-store=basic` for agent-managed profiles (the "peanuts" hardcoded key fallback) — this is acceptable because these profiles are specifically for automation, not for storing the user's personal credentials. The profiles are already protected by filesystem permissions.
-- **macOS**: The most practical approach is to perform authentication in the user's session and export the required cookies/tokens to a format the agent session can consume. Alternatively, share a Keychain item between the two accounts using Keychain Access Groups.
-- **Windows**: Similar to macOS — authenticate in the user's session and transfer tokens. DPAPI keys cannot be shared across accounts without domain-level backup keys.
+The automation system supports a login-continuation workflow:
 
-The exact mechanism for each platform requires further prototyping to determine the best balance of security and usability. See [Agent-Browser-Profiles](../Agent%20Browsers/Agent-Browser-Profiles.md) for the existing profile convention.
+1. The agent opens the target site in the agent-owned browser profile.
+2. The site requires authentication — the agent pauses and requests user intervention.
+3. The user connects via RustDesk to the agent's session and completes the login.
+4. The user disconnects and automation resumes in the same session without restart.
+5. The authenticated state persists in the agent-owned profile for subsequent runs.
+
+#### Optional Linux Convenience Path
+
+Linux may add an optional machine-local automation profile store using `--password-store=basic` for agent-managed automation profiles. This is a convenience feature only and is not part of the required cross-platform contract.
+
+See [Agent-Browser-Profiles](../Agent%20Browsers/Agent-Browser-Profiles.md) for the existing profile convention.
 
 ### Session Recording
 
@@ -351,84 +427,57 @@ WAYLAND_DISPLAY=agent-session-1 wf-recorder -c h264_vaapi -f /path/to/recording.
 
 ### Remote Desktop Access
 
-When the user needs to intervene in an agent's desktop session (e.g., to complete authentication, solve CAPTCHAs, or debug automation issues), Agent Harbor provides low-latency remote desktop access via a forked version of [RustDesk](https://github.com/rustdesk/rustdesk).
+When the user needs to intervene in an agent's desktop session (e.g., to complete authentication, solve CAPTCHAs, or debug automation issues), Agent Harbor provides remote desktop access via upstream [RustDesk](https://github.com/rustdesk/rustdesk).
 
-#### Why a RustDesk Fork
+**Important distinction**: RustDesk is the _remote access/viewer_ layer — it attaches to an already-existing desktop session. Session _creation_ is handled by platform-native primitives: nested Wayland compositor on Linux, Apple Remote Management virtual-display login on macOS, and RDP logon on Windows. See [Isolated Agent Desktop Sessions](#isolated-agent-desktop-sessions) for the session creation model per platform.
 
-RustDesk is the best starting point because it is:
+#### RustDesk Baseline Policy
 
-- **Open source** (AGPL-3.0) — can be forked into a separate public repository.
+Upstream RustDesk is the primary remote-desktop implementation from the first remote-intervention milestone. A fork is not required for the initial release.
+
+The normative requirements are:
+
+- Self-hosted RustDesk server components managed by Agent Harbor in tests and deployments.
+- Browser access through the RustDesk web client.
+- Scripted client configuration using generated config strings or equivalent non-interactive config injection.
+- A provider-neutral Agent Harbor remote-view API so a later fork or alternate provider can be added without changing higher layers.
+
+RustDesk is chosen because it is:
+
+- **Open source** (AGPL-3.0).
 - **Cross-platform** — Linux, macOS, and Windows host and client.
 - **Browser client** — Web Client V2 provides HTML5 access embeddable in Agent Harbor's WebUI, unlike Sunshine/Moonlight which have no browser client.
 - **Self-hosted** — no dependency on external services.
 - **Rust-native** — aligns with Agent Harbor's technology stack.
 
-RustDesk's standard pipeline achieves ~30–50ms latency on LAN (DXGI capture → H.264/H.265 hardware encode → custom UDP transport → hardware decode → render). This is acceptable for initial use but can be significantly improved for same-machine scenarios.
+#### Fork Policy
 
-The fork (`agent-harbor-rustdesk` or similar) will be maintained as a separate public repository under AGPL, incorporating techniques from higher-performance projects (Parsec, Sunshine, Wolf) and same-machine optimizations.
+A RustDesk fork becomes justified only if the provider-neutral contract suite exposes blocking gaps in upstream RustDesk for Agent Harbor's use case. Performance optimizations and same-machine transports are post-baseline improvements, not prerequisites.
 
-#### Planned Improvements Over Upstream RustDesk
+#### Future Improvements (Post-Baseline)
+
+The following optimizations are planned for after the baseline RustDesk integration is proven:
 
 **Zero-copy GPU pipeline** (from Parsec/Sunshine/Wolf):
 
-- Parsec achieves ~7ms total LAN latency by keeping frames in GPU VRAM throughout the pipeline: DXGI capture → GPU color conversion (pixel shaders, not CPU) → hardware encode with direct vendor APIs (not FFmpeg wrappers). RustDesk currently does CPU-side YUV conversion and uses FFmpeg for hardware encoding.
-- [Wolf](https://github.com/games-on-whales/wolf) demonstrates zero-copy DMA-BUF passing from Wayland compositor to hardware encoder on Linux.
+- Parsec achieves ~7ms total LAN latency by keeping frames in GPU VRAM throughout the pipeline. [Wolf](https://github.com/games-on-whales/wolf) demonstrates zero-copy DMA-BUF passing from Wayland compositor to hardware encoder on Linux.
 
-**Custom congestion control** (from Parsec BUD):
+**Same-machine local transport**:
 
-- Parsec's BUD protocol (UDP + DTLS 1.2) uses a custom congestion control algorithm tuned for interactive video over 3 years of data collection. RustDesk's networking is simpler.
+- Linux: DMA-BUF zero-copy from the agent's nested Wayland compositor to the viewer via Unix domain socket.
+- macOS/Windows: Shared memory transport bypassing the encode/decode pipeline.
 
-#### Same-Machine Local Transport
-
-When the agent session and the user's viewer are on the **same physical machine** (the common case for Agent Harbor), the entire encode → network → decode pipeline is unnecessary. The fork implements a local transport mode that bypasses it:
-
-**Linux — DMA-BUF zero-copy (best case)**:
-
-The agent's nested Wayland compositor exposes framebuffers via `ext-image-copy-capture` (or `wlr-screencopy`). DMA-BUF file descriptors are passed to the viewer process over a Unix domain socket. The viewer imports them directly as GPU textures via `EGL_EXT_image_dma_buf_import` — no encoding, no decoding, no CPU involvement. Sub-5ms latency.
-
-```
-Agent's compositor                        Viewer (Electron/WebUI)
-─────────────────                         ──────────────────────
-ext-image-copy-capture
-  → DMA-BUF fd ──(Unix socket)──→ Import as EGL image
-                                          → Render as GL texture
-```
-
-DMA-BUF fd passing works across user boundaries (the fd is transferred by the kernel, not the user session).
-
-**Cross-platform — Shared memory**:
-
-For macOS and Windows (or Linux without DMA-BUF support), the agent's screen capture writes raw pixels to a shared memory region. The viewer reads and renders directly. One CPU copy, no encoding/decoding.
-
-- **Linux**: `memfd_create()` + fd passing, or `shm_open()` + `mmap()`
-- **macOS**: `shm_open()` or Mach shared memory (`mach_vm_map`)
-- **Windows**: `CreateFileMapping` + `MapViewOfFile` (named shared memory sections)
-
-At 1920×1080×4 bytes = ~8 MB/frame, even at 60fps (~480 MB/s) this is well within shared memory bandwidth. Optional LZ4 compression (operating at ~5 GB/s) can reduce this to ~100 MB/s with negligible CPU cost.
-
-**Fallback — standard RustDesk pipeline**:
-
-For truly remote connections (agent running on a different machine), the standard RustDesk encode → network → decode pipeline is used.
-
-**Transport selection** is automatic:
-
-1. Same machine detected → DMA-BUF (Linux) or shared memory (macOS/Windows)
-2. Same LAN → standard pipeline with hardware encoding
-3. Remote → standard pipeline with adaptive bitrate
+**Custom congestion control**: Tuned for interactive video (inspired by Parsec's BUD protocol).
 
 #### Browser Integration
 
-RustDesk's Web Client V2 is embedded in Agent Harbor's WebUI for browser-based access. For same-machine local transport, the Electron app can render shared-memory or DMA-BUF frames directly in a `<canvas>` element via its GPU process, bypassing the web client entirely for lower latency.
+RustDesk's Web Client V2 is embedded in Agent Harbor's WebUI for browser-based access.
 
-#### Fallback: VNC + noVNC
+#### Diagnostic Fallback: VNC + noVNC
 
-For environments where RustDesk cannot be used (e.g., minimal server installs without GPU), the existing VNC/noVNC infrastructure from browser automation serves as a fallback:
+VNC/noVNC is downgraded to a **Linux-only diagnostic fallback**. It is no longer the primary first-version user-intervention path.
 
-- **Linux**: wayvnc attaches to the agent's wlroots compositor.
-- **Windows**: TightVNC or UltraVNC in the agent's session.
-- **macOS**: Built-in Screen Sharing.
-
-noVNC (browser-based WebSocket client) provides access through Agent Harbor's WebUI.
+- **Linux**: wayvnc attaches to the agent's wlroots compositor for diagnostic use.
 
 See [Browser-Automation — User Intervention](Browser-Automation/README.md#user-intervention--remote-display) for the existing remote display infrastructure.
 
@@ -447,9 +496,9 @@ See [Browser-Automation — User Intervention](Browser-Automation/README.md#user
 - **Accessibility**: NSAccessibility protocol. Supported by all AppKit and SwiftUI applications.
 - **Input simulation**: CGEvent API.
 
-#### Windows: WinAppDriver / windows Driver
+#### Windows: NovaWindows / windows Driver
 
-- **Driver**: Appium's `windows` driver (successor to Microsoft's WinAppDriver).
+- **Driver**: NovaWindows Appium driver by default; Appium Windows Driver compatibility remains optional for environments that already depend on it.
 - **Accessibility**: UI Automation (UIA). Supported by WPF, WinForms, UWP, Win32, and Electron applications.
 - **Input simulation**: SendInput API.
 
@@ -484,13 +533,14 @@ Computer use functionality is split into **bundled components** (shipped with Ag
 
 These components are npm packages managed as part of Agent Harbor's Electron app. Their versions are pinned for consistency across installations.
 
-| Component                                                                     | License      | Purpose                             |
-| ----------------------------------------------------------------------------- | ------------ | ----------------------------------- |
-| [Appium](https://github.com/appium/appium) server                             | Apache-2.0   | Core automation engine              |
-| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)            | Apache-2.0   | macOS desktop automation            |
-| [Appium windows driver](https://github.com/appium/appium-windows-driver)      | Apache-2.0   | Windows desktop automation          |
-| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi) | BSD-3-Clause | Linux desktop automation via AT-SPI |
-| Node.js runtime                                                               | MIT          | Bundled via Electron                |
+| Component                                                                     | License      | Purpose                              |
+| ----------------------------------------------------------------------------- | ------------ | ------------------------------------ |
+| [Appium](https://github.com/appium/appium) server                             | Apache-2.0   | Core automation engine               |
+| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)            | Apache-2.0   | macOS desktop automation             |
+| [NovaWindows Appium driver](https://github.com/nicedash/nova-windows-driver)  | Apache-2.0   | Windows desktop automation (default) |
+| [Appium windows driver](https://github.com/appium/appium-windows-driver)      | Apache-2.0   | Windows desktop automation (compat)  |
+| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi) | BSD-3-Clause | Linux desktop automation via AT-SPI  |
+| Node.js runtime                                                               | MIT          | Bundled via Electron                 |
 
 All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
 
@@ -502,20 +552,21 @@ These components must be pre-installed on the system. Agent Harbor detects their
 
 ##### Core (required for `ah use desktop`)
 
-| Component   | Platform | Pre-installed?                      | Install command                                                        | Purpose                                         |
-| ----------- | -------- | ----------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------- |
-| sway        | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`             | Nested Wayland compositor for agent sessions    |
-| FFmpeg      | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg` | Session recording (H.264 encoding)              |
-| wf-recorder | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                    | Wayland session recording (uses wlr-screencopy) |
+| Component   | Platform | Pre-installed?                      | Install command                                                                     | Purpose                                         |
+| ----------- | -------- | ----------------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------- |
+| sway        | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`                          | Nested Wayland compositor for agent sessions    |
+| FFmpeg      | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg`              | Session recording (H.264 encoding)              |
+| wf-recorder | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                                 | Wayland session recording (uses wlr-screencopy) |
+| Tesseract   | All      | No                                  | `apt install tesseract-ocr` / `brew install tesseract` / `winget install tesseract` | OCR fallback (`eng` model, version 1)           |
 
 ##### Remote Desktop
 
-| Component                               | Platform | License  | Bundled? | Purpose                                        |
-| --------------------------------------- | -------- | -------- | -------- | ---------------------------------------------- |
-| RustDesk fork (`agent-harbor-rustdesk`) | All      | AGPL-3.0 | **Yes**  | Low-latency remote desktop with browser client |
-| wayvnc                                  | Linux    | ISC      | No       | VNC fallback for agent session access          |
+| Component                                                   | Platform | License  | Bundled? | Purpose                              |
+| ----------------------------------------------------------- | -------- | -------- | -------- | ------------------------------------ |
+| [RustDesk](https://github.com/rustdesk/rustdesk) (upstream) | All      | AGPL-3.0 | **Yes**  | Remote desktop with browser client   |
+| wayvnc                                                      | Linux    | ISC      | No       | VNC diagnostic fallback (Linux only) |
 
-The RustDesk fork is maintained as a **separate public repository** under AGPL-3.0. Bundling the binary is permitted because the full source code is publicly available in the fork repository — this satisfies AGPL's source distribution requirement. The fork binary is included in Agent Harbor's platform packages alongside the main binaries. Agent Harbor launches it as a subprocess.
+Upstream RustDesk is used directly — no fork is required for version 1. The binary is bundled and Agent Harbor manages self-hosted RustDesk server components. A provider-neutral remote-view API ensures a later fork or alternate provider can be added without changing higher layers.
 
 ##### Accessibility Testing (optional — see [Accessibility-Testing](Accessibility-Testing.md))
 
@@ -523,21 +574,23 @@ The RustDesk fork is maintained as a **separate public repository** under AGPL-3
 | ----------------- | -------- | ------------------- | -------------------- | -------------------------------------------------------------------------------------------- |
 | Orca              | Linux    | Yes (GNOME distros) | GPL-2.0+             | `apt install orca`                                                                           |
 | speech-dispatcher | Linux    | Yes (with Orca)     | GPL-2.0+ / LGPL-2.1+ | `apt install speech-dispatcher`                                                              |
-| NVDA              | Windows  | No                  | GPL-2.0+             | Download from [nvaccess.org](https://www.nvaccess.org/download/), portable version available |
+| NVDA (≥ 2025.3)   | Windows  | No                  | GPL-2.0+             | Download from [nvaccess.org](https://www.nvaccess.org/download/), portable version available |
 | VoiceOver         | macOS    | **Always**          | Proprietary (Apple)  | Built-in, enable via System Settings                                                         |
 
 Screen readers are **never bundled** — they are GPL-licensed system software. Agent Harbor detects their presence and enables accessibility testing tools (`desktop_sr_*`) only when a screen reader is available. On macOS, VoiceOver is always available. On Linux, Orca is pre-installed on most desktop distributions. On Windows, the user must install NVDA separately (the portable version requires no admin privileges).
 
 #### Feature Availability by Platform
 
-| Feature                     | Linux                        | macOS                        | Windows                 |
-| --------------------------- | ---------------------------- | ---------------------------- | ----------------------- |
-| Desktop automation (Appium) | Available                    | Available                    | Available               |
-| Nested agent sessions       | sway (bundled or system)     | Fast User Switching          | Separate user account   |
-| Session recording           | wf-recorder / FFmpeg         | FFmpeg                       | FFmpeg                  |
-| Remote desktop              | RustDesk fork (bundled)      | RustDesk fork (bundled)      | RustDesk fork (bundled) |
-| VNC fallback                | wayvnc (optional)            | Built-in Screen Sharing      | TightVNC (optional)     |
-| Accessibility testing       | Orca (usually pre-installed) | VoiceOver (always available) | NVDA (user installs)    |
+| Feature                       | Linux                       | macOS                                                      | Windows                                                 |
+| ----------------------------- | --------------------------- | ---------------------------------------------------------- | ------------------------------------------------------- |
+| Current-user automation       | Yes                         | Yes                                                        | Yes                                                     |
+| Isolated executor session     | Yes (nested sway on demand) | Yes, managed executor images only                          | Yes, managed Pro/Enterprise/Server executor images only |
+| Screenshot / recording        | Yes                         | Yes, only on managed-permission images for unattended runs | Yes                                                     |
+| RustDesk remote intervention  | Yes                         | Yes                                                        | Yes                                                     |
+| VNC diagnostic fallback       | wayvnc (optional)           | —                                                          | —                                                       |
+| Screen-reader assertions      | Yes (Orca)                  | Yes, custom voice on 14.5+ / notification fallback older   | Yes, NVDA 2025.3+                                       |
+| OCR fallback                  | Tesseract `eng`             | Tesseract `eng`                                            | Tesseract `eng`                                         |
+| Cross-account profile sharing | Not required                | Not required                                               | Not required                                            |
 
 #### Install Script Integration
 
@@ -572,15 +625,52 @@ Checking system dependencies...
     Screen reader testing: enabled
 ```
 
-### Open Questions
+### Permissions and Provisioning
 
-- **Appium driver quality**: Evaluate the Selenium AT-SPI driver's coverage for common Linux toolkits (GTK, Qt, Electron). If it has significant gaps, plan contributions to the driver rather than building alternatives.
-- **Wayland input simulation**: The Wayland input story is fragmented (libei, gnome-ponytail-daemon, KDE EIS). Determine which compositors need to be supported and what the minimum viable approach is. The Selenium AT-SPI driver may already handle this.
-- **macOS background sessions**: Verify whether `launchctl asuser` can reliably run GUI applications in the agent's session without the user seeing a brief flash of the login screen. Investigate `CGSCreateLoginSession` (private API) or alternative approaches.
-- **Windows Home limitations**: Determine whether `CreateProcessAsUser` with a separate Window Station provides sufficient GUI automation capability on Windows Home, or whether Pro/Enterprise is effectively required.
-- **RustDesk fork scope**: Determine the initial set of improvements for the fork. The local transport mode (DMA-BUF / shared memory) is the highest-value optimization. Zero-copy GPU pipeline improvements can follow.
-- **Cookie sharing**: Prototype the shared encryption context approach on each platform. Determine whether `--password-store=basic` is acceptable for Linux agent profiles, and what the cleanest macOS/Windows approaches are.
-- **OCR engine**: If OCR fallback is needed, select an engine (Tesseract, RapidOCR, or platform-native APIs like Apple Vision).
+#### No Manual Steps in the Implementation Plan
+
+The implementation plan must not require a human to click system permission prompts, log into test services, or hand-configure executor machines. All milestones use managed fixture apps and managed executor images.
+
+#### macOS Permission Policy
+
+- Use PPPC profiles for services that remain policy-manageable, such as `PostEvent`, where allowed by the target OS release.
+- Do not rely on PPPC to grant Screen Recording / Screen Capture. Instead, macOS screenshot and recording tests run only on managed executor images where the permission is already present for the signed Agent Harbor bundle identity.
+- Treat the managed executor image as a versioned infrastructure artifact consumed by the coding agent. The coding agent never performs a manual approval step during implementation.
+
+#### Signed Bundle Identity
+
+All macOS helpers that need stable permissions use one stable bundle identifier and one stable code-signing identity for CI and executor images. The image build pipeline installs that signed bundle before any automated tests run.
+
+#### RustDesk and Screen-Capture Permissions
+
+RustDesk host-side screen capture and Agent Harbor screenshot/recording on macOS use the same managed-permission image model. If the permission is absent, `doctor --json` must report the feature as unavailable and all dependent commands must fail with a precise machine-readable reason.
+
+### OCR Engine
+
+Tesseract `eng` is the OCR engine for version 1 on all supported platforms. Tesseract is chosen for deterministic packaging, repeatable CI behavior, and simple fixture-based assertions. Platform-native OCR (e.g., Apple Vision) remains future work.
+
+### Testing Policy
+
+Every milestone must be testable with fully automated integration tests. No milestone may require:
+
+- Manual permission approval.
+- Manual login to third-party services.
+- Interactive selection of test fixtures.
+- Unscripted runner preparation.
+
+Managed executor images and fixture apps are part of the test substrate and must be created, versioned, and selected by code.
+
+### Resolved Questions
+
+The following questions from earlier drafts have been resolved:
+
+- **Appium version and driver policy**: Appium 3 pinned, with a thin driver-adapter layer. See [Appium as the Automation Engine](#appium-as-the-automation-engine).
+- **Wayland input simulation**: Scoped to Agent Harbor managed sway sessions only. GNOME/KWin host-session automation deferred.
+- **macOS background sessions**: Resolved as managed executor model using Apple Remote Management virtual-display login as the session creation primitive, with `launchctl` for ongoing management. No private APIs. Zero-touch isolated sessions are not guaranteed on unmanaged local macOS. See [macOS: Managed Executor Sessions](#macos-managed-executor-sessions).
+- **Windows Home limitations**: Windows Home is out of scope for isolated executor sessions in version 1. See [Windows: Managed Executor Sessions](#windows-managed-executor-sessions).
+- **RustDesk fork scope**: No fork required for version 1. Upstream RustDesk is the baseline. See [RustDesk Baseline Policy](#rustdesk-baseline-policy).
+- **Cookie/profile sharing**: Replaced with agent-owned profiles. No cross-account sharing required. See [Agent-Owned Browser Profiles](#agent-owned-browser-profiles).
+- **OCR engine**: Tesseract `eng` for version 1. See [OCR Engine](#ocr-engine).
 
 ### Related Specifications
 

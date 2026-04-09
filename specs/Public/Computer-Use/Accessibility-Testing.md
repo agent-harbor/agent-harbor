@@ -25,7 +25,7 @@ This is a distinct capability from structural accessibility tree inspection. The
 
 The fundamental challenge is that screen readers produce _audio_ output (speech synthesis). We need the _text_ that would be spoken, without actually synthesizing audio. Each platform offers different mechanisms:
 
-#### Linux: Speech-Dispatcher Text Tap
+#### Linux: Speech-Dispatcher Output Module
 
 Orca speaks through [speech-dispatcher](https://github.com/brailcom/speechd), a daemon that routes text to speech synthesizers (espeak, Festival, Piper, etc.) via the SSIP protocol. The architecture is:
 
@@ -33,24 +33,16 @@ Orca speaks through [speech-dispatcher](https://github.com/brailcom/speechd), a 
 Orca → speech-dispatcher (SSIP) → output module (espeak/festival/...) → audio
 ```
 
-**Our approach**: Insert a custom output module that captures the text _instead of_ (or _in addition to_) synthesizing audio.
-
-Speech-dispatcher's "generic" module architecture makes this straightforward. A generic module configuration receives the text to speak as `$DATA` and passes it to a shell command. We create a module that writes to a pipe or Unix socket instead of invoking a TTS engine:
-
-```ini
-# /etc/speech-dispatcher/modules/agent-harbor-tap.conf
-GenericExecuteSynth "echo '$DATA' >> /run/agent-harbor/speech-output.pipe"
-GenericCmdDependency "echo"
-```
-
-Alternatively, a more robust approach uses a custom C/Python output module linked against `libspeechd_module` that writes SSML-annotated text to a structured stream (NDJSON over Unix socket), preserving:
+**Production path**: A real speech-dispatcher output module that streams NDJSON over a Unix socket. This module is linked against `libspeechd_module` and writes structured utterance data preserving:
 
 - The text content (what would be spoken)
-- SSML markup (emphasis, pauses, pitch changes)
+- SSML markup (emphasis, pauses, pitch changes) — optional metadata
 - Speech priority (message, text, notification, progress)
 - Language and voice metadata
 
-**Configuration**: Orca is configured to use our tap module as its output module, either exclusively (no audio) or alongside a real TTS engine (agent hears text, user hears speech if headless debugging is needed).
+**Developer fallback only**: The generic shell-command module (`GenericExecuteSynth`) is allowed only as a developer debug fallback, not as the production capture path.
+
+**Configuration**: Orca is configured to use our tap module as its output module, either exclusively (no audio) or alongside a real TTS engine.
 
 ```bash
 # Run Orca with our custom speech output module
@@ -58,13 +50,13 @@ speech-dispatcher -m agent-harbor-tap
 orca --replace --speech-system=speechdispatcherfactory
 ```
 
-**Spiel alternative**: Orca also supports [Spiel](https://project-spiel.org/), a newer speech synthesis system. Spiel may offer cleaner interception points as it matures.
-
 #### Windows: NVDA Extension Points
 
 NVDA (Python-based, open source) has a well-documented extension point system for intercepting speech before it reaches the synthesizer.
 
-**Primary mechanism**: The `speech.extensions.pre_speech` extension point receives speech sequences before they are sent to the TTS engine. This is the same mechanism used by the [Speech Logger add-on](https://github.com/opensourcesys/speechLogger).
+**Production path**: The `speech.extensions.pre_speech` extension point receives speech sequences before they are sent to the TTS engine. This is the same mechanism used by the [Speech Logger add-on](https://github.com/opensourcesys/speechLogger).
+
+The minimum supported NVDA version for Agent Harbor accessibility testing is **2025.3** or later. Older NVDA versions are unsupported for the production contract — no monkey-patching fallback is provided.
 
 ```python
 # NVDA add-on: capture speech as text
@@ -77,33 +69,52 @@ def on_speech(speechSequence, **kwargs):
 pre_speech.register(on_speech)
 ```
 
-**Fallback mechanism**: For older NVDA versions without `pre_speech`, monkey-patch `speech.speech.speak` and `SpeechWithoutPauses.speakWithoutPauses` — wrapping them to capture text before delegating to the original function. This is the approach used by Speech Logger for backward compatibility.
-
 **No audio needed**: NVDA can be configured with a "no speech" synthesizer while still processing all accessibility events and generating speech sequences. The extension point fires regardless of whether audio is actually produced.
 
 **Delivery**: The captured text is written to a named pipe (`\\.\pipe\agent-harbor-speech`) or a local TCP socket, which the Agent Harbor MCP server reads and delivers to the agent.
 
-#### macOS: VoiceOver Notification Capture
+#### macOS: VoiceOver Custom Speech Provider
 
-VoiceOver is less open than Orca or NVDA. The approaches from least to most invasive:
+VoiceOver is less open than Orca or NVDA. The production capture mechanism depends on the macOS version.
 
-1. **Clipboard capture**: VoiceOver supports `Option+Control+Shift+C` to copy the last announcement to the clipboard. An automation script can repeatedly trigger this after each action and read the clipboard. Simple but loses announcements between polls.
+**Production path (macOS 14.5+)**: A custom speech synthesis provider voice registered as a macOS speech synthesis provider. VoiceOver is configured to use this voice. The provider writes structured utterance data to a local IPC channel instead of producing audio. This is the cleanest approach and provides the richest metadata.
 
-2. **Accessibility notifications**: macOS posts `NSAccessibilityAnnouncementRequestedNotification` when VoiceOver would speak. An observer can capture these notifications:
+**Fallback path (older macOS)**: `NSAccessibilityAnnouncementRequestedNotification` as the capture mechanism:
 
-   ```swift
-   NSWorkspace.shared.notificationCenter.addObserver(
-       forName: NSAccessibility.announcementRequestedNotification, ...
-   )
-   ```
+```swift
+NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSAccessibility.announcementRequestedNotification, ...
+)
+```
 
-   This captures announcements without needing VoiceOver to actually run, but may not capture all announcement types.
+This captures announcements without needing VoiceOver to actually produce audio, but may not capture all announcement types.
 
-3. **Audio tap + speech-to-text**: Use Core Audio taps (macOS 14.2+) to capture VoiceOver's audio output, then run speech-to-text on it. This is the most complete capture but adds latency and complexity. The `AudioTee` tool demonstrates this approach.
+**Clipboard capture is development-only** and not part of the production contract.
 
-4. **Custom TTS voice**: Register a custom speech synthesis voice that writes text to a pipe instead of producing audio. VoiceOver can be configured to use this voice. This is the cleanest approach but requires implementing a macOS speech synthesis provider.
+**Audio tap + speech-to-text** is not used — the custom voice and notification approaches provide text directly without the latency and complexity of audio processing.
 
-**Recommended**: Start with approach 1 (clipboard) for prototyping, move to approach 2 (notifications) or 4 (custom voice) for production.
+### Unified Speech Event Schema
+
+All platform speech taps emit events conforming to this normalized schema:
+
+```json
+{
+  "timestamp": "RFC3339 or monotonic timestamp",
+  "text": "normalized spoken text",
+  "kind": "focus|announcement|alert|status|other",
+  "source": "orca|nvda|voiceover",
+  "ssml": "optional",
+  "metadata": {}
+}
+```
+
+`text` is mandatory and is the only field used by portable assertions. `ssml` and richer metadata are optional and may be present only on platforms that expose them naturally.
+
+### Concurrent Operation with Appium
+
+Concurrent Appium automation and screen-reader capture is a **required contract**, not an open question. The system must support both running side by side without missed actions or corrupted speech capture. A dedicated integration test verifies this for each platform (see the milestones file for verification entries).
+
+On Linux, AT-SPI supports multiple consumers, so Orca and Appium can coexist naturally. On Windows, NVDA's extension point mechanism captures speech independently of UI Automation. On macOS, VoiceOver capture operates independently of the Appium Mac2 driver's NSAccessibility usage.
 
 ### MCP Tools for Screen Reader Testing
 
@@ -202,11 +213,11 @@ Parameters: { expected: "*heading*Hello*" }
 Screen reader tests can run in CI using Agent Harbor's isolated desktop sessions:
 
 1. The nested Wayland compositor provides a display for Orca (Linux).
-2. Orca runs with the text-tap output module — no audio hardware needed.
+2. Orca runs with the production speech-dispatcher output module — no audio hardware needed.
 3. The test script uses `desktop_sr_*` tools to navigate and assert.
 4. Results are structured: each assertion produces a pass/fail with the expected vs. actual announcement text.
 
-On Windows CI (with an enrolled executor), the same tests run with NVDA and the Speech Logger extension point. On macOS, with VoiceOver and notification capture.
+On Windows CI (with a managed executor image and NVDA 2025.3+), the same tests run with NVDA and the `pre_speech` extension point. On macOS (with a managed executor image), with VoiceOver and the custom speech synthesis provider voice (or notification fallback on older images).
 
 ### Relationship to Appium
 
@@ -215,15 +226,17 @@ Appium doesn't natively support screen reader testing — it uses the accessibil
 - **Appium**: Drives the application (launch, navigate, interact) via the accessibility tree.
 - **Screen reader tap**: Captures what the screen reader would say during those interactions.
 
-The agent can use both simultaneously — structural queries via Appium for reliable automation, and screen reader capture for accessibility verification.
+The agent uses both simultaneously — structural queries via Appium for reliable automation, and screen reader capture for accessibility verification. Concurrent operation is a required contract verified by dedicated integration tests on each platform.
 
-### Open Questions
+### Resolved Questions
 
-- **Orca module format**: Determine whether a speech-dispatcher generic module (shell command) is sufficient for production use, or whether a proper C/Python output module is needed for reliability and structured output.
-- **VoiceOver capture**: Evaluate which macOS approach (clipboard, notifications, custom voice) is practical to implement and maintain.
-- **Screen reader versions**: NVDA's `pre_speech` extension point requires a recent version. Determine the minimum supported version.
-- **Speech semantics**: Determine how much SSML/speech metadata (pauses, emphasis, pitch) should be captured vs. just the raw text. For accessibility testing, the text content is usually sufficient.
-- **Concurrent operation**: Verify that running a screen reader alongside Appium doesn't cause interference (both use AT-SPI on Linux, which should be fine since AT-SPI supports multiple consumers).
+The following questions from earlier drafts have been resolved:
+
+- **Orca module format**: A real speech-dispatcher output module (not the generic shell-command module) is the production path. See [Linux: Speech-Dispatcher Output Module](#linux-speech-dispatcher-output-module).
+- **VoiceOver capture**: Custom speech synthesis provider voice on macOS 14.5+, notification fallback on older releases. Clipboard capture is development-only. See [macOS: VoiceOver Custom Speech Provider](#macos-voiceover-custom-speech-provider).
+- **Screen reader versions**: NVDA minimum supported version is 2025.3. No monkey-patching fallback for older versions. See [Windows: NVDA Extension Points](#windows-nvda-extension-points).
+- **Speech semantics**: Portable assertions use normalized `text` only. SSML and richer metadata are optional. See [Unified Speech Event Schema](#unified-speech-event-schema).
+- **Concurrent operation**: Required contract — concurrent Appium and screen-reader capture must work without interference. See [Concurrent Operation with Appium](#concurrent-operation-with-appium).
 
 ### References
 
