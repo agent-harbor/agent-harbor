@@ -494,7 +494,7 @@ These components are npm packages managed as part of Agent Harbor's Electron app
 
 All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
 
-The bundled Appium setup installs automatically on first use of `ah use desktop` — no user action required beyond having Agent Harbor installed.
+These npm packages are **pre-bundled at build time** into the Electron app's `node_modules`. They ship as part of the Electron app bundle (macOS `.app`), the platform packages (`.deb`, `.rpm`, etc.), and the Nix closure. No internet connection is required at runtime — `ah use desktop` works offline. Electron's bundled Node.js interpreter (`ELECTRON_RUN_AS_NODE=1`) drives Appium directly, exactly as it already drives Playwright for browser automation.
 
 #### System Dependencies
 
@@ -508,14 +508,14 @@ These components must be pre-installed on the system. Agent Harbor detects their
 | FFmpeg      | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg` | Session recording (H.264 encoding)              |
 | wf-recorder | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                    | Wayland session recording (uses wlr-screencopy) |
 
-##### Remote Desktop (optional)
+##### Remote Desktop
 
-| Component                               | Platform | License  | Install                                   | Purpose                                        |
-| --------------------------------------- | -------- | -------- | ----------------------------------------- | ---------------------------------------------- |
-| RustDesk fork (`agent-harbor-rustdesk`) | All      | AGPL-3.0 | Separate binary download                  | Low-latency remote desktop with browser client |
-| wayvnc                                  | Linux    | ISC      | `apt install wayvnc` / `pacman -S wayvnc` | VNC fallback for agent session access          |
+| Component                               | Platform | License  | Bundled? | Purpose                                        |
+| --------------------------------------- | -------- | -------- | -------- | ---------------------------------------------- |
+| RustDesk fork (`agent-harbor-rustdesk`) | All      | AGPL-3.0 | **Yes**  | Low-latency remote desktop with browser client |
+| wayvnc                                  | Linux    | ISC      | No       | VNC fallback for agent session access          |
 
-The RustDesk fork is maintained as a **separate public repository** under AGPL-3.0. It is distributed as a standalone binary that Agent Harbor launches as a subprocess — process-level isolation avoids AGPL license propagation to Agent Harbor itself.
+The RustDesk fork is maintained as a **separate public repository** under AGPL-3.0. Bundling the binary is permitted because the full source code is publicly available in the fork repository — this satisfies AGPL's source distribution requirement. The fork binary is included in Agent Harbor's platform packages alongside the main binaries. Agent Harbor launches it as a subprocess.
 
 ##### Accessibility Testing (optional — see [Accessibility-Testing](Accessibility-Testing.md))
 
@@ -530,31 +530,30 @@ Screen readers are **never bundled** — they are GPL-licensed system software. 
 
 #### Feature Availability by Platform
 
-| Feature                     | Linux                        | macOS                        | Windows                  |
-| --------------------------- | ---------------------------- | ---------------------------- | ------------------------ |
-| Desktop automation (Appium) | Available                    | Available                    | Available                |
-| Nested agent sessions       | sway (bundled or system)     | Fast User Switching          | Separate user account    |
-| Session recording           | wf-recorder / FFmpeg         | FFmpeg                       | FFmpeg                   |
-| Remote desktop              | RustDesk fork (optional)     | RustDesk fork (optional)     | RustDesk fork (optional) |
-| VNC fallback                | wayvnc (optional)            | Built-in Screen Sharing      | TightVNC (optional)      |
-| Accessibility testing       | Orca (usually pre-installed) | VoiceOver (always available) | NVDA (user installs)     |
+| Feature                     | Linux                        | macOS                        | Windows                 |
+| --------------------------- | ---------------------------- | ---------------------------- | ----------------------- |
+| Desktop automation (Appium) | Available                    | Available                    | Available               |
+| Nested agent sessions       | sway (bundled or system)     | Fast User Switching          | Separate user account   |
+| Session recording           | wf-recorder / FFmpeg         | FFmpeg                       | FFmpeg                  |
+| Remote desktop              | RustDesk fork (bundled)      | RustDesk fork (bundled)      | RustDesk fork (bundled) |
+| VNC fallback                | wayvnc (optional)            | Built-in Screen Sharing      | TightVNC (optional)     |
+| Accessibility testing       | Orca (usually pre-installed) | VoiceOver (always available) | NVDA (user installs)    |
 
 #### Install Script Integration
 
 The install script (`scripts/install.sh`) gains a `--with-computer-use` flag (or includes it in `--full`). After installing the Agent Harbor packages, it checks for system dependencies and prints suggestions:
 
 ```
-✓ Agent Harbor CLI installed
-✓ Appium + drivers bundled
+✓ Agent Harbor installed
+✓ Appium + drivers bundled (in Electron app)
+✓ RustDesk remote desktop bundled
 
-Checking computer use dependencies...
+Checking system dependencies...
   ✓ sway 1.9 found
   ✓ wf-recorder 0.5 found
   ✓ FFmpeg 6.1 found
-  ✗ wayvnc not found (optional — remote desktop fallback)
+  ✗ wayvnc not found (optional — VNC fallback)
     → Install with: sudo apt install wayvnc
-  ✗ agent-harbor-rustdesk not found (optional — low-latency remote desktop)
-    → Install from: https://github.com/agent-harbor/rustdesk/releases
 
 Checking accessibility testing dependencies...
   ✓ Orca 46.0 found
@@ -565,12 +564,12 @@ Checking accessibility testing dependencies...
 On macOS:
 
 ```
-Checking computer use dependencies...
+✓ Agent Harbor installed (app bundle includes Appium + RustDesk)
+
+Checking system dependencies...
   ✓ FFmpeg 7.0 found
   ✓ VoiceOver available (built-in)
     Screen reader testing: enabled
-  ✗ agent-harbor-rustdesk not found (optional)
-    → Install with: brew install agent-harbor/tap/rustdesk
 ```
 
 ### Open Questions

@@ -3332,6 +3332,29 @@ repomix-cloud-automation *args:
         --include "{{REPOMIX_CLOUD_AUTOMATION_PATTERNS}}" \
         {{args}}
 
+# Computer Use & Browser Automation include patterns
+REPOMIX_COMPUTER_USE_PATTERNS := replace("""
+specs/Public/Computer-Use/**
+specs/Public/Browser-Automation/**
+specs/Public/Agent-Browsers/Agent-Browser-Profiles.md
+specs/Public/Cloud-Automation.status.md
+specs/Public/Milestone-Files.md
+specs/Public/Executor-Enrollment.md
+specs/Public/Multi-OS-Testing.md
+""", "\n", ",")
+
+# Create repomix bundle of Computer Use and Browser Automation specs for expert review
+repomix-computer-use *args:
+    @echo "📦 Creating Computer Use & Browser Automation repomix snapshot..."
+    mkdir -p {{REPOMIX_OUT_DIR}}
+    repomix \
+        . \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Computer-Use.md \
+        --style markdown \
+        --header-text "Agent Harbor — Computer Use & Browser Automation Specifications" \
+        --include "{{REPOMIX_COMPUTER_USE_PATTERNS}}" \
+        {{args}}
+
 # Record/Replay include patterns as a multiline string
 REPOMIX_RECORD_REPLAY_PATTERNS := replace("""
 specs/Public/ah-agent-record.md
