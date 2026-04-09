@@ -123,7 +123,7 @@ function StatCard(props: {
   };
 
   return (
-    <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+    <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}
@@ -306,7 +306,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Quota Progress Bars */}
-            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
               <h3 class="mb-4 text-sm font-medium text-white">Quota Usage</h3>
               <div class="space-y-6">
                 <ProgressBar
@@ -333,7 +333,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Historical Chart Placeholder */}
-            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
               <h3 class="mb-4 text-sm font-medium text-white">Usage Trend (Last 7 Days)</h3>
               <div class="flex h-48 items-center justify-center rounded-lg bg-gray-800">
                 <div class="text-center text-gray-500">
@@ -359,7 +359,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Raw Data Table */}
-            <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
               <h3 class="mb-4 text-sm font-medium text-white">Raw Statistics</h3>
               <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div class="rounded-lg bg-gray-800 p-4">

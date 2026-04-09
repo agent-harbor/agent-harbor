@@ -601,6 +601,26 @@ export const EmptyStatePage: Story = {
 // Admin Stories
 // =============================================================================
 
+/** Admin dashboard overview page. */
+export const AdminDashboardPage: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Dashboard">
+      <div class="space-y-6">
+        <div>
+          <h1 class="text-2xl font-mono font-bold text-white">Dashboard</h1>
+          <p class="mt-1 text-sm text-gray-400">Overview of your Agent Harbor deployment.</p>
+        </div>
+        <div class="rounded-xl border border-gray-800/60 bg-gray-900 p-8 text-center">
+          <p class="text-gray-400">Dashboard stats will load from the API.</p>
+          <p class="text-xs text-gray-500 mt-2">
+            In production, this shows tenant counts, session metrics, and quick actions.
+          </p>
+        </div>
+      </div>
+    </AdminPageLayout>
+  ),
+};
+
 /** Admin tenant list page. */
 export const AdminTenantsPage: Story = {
   render: () => (
