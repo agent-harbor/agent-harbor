@@ -351,6 +351,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         assert!(scenario_requires_thinking(&scenario));
@@ -371,6 +372,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         assert!(scenario_requires_thinking(&scenario));
@@ -391,6 +393,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         assert!(!scenario_requires_thinking(&scenario));
@@ -411,6 +414,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         assert!(scenario_requires_multimodal(&scenario));
@@ -431,6 +435,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         assert!(scenario_requires_multimodal(&scenario));
@@ -451,6 +456,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         // ClaudeCode supports thinking
@@ -481,6 +487,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         // ClaudeCode supports multimodal
@@ -511,6 +518,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         // Basic scenarios should work with all agents

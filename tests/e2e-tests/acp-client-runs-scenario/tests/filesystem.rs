@@ -57,10 +57,12 @@ async fn e2e_fs_read_text_file() -> Result<()> {
     tracing::info!("Timeline events: {}", scenario.timeline.len());
 
     // Verify scenario has expected structure
-    let has_file_reads = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentFileReads { .. }));
+    let has_file_reads = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentFileReads { .. }
+        )
+    });
 
     assert!(has_file_reads, "Expected agentFileReads in scenario");
 
@@ -93,7 +95,7 @@ async fn e2e_fs_read_partial() -> Result<()> {
     let has_multiline = scenario.timeline.iter().any(|e| {
         if let ah_scenario_format::TimelineEvent::AgentFileReads {
             agent_file_reads, ..
-        } = e
+        } = &e.event
         {
             agent_file_reads.files.iter().any(|f| {
                 f.expected_content
@@ -137,10 +139,12 @@ async fn e2e_fs_write_text_file() -> Result<()> {
     tracing::info!("Scenario loaded: {}", scenario.name);
 
     // Verify scenario has expected structure (userInputs + llmResponse)
-    let has_user_input = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::UserInputs { .. }));
+    let has_user_input = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::UserInputs { .. }
+        )
+    });
 
     assert!(has_user_input, "Expected userInputs in scenario");
 
@@ -173,7 +177,7 @@ async fn e2e_agent_file_reads_matching() -> Result<()> {
     let file_count = scenario.timeline.iter().fold(0, |acc, e| {
         if let ah_scenario_format::TimelineEvent::AgentFileReads {
             agent_file_reads, ..
-        } = e
+        } = &e.event
         {
             acc + agent_file_reads.files.len()
         } else {
@@ -234,7 +238,9 @@ async fn test_filesystem_manager_basic() -> Result<()> {
     let scenario_path = scenarios_dir().join("fs_read_basic.yaml");
     let scenario = Scenario::from_file(&scenario_path)?;
 
-    fs_mgr.register_expected_files(&scenario.timeline);
+    let plain_events: Vec<ah_scenario_format::TimelineEvent> =
+        scenario.timeline.iter().map(|t| t.event.clone()).collect();
+    fs_mgr.register_expected_files(&plain_events);
 
     // Verify expected content was registered
     let expected = fs_mgr.expected_content("/tmp/test.txt");
@@ -261,7 +267,9 @@ async fn test_filesystem_manager_partial_reads() -> Result<()> {
     let scenario_path = scenarios_dir().join("fs_read_partial.yaml");
     let scenario = Scenario::from_file(&scenario_path)?;
 
-    fs_mgr.register_expected_files(&scenario.timeline);
+    let plain_events: Vec<ah_scenario_format::TimelineEvent> =
+        scenario.timeline.iter().map(|t| t.event.clone()).collect();
+    fs_mgr.register_expected_files(&plain_events);
 
     // Test full read
     let full_content = fs_mgr.read_text_file("/tmp/multiline.txt", None, None).await?;
@@ -304,34 +312,36 @@ fn test_agent_file_reads_in_scenario() -> Result<()> {
     let file_reads_event = scenario
         .timeline
         .iter()
-        .find(|e| matches!(e, TimelineEvent::AgentFileReads { .. }));
+        .find(|e| matches!(e.event, TimelineEvent::AgentFileReads { .. }));
 
     assert!(
         file_reads_event.is_some(),
         "Expected agentFileReads event in scenario"
     );
 
-    if let Some(TimelineEvent::AgentFileReads {
-        agent_file_reads, ..
-    }) = file_reads_event
-    {
-        assert_eq!(
-            agent_file_reads.files.len(),
-            2,
-            "Expected 2 files in agentFileReads"
-        );
+    if let Some(tagged) = file_reads_event {
+        if let TimelineEvent::AgentFileReads {
+            agent_file_reads, ..
+        } = &tagged.event
+        {
+            assert_eq!(
+                agent_file_reads.files.len(),
+                2,
+                "Expected 2 files in agentFileReads"
+            );
 
-        // Verify file paths
-        let paths: Vec<&str> = agent_file_reads.files.iter().map(|f| f.path.as_str()).collect();
+            // Verify file paths
+            let paths: Vec<&str> = agent_file_reads.files.iter().map(|f| f.path.as_str()).collect();
 
-        assert!(
-            paths.contains(&"/tmp/config.json"),
-            "Expected config.json in file reads"
-        );
-        assert!(
-            paths.contains(&"/tmp/data.txt"),
-            "Expected data.txt in file reads"
-        );
+            assert!(
+                paths.contains(&"/tmp/config.json"),
+                "Expected config.json in file reads"
+            );
+            assert!(
+                paths.contains(&"/tmp/data.txt"),
+                "Expected data.txt in file reads"
+            );
+        }
     }
 
     Ok(())

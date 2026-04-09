@@ -368,38 +368,60 @@ impl UltimateTestOrchestrator {
         }
         std::fs::write(agents_dir.join("config.toml"), &config_toml)?;
 
-        // Write mutagen.yml in the leader workspace using SSH transport
-        // to localhost — the same sync mechanism used in production with
-        // real remote hosts. Mutagen installs its agent via SSH and uses
-        // the standard rsync-like protocol over the SSH connection.
-        let username = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "root".to_string());
-        let mut mutagen_yml = String::from("sync:\n");
-        for (name, dir) in &follower_dirs {
-            mutagen_yml.push_str(&format!(
-                "  {}:\n    alpha: \".\"\n    beta: \"{}@localhost:{}\"\n    mode: \"one-way-replica\"\n    ignore:\n      paths:\n        - \".git/\"\n        - \".agents/\"\n        - \"__pycache__/\"\n        - \".pytest_cache/\"\n\n",
-                name,
-                username,
-                dir.display()
-            ));
-        }
-        std::fs::write(workspace_dir.join("mutagen.yml"), &mutagen_yml)?;
+        // Sync leader workspace to follower directories.
+        // Try Mutagen first (production-like), fall back to direct copy for CI/test.
+        let mutagen_available = which::which("mutagen").is_ok();
+        let use_mutagen = mutagen_available && std::env::var("AH_TEST_SKIP_MUTAGEN").is_err();
 
-        // Start Mutagen project to begin syncing leader → followers.
-        let mutagen_start = std::process::Command::new("mutagen")
-            .args(["project", "start", "-f", "mutagen.yml"])
-            .current_dir(&workspace_dir)
-            .output()
-            .context("Failed to start Mutagen project")?;
-        if !mutagen_start.status.success() {
-            let stderr = String::from_utf8_lossy(&mutagen_start.stderr);
-            anyhow::bail!("Mutagen project start failed: {}", stderr);
+        if use_mutagen {
+            let username = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "root".to_string());
+            let mut mutagen_yml = String::from("sync:\n");
+            for (name, dir) in &follower_dirs {
+                mutagen_yml.push_str(&format!(
+                    "  {}:\n    alpha: \".\"\n    beta: \"{}@localhost:{}\"\n    mode: \"one-way-replica\"\n    ignore:\n      paths:\n        - \".git/\"\n        - \".agents/\"\n        - \"__pycache__/\"\n        - \".pytest_cache/\"\n\n",
+                    name,
+                    username,
+                    dir.display()
+                ));
+            }
+            std::fs::write(workspace_dir.join("mutagen.yml"), &mutagen_yml)?;
+
+            let mutagen_start = std::process::Command::new("mutagen")
+                .args(["project", "start", "-f", "mutagen.yml"])
+                .current_dir(&workspace_dir)
+                .output()
+                .context("Failed to start Mutagen project")?;
+            if mutagen_start.status.success() {
+                info!(
+                    "Mutagen sync started: leader → {} followers",
+                    follower_names.len()
+                );
+            } else {
+                let stderr = String::from_utf8_lossy(&mutagen_start.stderr);
+                warn!(
+                    "Mutagen project start failed (falling back to direct copy): {}",
+                    stderr
+                );
+                symlink_workspace_to_followers(&workspace_dir, &follower_dirs)?;
+                info!(
+                    "Symlink sync completed (Mutagen fallback): leader → {} followers",
+                    follower_names.len()
+                );
+            }
+        } else {
+            if !mutagen_available {
+                warn!("Mutagen not found in PATH, using symlink sync for followers");
+            } else {
+                warn!("AH_TEST_SKIP_MUTAGEN set, using symlink sync for followers");
+            }
+            symlink_workspace_to_followers(&workspace_dir, &follower_dirs)?;
+            info!(
+                "Symlink sync completed: leader → {} followers",
+                follower_names.len()
+            );
         }
-        info!(
-            "Mutagen sync started: leader → {} followers",
-            follower_names.len()
-        );
 
         Ok(Self {
             proxy,
@@ -423,19 +445,12 @@ impl UltimateTestOrchestrator {
     }
 
     /// Dump SSE events from all discovered sessions to the dump directory.
-    pub async fn dump_session_events(
-        &self,
-        session_ids: &[String],
-        http: &reqwest::Client,
-    ) {
+    pub async fn dump_session_events(&self, session_ids: &[String], http: &reqwest::Client) {
         let sessions_dir = self.dump_dir.join("sessions");
         let _ = std::fs::create_dir_all(&sessions_dir);
 
         for sid in session_ids {
-            let events_url = format!(
-                "http://{}/api/v1/sessions/{}/events",
-                self.server_addr, sid
-            );
+            let events_url = format!("http://{}/api/v1/sessions/{}/events", self.server_addr, sid);
             // Read buffered SSE data with a short timeout.
             let mut body = String::new();
             if let Ok(Ok(mut resp)) =
@@ -454,7 +469,12 @@ impl UltimateTestOrchestrator {
             if !body.is_empty() {
                 let path = sessions_dir.join(format!("{}.sse", sid));
                 let _ = std::fs::write(&path, &body);
-                info!("Dumped {} bytes of SSE events for session {} to {}", body.len(), sid, path.display());
+                info!(
+                    "Dumped {} bytes of SSE events for session {} to {}",
+                    body.len(),
+                    sid,
+                    path.display()
+                );
             }
         }
     }
@@ -513,7 +533,11 @@ impl UltimateTestOrchestrator {
         }
         let path = self.dump_dir.join("workspace-listing.txt");
         let _ = std::fs::write(&path, &listing);
-        info!("Workspace listing ({} files) written to {}", listing.lines().count(), path.display());
+        info!(
+            "Workspace listing ({} files) written to {}",
+            listing.lines().count(),
+            path.display()
+        );
     }
 
     /// Write a summary markdown file to the dump directory.
@@ -670,10 +694,7 @@ async fn build_semantic_index(workspace_dir: &Path) -> Result<()> {
         debug!("Indexed {} as {:?}", rel_path, doc_type);
     }
 
-    let count = index
-        .document_count()
-        .await
-        .context("Failed to get document count")?;
+    let count = index.document_count().await.context("Failed to get document count")?;
     info!(
         "Semantic index built: {} documents in {}",
         count,
@@ -775,6 +796,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Symlink each follower directory to the leader workspace.
+///
+/// Instead of copying files, we remove the pre-created follower directories and replace
+/// them with symlinks pointing to the leader workspace. This provides instant "sync" —
+/// any file created in the leader workspace is immediately visible in every follower.
+fn symlink_workspace_to_followers(
+    workspace_dir: &Path,
+    follower_dirs: &[(String, PathBuf)],
+) -> Result<()> {
+    for (_name, dir) in follower_dirs {
+        // Remove the empty directory created earlier
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)?;
+        }
+        // Create a symlink from follower dir → leader workspace
+        std::os::unix::fs::symlink(workspace_dir, dir).with_context(|| {
+            format!(
+                "Failed to symlink {} → {}",
+                dir.display(),
+                workspace_dir.display()
+            )
+        })?;
+    }
     Ok(())
 }
 

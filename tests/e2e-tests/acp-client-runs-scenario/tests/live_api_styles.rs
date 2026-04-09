@@ -951,10 +951,12 @@ mod unit_tests {
         let scenario = Scenario::from_file(&anthropic).expect("Failed to load scenario");
 
         // Verify timeline contains thinking
-        let has_thinking = scenario
-            .timeline
-            .iter()
-            .any(|event| matches!(event, ah_scenario_format::TimelineEvent::LlmResponse { .. }));
+        let has_thinking = scenario.timeline.iter().any(|event| {
+            matches!(
+                event.event,
+                ah_scenario_format::TimelineEvent::LlmResponse { .. }
+            )
+        });
         assert!(
             has_thinking,
             "Anthropic scenario should have thinking blocks"
@@ -967,7 +969,7 @@ mod unit_tests {
 
         let has_file_reads = scenario_tool.timeline.iter().any(|event| {
             matches!(
-                event,
+                event.event,
                 ah_scenario_format::TimelineEvent::AgentFileReads { .. }
             )
         });

@@ -69,10 +69,7 @@ fn find_loop_driver_script() -> Option<PathBuf> {
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or(&manifest_dir);
+    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
     let candidate = repo_root.join("packages/loop-driver/dist/cli.js");
     if candidate.exists() {
         return Some(candidate);
@@ -86,10 +83,7 @@ fn find_loop_driver_script() -> Option<PathBuf> {
 
 fn bytes_field_to_string(value: &serde_json::Value) -> Option<String> {
     let arr = value.as_array()?;
-    let bytes: Vec<u8> = arr
-        .iter()
-        .filter_map(|v| v.as_u64().map(|n| n as u8))
-        .collect();
+    let bytes: Vec<u8> = arr.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect();
     Some(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -137,10 +131,7 @@ fn sse_event_type_counts(body: &str) -> std::collections::HashMap<String, usize>
     for line in body.lines() {
         if let Some(data) = line.strip_prefix("data: ") {
             if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                let type_name = event["type"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string();
+                let type_name = event["type"].as_str().unwrap_or("unknown").to_string();
                 *counts.entry(type_name).or_insert(0) += 1;
             }
         }
@@ -264,11 +255,7 @@ async fn test_ultimate_e2e() {
         .register(AvailableHost::new("executor-3", OperatingSystem::Linux));
 
     // Verify GET /api/v1/executors
-    let resp = http
-        .get(format!("{}/executors", api_url))
-        .send()
-        .await
-        .expect("GET /executors");
+    let resp = http.get(format!("{}/executors", api_url)).send().await.expect("GET /executors");
     assert!(resp.status().is_success());
     let body: serde_json::Value = resp.json().await.unwrap();
     let items = body["items"].as_array().unwrap();
@@ -283,11 +270,7 @@ async fn test_ultimate_e2e() {
     assert!(executor_names.contains(&"executor-3"));
 
     // Verify GET /api/v1/executors/summary
-    let resp = http
-        .get(format!("{}/executors/summary", api_url))
-        .send()
-        .await
-        .unwrap();
+    let resp = http.get(format!("{}/executors/summary", api_url)).send().await.unwrap();
     assert!(resp.status().is_success());
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["total"], 3);
@@ -473,8 +456,7 @@ async fn test_ultimate_e2e() {
     let mut all_event_type_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for sid in &session_ids {
-        let body =
-            read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
+        let body = read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
         let counts = sse_event_type_counts(&body);
         for (k, v) in &counts {
             *all_event_type_counts.entry(k.clone()).or_insert(0) += v;
@@ -617,8 +599,7 @@ async fn test_ultimate_e2e() {
     let timeline_harness = ChannelTestHarness::start().await;
     let timeline_presence = PresenceTracker::new("slack");
 
-    let timeline_result =
-        process_timeline(&scenario, &timeline_harness, &timeline_presence).await;
+    let timeline_result = process_timeline(&scenario, &timeline_harness, &timeline_presence).await;
 
     // Verify timeline execution results.
     assert!(
@@ -720,9 +701,8 @@ async fn test_ultimate_e2e() {
         status_body["exists"], true,
         "Semantic index must exist in workspace"
     );
-    let doc_count = status_body["document_count"]
-        .as_u64()
-        .expect("document_count must be a number");
+    let doc_count =
+        status_body["document_count"].as_u64().expect("document_count must be a number");
     assert!(
         doc_count >= 3,
         "Semantic index must have >= 3 documents, got {}",
@@ -751,9 +731,7 @@ async fn test_ultimate_e2e() {
         search_resp.status()
     );
     let search_body: serde_json::Value = search_resp.json().await.unwrap();
-    let results = search_body["results"]
-        .as_array()
-        .expect("results must be an array");
+    let results = search_body["results"].as_array().expect("results must be an array");
     assert!(
         !results.is_empty(),
         "Semantic search for 'greeting farewell' must return results"
@@ -784,7 +762,9 @@ async fn test_ultimate_e2e() {
     let semantic_log_hits = if let Ok(log_content) = std::fs::read_to_string(&log_path) {
         log_content
             .lines()
-            .filter(|line| line.contains("Built enriched manager prompt") && line.contains("semantic_hits"))
+            .filter(|line| {
+                line.contains("Built enriched manager prompt") && line.contains("semantic_hits")
+            })
             .count()
     } else {
         0
@@ -829,8 +809,11 @@ async fn test_ultimate_e2e() {
         let follower_ws = temp_base.join(follower);
         if let Ok(output) = std::process::Command::new("find")
             .arg(&follower_ws)
-            .arg("-type").arg("f")
-            .arg("-not").arg("-path").arg("*/.git/*")
+            .arg("-type")
+            .arg("f")
+            .arg("-not")
+            .arg("-path")
+            .arg("*/.git/*")
             .output()
         {
             let listing = String::from_utf8_lossy(&output.stdout);
@@ -845,11 +828,7 @@ async fn test_ultimate_e2e() {
     // Layer 2 (continued): Executor registry stable after task
     // =========================================================================
 
-    let resp = http
-        .get(format!("{}/executors", api_url))
-        .send()
-        .await
-        .unwrap();
+    let resp = http.get(format!("{}/executors", api_url)).send().await.unwrap();
     assert!(resp.status().is_success());
     let post_task_executors = resp.json::<serde_json::Value>().await.unwrap();
     assert_eq!(
@@ -859,11 +838,7 @@ async fn test_ultimate_e2e() {
     );
 
     // Summary must also remain consistent.
-    let resp = http
-        .get(format!("{}/executors/summary", api_url))
-        .send()
-        .await
-        .unwrap();
+    let resp = http.get(format!("{}/executors/summary", api_url)).send().await.unwrap();
     assert!(resp.status().is_success());
     let summary = resp.json::<serde_json::Value>().await.unwrap();
     assert_eq!(summary["total"], 3);
@@ -992,10 +967,8 @@ async fn test_ultimate_e2e() {
         fb_status,
         serde_json::to_string_pretty(&fb_body).unwrap()
     );
-    let feedback_id = fb_body["id"]
-        .as_str()
-        .expect("Feedback response must include id")
-        .to_string();
+    let feedback_id =
+        fb_body["id"].as_str().expect("Feedback response must include id").to_string();
     assert_eq!(fb_body["status"].as_str(), Some("pending"));
     assert_eq!(fb_body["task_id"].as_str(), Some(task_id.as_str()));
     info!("Layer 4: Feedback created: id={}", feedback_id);
@@ -1140,9 +1113,7 @@ async fn test_ultimate_e2e() {
     );
 
     let first_file = &files[0];
-    let milestones = first_file["milestones"]
-        .as_array()
-        .expect("milestones array");
+    let milestones = first_file["milestones"].as_array().expect("milestones array");
     assert!(
         milestones.len() >= 2,
         "Must have at least 2 milestones (M0, M1), got {}",
@@ -1178,9 +1149,7 @@ async fn test_ultimate_e2e() {
 
     info!(
         "Layer 5: Milestones verified — M0 ({} deliverables), M1 ({} deliverables), total={}",
-        m0_deliverables,
-        m1_deliverables,
-        summary["totalMilestones"]
+        m0_deliverables, m1_deliverables, summary["totalMilestones"]
     );
 
     // =========================================================================
@@ -1213,19 +1182,13 @@ async fn test_ultimate_e2e() {
     );
 
     let diff_lines_added = diff_body["linesAdded"].as_u64().unwrap_or(0);
-    assert!(
-        diff_lines_added > 0,
-        "Diff should show lines added, got 0"
-    );
+    assert!(diff_lines_added > 0, "Diff should show lines added, got 0");
 
     // Check the diff text or untracked files contain our expected files.
     let diff_text = diff_body["diff"].as_str().unwrap_or("");
     let untracked = diff_body["untrackedFiles"]
         .as_array()
-        .map(|a| {
-            a.iter()
-                .any(|f| f.as_str().map(|s| s.contains("greeting")).unwrap_or(false))
-        })
+        .map(|a| a.iter().any(|f| f.as_str().map(|s| s.contains("greeting")).unwrap_or(false)))
         .unwrap_or(false);
     assert!(
         diff_text.contains("greeting.py") || untracked,
@@ -1296,11 +1259,8 @@ async fn test_ultimate_e2e() {
     }
 
     // Write comprehensive summary.
-    let sessions_list = session_ids
-        .iter()
-        .map(|s| format!("- `{}`", s))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let sessions_list =
+        session_ids.iter().map(|s| format!("- `{}`", s)).collect::<Vec<_>>().join("\n");
     let summary_text = format!(
         "# Ultimate E2E Test Evidence\n\n\
          ## Results\n\n\
@@ -1335,11 +1295,20 @@ async fn test_ultimate_e2e() {
     // =========================================================================
 
     info!("=== Ultimate E2E Test Results ===");
-    info!("  Layer 1 (SSE):       {} sessions, {} events, DEVELOPMENT_COMPLETE found", session_ids.len(), total_events);
+    info!(
+        "  Layer 1 (SSE):       {} sessions, {} events, DEVELOPMENT_COMPLETE found",
+        session_ids.len(),
+        total_events
+    );
     info!("  Layer 2 (Executors): 3 linux executors, fleet-check validated, stable post-task");
-    info!("  Layer 3 (Workspace): 4 files written via ACP, greet()/farewell() verified, pytest ran for real");
+    info!(
+        "  Layer 3 (Workspace): 4 files written via ACP, greet()/farewell() verified, pytest ran for real"
+    );
     info!("  Layer 4 (Feedback):  Create/list/respond/withdraw round-trip verified");
-    info!("  Layer 5 (Milestones): 2 milestones (M0={}, M1={} deliverables)", m0_deliverables, m1_deliverables);
+    info!(
+        "  Layer 5 (Milestones): 2 milestones (M0={}, M1={} deliverables)",
+        m0_deliverables, m1_deliverables
+    );
     info!(
         "  Layer 6 (Channels):  Slack pre-switch ({} msgs), Telegram post-switch ({} msgs), timeline: {} inbound, {} assertions",
         slack_msgs_pre.len(),
@@ -1347,8 +1316,14 @@ async fn test_ultimate_e2e() {
         timeline_result.inbound_messages.len(),
         timeline_result.outbound_assertions_verified,
     );
-    info!("  Layer 7 (Semantic):  Index exists ({} docs), search verified, log_hits={}", doc_count, semantic_log_hits);
-    info!("  Layer 8 (Diff):     {} files changed, {} lines added", diff_files_changed, diff_lines_added);
+    info!(
+        "  Layer 7 (Semantic):  Index exists ({} docs), search verified, log_hits={}",
+        doc_count, semantic_log_hits
+    );
+    info!(
+        "  Layer 8 (Diff):     {} files changed, {} lines added",
+        diff_files_changed, diff_lines_added
+    );
     info!("  Evidence:  {}", orch.dump_dir.display());
     info!("=================================");
 

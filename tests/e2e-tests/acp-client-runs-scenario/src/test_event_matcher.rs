@@ -213,10 +213,10 @@ impl TestEventMatcher {
             return Ok(Vec::new());
         }
 
-        let event = &self.scenario.timeline[self.position];
+        let tagged = &self.scenario.timeline[self.position];
         let mut expected = Vec::new();
 
-        match event {
+        match &tagged.event {
             TimelineEvent::LlmResponse { llm_response, .. } => {
                 let mut complete_text = String::new();
                 let mut complete_thinking = String::new();
@@ -339,8 +339,13 @@ impl TestEventMatcher {
             | TimelineEvent::AgentPermissionRequest { .. } => {
                 debug!(
                     "Skipping timeline event (no TestEvent mapping): {:?}",
-                    event
+                    tagged.event
                 );
+            }
+
+            // Catch-all for new variants
+            _ => {
+                debug!("Skipping unhandled timeline event variant");
             }
         }
 
@@ -874,6 +879,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         }
     }
 

@@ -42,9 +42,7 @@ fn contract_to_db_feedback_type(
     match ft {
         ah_rest_api_contract::FeedbackType::Question => ah_local_db::FeedbackType::Question,
         ah_rest_api_contract::FeedbackType::Options => ah_local_db::FeedbackType::Options,
-        ah_rest_api_contract::FeedbackType::Confirmation => {
-            ah_local_db::FeedbackType::Confirmation
-        }
+        ah_rest_api_contract::FeedbackType::Confirmation => ah_local_db::FeedbackType::Confirmation,
         ah_rest_api_contract::FeedbackType::Information => ah_local_db::FeedbackType::Information,
     }
 }
@@ -56,9 +54,7 @@ fn db_to_contract_feedback_type(
     match ft {
         ah_local_db::FeedbackType::Question => ah_rest_api_contract::FeedbackType::Question,
         ah_local_db::FeedbackType::Options => ah_rest_api_contract::FeedbackType::Options,
-        ah_local_db::FeedbackType::Confirmation => {
-            ah_rest_api_contract::FeedbackType::Confirmation
-        }
+        ah_local_db::FeedbackType::Confirmation => ah_rest_api_contract::FeedbackType::Confirmation,
         ah_local_db::FeedbackType::Information => ah_rest_api_contract::FeedbackType::Information,
     }
 }
@@ -78,14 +74,16 @@ fn db_to_contract_status(s: &ah_local_db::FeedbackStatus) -> ah_rest_api_contrac
 // =============================================================================
 
 /// Build FeedbackLinks for a feedback request.
-fn build_feedback_links(task_id: &str, feedback_id: &str, content_dir: &Option<String>) -> FeedbackLinks {
+fn build_feedback_links(
+    task_id: &str,
+    feedback_id: &str,
+    content_dir: &Option<String>,
+) -> FeedbackLinks {
     let base = format!("/api/v1/tasks/{}/feedback/{}", task_id, feedback_id);
     FeedbackLinks {
         self_link: base.clone(),
         respond: format!("{}/respond", base),
-        content: content_dir
-            .as_ref()
-            .map(|_| format!("{}/content", base)),
+        content: content_dir.as_ref().map(|_| format!("{}/content", base)),
     }
 }
 
@@ -121,9 +119,7 @@ fn parse_feedback_id(feedback_id: &str) -> ServerResult<FeedbackRequestId> {
     feedback_id
         .parse::<i64>()
         .map(FeedbackRequestId)
-        .map_err(|_| {
-            ServerError::BadRequest(format!("Invalid feedback ID: '{}'", feedback_id))
-        })
+        .map_err(|_| ServerError::BadRequest(format!("Invalid feedback ID: '{}'", feedback_id)))
 }
 
 // =============================================================================
@@ -149,7 +145,7 @@ pub async fn create_feedback_for_task(
     let options_json = request
         .options
         .as_ref()
-        .map(|opts| serde_json::to_value(opts))
+        .map(serde_json::to_value)
         .transpose()
         .map_err(|e| ServerError::Internal(format!("Failed to serialize options: {}", e)))?;
 

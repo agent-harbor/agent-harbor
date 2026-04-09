@@ -770,7 +770,7 @@ mod tests {
         struct InboundMockChannel2 {
             name: String,
             rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<InboundMessage>>>,
-            tx: tokio::sync::mpsc::Sender<InboundMessage>,
+            _tx: tokio::sync::mpsc::Sender<InboundMessage>,
         }
 
         impl CommunicationChannel for InboundMockChannel2 {
@@ -797,12 +797,12 @@ mod tests {
         let ch1 = InboundMockChannel2 {
             name: "ch1".to_string(),
             rx: std::sync::Mutex::new(Some(rx1)),
-            tx: tx1.clone(),
+            _tx: tx1.clone(),
         };
         let ch2 = InboundMockChannel2 {
             name: "ch2".to_string(),
             rx: std::sync::Mutex::new(Some(rx2)),
-            tx: tx2.clone(),
+            _tx: tx2.clone(),
         };
 
         let router = ChannelRouter::new(vec![Box::new(ch1), Box::new(ch2)]);

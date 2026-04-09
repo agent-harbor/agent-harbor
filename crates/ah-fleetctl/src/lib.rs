@@ -325,9 +325,7 @@ fn execute_real_on_host(
     );
 
     let mut cmd = Command::new(shell);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(ref dir) = host.workspace_dir {
         cmd.current_dir(dir);
     }

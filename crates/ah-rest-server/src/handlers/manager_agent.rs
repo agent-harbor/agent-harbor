@@ -61,8 +61,10 @@ Workspace path: {workspace_path}
 
     // --- Relevant specifications (from semantic search) ---
     if !semantic_results.is_empty() {
-        let mut spec_section = String::from("# Relevant Specifications\n\n\
-The following documents were found via semantic search and may be relevant to this task:\n\n");
+        let mut spec_section = String::from(
+            "# Relevant Specifications\n\n\
+The following documents were found via semantic search and may be relevant to this task:\n\n",
+        );
 
         for (i, result) in semantic_results.iter().enumerate() {
             spec_section.push_str(&format!(
@@ -168,9 +170,7 @@ pub async fn query_semantic_index(
     task_prompt: &str,
     limit: usize,
 ) -> Vec<RankedResult> {
-    let db_path = Path::new(workspace_path)
-        .join(".ah")
-        .join("semantic-index.db");
+    let db_path = Path::new(workspace_path).join(".ah").join("semantic-index.db");
 
     if !db_path.exists() {
         debug!(db = %db_path.display(), "no semantic index found");

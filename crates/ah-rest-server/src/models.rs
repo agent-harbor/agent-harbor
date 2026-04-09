@@ -559,7 +559,7 @@ impl DatabaseSessionStore {
                         resources: None,
                     }),
                 workspace: WorkspaceInfo {
-                    snapshot_provider: "git".to_string(),
+                    snapshot_provider: "in_place".to_string(),
                     mount_path: record.workspace_path.unwrap_or("/tmp/workspace".to_string()),
                     host: None,
                     devcontainer_details: None,

@@ -70,10 +70,12 @@ async fn e2e_session_load() -> Result<()> {
     );
 
     // Verify the scenario has a sessionStart boundary
-    let has_session_start = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::SessionStart { .. }));
+    let has_session_start = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::SessionStart { .. }
+        )
+    });
 
     assert!(
         has_session_start,
@@ -232,7 +234,12 @@ async fn e2e_timeline_partition() -> Result<()> {
     let session_start_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::SessionStart { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::SessionStart { .. }
+            )
+        })
         .count();
     let partitioned_count = partitioned.historical.len() + partitioned.live.len();
 
@@ -418,13 +425,13 @@ fn test_historical_vs_live_events() {
         let last_historical_idx = scenario
             .timeline
             .iter()
-            .position(|e| std::ptr::eq(e, *last_historical))
+            .position(|e| std::ptr::eq(&e.event, *last_historical))
             .expect("Historical event should be in timeline");
 
         let first_live_idx = scenario
             .timeline
             .iter()
-            .position(|e| std::ptr::eq(e, *first_live))
+            .position(|e| std::ptr::eq(&e.event, *first_live))
             .expect("Live event should be in timeline");
 
         assert!(
@@ -457,5 +464,7 @@ fn event_type_name(event: &ah_scenario_format::TimelineEvent) -> &'static str {
         TimelineEvent::AdvanceMs { .. } => "AdvanceMs",
         TimelineEvent::Screenshot { .. } => "Screenshot",
         TimelineEvent::Merge { .. } => "Merge",
+        TimelineEvent::ChannelInbound { .. } => "ChannelInbound",
+        TimelineEvent::PresenceChange { .. } => "PresenceChange",
     }
 }

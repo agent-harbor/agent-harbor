@@ -209,10 +209,7 @@ impl Server {
                 get(handlers::feedback::serve_feedback_content),
             )
             // Task diff (accumulated workspace changes)
-            .route(
-                "/tasks/:id/diff",
-                get(handlers::tasks::get_task_diff),
-            )
+            .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
             // Milestone progress (M13)
             .route(
                 "/tasks/:id/milestones",
@@ -300,10 +297,7 @@ impl Server {
             .route("/drafts/:id", put(handlers::drafts::update_draft))
             .route("/drafts/:id", delete(handlers::drafts::delete_draft))
             // Semantic search (workspace-local documentation index)
-            .route(
-                "/semantic-search",
-                post(handlers::semantic_search::search),
-            )
+            .route("/semantic-search", post(handlers::semantic_search::search))
             .route(
                 "/semantic-search/status",
                 get(handlers::semantic_search::status),

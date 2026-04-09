@@ -111,7 +111,7 @@ pub async fn list_executors(
 
     let total = all_executors.len();
     let page = pagination.page.unwrap_or(1).max(1);
-    let per_page = pagination.per_page.unwrap_or(50).max(1).min(200);
+    let per_page = pagination.per_page.unwrap_or(50).clamp(1, 200);
 
     let start = ((page - 1) as usize) * (per_page as usize);
     let items: Vec<Executor> =

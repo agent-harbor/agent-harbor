@@ -560,7 +560,7 @@ async fn run_with_local_harness(
         .timeline
         .iter()
         .find_map(|event| {
-            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = event {
+            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = &event.event {
                 user_inputs.first().and_then(|input| {
                     ah_scenario_format::extract_prompt_from_input_content(&input.input)
                 })
@@ -626,7 +626,7 @@ async fn run_with_rest_harness(
         .timeline
         .iter()
         .find_map(|event| {
-            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = event {
+            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = &event.event {
                 user_inputs.first().and_then(|input| {
                     ah_scenario_format::extract_prompt_from_input_content(&input.input)
                 })
@@ -1167,7 +1167,7 @@ async fn run_with_native_tui_harness(
         .timeline
         .iter()
         .find_map(|event| {
-            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = event {
+            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs } = &event.event {
                 user_inputs.first().and_then(|input| {
                     ah_scenario_format::extract_prompt_from_input_content(&input.input)
                 })

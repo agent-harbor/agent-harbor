@@ -781,10 +781,8 @@ impl TaskExecutor for AgentHarborExecutor {
             if let Some(ref decision_json) = config.startup_decision_json {
                 // Write the decision JSON to a temp file and pass its path
                 let temp_dir = std::env::temp_dir();
-                let decision_path = temp_dir.join(format!(
-                    "ah-startup-decision-{}.json",
-                    std::process::id()
-                ));
+                let decision_path =
+                    temp_dir.join(format!("ah-startup-decision-{}.json", std::process::id()));
                 std::fs::write(&decision_path, decision_json).map_err(|e| {
                     TaskExecutorError::Io(std::io::Error::new(
                         e.kind(),
@@ -795,8 +793,7 @@ impl TaskExecutor for AgentHarborExecutor {
                         ),
                     ))
                 })?;
-                cmd.arg("--startup-decision")
-                    .arg(&decision_path);
+                cmd.arg("--startup-decision").arg(&decision_path);
                 debug!(
                     "AgentHarborExecutor: wrote startup decision to {}",
                     decision_path.display()

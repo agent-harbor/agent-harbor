@@ -1413,6 +1413,9 @@ impl AcpAgentSession {
                                 estimated_tokens: None,
                             });
 
+                        // Get captured terminal output before releasing
+                        let tool_output = executor.get_output(&execution_id).await;
+
                         // Emit SandboxCommandCompleted event
                         let event = SessionEvent::SandboxCommandCompleted {
                             execution_id: execution_id.clone(),
@@ -1432,7 +1435,34 @@ impl AcpAgentSession {
                         )
                         .await;
 
+                        // Emit a ToolResult event with the captured terminal output.
+                        // This bridges the gap where the mock-agent's terminal streaming
+                        // may not produce ToolCallUpdate notifications in time.
+                        if !tool_output.is_empty() {
+                            let tool_status = if exit_code == Some(0) {
+                                ah_domain_types::ToolStatus::Completed
+                            } else {
+                                ah_domain_types::ToolStatus::Failed
+                            };
+                            let tool_result_event = SessionEvent::ToolResult {
+                                tool_name: String::new(),
+                                tool_output,
+                                tool_execution_id: execution_id.clone(),
+                                status: tool_status,
+                                ts: Utc::now(),
+                            };
+                            Self::emit_event_static(
+                                tool_result_event,
+                                &event_buffer_clone,
+                                &sinks_clone,
+                                &event_notify_clone,
+                                session_id_clone.as_str(),
+                            )
+                            .await;
+                        }
+
                         // Cleanup
+                        drop(executor);
                         let mut executor = executor_clone.lock().await;
                         executor.release(&execution_id).await;
                     });

@@ -72,13 +72,13 @@ async fn e2e_plan_creation() -> Result<()> {
         .scenario()
         .timeline
         .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentPlan { .. }));
+        .any(|e| matches!(e.event, ah_scenario_format::TimelineEvent::AgentPlan { .. }));
 
     assert!(has_plan, "Expected plan in scenario");
 
     // Verify the plan has the expected structure
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = &event.event {
             tracing::info!("Found plan with {} entries", agent_plan.entries.len());
             assert_eq!(agent_plan.entries.len(), 3, "Expected 3 plan entries");
 
@@ -148,7 +148,7 @@ async fn e2e_plan_entry_fields() -> Result<()> {
 
     // Verify the plan has entries with all priority and status values
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = &event.event {
             tracing::info!("Found plan with {} entries", agent_plan.entries.len());
             assert_eq!(agent_plan.entries.len(), 4, "Expected 4 plan entries");
 
@@ -239,7 +239,7 @@ async fn e2e_plan_update() -> Result<()> {
         .scenario()
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentPlan { .. }))
+        .filter(|e| matches!(e.event, ah_scenario_format::TimelineEvent::AgentPlan { .. }))
         .count();
 
     assert_eq!(plan_count, 2, "Expected 2 plan updates in scenario");
@@ -247,7 +247,7 @@ async fn e2e_plan_update() -> Result<()> {
     // Verify the plan progression
     let mut plan_updates = Vec::new();
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = &event.event {
             plan_updates.push(agent_plan);
         }
     }
@@ -374,13 +374,13 @@ fn test_realistic_scenario_has_plan() {
     let has_plan = scenario
         .timeline
         .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentPlan { .. }));
+        .any(|e| matches!(e.event, ah_scenario_format::TimelineEvent::AgentPlan { .. }));
 
     assert!(has_plan, "Expected plan in realistic scenario");
 
     // Extract and verify the plan
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentPlan { agent_plan, .. } = &event.event {
             tracing::info!("Found plan with {} entries", agent_plan.entries.len());
             assert_eq!(agent_plan.entries.len(), 3, "Expected 3 plan entries");
 

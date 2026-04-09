@@ -68,6 +68,7 @@ async fn run_record(output: &std::path::Path, duration: f32) -> anyhow::Result<(
     Ok(())
 }
 
+#[allow(clippy::needless_return)] // return needed for cfg branches
 async fn run_transcribe(file: &std::path::Path) -> anyhow::Result<()> {
     if !file.exists() {
         anyhow::bail!("File not found: {}", file.display());

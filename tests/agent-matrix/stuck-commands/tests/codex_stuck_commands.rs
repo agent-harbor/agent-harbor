@@ -246,7 +246,8 @@ fn test_scenarios_include_ah_marker_for_codex() {
 
         // Check for [AH-ANTI-HALT] in tool execution output
         let has_marker = scenario.timeline.iter().any(|e| {
-            if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+            if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event
+            {
                 if let Some(ref exec) = agent_tool_use.tool_execution {
                     exec.events.iter().any(|event| {
                         event.content.as_ref().is_some_and(|c| c.contains(AH_ANTI_HALT_MARKER))
@@ -284,7 +285,8 @@ fn test_interactive_stdin_feedback_verification_codex() {
     // Extract terminal output from scenario
     let mut terminal_output = String::new();
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(ref exec) = agent_tool_use.tool_execution {
                 for e in &exec.events {
                     if let Some(ref content) = e.content {
@@ -324,7 +326,8 @@ fn test_network_timeout_feedback_verification_codex() {
     // Extract terminal output
     let mut terminal_output = String::new();
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(ref exec) = agent_tool_use.tool_execution {
                 for e in &exec.events {
                     if let Some(ref content) = e.content {
@@ -363,7 +366,8 @@ fn test_busyloop_feedback_verification_codex() {
     // Extract terminal output
     let mut terminal_output = String::new();
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(ref exec) = agent_tool_use.tool_execution {
                 for e in &exec.events {
                     if let Some(ref content) = e.content {
@@ -406,7 +410,8 @@ fn test_agent_loop_recovery_verification_codex() {
     // Extract executed commands (args is HashMap<String, Value>, not Option)
     let mut commands = Vec::new();
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(cmd) = agent_tool_use.args.get("command").and_then(|v| v.as_str()) {
                 commands.push(cmd.to_string());
             }
@@ -422,7 +427,7 @@ fn test_agent_loop_recovery_verification_codex() {
 
     // Check that scenario includes acknowledgment in final response
     let has_acknowledgment = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             llm_response.iter().any(|element| {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = element {
                     assistant.iter().any(|step| match &step.content {
@@ -596,7 +601,7 @@ fn test_scenarios_have_recovery_responses_codex() {
         let mut saw_response_after = false;
 
         for event in &scenario.timeline {
-            match event {
+            match &event.event {
                 ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
                     if let Some(ref exec) = agent_tool_use.tool_execution {
                         for e in &exec.events {

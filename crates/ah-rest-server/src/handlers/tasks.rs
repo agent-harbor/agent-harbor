@@ -353,18 +353,20 @@ pub async fn create_task(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let semantic_results = super::manager_agent::query_semantic_index(
-                &workspace_path, &request.prompt, 5,
-            ).await;
+            let semantic_results =
+                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
+                    .await;
 
             // Step 2: Load agent memory files
-            let memory_files = super::manager_agent::load_memory_files(
-                std::path::Path::new(&workspace_path),
-            );
+            let memory_files =
+                super::manager_agent::load_memory_files(std::path::Path::new(&workspace_path));
 
             // Step 3: Build enriched manager agent prompt
             let manager_prompt = super::manager_agent::build_manager_prompt(
-                &workspace_path, &request.prompt, &semantic_results, &memory_files,
+                &workspace_path,
+                &request.prompt,
+                &semantic_results,
+                &memory_files,
             );
 
             tracing::info!(
@@ -438,8 +440,15 @@ pub async fn create_task(
                 }
             });
 
-            // Return empty session_ids — the loop driver will create sessions.
-            vec![]
+            // Create a startup session in the session store so SSE subscribers can
+            // connect immediately. Use in_place mode to avoid workspace provisioning
+            // (the AgentHarbor executor manages its own workspace).
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
+            state.session_store.create_session(&startup_request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
+                ServerError::Internal(format!("Failed to create startup session: {}", e))
+            })?
         }
     };
 

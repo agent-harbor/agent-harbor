@@ -1292,7 +1292,7 @@ impl TaskCreateArgs {
     }
 
     /// Transcribe WAV data using Whisper and apply domain correction.
-    #[allow(clippy::disallowed_methods)] // CLI progress output to stderr
+    #[allow(clippy::disallowed_methods, clippy::needless_return)] // CLI progress output to stderr; return needed for cfg branches
     fn voice_transcribe_wav(wav_data: &[u8]) -> Result<String> {
         let model_path =
             ah_voice::model_manager::ensure_model(ah_voice::model_manager::WhisperModel::Tiny)

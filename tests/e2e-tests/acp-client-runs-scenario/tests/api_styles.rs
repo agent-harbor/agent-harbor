@@ -695,9 +695,9 @@ fn test_streaming_translation_fidelity() {
             if let anthropic::StreamEvent::ContentBlockDelta {
                 delta: anthropic::ContentBlockDelta::TextDelta { text },
                 ..
-            } = event
+            } = &event
             {
-                accumulated.push_str(&text);
+                accumulated.push_str(text);
             }
         }
     }

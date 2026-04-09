@@ -134,8 +134,8 @@ fn create_test_fleet() -> Vec<FleetHost> {
                 },
             ],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "linux-worker-2".to_string(),
             os: OperatingSystem::Linux,
@@ -150,8 +150,8 @@ fn create_test_fleet() -> Vec<FleetHost> {
                 },
             ],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "darwin-worker-1".to_string(),
             os: OperatingSystem::Macos,
@@ -166,8 +166,8 @@ fn create_test_fleet() -> Vec<FleetHost> {
                 },
             ],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "darwin-worker-2".to_string(),
             os: OperatingSystem::Macos,
@@ -182,8 +182,8 @@ fn create_test_fleet() -> Vec<FleetHost> {
                 },
             ],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "windows-worker-1".to_string(),
             os: OperatingSystem::Windows,
@@ -198,8 +198,8 @@ fn create_test_fleet() -> Vec<FleetHost> {
                 },
             ],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
     ]
 }
 
@@ -457,8 +457,8 @@ fn test_concurrency_guard_serializes_execution() {
         os: OperatingSystem::Linux,
         tags: vec![],
         transports: TransportMethod::preference_order(),
-    workspace_dir: None,
-};
+        workspace_dir: None,
+    };
 
     let commands = ["cmd-1", "cmd-2", "cmd-3", "cmd-4"];
     let state = Arc::new(Mutex::new(MockSchedulerState::new()));
@@ -509,15 +509,15 @@ fn test_per_host_concurrency_independent() {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "worker-b".to_string(),
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
     ];
 
     let commands = ["cmd-1", "cmd-2"];
@@ -611,22 +611,22 @@ fn test_partial_failure_aggregate_nonzero() {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "failure-host".to_string(),
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "success-host-2".to_string(),
             os: OperatingSystem::Macos,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
     ];
 
     let command = "run-tests";
@@ -705,22 +705,22 @@ fn test_multiple_failures_preserve_all_results() {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "failure-host-1".to_string(),
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "failure-host-2".to_string(),
             os: OperatingSystem::Macos,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
     ];
 
     let failing_hosts: HashSet<&str> = ["failure-host-1", "failure-host-2"].into_iter().collect();
@@ -773,15 +773,15 @@ fn test_all_success_aggregate_zero() {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
         FleetHost {
             name: "host-2".to_string(),
             os: OperatingSystem::Macos,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-        workspace_dir: None,
-},
+            workspace_dir: None,
+        },
     ];
 
     let results: Vec<HostExecutionResult> = hosts

@@ -73,7 +73,7 @@ async fn e2e_file_content_verification() -> Result<()> {
 
     // Find and run assertions in the scenario
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -105,10 +105,12 @@ async fn e2e_diff_lines_verification() -> Result<()> {
     tracing::info!("Scenario loaded: {}", scenario.name);
 
     // Verify the scenario contains agentEdits entries
-    let has_edits = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentEdits { .. }));
+    let has_edits = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentEdits { .. }
+        )
+    });
 
     assert!(has_edits, "Scenario should contain agentEdits entries");
 
@@ -116,14 +118,19 @@ async fn e2e_diff_lines_verification() -> Result<()> {
     let edit_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentEdits { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentEdits { .. }
+            )
+        })
         .count();
 
     tracing::info!("Found {} agentEdits entries in scenario", edit_count);
 
     // Validate the lines_added and lines_removed in each edit
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &event.event {
             // Convert AgentEditsData to list of file edit specs
             let specs: Vec<FileEditSpec> = match agent_edits {
                 AgentEditsData::Extended(ext) => ext.files.clone(),
@@ -196,7 +203,7 @@ async fn e2e_command_exit_code() -> Result<()> {
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -233,7 +240,12 @@ async fn e2e_tool_execution_count() -> Result<()> {
     let tool_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     tracing::info!("Expected tool execution count: {}", tool_count);
@@ -344,7 +356,12 @@ timeline:
     let tool_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     assert_eq!(tool_count, 3);

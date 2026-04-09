@@ -532,6 +532,13 @@ impl Agent for ScenarioAgent {
                             );
                         }
                     }
+
+                    // Yield again after terminal tasks complete to flush any ToolCallUpdate
+                    // notifications that were queued during terminal output streaming.
+                    for _ in 0..10 {
+                        tokio::task::yield_now().await;
+                    }
+                    sleep(Duration::from_millis(50)).await;
                 }
             }
         }
@@ -1511,18 +1518,12 @@ fn actions_to_notifications(
                 // executed via conn.write_text_file() in replay_side_effects.
                 // Other tools (e.g. runCmd) go to tool_runs for terminal execution.
                 if tool.tool_name == "writeFile" {
-                    let path = tool
-                        .args
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let content = tool
-                        .args
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let line_count = content.as_deref().map(|c| c.lines().count() as u32).unwrap_or(0);
+                    let path =
+                        tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let content =
+                        tool.args.get("content").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let line_count =
+                        content.as_deref().map(|c| c.lines().count() as u32).unwrap_or(0);
                     file_writes.push(FileEditSpec {
                         path,
                         content,

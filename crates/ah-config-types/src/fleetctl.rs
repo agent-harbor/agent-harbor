@@ -45,7 +45,11 @@ pub struct FollowerConfig {
     /// In local execution mode, commands run in this directory. In production,
     /// the workspace is on the remote host (synced via Mutagen). For E2E tests,
     /// each follower gets its own workspace copy to simulate multi-host isolation.
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspace-dir")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "workspace-dir"
+    )]
     pub workspace_dir: Option<std::path::PathBuf>,
 }
 

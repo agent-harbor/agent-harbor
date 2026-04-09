@@ -1477,6 +1477,7 @@ fn test_scenario_format_exhaustive_coverage() {
                 json: None,
                 git: None,
                 acp: None,
+                channel_outbound: None,
             },
         },
         TimelineEvent::Complete { complete: true },

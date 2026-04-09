@@ -87,7 +87,7 @@ async fn perf_large_response_streaming() -> Result<()> {
 
     // Count content size from the scenario timeline
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = event {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &event.event {
             for item in llm_response {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = item {
                     for chunk in assistant {
@@ -187,7 +187,7 @@ async fn perf_many_tool_calls() -> Result<()> {
 
     // Count tool calls from the scenario timeline
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { .. } = &event.event {
             let now = Instant::now();
             let tool_duration = now.duration_since(last_tool_time);
             tool_call_times.push(tool_duration);
@@ -413,7 +413,10 @@ async fn perf_latency_overhead() -> Result<()> {
         // Find the first LLM response in the timeline
         if first_response_time.is_none() {
             for event in &matcher.scenario().timeline {
-                if matches!(event, ah_scenario_format::TimelineEvent::LlmResponse { .. }) {
+                if matches!(
+                    event.event,
+                    ah_scenario_format::TimelineEvent::LlmResponse { .. }
+                ) {
                     first_response_time = Some(start.elapsed());
                     break;
                 }
@@ -545,7 +548,7 @@ fn test_large_response_content_size() {
     let mut total_size = 0;
 
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = event {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &event.event {
             for item in llm_response {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = item {
                     for chunk in assistant {
@@ -586,7 +589,12 @@ fn test_many_tool_calls_count() {
     let tool_call_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     tracing::info!(
@@ -613,7 +621,12 @@ fn test_concurrent_sessions_multi_turn() {
     let user_input_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::UserInputs { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::UserInputs { .. }
+            )
+        })
         .count();
 
     tracing::info!(
@@ -647,10 +660,12 @@ fn test_performance_scenario_structure() {
         tracing::info!("Validating scenario: {}", scenario.name);
 
         // All scenarios should have initialize event
-        let has_initialize = scenario
-            .timeline
-            .iter()
-            .any(|e| matches!(e, ah_scenario_format::TimelineEvent::Initialize { .. }));
+        let has_initialize = scenario.timeline.iter().any(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::Initialize { .. }
+            )
+        });
         assert!(
             has_initialize,
             "Scenario {} should have initialize event",
@@ -658,10 +673,12 @@ fn test_performance_scenario_structure() {
         );
 
         // All scenarios should have sessionStart
-        let has_session_start = scenario
-            .timeline
-            .iter()
-            .any(|e| matches!(e, ah_scenario_format::TimelineEvent::SessionStart { .. }));
+        let has_session_start = scenario.timeline.iter().any(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::SessionStart { .. }
+            )
+        });
         assert!(
             has_session_start,
             "Scenario {} should have sessionStart event",
@@ -669,10 +686,12 @@ fn test_performance_scenario_structure() {
         );
 
         // All scenarios should have at least one userInputs
-        let has_user_input = scenario
-            .timeline
-            .iter()
-            .any(|e| matches!(e, ah_scenario_format::TimelineEvent::UserInputs { .. }));
+        let has_user_input = scenario.timeline.iter().any(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::UserInputs { .. }
+            )
+        });
         assert!(
             has_user_input,
             "Scenario {} should have userInputs event",
@@ -680,10 +699,12 @@ fn test_performance_scenario_structure() {
         );
 
         // All scenarios should have at least one llmResponse
-        let has_llm_response = scenario
-            .timeline
-            .iter()
-            .any(|e| matches!(e, ah_scenario_format::TimelineEvent::LlmResponse { .. }));
+        let has_llm_response = scenario.timeline.iter().any(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::LlmResponse { .. }
+            )
+        });
         assert!(
             has_llm_response,
             "Scenario {} should have llmResponse event",

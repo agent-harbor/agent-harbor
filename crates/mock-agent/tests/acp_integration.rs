@@ -70,7 +70,8 @@ async fn acp_round_trip_over_stdio() {
                     meta: None,
                     expected_response: None,
                 }],
-            },
+            }
+            .into(),
             TimelineEvent::LlmResponse {
                 meta: None,
                 llm_response: vec![ah_scenario_format::ResponseElement::Assistant {
@@ -79,9 +80,11 @@ async fn acp_round_trip_over_stdio() {
                         content: ah_scenario_format::ContentBlock::Text("hi".into()),
                     }],
                 }],
-            },
+            }
+            .into(),
         ],
         expect: None,
+        fleet: None,
     });
 
     // Build transcript and ScenarioAgent
@@ -359,7 +362,8 @@ async fn permission_and_file_reads_are_forwarded() {
                     granted: Some(true),
                 },
                 meta: None,
-            },
+            }
+            .into(),
             TimelineEvent::AgentFileReads {
                 agent_file_reads: AgentFileReadsData {
                     files: vec![FileReadSpec {
@@ -370,9 +374,11 @@ async fn permission_and_file_reads_are_forwarded() {
                     }],
                 },
                 meta: None,
-            },
+            }
+            .into(),
         ],
         expect: None,
+        fleet: None,
     });
 
     let executor = ScenarioExecutor::new(scenario.clone());
@@ -710,24 +716,28 @@ sys.exit(0)
         server: None,
         acp: None,
         rules: None,
-        timeline: vec![TimelineEvent::AgentToolUse {
-            agent_tool_use: ToolUseData {
-                tool_name: "runCmd".into(),
-                args: [("cmd".into(), serde_yaml::Value::from(script_cmd.clone()))].into(),
-                tool_call_id: None,
-                progress: Some(vec![ProgressStep {
-                    relative_time: 0,
-                    message: "starting".into(),
-                    expect_output: None,
-                }]),
-                result: None,
-                status: None,
-                tool_execution: None,
+        timeline: vec![
+            TimelineEvent::AgentToolUse {
+                agent_tool_use: ToolUseData {
+                    tool_name: "runCmd".into(),
+                    args: [("cmd".into(), serde_yaml::Value::from(script_cmd.clone()))].into(),
+                    tool_call_id: None,
+                    progress: Some(vec![ProgressStep {
+                        relative_time: 0,
+                        message: "starting".into(),
+                        expect_output: None,
+                    }]),
+                    result: None,
+                    status: None,
+                    tool_execution: None,
+                    meta: None,
+                },
                 meta: None,
-            },
-            meta: None,
-        }],
+            }
+            .into(),
+        ],
         expect: None,
+        fleet: None,
     });
 
     let executor = ScenarioExecutor::new(scenario.clone());

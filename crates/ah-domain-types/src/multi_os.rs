@@ -882,8 +882,8 @@ mod tests {
                     value: "leader".into(),
                 }],
                 transports: TransportMethod::preference_order(),
-            workspace_dir: None,
-},
+                workspace_dir: None,
+            },
             FleetHost {
                 name: "mac-01".into(),
                 os: OperatingSystem::Macos,
@@ -892,8 +892,8 @@ mod tests {
                     value: "macos".into(),
                 }],
                 transports: TransportMethod::preference_order(),
-            workspace_dir: None,
-},
+                workspace_dir: None,
+            },
         ];
 
         let selector = TargetSelector {

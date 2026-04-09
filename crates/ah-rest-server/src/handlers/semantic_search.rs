@@ -13,10 +13,7 @@
 
 use crate::error::{ServerError, ServerResult};
 use ah_semantic_index::{DocType, QueryOptions, RankedResult, SemanticIndex, SqliteSemanticIndex};
-use axum::{
-    Json,
-    extract::Query,
-};
+use axum::{Json, extract::Query};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::debug;
@@ -58,9 +55,7 @@ pub struct SemanticSearchStatusResponse {
 
 /// Resolve the semantic-index database path for a workspace.
 fn db_path(workspace_path: &str) -> PathBuf {
-    PathBuf::from(workspace_path)
-        .join(".ah")
-        .join("semantic-index.db")
+    PathBuf::from(workspace_path).join(".ah").join("semantic-index.db")
 }
 
 /// Parse a string slice into a [`DocType`], returning `None` for unrecognised
@@ -102,13 +97,14 @@ pub async fn search(
         }));
     }
 
-    let index = SqliteSemanticIndex::open(&path).await.map_err(|e| {
-        ServerError::Internal(format!("Failed to open semantic index: {e}"))
-    })?;
+    let index = SqliteSemanticIndex::open(&path)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to open semantic index: {e}")))?;
 
-    let doc_types: Option<Vec<DocType>> = request.doc_types.as_ref().map(|types| {
-        types.iter().filter_map(|s| parse_doc_type(s)).collect()
-    });
+    let doc_types: Option<Vec<DocType>> = request
+        .doc_types
+        .as_ref()
+        .map(|types| types.iter().filter_map(|s| parse_doc_type(s)).collect());
 
     let options = QueryOptions {
         doc_types,
@@ -116,18 +112,19 @@ pub async fn search(
         ..Default::default()
     };
 
-    let results = index.query(&request.query, &options).await.map_err(|e| {
-        ServerError::Internal(format!("Semantic search query failed: {e}"))
-    })?;
+    let results = index
+        .query(&request.query, &options)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Semantic search query failed: {e}")))?;
 
-    let document_count = index.document_count().await.map_err(|e| {
-        ServerError::Internal(format!("Failed to get document count: {e}"))
-    })?;
+    let document_count = index
+        .document_count()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to get document count: {e}")))?;
 
     debug!(
         hits = results.len(),
-        document_count,
-        "semantic search completed"
+        document_count, "semantic search completed"
     );
 
     Ok(Json(SemanticSearchResponse {
@@ -148,10 +145,7 @@ pub async fn status(
 
     let document_count = if exists {
         match SqliteSemanticIndex::open(&path).await {
-            Ok(index) => match index.document_count().await {
-                Ok(count) => Some(count),
-                Err(_) => None,
-            },
+            Ok(index) => index.document_count().await.ok(),
             Err(_) => None,
         }
     } else {

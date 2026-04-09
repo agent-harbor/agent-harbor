@@ -69,7 +69,7 @@ async fn e2e_assert_fs_exists() -> Result<()> {
 
     // Find and run assertions in the scenario
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -106,7 +106,7 @@ async fn e2e_assert_fs_not_exists() -> Result<()> {
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -142,7 +142,7 @@ async fn e2e_assert_text_contains() -> Result<()> {
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -201,7 +201,7 @@ timeline:
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -315,7 +315,7 @@ timeline:
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -360,7 +360,7 @@ async fn e2e_assert_acp_stop_reason() -> Result<()> {
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -412,7 +412,7 @@ timeline:
 
     // Find and run assertions
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::Assert { assert } = event {
+        if let ah_scenario_format::TimelineEvent::Assert { assert } = &event.event {
             let results = runner.run(assert)?;
 
             tracing::info!("Assertion results: {}", results.summary());
@@ -472,6 +472,7 @@ fn test_filesystem_exists_assertion_pass() {
         json: None,
         git: None,
         acp: None,
+        channel_outbound: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
@@ -494,6 +495,7 @@ fn test_filesystem_exists_assertion_fail() {
         json: None,
         git: None,
         acp: None,
+        channel_outbound: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();
@@ -517,6 +519,7 @@ fn test_filesystem_not_exists_assertion() {
         json: None,
         git: None,
         acp: None,
+        channel_outbound: None,
     };
 
     let results = runner.run(&assertion_data).unwrap();

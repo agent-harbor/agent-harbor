@@ -236,7 +236,7 @@ impl acp::Client for TestAcpClient {
             if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
                 agent_permission_request,
                 ..
-            } = event
+            } = &event.event
             {
                 // Check if this permission request matches (by session_id if specified)
                 let session_matches =

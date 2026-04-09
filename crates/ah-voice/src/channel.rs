@@ -7,7 +7,9 @@
 //! channel. Input: record → transcribe → correct → ChannelMessage. Output:
 //! TTS (stubbed for future implementation).
 
-use crate::{VoiceError, correction::DomainErrorCorrector};
+#[cfg(not(feature = "local-whisper"))]
+use crate::VoiceError;
+use crate::correction::DomainErrorCorrector;
 
 /// Voice channel for spoken interaction with Agent Harbor.
 ///

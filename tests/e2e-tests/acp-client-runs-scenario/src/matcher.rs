@@ -210,11 +210,11 @@ impl ScenarioAcpMatcher {
             return Ok(Vec::new());
         }
 
-        let event = &self.scenario.timeline[self.position];
+        let tagged = &self.scenario.timeline[self.position];
         let mut expected = Vec::new();
 
         // Map scenario event to expected ACP events based on the universal mapping
-        match event {
+        match &tagged.event {
             TimelineEvent::Initialize { initialize } => {
                 debug!("Expecting initialize handshake");
                 expected.push(ExpectedEvent::Initialize {
@@ -391,6 +391,11 @@ impl ScenarioAcpMatcher {
             // Set model is unstable
             TimelineEvent::SetModel { .. } => {
                 debug!("Skipping SetModel (unstable feature)");
+            }
+
+            // Catch-all for new variants
+            _ => {
+                debug!("Skipping unhandled timeline event variant");
             }
         }
 
@@ -782,7 +787,7 @@ impl ScenarioAcpMatcher {
                     // Look for matching agentEdits in the scenario to validate
                     // This validates that agentEdits entries produce Diff content
                     for event in &self.scenario.timeline {
-                        if let TimelineEvent::AgentEdits { agent_edits, .. } = event {
+                        if let TimelineEvent::AgentEdits { agent_edits, .. } = &event.event {
                             // Convert AgentEditsData to list of file edit specs
                             let specs: Vec<FileEditSpec> = match agent_edits {
                                 AgentEditsData::Extended(ext) => ext.files.clone(),
@@ -1095,7 +1100,7 @@ impl ScenarioAcpMatcher {
 
         // Look for expectedResponse in the current timeline to validate
         for event in &self.scenario.timeline {
-            if let TimelineEvent::UserInputs { user_inputs, .. } = event {
+            if let TimelineEvent::UserInputs { user_inputs, .. } = &event.event {
                 for input in user_inputs {
                     if let Some(expected) = &input.expected_response {
                         // Validate session_id if specified and provided
@@ -1321,7 +1326,7 @@ impl ScenarioAcpMatcher {
     /// Check if a UserCancelSession event exists in the scenario for the given session
     pub fn has_cancel_event_for_session(&self, _session_id: &str) -> bool {
         self.scenario.timeline.iter().any(|event| {
-            if let TimelineEvent::UserCancelSession { .. } = event {
+            if let TimelineEvent::UserCancelSession { .. } = &event.event {
                 // For now, we match any cancel event
                 // In a more sophisticated implementation, we'd match by session_id
                 // but the current schema doesn't include session_id in UserCancelSession
@@ -1352,6 +1357,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
 
         let matcher = ScenarioAcpMatcher::new(scenario);

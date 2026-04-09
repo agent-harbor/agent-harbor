@@ -89,16 +89,18 @@ fn verify_scenario_structure(scenario_name: &str) -> Result<Scenario> {
 /// Verifies a scenario has the expected anti-halting tool execution events.
 fn verify_anti_halting_events(scenario: &Scenario) {
     // Look for tool use events that simulate anti-halting feedback
-    let has_tool_use = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_use = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     assert!(has_tool_use, "Scenario should have agentToolUse events");
 
     // Verify at least one tool execution has anti-halting marker in output
     let has_anti_halt_output = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event.content.as_ref().is_some_and(|c| c.contains("[AH-ANTI-HALT]"))
@@ -124,7 +126,7 @@ fn verify_recovery_response(scenario: &Scenario) {
     let mut saw_response_after_tool = false;
 
     for event in &scenario.timeline {
-        match event {
+        match &event.event {
             ah_scenario_format::TimelineEvent::AgentToolUse { .. } => {
                 saw_tool_use = true;
             }
@@ -165,7 +167,7 @@ async fn stuck_scenario_interactive_stdin() -> Result<()> {
 
     // Verify scenario includes stdin-specific content
     let has_stdin_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event.content.as_ref().is_some_and(|c| {
@@ -203,7 +205,7 @@ async fn stuck_scenario_interactive_password() -> Result<()> {
 
     // Verify password-specific content
     let has_password_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -245,7 +247,7 @@ async fn stuck_scenario_interactive_npm_init() -> Result<()> {
 
     // Verify npm-specific content and recommendation
     let has_npm_recommendation = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events
                     .iter()
@@ -288,7 +290,7 @@ async fn stuck_scenario_deadlock_mutex() -> Result<()> {
 
     // Verify deadlock-specific content
     let has_deadlock_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -330,7 +332,7 @@ async fn stuck_scenario_network_timeout() -> Result<()> {
 
     // Verify network-specific content
     let has_network_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -369,7 +371,7 @@ async fn stuck_scenario_busyloop() -> Result<()> {
 
     // Verify busyloop-specific content
     let has_busyloop_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -415,7 +417,7 @@ async fn stuck_scenario_file_io_hang() -> Result<()> {
 
     // Verify FIFO-specific content
     let has_fifo_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -454,7 +456,7 @@ async fn stuck_scenario_resource_exhaustion() -> Result<()> {
 
     // Verify resource-specific content
     let has_resource_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events
                     .iter()
@@ -497,7 +499,7 @@ async fn stuck_scenario_output_flood() -> Result<()> {
 
     // Verify output flood-specific content
     let has_flood_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -539,7 +541,7 @@ async fn stuck_scenario_agent_loop() -> Result<()> {
 
     // Verify agent loop-specific content
     let has_loop_content = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event
@@ -561,7 +563,12 @@ async fn stuck_scenario_agent_loop() -> Result<()> {
     let tool_use_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     assert!(

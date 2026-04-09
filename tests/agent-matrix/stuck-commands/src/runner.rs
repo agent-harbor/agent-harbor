@@ -241,7 +241,9 @@ impl AgentMatrixRunner {
         let mut executed_commands = Vec::new();
 
         for event in &scenario.timeline {
-            if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+            if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } =
+                &event.event
+            {
                 // Record command from args (HashMap<String, serde_yaml::Value>)
                 if let Some(cmd) = agent_tool_use.args.get("command") {
                     if let Some(cmd_str) = cmd.as_str() {

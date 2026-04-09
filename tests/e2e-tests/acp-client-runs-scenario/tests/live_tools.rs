@@ -760,15 +760,17 @@ mod unit_tests {
         let scenario = Scenario::from_file(&tool_read).expect("Failed to load scenario");
 
         // Verify timeline contains expected events
-        let has_user_input = scenario
-            .timeline
-            .iter()
-            .any(|event| matches!(event, ah_scenario_format::TimelineEvent::UserInputs { .. }));
+        let has_user_input = scenario.timeline.iter().any(|event| {
+            matches!(
+                event.event,
+                ah_scenario_format::TimelineEvent::UserInputs { .. }
+            )
+        });
         assert!(has_user_input, "Scenario should have user input");
 
         let has_tool_use = scenario.timeline.iter().any(|event| {
             matches!(
-                event,
+                event.event,
                 ah_scenario_format::TimelineEvent::AgentToolUse { .. }
             )
         });
@@ -776,7 +778,7 @@ mod unit_tests {
 
         let has_file_reads = scenario.timeline.iter().any(|event| {
             matches!(
-                event,
+                event.event,
                 ah_scenario_format::TimelineEvent::AgentFileReads { .. }
             )
         });
