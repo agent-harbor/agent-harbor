@@ -199,6 +199,14 @@ export interface SessionCardViewProps {
   /** Whether the Cancel button should be visible */
   canCancel: boolean;
 
+  // -- Change summary --
+
+  /**
+   * Pre-formatted change summary for completed/terminal sessions.
+   * Example: '3 files (+42 -18)'. Undefined if no change data is available.
+   */
+  changeSummary?: string | undefined;
+
   // -- Selection / Focus --
 
   /** Whether this card is currently selected (keyboard or click) */
@@ -250,6 +258,12 @@ export interface SessionCardVMConfig {
 
   /** Whether the session can be cancelled (derived from live status) */
   canCancel: boolean;
+
+  /**
+   * Pre-formatted change summary string (e.g. '3 files (+42 -18)').
+   * Only meaningful for terminal session states.
+   */
+  changeSummary?: string | undefined;
 
   /** Callback when the card is selected */
   onSelect: () => void;
@@ -374,6 +388,11 @@ export class SessionCardVM {
     return this.config.canCancel;
   }
 
+  /** Pre-formatted change summary for terminal sessions. */
+  get changeSummary(): string | undefined {
+    return this.config.changeSummary;
+  }
+
   /** Whether this card is currently selected. */
   get isSelected(): boolean {
     return this.config.isSelected;
@@ -419,6 +438,7 @@ export class SessionCardVM {
       activityLines: this.activityLines,
       canStop: this.canStop,
       canCancel: this.canCancel,
+      changeSummary: this.changeSummary,
       isSelected: this.isSelected,
       onSelect: this.onSelect,
       onStop: this.onStop,

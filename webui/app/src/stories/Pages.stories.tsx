@@ -299,7 +299,7 @@ const TaskFeedContent = (props: {
               <h3 class="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">
                 Sessions
               </h3>
-              <div class="space-y-3">
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
               </div>
             </div>
@@ -505,6 +505,7 @@ export const TaskFeedPage: Story = {
         branch: 'main',
         showActivity: false,
         createdAtIso: '2026-01-26T09:30:00Z',
+        changeSummary: '3 files (+42 -18)',
       }),
       createSessionViewProps({
         sessionId: 'session-3',
@@ -524,6 +525,22 @@ export const TaskFeedPage: Story = {
         branch: 'release/v2.0',
         showActivity: false,
         createdAtIso: '2026-01-26T08:00:00Z',
+        changeSummary: '1 file (+5 -2)',
+      }),
+      createSessionViewProps({
+        sessionId: 'session-5',
+        prompt: 'Migrate user table schema and update API endpoints',
+        sessionStatus: 'paused',
+        repoName: 'agent-harbor-core',
+        branch: 'feature/db-migration',
+        activityLines: [
+          'Thoughts: Waiting for user confirmation on destructive migration',
+          'Tool usage: read migrations/002_alter_users.sql',
+          '',
+        ],
+        canStop: true,
+        canCancel: true,
+        createdAtIso: '2026-01-26T09:45:00Z',
       }),
     ];
 

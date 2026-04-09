@@ -108,6 +108,26 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Execution controls - badge-style layout */}
       <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+        {/* Arena mode toggle */}
+        <button
+          class={`
+            self-center flex items-center gap-1
+            rounded-md border px-1.5 py-1 h-7
+            text-[9px] font-bold
+            transition-colors duration-150 cursor-pointer
+            text-gray-600 border-gray-800 hover:text-gray-400 hover:border-gray-700
+            focus-visible:ring-2 focus-visible:ring-cyan-400
+            focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+          `}
+          aria-label="Toggle arena mode"
+          title="Arena mode: run two agents side-by-side"
+          onClick={() => {
+            /* TODO: toggle arena mode */
+          }}
+        >
+          ⚔ ARENA
+        </button>
+
         {/* Repository badge-style selector */}
         <div class="flex items-center">
           <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
@@ -170,33 +190,56 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           </div>
         </div>
 
-        {/* Go button - styled like website */}
-        <button
-          onClick={() => {
-            props.onSubmit();
-          }}
-          disabled={Boolean(!props.canSubmit || props.isSubmitting)}
-          class={`
-            ml-auto self-center text-[9px] flex items-center gap-1
-            border rounded px-2 py-1
-            transition-colors duration-150 cursor-pointer
-            focus-visible:ring-2 focus-visible:ring-cyan-400
-            focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
-          `}
-          classList={{
-            'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
-              props.canSubmit && !props.isSubmitting,
-            ),
-            'text-gray-600 border-gray-800 bg-transparent cursor-not-allowed': Boolean(
-              !props.canSubmit || props.isSubmitting,
-            ),
-          }}
-          aria-label="Create task"
-        >
-          <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
-            <span class="animate-pulse">...</span>
-          </Show>
-        </button>
+        {/* Right side: Options + Go */}
+        <div class="ml-auto flex items-center gap-1.5 self-center">
+          {/* Options button */}
+          <button
+            class={`
+              text-[9px] flex items-center gap-0.5
+              border rounded-md px-1.5 py-1
+              text-gray-500 border-gray-800
+              hover:text-gray-300 hover:border-gray-700
+              transition-colors duration-150 cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+            `}
+            aria-label="Launch options"
+            title="Advanced launch options"
+            onClick={() => {
+              /* TODO: open options modal */
+            }}
+          >
+            ≡
+          </button>
+
+          {/* Go button - styled like website */}
+          <button
+            onClick={() => {
+              props.onSubmit();
+            }}
+            disabled={Boolean(!props.canSubmit || props.isSubmitting)}
+            class={`
+              text-[9px] flex items-center gap-1
+              border rounded px-2 py-1
+              transition-colors duration-150 cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+            `}
+            classList={{
+              'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
+                props.canSubmit && !props.isSubmitting,
+              ),
+              'text-gray-600 border-gray-800 bg-transparent cursor-not-allowed': Boolean(
+                !props.canSubmit || props.isSubmitting,
+              ),
+            }}
+            aria-label="Create task"
+          >
+            <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
+              <span class="animate-pulse">...</span>
+            </Show>
+          </button>
+        </div>
       </div>
     </article>
   );

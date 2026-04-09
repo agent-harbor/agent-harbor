@@ -441,6 +441,19 @@ describe('SessionCard ViewModel Tests', () => {
       expect(props.onSelect).toBe(onSelect);
       expect(props.onStop).toBe(onStop);
       expect(props.onCancel).toBe(onCancel);
+      expect(props.changeSummary).toBeUndefined();
+    });
+
+    it('test_vm_view_props_change_summary: includes changeSummary when provided', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          sessionStatus: 'completed',
+          changeSummary: '3 files (+42 -18)',
+        }),
+      );
+
+      const props = vm.viewProps;
+      expect(props.changeSummary).toBe('3 files (+42 -18)');
     });
   });
 

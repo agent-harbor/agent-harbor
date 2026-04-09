@@ -31,6 +31,9 @@ export const SessionCardView = (props: SessionCardViewProps) => {
   const isRunning = () =>
     props.sessionStatus === 'running' || props.sessionStatus === 'provisioning';
 
+  // Determine if the task is paused and waiting for user input
+  const isPaused = () => props.sessionStatus === 'paused';
+
   return (
     <article
       data-testid="task-card"
@@ -47,7 +50,8 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       classList={{
         'ring-2 ring-cyan-400/50 border-cyan-400/50 bg-cyan-500/5 shadow-[0_0_20px_rgba(0,255,247,0.15)]':
           props.isSelected,
-        'border-gray-800/60': !props.isSelected,
+        'border-brand/40 shadow-[0_0_15px_rgba(0,255,247,0.1)]': !props.isSelected && isPaused(),
+        'border-gray-800/60': !props.isSelected && !isPaused(),
       }}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
@@ -122,6 +126,18 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           <time datetime={props.createdAtIso} class="text-gray-500">
             {props.createdAtFormatted}
           </time>
+
+          {/* Change summary for completed/terminal sessions */}
+          <Show when={props.changeSummary && !isRunning()}>
+            <span class="text-gray-600">&bull;</span>
+            <span class="text-gray-400">{props.changeSummary}</span>
+          </Show>
+
+          {/* Needs follow-up indicator for paused sessions */}
+          <Show when={isPaused()}>
+            <span class="text-gray-600">•</span>
+            <span class="text-brand text-[10px] font-bold animate-pulse">● Needs input</span>
+          </Show>
         </div>
 
         {/* Action buttons */}
