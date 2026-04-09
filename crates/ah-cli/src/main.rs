@@ -275,6 +275,18 @@ async fn main() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Wait(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Action(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Focus(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Type(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Key(ref args) => {
+                        args.clone().run().await
+                    }
                 }
             }
         },

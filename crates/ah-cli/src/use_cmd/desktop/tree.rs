@@ -226,6 +226,156 @@ pub(crate) mod appium_client {
             let _ = self.http.delete(&url).send().await;
             Ok(())
         }
+
+        /// POST /session/{id}/element — find an element by XPath.
+        ///
+        /// Returns the WebDriver element ID (the `ELEMENT` or
+        /// `element-6066-...` key from the response).
+        pub async fn find_element_by_xpath(&self, session_id: &str, xpath: &str) -> Result<String> {
+            let url = format!("{}/session/{}/element", self.base_url, session_id);
+            let body = serde_json::json!({
+                "using": "xpath",
+                "value": xpath,
+            });
+
+            let resp = self
+                .http
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .context("finding element by XPath")?;
+
+            let status = resp.status();
+            let resp_body: serde_json::Value =
+                resp.json().await.context("parsing find-element response")?;
+
+            if !status.is_success() {
+                let msg = resp_body["value"]["message"].as_str().unwrap_or("element not found");
+                anyhow::bail!(
+                    "Find element failed (HTTP {}) for xpath '{}': {}",
+                    status,
+                    xpath,
+                    msg
+                );
+            }
+
+            // The element ID is in value.ELEMENT or value.element-6066-...
+            let value = &resp_body["value"];
+            if let Some(obj) = value.as_object() {
+                // Try the W3C key first, then the legacy ELEMENT key.
+                for key in obj.keys() {
+                    if key.starts_with("element-") || key == "ELEMENT" {
+                        if let Some(id) = obj[key].as_str() {
+                            return Ok(id.to_string());
+                        }
+                    }
+                }
+            }
+
+            anyhow::bail!("No element ID in find-element response: {}", resp_body)
+        }
+
+        /// POST /session/{id}/element/{elementId}/click — click an element.
+        pub async fn click_element(&self, session_id: &str, element_id: &str) -> Result<()> {
+            let url = format!(
+                "{}/session/{}/element/{}/click",
+                self.base_url, session_id, element_id
+            );
+            let body = serde_json::json!({});
+
+            let resp = self.http.post(&url).json(&body).send().await.context("clicking element")?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let resp_body: serde_json::Value =
+                    resp.json().await.unwrap_or(serde_json::json!({}));
+                let msg = resp_body["value"]["message"].as_str().unwrap_or("click failed");
+                anyhow::bail!("Click failed (HTTP {}): {}", status, msg);
+            }
+
+            Ok(())
+        }
+
+        /// POST /session/{id}/element/{elementId}/value — send keys to an element.
+        pub async fn send_keys_to_element(
+            &self,
+            session_id: &str,
+            element_id: &str,
+            text: &str,
+        ) -> Result<()> {
+            let url = format!(
+                "{}/session/{}/element/{}/value",
+                self.base_url, session_id, element_id
+            );
+            let body = serde_json::json!({
+                "text": text,
+            });
+
+            let resp = self
+                .http
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .context("sending keys to element")?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let resp_body: serde_json::Value =
+                    resp.json().await.unwrap_or(serde_json::json!({}));
+                let msg = resp_body["value"]["message"].as_str().unwrap_or("send keys failed");
+                anyhow::bail!("Send keys to element failed (HTTP {}): {}", status, msg);
+            }
+
+            Ok(())
+        }
+
+        /// POST /session/{id}/actions — send keys globally using W3C Actions API.
+        pub async fn send_keys(&self, session_id: &str, text: &str) -> Result<()> {
+            let actions: Vec<serde_json::Value> = text
+                .chars()
+                .flat_map(|c| {
+                    let s = c.to_string();
+                    vec![
+                        serde_json::json!({ "type": "keyDown", "value": s }),
+                        serde_json::json!({ "type": "keyUp", "value": s }),
+                    ]
+                })
+                .collect();
+
+            let payload = serde_json::json!({
+                "actions": [{
+                    "type": "key",
+                    "id": "keyboard",
+                    "actions": actions,
+                }]
+            });
+
+            self.perform_actions(session_id, &payload).await
+        }
+
+        /// POST /session/{id}/actions — perform W3C Actions (generic).
+        pub async fn perform_actions(
+            &self,
+            session_id: &str,
+            payload: &serde_json::Value,
+        ) -> Result<()> {
+            let url = format!("{}/session/{}/actions", self.base_url, session_id);
+
+            let resp =
+                self.http.post(&url).json(payload).send().await.context("performing actions")?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                let resp_body: serde_json::Value =
+                    resp.json().await.unwrap_or(serde_json::json!({}));
+                let msg = resp_body["value"]["message"].as_str().unwrap_or("actions failed");
+                anyhow::bail!("Perform actions failed (HTTP {}): {}", status, msg);
+            }
+
+            Ok(())
+        }
     }
 }
 

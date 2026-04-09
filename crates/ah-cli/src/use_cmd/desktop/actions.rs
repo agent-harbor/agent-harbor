@@ -1,0 +1,832 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah use desktop {action,focus,type,key}` — semantic accessibility actions
+//! via the Appium WebDriver protocol.
+
+#![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
+
+use anyhow::Result;
+use clap::Args;
+
+// ---------------------------------------------------------------------------
+// CLI args
+// ---------------------------------------------------------------------------
+
+/// Invoke an accessibility action on an element (click, activate, set_value, etc.)
+#[derive(Args, Clone, Debug)]
+pub struct DoActionArgs {
+    /// Element path (e.g., "/app/frame[0]/push button[0]")
+    pub path: String,
+
+    /// Action to invoke (click, activate, set_value, select, expand, scroll)
+    pub action: String,
+
+    /// Optional value for actions that need one (e.g., set_value)
+    #[arg(long)]
+    pub value: Option<String>,
+
+    /// Target application name
+    #[arg(long)]
+    pub app: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+
+    /// Appium server endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+}
+
+/// Set keyboard focus to an element
+#[derive(Args, Clone, Debug)]
+pub struct FocusArgs {
+    /// Element path (e.g., "/app/frame[0]/text[0]")
+    pub path: String,
+
+    /// Target application name
+    #[arg(long)]
+    pub app: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+
+    /// Appium server endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+}
+
+/// Type text at current focus
+#[derive(Args, Clone, Debug)]
+pub struct TypeArgs {
+    /// Text to type
+    pub text: String,
+
+    /// Target application name
+    #[arg(long)]
+    pub app: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+
+    /// Appium server endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+}
+
+/// Press a key combination (e.g., "ctrl+s", "alt+F4", "Return")
+#[derive(Args, Clone, Debug)]
+pub struct KeyArgs {
+    /// Key combination (e.g., "ctrl+s", "alt+F4", "Return", "Tab")
+    pub key: String,
+
+    /// Target application name
+    #[arg(long)]
+    pub app: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+
+    /// Appium server endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+}
+
+// ---------------------------------------------------------------------------
+// Path-to-XPath conversion
+// ---------------------------------------------------------------------------
+
+/// Convert an element path like `/app/frame[0]/push button[0]` to an XPath
+/// expression compatible with the Appium AT-SPI driver.
+///
+/// The AT-SPI driver uses tag names that match the role names from the XML
+/// source. Path segments with indices like `push button[0]` become
+/// `push button[1]` in XPath (1-based indexing). Segments without indices
+/// select the first match.
+pub(crate) fn path_to_xpath(path: &str) -> String {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return "//*".to_string();
+    }
+
+    let mut xpath = String::new();
+    for segment in split_path_segments(trimmed) {
+        let (role, idx) = parse_segment(&segment);
+        // XPath uses 1-based indexing
+        let xpath_idx = idx + 1;
+        xpath.push_str(&format!("/{}[{}]", role, xpath_idx));
+    }
+    xpath
+}
+
+/// Split a path string into segments, respecting that role names can contain
+/// spaces (e.g., "push button"). Segments are separated by `/` but only when
+/// the `/` is not inside a role name.
+///
+/// The heuristic: split on `/`, then look for `[N]` suffixes. If a segment
+/// does not end with `]` or a known single-word role, and the next segment
+/// starts with a lowercase letter, merge them.
+fn split_path_segments(path: &str) -> Vec<String> {
+    let raw_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut segments = Vec::new();
+    let mut i = 0;
+
+    while i < raw_parts.len() {
+        let mut seg = raw_parts[i].to_string();
+        i += 1;
+
+        // Merge subsequent parts that look like continuations of a multi-word
+        // role (e.g., "push" + "button[0]") rather than child paths.
+        // A continuation does NOT start with a known top-level role prefix and
+        // does not contain '/'.
+        while i < raw_parts.len() && is_role_continuation(raw_parts[i], &seg) {
+            seg.push(' ');
+            seg.push_str(raw_parts[i]);
+            i += 1;
+        }
+
+        segments.push(seg);
+    }
+
+    segments
+}
+
+/// Check if `next` looks like a continuation of a multi-word role name
+/// rather than a new child path segment.
+///
+/// We treat it as a continuation if the combined `current + " " + next`
+/// (without index) is a known multi-word role.
+fn is_role_continuation(_next: &str, _current: &str) -> bool {
+    // For the AT-SPI driver, multi-word roles in paths are encoded with spaces
+    // in the path segments themselves (e.g., the path field already has
+    // "push button[0]"). Since our paths come from the tree parser which
+    // preserves role names, we don't need to merge slash-separated parts.
+    false
+}
+
+/// Parse a path segment into (role, 0-based index).
+///
+/// Examples:
+///   "push button[0]" -> ("push button", 0)
+///   "frame"          -> ("frame", 0)
+///   "text[2]"        -> ("text", 2)
+fn parse_segment(segment: &str) -> (&str, usize) {
+    if let Some(bracket_start) = segment.rfind('[') {
+        if segment.ends_with(']') {
+            let role = &segment[..bracket_start];
+            let idx_str = &segment[bracket_start + 1..segment.len() - 1];
+            let idx = idx_str.parse::<usize>().unwrap_or(0);
+            return (role, idx);
+        }
+    }
+    (segment, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Key combination parsing
+// ---------------------------------------------------------------------------
+
+/// Unicode code points for W3C WebDriver special keys.
+/// See: <https://www.w3.org/TR/webdriver/#keyboard-actions>
+mod w3c_keys {
+    pub const NULL: char = '\u{E000}';
+    pub const CANCEL: char = '\u{E001}';
+    pub const HELP: char = '\u{E002}';
+    pub const BACKSPACE: char = '\u{E003}';
+    pub const TAB: char = '\u{E004}';
+    pub const CLEAR: char = '\u{E005}';
+    pub const RETURN: char = '\u{E006}';
+    pub const ENTER: char = '\u{E007}';
+    pub const SHIFT: char = '\u{E008}';
+    pub const CONTROL: char = '\u{E009}';
+    pub const ALT: char = '\u{E00A}';
+    pub const PAUSE: char = '\u{E00B}';
+    pub const ESCAPE: char = '\u{E00C}';
+    pub const SPACE: char = '\u{E00D}';
+    pub const PAGE_UP: char = '\u{E00E}';
+    pub const PAGE_DOWN: char = '\u{E00F}';
+    pub const END: char = '\u{E010}';
+    pub const HOME: char = '\u{E011}';
+    pub const LEFT: char = '\u{E012}';
+    pub const UP: char = '\u{E013}';
+    pub const RIGHT: char = '\u{E014}';
+    pub const DOWN: char = '\u{E015}';
+    pub const INSERT: char = '\u{E016}';
+    pub const DELETE: char = '\u{E017}';
+    pub const F1: char = '\u{E031}';
+    pub const F2: char = '\u{E032}';
+    pub const F3: char = '\u{E033}';
+    pub const F4: char = '\u{E034}';
+    pub const F5: char = '\u{E035}';
+    pub const F6: char = '\u{E036}';
+    pub const F7: char = '\u{E037}';
+    pub const F8: char = '\u{E038}';
+    pub const F9: char = '\u{E039}';
+    pub const F10: char = '\u{E03A}';
+    pub const F11: char = '\u{E03B}';
+    pub const F12: char = '\u{E03C}';
+    pub const META: char = '\u{E03D}';
+}
+
+/// Parse a key name into its W3C WebDriver Unicode code point.
+///
+/// Returns `None` for literal single characters (which are sent as-is).
+pub(crate) fn parse_key_name(name: &str) -> Option<char> {
+    match name.to_lowercase().as_str() {
+        "null" => Some(w3c_keys::NULL),
+        "cancel" => Some(w3c_keys::CANCEL),
+        "help" => Some(w3c_keys::HELP),
+        "backspace" | "back_space" => Some(w3c_keys::BACKSPACE),
+        "tab" => Some(w3c_keys::TAB),
+        "clear" => Some(w3c_keys::CLEAR),
+        "return" => Some(w3c_keys::RETURN),
+        "enter" => Some(w3c_keys::ENTER),
+        "shift" => Some(w3c_keys::SHIFT),
+        "control" | "ctrl" => Some(w3c_keys::CONTROL),
+        "alt" => Some(w3c_keys::ALT),
+        "pause" => Some(w3c_keys::PAUSE),
+        "escape" | "esc" => Some(w3c_keys::ESCAPE),
+        "space" => Some(w3c_keys::SPACE),
+        "pageup" | "page_up" => Some(w3c_keys::PAGE_UP),
+        "pagedown" | "page_down" => Some(w3c_keys::PAGE_DOWN),
+        "end" => Some(w3c_keys::END),
+        "home" => Some(w3c_keys::HOME),
+        "left" | "arrowleft" => Some(w3c_keys::LEFT),
+        "up" | "arrowup" => Some(w3c_keys::UP),
+        "right" | "arrowright" => Some(w3c_keys::RIGHT),
+        "down" | "arrowdown" => Some(w3c_keys::DOWN),
+        "insert" => Some(w3c_keys::INSERT),
+        "delete" => Some(w3c_keys::DELETE),
+        "f1" => Some(w3c_keys::F1),
+        "f2" => Some(w3c_keys::F2),
+        "f3" => Some(w3c_keys::F3),
+        "f4" => Some(w3c_keys::F4),
+        "f5" => Some(w3c_keys::F5),
+        "f6" => Some(w3c_keys::F6),
+        "f7" => Some(w3c_keys::F7),
+        "f8" => Some(w3c_keys::F8),
+        "f9" => Some(w3c_keys::F9),
+        "f10" => Some(w3c_keys::F10),
+        "f11" => Some(w3c_keys::F11),
+        "f12" => Some(w3c_keys::F12),
+        "meta" | "command" | "cmd" | "super" | "win" => Some(w3c_keys::META),
+        _ => None,
+    }
+}
+
+/// Parse a key combination string like "ctrl+s" into a sequence of
+/// (modifier_down, key, modifier_up) W3C Actions.
+///
+/// Returns a list of `(key_char, is_modifier)` pairs in press order.
+/// Modifiers should be held down while the final key is pressed.
+pub(crate) fn parse_key_combo(combo: &str) -> Vec<(char, bool)> {
+    let parts: Vec<&str> = combo.split('+').collect();
+    let mut result = Vec::new();
+
+    for (i, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        let is_last = i == parts.len() - 1;
+
+        if let Some(key_char) = parse_key_name(part) {
+            let is_modifier = !is_last
+                && matches!(
+                    part.to_lowercase().as_str(),
+                    "ctrl"
+                        | "control"
+                        | "shift"
+                        | "alt"
+                        | "meta"
+                        | "command"
+                        | "cmd"
+                        | "super"
+                        | "win"
+                );
+            result.push((key_char, is_modifier));
+        } else if part.len() == 1 {
+            // Single literal character
+            result.push((part.chars().next().unwrap(), false));
+        } else {
+            // Unknown key name — try to send as literal text
+            for c in part.chars() {
+                result.push((c, false));
+            }
+        }
+    }
+
+    result
+}
+
+/// Build a W3C Actions JSON payload for a key combination.
+pub(crate) fn build_key_actions_payload(combo: &str) -> serde_json::Value {
+    let keys = parse_key_combo(combo);
+    let mut actions = Vec::new();
+
+    // Press modifiers first
+    for &(key_char, is_modifier) in &keys {
+        if is_modifier {
+            actions.push(serde_json::json!({
+                "type": "keyDown",
+                "value": key_char.to_string(),
+            }));
+        }
+    }
+
+    // Press non-modifier keys
+    for &(key_char, is_modifier) in &keys {
+        if !is_modifier {
+            actions.push(serde_json::json!({
+                "type": "keyDown",
+                "value": key_char.to_string(),
+            }));
+            actions.push(serde_json::json!({
+                "type": "keyUp",
+                "value": key_char.to_string(),
+            }));
+        }
+    }
+
+    // Release modifiers in reverse order
+    for &(key_char, is_modifier) in keys.iter().rev() {
+        if is_modifier {
+            actions.push(serde_json::json!({
+                "type": "keyUp",
+                "value": key_char.to_string(),
+            }));
+        }
+    }
+
+    serde_json::json!({
+        "actions": [{
+            "type": "key",
+            "id": "keyboard",
+            "actions": actions,
+        }]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+impl DoActionArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self;
+            anyhow::bail!("desktop_do_action is only implemented for Linux in this milestone");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.run_linux().await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_linux(&self) -> Result<()> {
+        use super::tree::appium_client::AppiumClient;
+        use ah_domain_types::desktop_protocol::DesktopResult;
+
+        let client = AppiumClient::new(&self.endpoint);
+        client.check_status().await?;
+        let session_id = client.create_session(self.app.as_deref()).await?;
+
+        let result = async {
+            // Find the element by path using XPath
+            let xpath = path_to_xpath(&self.path);
+            let element_id = client.find_element_by_xpath(&session_id, &xpath).await?;
+
+            // Perform the action
+            match self.action.to_lowercase().as_str() {
+                "click" => {
+                    client.click_element(&session_id, &element_id).await?;
+                }
+                "set_value" | "setvalue" | "set-value" => {
+                    let value = self
+                        .value
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("set_value action requires --value"))?;
+                    client.send_keys_to_element(&session_id, &element_id, value).await?;
+                }
+                action => {
+                    // Try a generic click for activate, select, etc.
+                    // Many AT-SPI actions map to click in WebDriver.
+                    client.click_element(&session_id, &element_id).await.map_err(|e| {
+                        anyhow::anyhow!("Action '{}' failed (attempted via click): {}", action, e)
+                    })?;
+                }
+            }
+
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        let _ = client.delete_session(&session_id).await;
+
+        match result {
+            Ok(()) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_do_action".into(),
+                        success: true,
+                        data: Some(serde_json::json!({
+                            "path": self.path,
+                            "action": self.action,
+                        })),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                } else {
+                    println!("Action '{}' performed on '{}'.", self.action, self.path);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_do_action".into(),
+                        success: false,
+                        data: None,
+                        error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                            session_id: String::new(),
+                            source: "appium".into(),
+                            capability: "tree.write".into(),
+                            code: "ACTION_FAILED".into(),
+                            message: e.to_string(),
+                            recovery_hint: "Re-read the tree and verify the element path".into(),
+                        }),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+impl FocusArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self;
+            anyhow::bail!("desktop_focus is only implemented for Linux in this milestone");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.run_linux().await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_linux(&self) -> Result<()> {
+        use super::tree::appium_client::AppiumClient;
+        use ah_domain_types::desktop_protocol::DesktopResult;
+
+        let client = AppiumClient::new(&self.endpoint);
+        client.check_status().await?;
+        let session_id = client.create_session(self.app.as_deref()).await?;
+
+        let result = async {
+            let xpath = path_to_xpath(&self.path);
+            let element_id = client.find_element_by_xpath(&session_id, &xpath).await?;
+            // WebDriver focuses an element on click
+            client.click_element(&session_id, &element_id).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        let _ = client.delete_session(&session_id).await;
+
+        match result {
+            Ok(()) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_focus".into(),
+                        success: true,
+                        data: Some(serde_json::json!({ "path": self.path })),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                } else {
+                    println!("Focused element at '{}'.", self.path);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_focus".into(),
+                        success: false,
+                        data: None,
+                        error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                            session_id: String::new(),
+                            source: "appium".into(),
+                            capability: "tree.write".into(),
+                            code: "FOCUS_FAILED".into(),
+                            message: e.to_string(),
+                            recovery_hint: "Re-read the tree and verify the element path".into(),
+                        }),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+impl TypeArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self;
+            anyhow::bail!("desktop_type is only implemented for Linux in this milestone");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.run_linux().await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_linux(&self) -> Result<()> {
+        use super::tree::appium_client::AppiumClient;
+        use ah_domain_types::desktop_protocol::DesktopResult;
+
+        let client = AppiumClient::new(&self.endpoint);
+        client.check_status().await?;
+        let session_id = client.create_session(self.app.as_deref()).await?;
+
+        let result = client.send_keys(&session_id, &self.text).await;
+
+        let _ = client.delete_session(&session_id).await;
+
+        match result {
+            Ok(()) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_type".into(),
+                        success: true,
+                        data: Some(serde_json::json!({
+                            "text": self.text,
+                        })),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                } else {
+                    println!("Typed '{}' at current focus.", self.text);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_type".into(),
+                        success: false,
+                        data: None,
+                        error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                            session_id: String::new(),
+                            source: "appium".into(),
+                            capability: "tree.write".into(),
+                            code: "TYPE_FAILED".into(),
+                            message: e.to_string(),
+                            recovery_hint: "Ensure an element is focused before typing".into(),
+                        }),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+impl KeyArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self;
+            anyhow::bail!("desktop_key is only implemented for Linux in this milestone");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.run_linux().await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_linux(&self) -> Result<()> {
+        use super::tree::appium_client::AppiumClient;
+        use ah_domain_types::desktop_protocol::DesktopResult;
+
+        let client = AppiumClient::new(&self.endpoint);
+        client.check_status().await?;
+        let session_id = client.create_session(self.app.as_deref()).await?;
+
+        let payload = build_key_actions_payload(&self.key);
+        let result = client.perform_actions(&session_id, &payload).await;
+
+        let _ = client.delete_session(&session_id).await;
+
+        match result {
+            Ok(()) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_key".into(),
+                        success: true,
+                        data: Some(serde_json::json!({ "key": self.key })),
+                        error: None,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                } else {
+                    println!("Pressed key '{}'.", self.key);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if self.json {
+                    let dr = DesktopResult {
+                        session_id,
+                        command: "desktop_key".into(),
+                        success: false,
+                        data: None,
+                        error: Some(ah_domain_types::desktop_protocol::DesktopError {
+                            session_id: String::new(),
+                            source: "appium".into(),
+                            capability: "tree.write".into(),
+                            code: "KEY_FAILED".into(),
+                            message: e.to_string(),
+                            recovery_hint: "Verify the key name is valid".into(),
+                        }),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&dr)?);
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- path_to_xpath ----
+
+    #[test]
+    fn test_path_to_xpath_simple() {
+        assert_eq!(
+            path_to_xpath("/application/frame[0]/push button[0]"),
+            "/application[1]/frame[1]/push button[1]"
+        );
+    }
+
+    #[test]
+    fn test_path_to_xpath_no_index() {
+        assert_eq!(
+            path_to_xpath("/application/frame"),
+            "/application[1]/frame[1]"
+        );
+    }
+
+    #[test]
+    fn test_path_to_xpath_with_indices() {
+        assert_eq!(
+            path_to_xpath("/app/frame[2]/text[1]"),
+            "/app[1]/frame[3]/text[2]"
+        );
+    }
+
+    #[test]
+    fn test_path_to_xpath_empty() {
+        assert_eq!(path_to_xpath("/"), "//*");
+        assert_eq!(path_to_xpath(""), "//*");
+    }
+
+    // ---- parse_segment ----
+
+    #[test]
+    fn test_parse_segment_with_index() {
+        assert_eq!(parse_segment("push button[0]"), ("push button", 0));
+        assert_eq!(parse_segment("text[3]"), ("text", 3));
+    }
+
+    #[test]
+    fn test_parse_segment_without_index() {
+        assert_eq!(parse_segment("frame"), ("frame", 0));
+        assert_eq!(parse_segment("application"), ("application", 0));
+    }
+
+    // ---- parse_key_name ----
+
+    #[test]
+    fn test_parse_key_name_known() {
+        assert_eq!(parse_key_name("ctrl"), Some(w3c_keys::CONTROL));
+        assert_eq!(parse_key_name("Control"), Some(w3c_keys::CONTROL));
+        assert_eq!(parse_key_name("shift"), Some(w3c_keys::SHIFT));
+        assert_eq!(parse_key_name("alt"), Some(w3c_keys::ALT));
+        assert_eq!(parse_key_name("Tab"), Some(w3c_keys::TAB));
+        assert_eq!(parse_key_name("Return"), Some(w3c_keys::RETURN));
+        assert_eq!(parse_key_name("Enter"), Some(w3c_keys::ENTER));
+        assert_eq!(parse_key_name("Escape"), Some(w3c_keys::ESCAPE));
+        assert_eq!(parse_key_name("F1"), Some(w3c_keys::F1));
+        assert_eq!(parse_key_name("f12"), Some(w3c_keys::F12));
+        assert_eq!(parse_key_name("meta"), Some(w3c_keys::META));
+        assert_eq!(parse_key_name("super"), Some(w3c_keys::META));
+    }
+
+    #[test]
+    fn test_parse_key_name_unknown() {
+        assert_eq!(parse_key_name("x"), None);
+        assert_eq!(parse_key_name("unknown"), None);
+    }
+
+    // ---- parse_key_combo ----
+
+    #[test]
+    fn test_parse_key_combo_single() {
+        let keys = parse_key_combo("Return");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0], (w3c_keys::RETURN, false));
+    }
+
+    #[test]
+    fn test_parse_key_combo_ctrl_s() {
+        let keys = parse_key_combo("ctrl+s");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], (w3c_keys::CONTROL, true));
+        assert_eq!(keys[1], ('s', false));
+    }
+
+    #[test]
+    fn test_parse_key_combo_ctrl_shift_a() {
+        let keys = parse_key_combo("ctrl+shift+a");
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], (w3c_keys::CONTROL, true));
+        assert_eq!(keys[1], (w3c_keys::SHIFT, true));
+        assert_eq!(keys[2], ('a', false));
+    }
+
+    #[test]
+    fn test_parse_key_combo_alt_f4() {
+        let keys = parse_key_combo("alt+F4");
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], (w3c_keys::ALT, true));
+        assert_eq!(keys[1], (w3c_keys::F4, false));
+    }
+
+    // ---- build_key_actions_payload ----
+
+    #[test]
+    fn test_build_key_actions_payload_structure() {
+        let payload = build_key_actions_payload("ctrl+s");
+        let actions_arr = payload["actions"].as_array().unwrap();
+        assert_eq!(actions_arr.len(), 1);
+
+        let keyboard = &actions_arr[0];
+        assert_eq!(keyboard["type"], "key");
+        assert_eq!(keyboard["id"], "keyboard");
+
+        let key_actions = keyboard["actions"].as_array().unwrap();
+        // ctrl down, s down, s up, ctrl up = 4 actions
+        assert_eq!(key_actions.len(), 4);
+        assert_eq!(key_actions[0]["type"], "keyDown");
+        assert_eq!(key_actions[1]["type"], "keyDown");
+        assert_eq!(key_actions[2]["type"], "keyUp");
+        assert_eq!(key_actions[3]["type"], "keyUp");
+    }
+
+    #[test]
+    fn test_build_key_actions_payload_single_key() {
+        let payload = build_key_actions_payload("Tab");
+        let key_actions = payload["actions"][0]["actions"].as_array().unwrap();
+        // Tab down, Tab up = 2 actions
+        assert_eq!(key_actions.len(), 2);
+    }
+}

@@ -3,6 +3,7 @@
 
 //! `ah use desktop` subcommand — desktop automation substrate and diagnostics.
 
+pub mod actions;
 pub mod appium_manager;
 pub mod doctor;
 pub mod elements;
@@ -33,4 +34,12 @@ pub enum DesktopCommands {
     Text(elements::GetTextArgs),
     /// Wait for a condition to be met in the accessibility tree
     Wait(elements::WaitArgs),
+    /// Invoke an accessibility action on an element (click, activate, set_value)
+    Action(actions::DoActionArgs),
+    /// Set keyboard focus to an element
+    Focus(actions::FocusArgs),
+    /// Type text at current focus
+    Type(actions::TypeArgs),
+    /// Press a key combination (e.g., "ctrl+s", "Return")
+    Key(actions::KeyArgs),
 }
