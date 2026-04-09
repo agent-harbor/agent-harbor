@@ -133,10 +133,41 @@ if [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] && [ -n "${PLAYWRIGHT_LAUNCH_OPT
   echo "ℹ️  Set PLAYWRIGHT_CHROMIUM_EXECUTABLE from PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH"
 fi
 
-# Dynamically detect the chromium executable if not already set correctly
-# The Nix devshell should set PLAYWRIGHT_CHROMIUM_EXECUTABLE, but if it points to
-# a stale revision or wrong directory structure, auto-detect from PLAYWRIGHT_BROWSERS_PATH
-if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] || [ ! -x "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; }; then
+# Dynamically detect the chromium executable if not already set correctly.
+# On macOS, we do NOT set PLAYWRIGHT_CHROMIUM_EXECUTABLE because the full
+# "Google Chrome for Testing" binary crashes with SIGBUS on Apple Silicon.
+# Instead, we let Playwright use chrome-headless-shell from PLAYWRIGHT_BROWSERS_PATH,
+# which is the default for headless mode since Playwright 1.49+.
+# See: https://github.com/microsoft/playwright/issues/33566
+if [ "$(uname)" = "Darwin" ]; then
+  # On macOS ARM64, the Nix-provided full "Google Chrome for Testing" binary
+  # crashes with SIGBUS (BUS_ADRALN). Playwright's default browser discovery
+  # from PLAYWRIGHT_BROWSERS_PATH prefers the full Chrome over headless shell,
+  # so we must clear ALL Nix browser env vars and let Playwright use its own
+  # bundled chromium (installed to ~/.cache/ms-playwright).
+  # On NixOS/Linux, the Nix browsers are required and work correctly.
+  # On macOS ARM64, the full "Google Chrome for Testing" binary (chromium-1200)
+  # crashes with SIGBUS (BUS_ADRALN). The headless shell works correctly.
+  # Force Playwright to use the headless shell instead.
+  HEADLESS_SHELL_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}/chromium_headless_shell"-*/chrome-headless-shell-mac-arm64 2>/dev/null | head -1)
+  if [ -z "$HEADLESS_SHELL_DIR" ]; then
+    # Fall back to Playwright's own installed headless shell
+    unset PLAYWRIGHT_BROWSERS_PATH PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
+    npx playwright install chromium 2>/dev/null || true
+    HEADLESS_SHELL_DIR=$(ls -d "$HOME/Library/Caches/ms-playwright/chromium_headless_shell"-*/chrome-headless-shell-mac-arm64 2>/dev/null | head -1)
+  fi
+  if [ -n "$HEADLESS_SHELL_DIR" ] && [ -x "$HEADLESS_SHELL_DIR/chrome-headless-shell" ]; then
+    export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$HEADLESS_SHELL_DIR/chrome-headless-shell"
+    echo "ℹ️  macOS: using headless shell at $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+  else
+    echo "⚠️  macOS: could not find chrome-headless-shell, tests may fail"
+    unset PLAYWRIGHT_CHROMIUM_EXECUTABLE
+  fi
+  unset PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH
+fi
+
+if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; then
+  # On Linux, auto-detect the chromium executable
   CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
   if [ -z "$CHROMIUM_DIR" ]; then
     echo "ℹ️  No local Playwright Chromium found. Installing Chromium..."
@@ -144,7 +175,6 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECU
     CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
   fi
   if [ -n "$CHROMIUM_DIR" ]; then
-    # Linux: chrome-linux64/chrome, macOS: chrome-mac*/Google Chrome for Testing
     if [ -x "$CHROMIUM_DIR/chrome-linux64/chrome" ]; then
       export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-linux64/chrome"
       echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"

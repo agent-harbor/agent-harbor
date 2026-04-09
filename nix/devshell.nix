@@ -335,21 +335,16 @@
             ${detectChromiumRevision}
 
             # Detect the platform-specific chrome directory (chrome-mac-arm64, chrome-mac, chrome-mac-x64)
+            # NOTE: We do NOT set PLAYWRIGHT_CHROMIUM_EXECUTABLE on macOS because
+            # the full "Google Chrome for Testing" binary crashes with SIGBUS on
+            # Apple Silicon (BUS_ADRALN at 0xbad4007). Instead, we let Playwright
+            # discover and use chrome-headless-shell from PLAYWRIGHT_BROWSERS_PATH,
+            # which works correctly. The headless shell is the default for headless
+            # mode since Playwright 1.49+ anyway.
+            # See: https://github.com/microsoft/playwright/issues/33566
             CHROME_MAC_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-mac* 2>/dev/null | head -1)
             if [ -z "$CHROME_MAC_DIR" ]; then
               echo "WARNING: Could not detect chrome-mac directory in playwright-driver.browsers" >&2
-            else
-              # Modern Playwright versions use "Google Chrome for Testing.app"
-              if [ -d "$CHROME_MAC_DIR/Google Chrome for Testing.app" ]; then
-                export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-                export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-              # Fallback for older Playwright versions with Chromium.app
-              elif [ -d "$CHROME_MAC_DIR/Chromium.app" ]; then
-                export PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
-                export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
-              else
-                echo "WARNING: Could not find Chromium or Google Chrome for Testing in $CHROME_MAC_DIR" >&2
-              fi
             fi
             export PUPPETEER_EXECUTABLE_PATH="${pkgs.google-chrome}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
