@@ -4,7 +4,7 @@
 
 ### Overview
 
-Beyond using accessibility APIs to _drive_ applications (the primary use case in [README](README.md)), Agent Harbor can also _test_ whether applications are accessible — by simulating the experience of a blind user and capturing what a screen reader would announce.
+Beyond using accessibility APIs to _drive_ applications (the primary use case in [Computer-Use](Computer-Use.md)), Agent Harbor can also _test_ whether applications are accessible — by simulating the experience of a blind user and capturing what a screen reader would announce.
 
 This is a distinct capability from structural accessibility tree inspection. The accessibility tree tells you what _data_ an application exposes; a screen reader test tells you what a blind user actually _experiences_ — including announcement ordering, verbosity, live region updates, focus management, and reading order.
 
@@ -107,7 +107,7 @@ VoiceOver is less open than Orca or NVDA. The approaches from least to most inva
 
 ### MCP Tools for Screen Reader Testing
 
-These tools extend the existing [MCP tools](README.md#mcp-tools) with screen reader-specific operations.
+These tools extend the existing [MCP tools](Computer-Use.md#mcp-tools) with screen reader-specific operations.
 
 #### Speech Capture
 
