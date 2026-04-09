@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M0 first by making the flake the single source of truth for dependency versions and by producing the three managed test substrates (Linux nested session, macOS managed-permission executor image, Windows managed-session executor image). Do not start feature milestones until the M0 and M1 contract suites are green.
+  :next_steps: Complete M0.a (toolchain lock + fixtures) then M0.b (Linux substrate + doctor). Session-creation probes (M0.c-e) run in parallel. Shared runtime contracts (M1.a-e) must be green before any platform feature track begins.
   :last_updated: 2026-04-09
-  :current_milestone: M0
+  :current_milestone: M0.a
   :END:
 
 * Introduction
@@ -14,49 +14,79 @@
   :END:
 
   This plan supersedes the earlier Linux-first-only sequencing by moving the major unknowns to the front of the schedule.
-  M0 and M1 are cross-platform prerequisite milestones whose sole job is to remove uncertainty about provisioning, isolated session creation, permissions, and RustDesk viability without any manual steps.
-  Once those two milestones are green, feature delivery proceeds Linux first, then macOS, then Windows, and finally the cross-platform orchestration and conformance work.
-  All verification entries below are integration tests unless explicitly marked otherwise; the plan intentionally avoids unit-test-only milestones.
+
+  Phase 0 (M0.a-f) resolves substrate unknowns: toolchain, fixtures, session-creation feasibility probes, managed images, and cross-platform doctor.
+  Phase 1 (M1.a-e) establishes shared runtime contracts: session supervisor, DesktopSession schema, CLI/MCP request/response/error schemas, artifact manifest, remote-view contract, and Appium crash recovery.
+  Phase 2 runs platform feature tracks in parallel: Linux (M2.a-g), macOS (M3.a-d), and Windows (M4.a-d). Linux isolated and macOS/Windows current-user work proceed concurrently — current-user macOS and Windows do not wait for the full Linux track.
+  Phase 3 (M5.a-d) implements agent-owned browser profiles per platform.
+  Phase 4 (M6.a-c) implements cross-platform executor targeting.
+  Phase 5 (M7.a-c) freezes schemas and runs hardening/conformance.
+
+  Every milestone has at least one fully automated verification. Contract milestones may use unit tests plus one black-box smoke; platform milestones use integration tests.
 
 * Milestones
 
-** M0: Cross-platform managed test substrates, flake, fixtures, and capability probe
+** M0.a: Toolchain lock and fixture applications
    :PROPERTIES:
    :status: planned
+   :depends_on:
    :END:
 
 *** Deliverables
     - [ ] Make the Nix flake the single source of truth for version pinning of Node, Electron, Appium 3, the Linux AT-SPI driver runtime, RustDesk, FFmpeg, Tesseract, and all test harness dependencies.
     - [ ] Add deterministic fixture applications: one shared Electron fixture, one GTK fixture for Linux, one AppKit fixture for macOS, and one WPF fixture for Windows.
-    - [ ] Run session-creation feasibility probes on all three OSs (hard gate — results inform all later milestones):
-      - Linux: prove zero-touch session bootstrap (nested sway + private AT-SPI bus + RustDesk host attachment + fixture reachable via Appium, no prior manual step).
-      - macOS: evaluate candidate approaches in two stages.
-        Stage A (symbol and session-object probe): build a minimal C helper using dlopen/dlsym against SkyLight.framework to probe SLSCreateLoginSession (modern), CGSCreateLoginSession, and CGSCreateLoginSessionWithDataAndVisibility (older). For each symbol found, call it, check return code and session ID, and verify the session list changes via SLSCopySessionList.
-        Stage B (full session viability): for each approach that passes stage A or creates a session through remoting, verify that (1) launchctl print gui/<uid> succeeds for agent-harbor, (2) a per-user LaunchAgent auto-starts and publishes a heartbeat, (3) a fixture app launched in that session is reachable through Appium/NSAccessibility, (4) screen capture works, (5) RustDesk can attach, (6) the session persists after the creating connection disconnects.
-        Approaches to evaluate in order of preference:
-        (a) Private SkyLight API (SLSCreateLoginSession and older spellings) — highest potential for zero-touch on local machines. Probe on every supported macOS version.
-        (b) Apple Remote Management virtual-display login — does it create a real gui/<uid> domain? Does the session persist after ARD disconnect?
-        (c) macOS Screen Sharing localhost virtual-display — same questions, potentially simpler automation.
-        (d) One-time manual Fast User Switching as baseline reference and last-resort fallback.
-        Record pass/fail and session-persistence behavior for each. Update spec with selected primary and fallback paths.
-      - Windows: evaluate candidate approaches on a managed Pro/Enterprise/Server image:
-        (a) RDP logon for agent-harbor — does it create a genuinely interactive and isolated WinSta0? Does the session persist after RDP disconnect?
-        (b) CreateProcessAsUser + LogonUser targeting winsta0\default with ACLs — compare interactivity and isolation with the RDP path.
-        (c) CreateProcessWithLogonW — same comparison.
-        Record which approach(es) produce full session parity and update the spec with the selected primary and fallback paths.
-    - [ ] Add managed test substrate definitions for all three OSs:
-      - Linux nested-session substrate created on demand.
-      - macOS managed executor image with Remote Management enabled, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity.
-      - Windows managed executor image with a dedicated `agent-harbor` interactive desktop session bootstrapped via RDP logon or equivalent non-interactive mechanism.
-    - [ ] Implement `ah use desktop doctor --json` with one stable schema shared by all platforms.
-    - [ ] Add one `just` target per OS substrate and one umbrella target that validates the whole prerequisite matrix.
-    - [ ] Delivered on: Linux, macOS, and Windows prerequisite substrates only. No end-user feature surface is considered shipped until later milestones.
+
+*** Verification
+    - test_name: smoke_flake_builds_all_fixture_apps
+      description: Smoke test. Build all fixture applications from the Nix flake and assert each produces a runnable binary or bundle with the expected name and non-zero size.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M0.b: Linux substrate and Linux doctor --json
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0.a
+   :END:
+
+*** Deliverables
+    - [ ] Define the Linux nested-session substrate, created on demand.
+    - [ ] Implement `ah use desktop doctor --json` on Linux with the provisional capability schema keyed by `{host, executionMode, feature}`.
+    - [ ] Add a `just` target that validates the Linux prerequisite substrate.
 
 *** Verification
     - test_name: e2e_linux_zero_touch_session_bootstrap
       description: Integration test. Start a nested sway compositor, a private AT-SPI bus, and a RustDesk host process, then launch the GTK fixture into the session and assert it is reachable through Appium and that the RustDesk viewer can attach — all without any prior manual step or second OS login. Construct by running the full bootstrap sequence from a clean state and validating reachability through the public desktop API and the remote-view connection.
       status: pending
 
+    - test_name: e2e_linux_doctor_reports_capabilities
+      description: Integration test. Run `ah use desktop doctor --json` on the Linux substrate and assert the output validates against the provisional capability schema with the correct feature states for tree.read, tree.write, screenshot, recording, ocr, screen_reader, and remote_view.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M0.c: macOS session-creation feasibility probes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0.a
+   :END:
+
+*** Deliverables
+    - [ ] Evaluate macOS session-creation approaches in two stages:
+      Stage A (symbol and session-object probe): build a minimal C helper using dlopen/dlsym against SkyLight.framework to probe SLSCreateLoginSession (modern), CGSCreateLoginSession, and CGSCreateLoginSessionWithDataAndVisibility (older). For each symbol found, call it, check return code and session ID, and verify the session list changes via SLSCopySessionList.
+      Stage B (full session viability): for each approach that passes stage A or creates a session through remoting, verify that (1) launchctl print gui/<uid> succeeds for agent-harbor, (2) a per-user LaunchAgent auto-starts and publishes a heartbeat, (3) a fixture app launched in that session is reachable through Appium/NSAccessibility, (4) screen capture works, (5) RustDesk can attach, (6) the session persists after the creating connection disconnects.
+    - [ ] Approaches to evaluate in order of preference:
+      (a) Private SkyLight API (SLSCreateLoginSession and older spellings) — highest potential for zero-touch on local machines. Probe on every supported macOS version.
+      (b) Apple Remote Management virtual-display login — does it create a real gui/<uid> domain? Does the session persist after ARD disconnect?
+      (c) macOS Screen Sharing localhost virtual-display — same questions, potentially simpler automation.
+      (d) One-time manual Fast User Switching as baseline reference and fallback.
+    - [ ] Record pass/fail and session-persistence behavior for each. Update spec with selected primary and fallback paths.
+
+*** Verification
     - test_name: e2e_macos_private_api_session_probe
       description: Integration test (Stage A). On each supported macOS version, build the minimal SkyLight dlopen/dlsym probe binary, resolve SLSCreateLoginSession (and CGSCreateLoginSession/CGSCreateLoginSessionWithDataAndVisibility as fallbacks), call SLSCopySessionList before and after the create call, and assert that a new session ID is returned and the session count increases. Also resolve SLSReleaseSession and verify cleanup. Record which symbol names exist on which macOS versions and which produce a successful session object.
       status: pending
@@ -65,16 +95,54 @@
       description: Integration test (Stage B). On a managed macOS test image, evaluate each candidate session-creation approach that passes Stage A or creates a session through remoting. For each approach: create the agent-harbor account, verify gui/<uid> is absent before any GUI login, attempt to create an interactive Aqua session, assert whether gui/<uid> appears and a per-user LaunchAgent starts and publishes a heartbeat, launch a fixture app, verify it is reachable through Appium/NSAccessibility, verify screen capture and RustDesk attachment work, then disconnect the creating connection and verify session persistence. Approaches to evaluate in order: (a) private SkyLight API, (b) Apple Remote Management virtual-display login, (c) macOS Screen Sharing localhost virtual-display, (d) manual Fast User Switching as baseline reference. Record pass/fail and session-persistence behavior for each.
       status: pending
 
-    - test_name: e2e_windows_session_creation_approach_evaluation
-      description: Integration test. On a managed Windows Pro/Enterprise/Server image, evaluate each candidate session-creation approach. For each approach: create the agent-harbor account, attempt to create an interactive desktop session, assert whether the session gets its own interactive WinSta0, launch the WPF fixture, verify it is reachable through UIA/Appium and isolated from the current user session, then disconnect and verify session persistence. Approaches to evaluate: (a) RDP logon, (b) CreateProcessAsUser + LogonUser targeting winsta0\default with ACLs, (c) CreateProcessWithLogonW. Record which approaches produce full interactivity and isolation parity.
-      status: pending
+*** Implementation Details
 
-    - test_name: e2e_doctor_schema_is_identical_across_substrates
-      description: Integration test. Boot the Linux, macOS, and Windows managed substrates from code, run `ah use desktop doctor --json` on each, and assert that all three results validate against the same JSON schema with the mandatory top-level sections `host`, `sessionModes`, `drivers`, `permissions`, `recording`, `remoteView`, `ocr`, and `screenReader`. Construct by invoking the real CLI on each substrate and validating the JSON using the production schema file rather than in-test structs.
-      status: pending
+*** Key Source Files
 
+*** Outstanding Tasks
+    - [ ] If the private SkyLight API probe succeeds, wrap it in a version-gated helper binary and add CI jobs for every supported macOS version. Document the ABI risk and keep the public-API fallbacks.
+    - [ ] If all automated approaches prove unviable, update the spec to require one-time manual Fast User Switching login and adjust all downstream milestones.
+
+** M0.d: macOS managed-image viability and doctor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0.a M0.c
+   :END:
+
+*** Deliverables
+    - [ ] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity.
+    - [ ] Implement `ah use desktop doctor --json` on macOS with the provisional capability schema.
+
+*** Verification
     - test_name: e2e_macos_managed_substrate_reports_pregranted_permissions
       description: Integration test. Start the managed macOS executor image, run `doctor --json`, and assert that the signed Agent Harbor bundle identity is reported as available for the permissions required by the supported unattended features in that image. Construct by launching the real image artifact, calling the real CLI over SSH or the executor transport, and failing if the image drifts and loses the required grants.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Keep the macOS managed image artifact versioned so a coding agent can select it by image ID and never depend on an unscripted workstation.
+
+** M0.e: Windows session-creation viability, managed image, and doctor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0.a
+   :END:
+
+*** Deliverables
+    - [ ] Evaluate Windows session-creation approaches on a managed Pro/Enterprise/Server image:
+      (a) RDP logon for agent-harbor — does it create a genuinely interactive and isolated WinSta0? Does the session persist after RDP disconnect?
+      (b) CreateProcessAsUser + LogonUser targeting winsta0\default with ACLs — compare interactivity and isolation with the RDP path.
+      (c) CreateProcessWithLogonW — same comparison.
+      Record which approach(es) produce full session parity and update the spec with the selected primary and fallback paths.
+    - [ ] Define the Windows managed executor image with the selected session-creation method and a dedicated `agent-harbor` interactive desktop session.
+    - [ ] Implement `ah use desktop doctor --json` on Windows with the provisional capability schema.
+
+*** Verification
+    - test_name: e2e_windows_session_creation_approach_evaluation
+      description: Integration test. On a managed Windows Pro/Enterprise/Server image, evaluate each candidate session-creation approach. For each approach: create the agent-harbor account, attempt to create an interactive desktop session, assert whether the session gets its own interactive WinSta0, launch the WPF fixture, verify it is reachable through UIA/Appium and isolated from the current user session, then disconnect and verify session persistence. Approaches to evaluate: (a) RDP logon, (b) CreateProcessAsUser + LogonUser targeting winsta0\default with ACLs, (c) CreateProcessWithLogonW. Record which approaches produce full interactivity and isolation parity.
       status: pending
 
     - test_name: e2e_windows_managed_substrate_reports_live_agent_session
@@ -86,57 +154,140 @@
 *** Key Source Files
 
 *** Outstanding Tasks
-    - [ ] Freeze the `doctor --json` schema before implementing feature-specific CLI or MCP behavior.
-    - [ ] Keep the macOS managed image artifact versioned so a coding agent can select it by image ID and never depend on an unscripted workstation.
-    - [ ] Session-creation probes are a hard gate: do not proceed to M1 or feature milestones until each probe has a clear pass/fail result and the spec is updated to reflect what actually works.
-    - [ ] If the private SkyLight API probe succeeds, wrap it in a version-gated helper binary and add CI jobs for every supported macOS version. Document the ABI risk and keep the public-API fallbacks.
-    - [ ] If the private API probe fails and ARD/Screen Sharing virtual-display also prove unviable, update the spec to require one-time manual Fast User Switching login and adjust all downstream milestones accordingly.
     - [ ] If Windows CreateProcessAsUser fallback does not produce full session parity with RDP, document the limitation and require RDP as the sole session creation path.
 
-** M1: Cross-platform isolated-session proof and baseline RustDesk contract
+** M0.f: Cross-platform doctor schema and umbrella targets
    :PROPERTIES:
    :status: planned
+   :depends_on: M0.b M0.d M0.e
    :END:
 
 *** Deliverables
-    - [ ] Prove Linux isolated session creation on demand in the nested sway compositor.
-    - [ ] Prove macOS isolated execution using the long-lived `agent-harbor` Aqua session on the managed executor image with `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>`.
-    - [ ] Prove Windows isolated execution using the managed interactive `agent-harbor` session and launching into `winsta0\\default`.
-    - [ ] Integrate upstream RustDesk as the baseline remote-view provider with self-hosted server components and browser-client access.
-    - [ ] Add a provider-neutral remote-view contract so upstream RustDesk can later be replaced or forked without changing higher layers.
-    - [ ] Delivered on: Linux, macOS managed executors, and Windows managed executors.
+    - [ ] Freeze the provisional `doctor --json` capability schema across all three platforms.
+    - [ ] Add one umbrella `just` target that validates the whole prerequisite matrix.
 
 *** Verification
-    - test_name: e2e_linux_isolated_session_rustdesk_click_roundtrip
-      description: Integration test. Create a Linux isolated session, launch the Electron fixture inside it, connect to the session through the RustDesk web client in a headless browser, click a known button in the remote canvas, and assert the fixture state changes in the accessibility tree. Construct by running the real RustDesk host and server stack, driving the actual browser client, and checking the state change through the public desktop API.
-      status: pending
-
-    - test_name: e2e_macos_managed_agent_session_rustdesk_click_roundtrip
-      description: Integration test. On the managed macOS executor image, launch the AppKit fixture into the long-lived `agent-harbor` Aqua session, connect through the RustDesk web client, click a known button, and assert the state change is visible through the isolated-session automation endpoint while the host control session remains unchanged. Construct by querying both the control session and the agent session after the remote click and asserting only the agent session changed.
-      status: pending
-
-    - test_name: e2e_windows_managed_agent_session_rustdesk_click_roundtrip
-      description: Integration test. On the managed Windows executor image, launch the WPF fixture in the persistent `agent-harbor` interactive desktop, connect through the RustDesk web client, click a known button, and assert the resulting status text changes through the public desktop API. Construct by driving the real browser client against the self-hosted RustDesk server and validating the result with a follow-up accessibility read.
+    - test_name: e2e_doctor_schema_is_identical_across_substrates
+      description: Integration test. Boot the Linux, macOS, and Windows managed substrates from code, run `ah use desktop doctor --json` on each, and assert that all three results validate against the same JSON schema with the mandatory capability fields `feature`, `state`, `requires`, and `reasonCode`. Construct by invoking the real CLI on each substrate and validating the JSON using the production schema file rather than in-test structs.
       status: pending
 
 *** Implementation Details
 
 *** Key Source Files
 
-*** Outstanding Tasks
-    - [ ] Do not proceed to Linux feature delivery until M1 proves that the chosen macOS and Windows session models are viable in unattended test infrastructure.
-
-** M2: Linux Appium backend, session manager, and read-path contract
+** M1.a: Session supervisor and DesktopSession schema
    :PROPERTIES:
    :status: planned
+   :depends_on: M0.b
+   :END:
+
+*** Deliverables
+    - [ ] Define the normative `DesktopSession` contract with stable fields: `sessionId`, `hostId`, `executionMode`, `ownerAccount`, `displayHandle`, `accessibilityHandle`, `appiumEndpoint`, `remoteView`, `artifactsDir`, and `state`.
+    - [ ] Implement the session supervisor that manages the lifecycle of DesktopSession objects.
+    - [ ] Remote-view attach/detach and Appium restarts must not change `sessionId`.
+
+*** Verification
+    - test_name: test_desktop_session_schema_validates
+      description: Unit test. Construct valid and invalid DesktopSession JSON payloads and assert the schema validator accepts/rejects them correctly.
+      status: pending
+
+    - test_name: e2e_linux_session_identity_survives_appium_restart
+      description: Integration test. Create a Linux desktop session, record its sessionId, kill the Appium process, wait for the session supervisor to restart it, and assert the sessionId is unchanged and a subsequent tree query succeeds.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M1.b: Request/response/error schema for CLI and MCP
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a
+   :END:
+
+*** Deliverables
+    - [ ] Define provisional JSON schemas for CLI result payloads, MCP tool result payloads, and machine-readable error payloads.
+    - [ ] Error payloads must include `sessionId`, failure source, capability key, and recovery hint.
+    - [ ] All public commands declare which capabilities they require.
+
+*** Verification
+    - test_name: test_error_payload_schema_validates
+      description: Unit test. Construct error payloads for each known failure mode and assert they validate against the provisional error schema.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M1.c: Artifact manifest schema
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a
+   :END:
+
+*** Deliverables
+    - [ ] Define the artifact manifest schema for screenshots, videos, and OCR output.
+    - [ ] Each artifact entry includes type, path, dimensions/duration where applicable, and session context.
+
+*** Verification
+    - test_name: test_artifact_manifest_schema_validates
+      description: Unit test. Construct artifact manifests for screenshots, videos, and OCR results and assert they validate against the provisional schema.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M1.d: Remote-view contract and RustDesk baseline smoke
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0.b
+   :END:
+
+*** Deliverables
+    - [ ] Integrate upstream RustDesk as the baseline remote-view provider with self-hosted server components and browser-client access.
+    - [ ] Add a provider-neutral remote-view contract so upstream RustDesk can later be replaced or forked without changing higher layers.
+
+*** Verification
+    - test_name: e2e_linux_isolated_session_rustdesk_click_roundtrip
+      description: Integration test. Create a Linux isolated session, launch the Electron fixture inside it, connect to the session through the RustDesk web client in a headless browser, click a known button in the remote canvas, and assert the fixture state changes in the accessibility tree. Construct by running the real RustDesk host and server stack, driving the actual browser client, and checking the state change through the public desktop API.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M1.e: Appium session-scoped supervisor and crash-recovery contract
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a
+   :END:
+
+*** Deliverables
+    - [ ] Make Appium session-scoped: each DesktopSession gets its own Appium process bound to that session's display/bus/window station.
+    - [ ] Implement crash detection and automatic restart in the session supervisor.
+    - [ ] Crash recovery must preserve sessionId and re-bind to the same session without user intervention.
+
+*** Verification
+    - test_name: e2e_linux_appium_crash_recovery_preserves_session
+      description: Integration test. Create a Linux desktop session, perform one successful read, kill the Appium process, and assert that the session supervisor restarts Appium and a second read succeeds within the timeout without creating a new sessionId.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M2.a: Linux read path
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a M1.b M1.e
    :END:
 
 *** Deliverables
     - [ ] Start Appium 3 from the Electron-bundled Node runtime on Linux.
     - [ ] Vendor and pin the KDE AT-SPI runtime used by the Linux Appium path.
-    - [ ] Implement Linux session lifecycle and the Tier 1 read tools: `desktop_get_tree`, `desktop_find_elements`, `desktop_get_element`, `desktop_get_text`, and `desktop_wait`.
+    - [ ] Implement Linux Tier 1 read tools: `desktop_get_tree`, `desktop_find_elements`, `desktop_get_element`, `desktop_get_text`, and `desktop_wait`.
     - [ ] Define the canonical read-node JSON contract used by every OS.
-    - [ ] Delivered on: Linux only.
 
 *** Verification
     - test_name: e2e_linux_appium_backend_attaches_to_gtk_fixture
@@ -158,27 +309,53 @@
 *** Outstanding Tasks
     - [ ] Keep Linux support explicitly limited to the Agent Harbor managed sway session in version 1.
 
-** M3: Linux write path, script runner, CLI, and MCP
+** M2.b: Linux write path
    :PROPERTIES:
    :status: planned
+   :depends_on: M2.a
    :END:
 
 *** Deliverables
     - [ ] Implement Linux `desktop_do_action`, `desktop_focus`, `desktop_type`, `desktop_key`, `desktop_click`, `desktop_scroll`, and minimum-viable `desktop_drag`.
-    - [ ] Implement `desktop_run_script` with TypeScript and JavaScript execution, JSON return values, and deterministic artifact handling.
-    - [ ] Expose the Linux path through the CLI and MCP server with a single shared request model.
-    - [ ] Implement the convenience subcommands documented in the spec on top of the shared internal path.
-    - [ ] Delivered on: Linux only.
 
 *** Verification
     - test_name: e2e_linux_form_fill_submit_and_status_readback
       description: Integration test. Drive the GTK fixture login form end to end through the public desktop APIs, filling fields by accessibility path, submitting with `desktop_do_action`, and asserting the success state through a follow-up accessibility read. Construct by invoking the public CLI or MCP transport from the test harness and never linking fixture internals.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M2.c: Linux script runner
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.b M1.c
+   :END:
+
+*** Deliverables
+    - [ ] Implement `desktop_run_script` with TypeScript and JavaScript execution, JSON return values, and deterministic artifact handling.
+
+*** Verification
     - test_name: e2e_linux_run_script_stdin_roundtrip_with_artifacts
       description: Integration test. Pipe a TypeScript script to `ah use desktop` that launches a fixture, fills a field, waits for a dialog, captures a screenshot, and returns JSON. Assert that the process exits zero, that stdout is valid JSON, and that the declared artifact exists exactly once in the output directory. Construct by invoking the real CLI binary from a shell subprocess and checking files on disk after completion.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M2.d: Linux CLI/MCP parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.c M1.b
+   :END:
+
+*** Deliverables
+    - [ ] Expose the Linux path through the CLI and MCP server with a single shared request model.
+    - [ ] Implement the convenience subcommands documented in the spec on top of the shared internal path.
+
+*** Verification
     - test_name: e2e_linux_mcp_roundtrip_matches_cli_tree_output
       description: Integration test. Start the MCP server, issue a real `desktop_get_tree` tool call for the same Linux fixture session used by a CLI invocation, normalize both responses, and assert byte-for-byte equality of the normalized JSON. Construct by speaking the actual transport protocol used by the MCP server rather than importing internal methods.
       status: pending
@@ -190,25 +367,19 @@
 *** Outstanding Tasks
     - [ ] Keep error payloads machine-readable because later cross-platform orchestration depends on them.
 
-** M4: Linux screenshot, recording, OCR, and RustDesk session controls
+** M2.e: Linux screenshot and recording
    :PROPERTIES:
    :status: planned
+   :depends_on: M2.d M1.c
    :END:
 
 *** Deliverables
     - [ ] Implement `desktop_screenshot` and recording for Linux sessions.
-    - [ ] Integrate Tesseract-based `desktop_ocr` and the explicit visual-fallback path.
-    - [ ] Expose remote-view session start, stop, and status through the public CLI and MCP surfaces using the provider-neutral contract proven in M1.
-    - [ ] Standardize artifact metadata for screenshots, videos, and OCR output.
-    - [ ] Delivered on: Linux only.
+    - [ ] Standardize artifact metadata for screenshots and videos against the M1.c manifest schema.
 
 *** Verification
-    - test_name: e2e_linux_screenshot_recording_and_ocr_pipeline
-      description: Integration test. Launch a sparse-accessibility Linux fixture that paints text to a canvas, capture a screenshot, start recording for three seconds while the fixture animates, stop recording, run OCR over the relevant region, and assert that the PNG, MP4, and OCR text all match the fixture contract. Construct by validating image dimensions, video duration and frame count via `ffprobe`, and OCR text through the public API output.
-      status: pending
-
-    - test_name: e2e_linux_visual_fallback_trace_shows_tree_then_ocr
-      description: Integration test. Run a script that asks for text from the sparse-accessibility fixture, assert that the execution trace first records a failed or insufficient tree stage and then records screenshot plus OCR stages, and finally returns the expected text. Construct by inspecting the production operation log emitted by the real script runner instead of mocking the fallback decision.
+    - test_name: e2e_linux_screenshot_recording_pipeline
+      description: Integration test. Launch a Linux fixture, capture a screenshot, start recording for three seconds while the fixture animates, stop recording, and assert that the PNG and MP4 artifacts match the fixture contract. Construct by validating image dimensions, video duration and frame count via `ffprobe`, and artifact manifest entries.
       status: pending
 
     - test_name: e2e_linux_remote_view_start_stop_preserves_session_identity
@@ -219,12 +390,35 @@
 
 *** Key Source Files
 
+** M2.f: Linux OCR and visual fallback
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.e
+   :END:
+
+*** Deliverables
+    - [ ] Integrate Tesseract-based `desktop_ocr` and the explicit visual-fallback path.
+
+*** Verification
+    - test_name: e2e_linux_ocr_extracts_text_from_canvas_fixture
+      description: Integration test. Launch a sparse-accessibility Linux fixture that paints text to a canvas, run OCR over the relevant region, and assert the OCR text matches the fixture contract.
+      status: pending
+
+    - test_name: e2e_linux_visual_fallback_trace_shows_tree_then_ocr
+      description: Integration test. Run a script that asks for text from the sparse-accessibility fixture, assert that the execution trace first records a failed or insufficient tree stage and then records screenshot plus OCR stages, and finally returns the expected text. Construct by inspecting the production operation log emitted by the real script runner instead of mocking the fallback decision.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
 *** Outstanding Tasks
     - [ ] Keep OCR strictly optional in the doctor matrix even though Linux version 1 ships it.
 
-** M5: Linux screen-reader capture and accessibility assertions
+** M2.g: Linux Orca capture and accessibility assertions
    :PROPERTIES:
    :status: planned
+   :depends_on: M2.d
    :END:
 
 *** Deliverables
@@ -232,7 +426,6 @@
     - [ ] Implement the Linux `desktop_sr_*` tools.
     - [ ] Add Linux accessibility fixtures for labels, live regions, and reading order.
     - [ ] Add the required concurrency path in which Appium automation and screen-reader capture run together.
-    - [ ] Delivered on: Linux only.
 
 *** Verification
     - test_name: e2e_linux_orca_form_labels_required_state_and_alerts
@@ -254,16 +447,16 @@
 *** Outstanding Tasks
     - [ ] Keep the generic speech-dispatcher shell module available only as a debug fallback, not as the production path.
 
-** M6: macOS current-user Appium core and read-write contract
+** M3.a: macOS current-user read/write
    :PROPERTIES:
    :status: planned
+   :depends_on: M1.a M1.b M1.e
    :END:
 
 *** Deliverables
     - [ ] Pin and launch Appium Mac2 from the Electron-bundled Node runtime.
     - [ ] Implement the macOS current-user read and write tools against the AppKit fixture.
     - [ ] Reuse the Linux JSON contracts unchanged wherever possible.
-    - [ ] Delivered on: macOS current-user mode only.
 
 *** Verification
     - test_name: e2e_macos_current_user_tree_query_against_appkit_fixture
@@ -285,48 +478,16 @@
 *** Outstanding Tasks
     - [ ] Keep the current-user contract green before broadening macOS isolated-session features.
 
-** M7: macOS isolated executor sessions, CLI/MCP, screenshot, recording, and RustDesk
+** M3.b: macOS current-user VoiceOver capture
    :PROPERTIES:
    :status: planned
-   :END:
-
-*** Deliverables
-    - [ ] Route the macOS feature set through the long-lived `agent-harbor` Aqua session proven in M1.
-    - [ ] Expose macOS isolated-session automation through the CLI and MCP server.
-    - [ ] Implement screenshot and recording for the managed-permission macOS image.
-    - [ ] Reuse upstream RustDesk as the intervention path through the provider-neutral contract.
-    - [ ] Delivered on: macOS managed executor images only for isolated mode.
-
-*** Verification
-    - test_name: e2e_macos_isolated_session_cli_and_mcp_contract_match
-      description: Integration test. Launch the AppKit fixture in the macOS isolated executor session, fetch its tree through both the CLI and the MCP server, normalize both results, and assert they are identical. Construct by targeting the isolated session explicitly in both public entry points and comparing only the production payloads.
-      status: pending
-
-    - test_name: e2e_macos_isolated_screenshot_recording_and_remote_click
-      description: Integration test. In the macOS isolated executor session, capture a screenshot, record three seconds of fixture animation, connect through the RustDesk web client, click a known button, and assert that the screenshot exists, the recording is valid, and the button state changes. Construct by using the real remote-view path and validating image and video artifacts after the click.
-      status: pending
-
-    - test_name: e2e_macos_primary_control_session_is_not_perturbed
-      description: Integration test. While the isolated agent session is running on the managed macOS executor, poll the control session's frontmost application and clipboard contents before and after automation in the agent session and assert they remain unchanged. Construct by reading both values through OS-native probes from the control session and failing on any drift.
-      status: pending
-
-*** Implementation Details
-
-*** Key Source Files
-
-*** Outstanding Tasks
-    - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1.
-
-** M8: macOS VoiceOver capture and assertions
-   :PROPERTIES:
-   :status: planned
+   :depends_on: M3.a
    :END:
 
 *** Deliverables
     - [ ] Implement the production macOS path using a custom speech synthesis provider voice on macOS 14.5 and later.
     - [ ] Implement the fallback macOS path using `NSAccessibilityAnnouncementRequestedNotification` on older managed test images where needed.
     - [ ] Implement the macOS `desktop_sr_*` tools with the same normalized event schema as Linux.
-    - [ ] Delivered on: macOS only.
 
 *** Verification
     - test_name: e2e_macos_voiceover_custom_voice_captures_text_and_kind
@@ -348,16 +509,61 @@
 *** Outstanding Tasks
     - [ ] Keep portable assertions limited to normalized `text`; richer SSML is optional metadata only.
 
-** M9: Windows current-user Appium core and read-write contract
+** M3.c: macOS isolated-session routing
    :PROPERTIES:
    :status: planned
+   :depends_on: M3.a M0.d M1.d
+   :END:
+
+*** Deliverables
+    - [ ] Route the macOS feature set through the long-lived `agent-harbor` Aqua session proven in M0.c/M0.d.
+    - [ ] Expose macOS isolated-session automation through the CLI and MCP server.
+
+*** Verification
+    - test_name: e2e_macos_isolated_session_cli_and_mcp_contract_match
+      description: Integration test. Launch the AppKit fixture in the macOS isolated executor session, fetch its tree through both the CLI and the MCP server, normalize both results, and assert they are identical. Construct by targeting the isolated session explicitly in both public entry points and comparing only the production payloads.
+      status: pending
+
+    - test_name: e2e_macos_primary_control_session_is_not_perturbed
+      description: Integration test. While the isolated agent session is running on the managed macOS executor, poll the control session's frontmost application and clipboard contents before and after automation in the agent session and assert they remain unchanged. Construct by reading both values through OS-native probes from the control session and failing on any drift.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Treat macOS isolated mode as supported only on the managed executor image family in version 1.
+
+** M3.d: macOS isolated screenshot/recording and RustDesk
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3.c
+   :END:
+
+*** Deliverables
+    - [ ] Implement screenshot and recording for the managed-permission macOS image.
+    - [ ] Reuse upstream RustDesk as the intervention path through the provider-neutral contract.
+
+*** Verification
+    - test_name: e2e_macos_isolated_screenshot_recording_and_remote_click
+      description: Integration test. In the macOS isolated executor session, capture a screenshot, record three seconds of fixture animation, connect through the RustDesk web client, click a known button, and assert that the screenshot exists, the recording is valid, and the button state changes. Construct by using the real remote-view path and validating image and video artifacts after the click.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M4.a: Windows current-user read/write
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a M1.b M1.e
    :END:
 
 *** Deliverables
     - [ ] Pin the Windows Appium path and default to NovaWindows while keeping optional compatibility for the older Appium Windows Driver where required.
     - [ ] Implement current-user read and write tools against the WPF fixture.
     - [ ] Reuse the cross-platform JSON contracts.
-    - [ ] Delivered on: Windows current-user mode only.
 
 *** Verification
     - test_name: e2e_windows_current_user_tree_query_against_wpf_fixture
@@ -379,48 +585,16 @@
 *** Outstanding Tasks
     - [ ] Keep the public contract independent of which Appium Windows driver implementation is active.
 
-** M10: Windows isolated executor sessions, CLI/MCP, screenshot, recording, and RustDesk
+** M4.b: Windows current-user NVDA capture
    :PROPERTIES:
    :status: planned
-   :END:
-
-*** Deliverables
-    - [ ] Route Windows isolated mode through the persistent `agent-harbor` interactive session on the managed Pro/Enterprise/Server executor images.
-    - [ ] Expose isolated Windows automation through the CLI and MCP server.
-    - [ ] Implement screenshot and recording for isolated Windows sessions.
-    - [ ] Reuse upstream RustDesk through the provider-neutral contract.
-    - [ ] Delivered on: Windows managed Pro/Enterprise/Server executor images only.
-
-*** Verification
-    - test_name: e2e_windows_isolated_session_cli_and_mcp_contract_match
-      description: Integration test. Launch the WPF fixture in the Windows isolated executor session, fetch its tree through the CLI and the MCP server, normalize both responses, and assert equality. Construct by targeting the isolated session explicitly in both public entry points.
-      status: pending
-
-    - test_name: e2e_windows_isolated_screenshot_recording_and_remote_click
-      description: Integration test. In the isolated Windows session, capture a screenshot, record fixture animation, connect through the RustDesk web client, click a known button, and assert the screenshot artifact, recording artifact, and fixture state all match expectations. Construct by validating the artifacts after the real remote click and by reading the final state through the public accessibility API.
-      status: pending
-
-    - test_name: e2e_windows_current_user_desktop_is_unchanged_while_isolated_runs
-      description: Integration test. While the isolated Windows agent session is running, measure the current-user desktop tree or foreground window in a parallel control probe and assert it does not change as a result of isolated automation. Construct by polling the control session before and after the isolated run and failing on any unexpected foreground change.
-      status: pending
-
-*** Implementation Details
-
-*** Key Source Files
-
-*** Outstanding Tasks
-    - [ ] Keep Windows Home outside the isolated-session support matrix until a separate proof milestone is explicitly added.
-
-** M11: Windows NVDA capture and assertions
-   :PROPERTIES:
-   :status: planned
+   :depends_on: M4.a
    :END:
 
 *** Deliverables
     - [ ] Implement NVDA capture through `speech.extensions.pre_speech` and set the minimum supported NVDA version to 2025.3.
     - [ ] Implement the Windows `desktop_sr_*` tools using the shared normalized event schema.
     - [ ] Add Windows accessibility fixtures for labels, alerts, and reading-order assertions.
-    - [ ] Delivered on: Windows only, on managed images with NVDA 2025.3 or later preinstalled.
 
 *** Verification
     - test_name: e2e_windows_nvda_pre_speech_captures_form_labels_and_alerts
@@ -442,29 +616,84 @@
 *** Outstanding Tasks
     - [ ] Keep NVDA optional in the capability matrix even though it is required for the Windows accessibility-testing feature set.
 
-** M12: Agent-owned browser profiles and login continuation contract
+** M4.c: Windows isolated-session routing
    :PROPERTIES:
    :status: planned
+   :depends_on: M4.a M0.e M1.d
    :END:
 
 *** Deliverables
-    - [ ] Replace the cross-account browser-profile-sharing idea with the agent-owned profile model in all code paths.
-    - [ ] Add per-session or per-agent-account browser profile materialization for Chromium/Electron within the desktop session owner account.
-    - [ ] Implement a login-continuation contract in which a user authenticates inside the agent-owned session through RustDesk and the automation then resumes in the same session without restart.
-    - [ ] Add a mock authenticated website or embedded login fixture so the contract is testable without third-party services.
-    - [ ] Delivered on: Linux, macOS, and Windows.
+    - [ ] Route Windows isolated mode through the persistent `agent-harbor` interactive session on the managed Pro/Enterprise/Server executor images.
+    - [ ] Expose isolated Windows automation through the CLI and MCP server.
+
+*** Verification
+    - test_name: e2e_windows_isolated_session_cli_and_mcp_contract_match
+      description: Integration test. Launch the WPF fixture in the Windows isolated executor session, fetch its tree through the CLI and the MCP server, normalize both responses, and assert equality. Construct by targeting the isolated session explicitly in both public entry points.
+      status: pending
+
+    - test_name: e2e_windows_current_user_desktop_is_unchanged_while_isolated_runs
+      description: Integration test. While the isolated Windows agent session is running, measure the current-user desktop tree or foreground window in a parallel control probe and assert it does not change as a result of isolated automation. Construct by polling the control session before and after the isolated run and failing on any unexpected foreground change.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Keep Windows Home outside the isolated-session support matrix until a separate proof milestone is explicitly added.
+
+** M4.d: Windows isolated screenshot/recording and RustDesk
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4.c
+   :END:
+
+*** Deliverables
+    - [ ] Implement screenshot and recording for isolated Windows sessions.
+    - [ ] Reuse upstream RustDesk through the provider-neutral contract.
+
+*** Verification
+    - test_name: e2e_windows_isolated_screenshot_recording_and_remote_click
+      description: Integration test. In the isolated Windows session, capture a screenshot, record fixture animation, connect through the RustDesk web client, click a known button, and assert the screenshot artifact, recording artifact, and fixture state all match expectations. Construct by validating the artifacts after the real remote click and by reading the final state through the public accessibility API.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M5.a: Shared agent-owned profile contract and mock login fixture
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a M1.d
+   :END:
+
+*** Deliverables
+    - [ ] Define the agent-owned browser profile contract: per-session or per-agent-account profile materialization for Chromium/Electron within the desktop session owner account.
+    - [ ] Define the login-continuation contract: user authenticates inside the agent-owned session through RustDesk, automation resumes without restart.
+    - [ ] Add a mock authenticated website or embedded login fixture testable without third-party services.
+
+*** Verification
+    - test_name: test_agent_owned_profile_contract_schema_validates
+      description: Unit test. Construct valid agent-owned profile configurations and login-continuation request/response payloads and assert they validate against the contract schema.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M5.b: Linux login continuation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5.a M2.d
+   :END:
+
+*** Deliverables
+    - [ ] Implement agent-owned browser profile materialization on Linux.
+    - [ ] Implement login continuation on Linux isolated sessions.
 
 *** Verification
     - test_name: e2e_linux_agent_owned_profile_persists_login_without_profile_transfer
       description: Integration test. In a Linux isolated session, start a Chromium or Electron fixture against a mock login site, assert the site is logged out, connect through RustDesk, complete the login in the remote browser, disconnect, and assert the same browser profile is still logged in after automation resumes without any process restart. Construct by checking the authenticated state through a follow-up automation read and by verifying the browser PID and profile directory stay unchanged.
-      status: pending
-
-    - test_name: e2e_macos_agent_owned_profile_persists_login_without_profile_transfer
-      description: Integration test. Repeat the same mock login continuation workflow on a macOS isolated executor session and assert that authentication is acquired inside the agent-owned profile without any attempt to import the current user's browser data. Construct by validating the absence of any cross-account profile-copy step in the operation log and the presence of the authenticated cookie in the agent-owned profile directory only.
-      status: pending
-
-    - test_name: e2e_windows_agent_owned_profile_persists_login_without_profile_transfer
-      description: Integration test. Repeat the same mock login continuation workflow on a Windows isolated executor session and assert that the authenticated state persists across browser restart within the same agent-owned profile but is not visible from the current-user profile store. Construct by verifying the agent profile path and current-user profile path separately after the login flow.
       status: pending
 
 *** Implementation Details
@@ -474,26 +703,92 @@
 *** Outstanding Tasks
     - [ ] Keep Linux `--password-store=basic` support explicitly optional and outside the core cross-platform contract.
 
-** M13: Cross-platform executor targeting and multi-OS orchestration
+** M5.c: macOS login continuation
    :PROPERTIES:
    :status: planned
+   :depends_on: M5.a M3.c
+   :END:
+
+*** Deliverables
+    - [ ] Implement agent-owned browser profile materialization on macOS.
+    - [ ] Implement login continuation on macOS isolated executor sessions.
+
+*** Verification
+    - test_name: e2e_macos_agent_owned_profile_persists_login_without_profile_transfer
+      description: Integration test. Repeat the same mock login continuation workflow on a macOS isolated executor session and assert that authentication is acquired inside the agent-owned profile without any attempt to import the current user's browser data. Construct by validating the absence of any cross-account profile-copy step in the operation log and the presence of the authenticated cookie in the agent-owned profile directory only.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M5.d: Windows login continuation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5.a M4.c
+   :END:
+
+*** Deliverables
+    - [ ] Implement agent-owned browser profile materialization on Windows.
+    - [ ] Implement login continuation on Windows isolated executor sessions.
+
+*** Verification
+    - test_name: e2e_windows_agent_owned_profile_persists_login_without_profile_transfer
+      description: Integration test. Repeat the same mock login continuation workflow on a Windows isolated executor session and assert that the authenticated state persists across browser restart within the same agent-owned profile but is not visible from the current-user profile store. Construct by verifying the agent profile path and current-user profile path separately after the login flow.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M6.a: Remote executor dispatch (read-only)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.d M3.a M4.a
+   :external_prereqs: Executor-Enrollment.md Multi-OS-Testing.md
    :END:
 
 *** Deliverables
     - [ ] Wire `--executor`, `--os`, and label targeting through the desktop automation stack.
-    - [ ] Allow a Linux control host to dispatch desktop scripts to macOS and Windows executors.
-    - [ ] Add one provider-agnostic and OS-agnostic logical contract suite for the shared fixture scenarios.
-    - [ ] Delivered on: all previously shipped modes.
+    - [ ] Allow a Linux control host to dispatch read-only desktop queries to macOS and Windows executors.
 
 *** Verification
     - test_name: e2e_linux_controller_dispatches_tree_query_to_macos_executor
       description: Integration test. From a Linux controller host, invoke `ah use desktop --os macos` for the AppKit fixture, assert that the request is scheduled onto the correct executor, and verify that the returned tree matches the macOS local contract for the same fixture. Construct by going through the real executor-dispatch path and validating the returned host metadata together with the payload.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M6.b: Remote artifact return
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6.a M2.e
+   :END:
+
+*** Deliverables
+    - [ ] Implement artifact return from remote executors to the control host.
+
+*** Verification
     - test_name: e2e_linux_controller_dispatches_screenshot_to_windows_executor
       description: Integration test. From a Linux controller host, invoke `ah use desktop --os windows` requesting a screenshot artifact from the WPF fixture, and assert the artifact is returned to the controller with correct metadata and file contents. Construct by using the real artifact transport and saving the artifact on the Linux side.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M6.c: Multi-host logical contract suite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6.b
+   :END:
+
+*** Deliverables
+    - [ ] Add one provider-agnostic and OS-agnostic logical contract suite for the shared fixture scenarios.
+
+*** Verification
     - test_name: e2e_multi_os_logical_form_contract_reports_per_host_results
       description: Integration test. Dispatch the same logical form-fill script to Linux, macOS, and Windows fixtures in one run and assert that the aggregated result contains one success entry per targeted host with host-specific logs and identical normalized result shapes. Construct by using the public cross-host orchestration command rather than per-host direct invocations.
       status: pending
@@ -505,28 +800,56 @@
 *** Outstanding Tasks
     - [ ] Keep the cross-platform logical contract suite intentionally small so it stays stable and debuggable.
 
-** M14: Cross-platform hardening and conformance lock
+** M7.a: Capability-loss and permission-loss regressions
    :PROPERTIES:
    :status: planned
+   :depends_on: M2.d M3.c M4.c
    :END:
 
 *** Deliverables
-    - [ ] Freeze the JSON schemas for CLI results, MCP results, artifacts, speech events, and `doctor --json` output.
-    - [ ] Add regression packs for missing optional dependencies, lost permissions, Appium crash recovery, RustDesk outage, and session-host loss.
-    - [ ] Require the full contract suite to pass on every advertised supported mode before release.
-    - [ ] Delivered on: all shipped Linux, macOS, and Windows modes.
+    - [ ] Add regression packs for missing optional dependencies and lost permissions on each platform.
+    - [ ] Verify `doctor --json` and affected commands return machine-readable errors naming the missing capability.
 
 *** Verification
-    - test_name: e2e_all_supported_modes_pass_tree_and_form_contracts
-      description: Integration test. Enumerate every supported mode reported by `doctor --json`, launch the matching fixture for each mode, run the shared tree-query and form-fill logical scripts, and assert that every result validates against the frozen schemas and fixture expectations. Construct by discovering modes at runtime and parameterizing one end-to-end test over the live matrix rather than hardcoding mode names.
-      status: pending
-
     - test_name: e2e_permission_or_dependency_loss_is_reported_precisely
       description: Integration test. On one dedicated negative-test image per platform, remove exactly one permission or optional dependency, run the affected command, and assert both `doctor --json` and the command return a machine-readable error that names the missing capability and the affected feature. Construct by using real mutated images and real binaries rather than mocked failure injection.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M7.b: Appium crash recovery and session-host/RustDesk outage recovery
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.e M3.d M4.d
+   :END:
+
+*** Deliverables
+    - [ ] Add regression packs for Appium crash recovery, RustDesk outage, and session-host loss on each platform.
+
+*** Verification
     - test_name: e2e_session_host_loss_and_rustdesk_outage_return_actionable_errors
       description: Integration test. Start a live automation session, kill either the platform session host or the RustDesk host process unexpectedly, then issue one more desktop operation and assert the caller receives a deterministic error containing the session identifier, failure source, and recovery hint. Construct by crashing the real production processes and observing the public error path end to end.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M7.c: Schema freeze and conformance lock
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7.a M7.b M6.c M5.b M5.c M5.d
+   :END:
+
+*** Deliverables
+    - [ ] Freeze the JSON schemas for CLI results, MCP results, artifacts, speech events, and `doctor --json` output (upgrading provisional schemas from M1.b/M1.c to stable v1).
+    - [ ] Require the full contract suite to pass on every advertised supported mode before release.
+
+*** Verification
+    - test_name: e2e_all_supported_modes_pass_tree_and_form_contracts
+      description: Integration test. Enumerate every supported mode reported by `doctor --json`, launch the matching fixture for each mode, run the shared tree-query and form-fill logical scripts, and assert that every result validates against the frozen schemas and fixture expectations. Construct by discovering modes at runtime and parameterizing one end-to-end test over the live matrix rather than hardcoding mode names.
       status: pending
 
 *** Implementation Details

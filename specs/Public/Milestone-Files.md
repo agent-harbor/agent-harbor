@@ -77,6 +77,7 @@ Milestone files have a strict structure with **exactly these sections** in order
 ** M0: <Milestone Name>
    :PROPERTIES:
    :status: planned|in_progress|partially_completed|completed|blocked
+   :depends_on:
    :END:
 
 *** Deliverables
@@ -124,9 +125,18 @@ Document-level properties are placed in a `* Document` section at the top of the
 
 ### Milestone Properties
 
-| Property   | Required | Description                                                                     |
-| ---------- | -------- | ------------------------------------------------------------------------------- |
-| `:status:` | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked` |
+| Property             | Required | Description                                                                                    |
+| -------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `:status:`           | Yes      | One of: `planned`, `in_progress`, `partially_completed`, `completed`, `blocked`                |
+| `:depends_on:`       | Yes      | Space-separated milestone IDs that must already be completed (empty string if no dependencies) |
+| `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green         |
+
+#### Dependency Validation Rules
+
+1. Every ID in `:depends_on:` MUST refer to an earlier milestone in the same file.
+2. A milestone MUST NOT be marked `in_progress` until all `:depends_on:` milestones are `completed`.
+3. `:external_prereqs:` entries MUST be mentioned in the `Introduction/:related_specs:` property.
+4. The linter verifies these constraints and reports violations as errors.
 
 ### Verification Entry Properties
 
@@ -267,6 +277,7 @@ Every session MUST end with a milestone file update that includes:
 ** M2: Stdout/Stderr Chunk Capture
    :PROPERTIES:
    :status: in_progress
+   :depends_on: M1
    :END:
 
 *** Deliverables
@@ -430,6 +441,7 @@ specs/Public/R9.milestones.org:
 ** M0: Shim Bootstrap & Injection Smoke Tests
    :PROPERTIES:
    :status: completed
+   :depends_on:
    :END:
 
 *** Deliverables
@@ -462,6 +474,7 @@ specs/Public/R9.milestones.org:
 ** M1: Sub-Process Detection Harness
    :PROPERTIES:
    :status: completed
+   :depends_on: M0
    :END:
 
 *** Deliverables
@@ -491,6 +504,7 @@ specs/Public/R9.milestones.org:
 ** M2: Stdout/Stderr Chunk Capture
    :PROPERTIES:
    :status: in_progress
+   :depends_on: M1
    :END:
 
 *** Deliverables

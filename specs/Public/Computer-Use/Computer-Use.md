@@ -256,6 +256,73 @@ The system defines two execution modes:
 - **`current_user`**: Automation runs in the currently logged-in interactive desktop of the target account.
 - **`isolated_executor_session`**: Automation runs in a dedicated agent-owned desktop session on a managed executor or managed local host.
 
+### Capability Model and Session Contract
+
+All public desktop automation commands are gated by capabilities discovered via `ah use desktop doctor --json`.
+
+#### Capability Discovery
+
+Capabilities are reported per `{host, executionMode, feature}` tuple.
+
+Each capability entry MUST contain:
+
+| Field        | Required | Description                                                                    |
+| ------------ | -------- | ------------------------------------------------------------------------------ |
+| `feature`    | Yes      | Stable feature key (see below)                                                 |
+| `state`      | Yes      | `supported`, `available`, `degraded`, or `unavailable`                         |
+| `requires`   | Yes      | List of prerequisite capability keys or system dependencies                    |
+| `reasonCode` | Yes\*    | Stable machine-readable reason when not `available` (\*omitted when available) |
+| `details`    | No       | Optional human-readable explanation                                            |
+
+Stable feature keys:
+
+- `tree.read` — accessibility tree queries
+- `tree.write` — accessibility actions, input simulation
+- `script` — JS/TS script execution
+- `screenshot` — screen capture
+- `recording` — video recording
+- `ocr` — OCR text extraction
+- `screen_reader` — screen reader capture and assertions
+- `remote_view` — remote desktop intervention
+- `browser_profile_login` — agent-owned browser profile login continuation
+
+Public commands MUST declare the capabilities they require. If a required capability is not `available`, the command MUST fail with a stable machine-readable error payload naming the missing capability and the affected feature.
+
+#### Desktop Session Object
+
+Each live desktop session is represented by a stable `DesktopSession` object:
+
+```json
+{
+  "sessionId": "stable opaque id",
+  "hostId": "executor or local host id",
+  "executionMode": "current_user | isolated_executor_session",
+  "ownerAccount": "os account name",
+  "displayHandle": "platform-specific display/session handle",
+  "accessibilityHandle": "platform-specific automation handle",
+  "appiumEndpoint": "local endpoint for the session-scoped Appium service",
+  "remoteView": { "provider": "rustdesk", "state": "stopped|starting|running" },
+  "artifactsDir": "session artifact root",
+  "state": "starting|ready|degraded|stopped"
+}
+```
+
+**Invariants:**
+
+- Remote-view attach/detach, browser login continuation, and Appium restarts MUST preserve `sessionId`.
+- Destroying and recreating the desktop session MUST create a new `sessionId`.
+- `displayHandle` and `accessibilityHandle` are platform-specific: `WAYLAND_DISPLAY` + AT-SPI bus on Linux, Aqua session ID on macOS, Window Station + session ID on Windows.
+
+#### Appium Topology
+
+Appium is session-scoped, supervised by a host-level session manager:
+
+- Each `DesktopSession` gets its own Appium process (or driver environment) bound to that session's display/bus/window station.
+- On Linux, this means each Appium instance is bound to a specific `WAYLAND_DISPLAY` and AT-SPI bus instance.
+- On macOS and Windows, the session manager ensures Appium targets the correct user session.
+- The session manager handles crash recovery: if Appium dies, it is restarted and re-bound to the same session without changing `sessionId`.
+- This architecture is established as shared infrastructure before platform feature work, not discovered mid-track.
+
 ### Isolated Agent Desktop Sessions
 
 Agents run in **separate desktop sessions** to avoid interfering with the user's normal work. This extends the nested compositor pattern already used for headless browser automation (see [Browser-Automation — Headless Operation](Browser-Automation/README.md#headless-operation--nested-compositors)) to all agent desktop work, including when a display is available.
@@ -546,7 +613,9 @@ When the agent-harbor account is used for isolated sessions, it must have access
 
 ### Dependencies and Feature Availability
 
-Computer use functionality is split into **bundled components** (shipped with Agent Harbor, version-controlled) and **system dependencies** (pre-installed or user-installed, detected at runtime). Features degrade gracefully — the install script suggests missing dependencies with platform-specific instructions.
+Computer use functionality is split into **bundled components** (shipped with Agent Harbor, version-controlled) and **system dependencies** (pre-installed or user-installed, detected at runtime).
+
+`ah use desktop` MUST remain usable when optional capabilities are unavailable, and `doctor --json` MUST report which features are unavailable and why (see [Capability Model](#capability-model-and-session-contract)).
 
 #### Bundled with Agent Harbor
 
@@ -565,38 +634,40 @@ All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restriction
 
 These npm packages are **pre-bundled at build time** into the Electron app's `node_modules`. They ship as part of the Electron app bundle (macOS `.app`), the platform packages (`.deb`, `.rpm`, etc.), and the Nix closure. No internet connection is required at runtime — `ah use desktop` works offline. Electron's bundled Node.js interpreter (`ELECTRON_RUN_AS_NODE=1`) drives Appium directly, exactly as it already drives Playwright for browser automation.
 
+#### Dependencies by Capability
+
+Dependencies are feature-specific, not command-global. Base accessibility read/write automation requires only the bundled Appium + platform driver.
+
+| Capability        | Required Dependencies                                                        |
+| ----------------- | ---------------------------------------------------------------------------- |
+| `tree.read/write` | Bundled Appium + platform driver only                                        |
+| `script`          | Bundled Appium + Electron Node.js runtime                                    |
+| Linux isolated    | sway/wlroots substrate                                                       |
+| `screenshot`      | FFmpeg + platform capture backend (`wf-recorder` on Linux)                   |
+| `recording`       | FFmpeg + platform capture backend (`wf-recorder` on Linux)                   |
+| `ocr`             | Tesseract `eng`                                                              |
+| `screen_reader`   | Orca + speech-dispatcher (Linux), VoiceOver (macOS), NVDA ≥ 2025.3 (Windows) |
+| `remote_view`     | Bundled RustDesk                                                             |
+| VNC diagnostic    | wayvnc (Linux only, optional)                                                |
+
 #### System Dependencies
 
-These components must be pre-installed on the system. Agent Harbor detects their presence at runtime and enables features accordingly. The install script (`scripts/install.sh`) suggests installation commands using the detected distro's package manager.
+System dependencies are detected at runtime and reported by `doctor --json`. The install script (`scripts/install.sh`) suggests installation commands using the detected distro's package manager.
 
-##### Core (required for `ah use desktop`)
+| Component         | Platform | Pre-installed?                      | Install command                                                                     | Required for capability           |
+| ----------------- | -------- | ----------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------- |
+| sway              | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`                          | Linux isolated sessions           |
+| FFmpeg            | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg`              | `screenshot`, `recording`         |
+| wf-recorder       | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                                 | `screenshot`, `recording` (Linux) |
+| Tesseract         | All      | No                                  | `apt install tesseract-ocr` / `brew install tesseract` / `winget install tesseract` | `ocr`                             |
+| RustDesk          | All      | **Bundled**                         | Shipped with Agent Harbor                                                           | `remote_view`                     |
+| wayvnc            | Linux    | No                                  | `apt install wayvnc`                                                                | VNC diagnostic (optional)         |
+| Orca              | Linux    | Yes (GNOME distros)                 | `apt install orca`                                                                  | `screen_reader` (Linux)           |
+| speech-dispatcher | Linux    | Yes (with Orca)                     | `apt install speech-dispatcher`                                                     | `screen_reader` (Linux)           |
+| NVDA (≥ 2025.3)   | Windows  | No                                  | Download from [nvaccess.org](https://www.nvaccess.org/download/)                    | `screen_reader` (Windows)         |
+| VoiceOver         | macOS    | **Always**                          | Built-in, enable via System Settings                                                | `screen_reader` (macOS)           |
 
-| Component   | Platform | Pre-installed?                      | Install command                                                                     | Purpose                                         |
-| ----------- | -------- | ----------------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------- |
-| sway        | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`                          | Nested Wayland compositor for agent sessions    |
-| FFmpeg      | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg`              | Session recording (H.264 encoding)              |
-| wf-recorder | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                                 | Wayland session recording (uses wlr-screencopy) |
-| Tesseract   | All      | No                                  | `apt install tesseract-ocr` / `brew install tesseract` / `winget install tesseract` | OCR fallback (`eng` model, version 1)           |
-
-##### Remote Desktop
-
-| Component                                                   | Platform | License  | Bundled? | Purpose                              |
-| ----------------------------------------------------------- | -------- | -------- | -------- | ------------------------------------ |
-| [RustDesk](https://github.com/rustdesk/rustdesk) (upstream) | All      | AGPL-3.0 | **Yes**  | Remote desktop with browser client   |
-| wayvnc                                                      | Linux    | ISC      | No       | VNC diagnostic fallback (Linux only) |
-
-Upstream RustDesk is used directly — no fork is required for version 1. The binary is bundled and Agent Harbor manages self-hosted RustDesk server components. A provider-neutral remote-view API ensures a later fork or alternate provider can be added without changing higher layers.
-
-##### Accessibility Testing (optional — see [Accessibility-Testing](Accessibility-Testing.md))
-
-| Component         | Platform | Pre-installed?      | License              | Install                                                                                      |
-| ----------------- | -------- | ------------------- | -------------------- | -------------------------------------------------------------------------------------------- |
-| Orca              | Linux    | Yes (GNOME distros) | GPL-2.0+             | `apt install orca`                                                                           |
-| speech-dispatcher | Linux    | Yes (with Orca)     | GPL-2.0+ / LGPL-2.1+ | `apt install speech-dispatcher`                                                              |
-| NVDA (≥ 2025.3)   | Windows  | No                  | GPL-2.0+             | Download from [nvaccess.org](https://www.nvaccess.org/download/), portable version available |
-| VoiceOver         | macOS    | **Always**          | Proprietary (Apple)  | Built-in, enable via System Settings                                                         |
-
-Screen readers are **never bundled** — they are GPL-licensed system software. Agent Harbor detects their presence and enables accessibility testing tools (`desktop_sr_*`) only when a screen reader is available. On macOS, VoiceOver is always available. On Linux, Orca is pre-installed on most desktop distributions. On Windows, the user must install NVDA separately (the portable version requires no admin privileges).
+Screen readers are **never bundled** — they are GPL-licensed system software. Agent Harbor detects their presence and enables accessibility testing tools (`desktop_sr_*`) only when a screen reader is available.
 
 #### Feature Availability by Platform
 
