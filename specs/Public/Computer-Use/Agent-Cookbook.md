@@ -474,6 +474,106 @@ This executes as a single tool call, avoiding multiple round-trips.
 
 ---
 
+### Screen Reader Mode — Experiencing Apps as a Blind User
+
+The tools above query the accessibility tree _structurally_ — like an API. Screen reader mode simulates the actual _experience_ of a blind user: what gets announced, in what order, with what context. See [Accessibility-Testing](Accessibility-Testing.md) for full details on how speech capture works.
+
+#### Starting a screen reader session
+
+```
+Tool: desktop_sr_start
+Parameters: {}
+→ Starts Orca (Linux), NVDA (Windows), or VoiceOver (macOS)
+   with text capture — no audio is produced.
+```
+
+#### Navigating like a blind user
+
+Instead of finding elements by name and clicking them, navigate sequentially:
+
+```
+# Tab through interactive elements
+Tool: desktop_sr_navigate
+Parameters: { command: "next" }
+→ Returns: "Email address, edit, required"
+
+Tool: desktop_sr_navigate
+Parameters: { command: "next" }
+→ Returns: "Password, edit, required, protected"
+
+Tool: desktop_sr_navigate
+Parameters: { command: "next" }
+→ Returns: "Remember me, check box, not checked"
+
+Tool: desktop_sr_navigate
+Parameters: { command: "next_button" }
+→ Returns: "Sign In, button"
+```
+
+This reveals the _experience_: Are fields labeled? Is the tab order logical? Are required states announced?
+
+#### Checking what was announced after an action
+
+```
+# Click a button via accessibility
+Tool: desktop_do_action
+Parameters: { path: "/App/dialog[0]/button[1]", action: "click" }
+
+# Check what the screen reader announced in response
+Tool: desktop_sr_get_speech
+Parameters: { clear: true }
+→ Returns: "Processing, please wait..., status\nDone. 3 items saved., alert"
+```
+
+This captures live region updates, status messages, and error announcements — things invisible in the accessibility tree snapshot.
+
+#### Asserting specific announcements (for CI/testing)
+
+```
+Tool: desktop_sr_navigate
+Parameters: { command: "next_heading" }
+
+Tool: desktop_sr_assert_speech
+Parameters: { expected: "Results, heading level 2", timeout: 5 }
+→ Passes or fails with expected vs. actual text
+```
+
+#### Reading order verification
+
+```
+Tool: desktop_sr_navigate
+Parameters: { command: "read_all" }
+→ Returns the complete reading order — every element
+   in the order a blind user would encounter them.
+   This catches problems like:
+   - Visually-hidden skip links missing from the reading order
+   - Footer content read before main content
+   - Decorative images announced unnecessarily
+```
+
+#### Combining structural and experiential approaches
+
+The most effective pattern uses _both_:
+
+1. **Structural queries** (Tier 1 tools) for reliable automation — finding elements, clicking buttons, filling forms.
+2. **Screen reader capture** for verification — confirming what a blind user would hear after each action.
+
+```
+# Structural: fill a form reliably
+Tool: desktop_find_elements → get email field path
+Tool: desktop_do_action → set_value "user@example.com"
+Tool: desktop_find_elements → get submit button path
+Tool: desktop_do_action → click
+
+# Experiential: verify the result is announced accessibly
+Tool: desktop_sr_get_speech
+Parameters: { clear: true }
+→ Should include an announcement like "Form submitted, alert"
+   If nothing is announced, the success message isn't accessible.
+```
+
+---
+
 ### Cross-Platform Considerations
 
 #### Applications with poor accessibility support
@@ -522,3 +622,5 @@ Parameters: { app: "CustomApp" }
 | **Fallback**                   | N/A (screenshots only)                          | Screenshots + OCR when accessibility insufficient  |
 
 The accessibility-first approach is faster, cheaper, more reliable, and uses fewer tokens — at the cost of not working for applications without accessibility support, where the visual fallback is needed.
+
+Agent Harbor uniquely adds a third mode — **screen reader simulation** — that neither Claude's computer use nor raw accessibility tree inspection provides: capturing what a blind user would actually hear, enabling genuine accessibility testing alongside automation.
