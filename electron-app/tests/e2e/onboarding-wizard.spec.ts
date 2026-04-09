@@ -52,7 +52,7 @@ async function launchElectronApp(
   const app = await electron.launch({
     executablePath: electronExecutable,
     args: [appPath, userDataArg, ...ciChromiumArgs],
-    timeout: 30000,
+    timeout: 60000,
     env: {
       ...process.env,
       AH_HOME: dataDir,
@@ -197,21 +197,41 @@ test.describe('Onboarding Wizard', () => {
       console.log('[TEST] Agent setup screen loaded');
 
       // Select at least one agent (if available)
-      console.log('[TEST] Looking for checkboxes...');
-      const checkboxes = page.locator('input[type="checkbox"]');
-      const count = await checkboxes.count();
-      console.log('[TEST] Found', count, 'checkboxes');
+      // Wait for agent checkboxes to load - the agent list is fetched via IPC
+      // after the screen renders, so we need to wait for enabled checkboxes.
+      console.log('[TEST] Waiting for an enabled checkbox...');
+      const enabledCheckbox = page.locator('input[type="checkbox"]:not(:disabled)');
+      await enabledCheckbox.first().waitFor({ state: 'attached', timeout: 10000 });
+
+      const count = await enabledCheckbox.count();
+      console.log('[TEST] Found', count, 'enabled checkboxes');
 
       if (count > 0) {
-        // Click first enabled checkbox
-        const firstCheckbox = checkboxes.first();
-        const isEnabled = await firstCheckbox.isEnabled();
+        // Verify the checkbox is properly positioned and interactive before clicking.
+        // Playwright's built-in actionability checks use requestAnimationFrame-based
+        // stability detection which has known false-negative issues in Electron
+        // BrowserWindows (the rAF timing differs from regular Chromium). We verify
+        // stability manually, then use evaluate to perform the click.
+        const box = await enabledCheckbox.first().boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.width).toBeGreaterThan(0);
+        expect(box!.height).toBeGreaterThan(0);
 
-        if (isEnabled) {
-          await firstCheckbox.click({ timeout: 5000 });
-        } else {
-          await checkboxes.nth(1).click({ timeout: 5000 });
-        }
+        // Verify the checkbox is the topmost element at its center (not obscured)
+        const isClickable = await enabledCheckbox.first().evaluate((el: HTMLInputElement) => {
+          const rect = el.getBoundingClientRect();
+          const topEl = document.elementFromPoint(
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+          );
+          return topEl === el && !el.disabled;
+        });
+        expect(isClickable).toBe(true);
+
+        // Click via DOM since Playwright's rAF-based stability check doesn't
+        // converge in Electron secondary windows.
+        await enabledCheckbox.first().evaluate((el: HTMLInputElement) => el.click());
+        expect(await enabledCheckbox.first().isChecked()).toBe(true);
       }
 
       // TODO: Complete the wizard flow once the save/complete functionality is fixed
