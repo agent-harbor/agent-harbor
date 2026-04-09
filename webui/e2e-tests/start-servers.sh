@@ -27,8 +27,11 @@ echo "Killing any existing server processes..."
 if command -v pkill >/dev/null 2>&1; then
   pkill -f "yarn.*dev" || true
   pkill -f "mock_server.*3001" || true
-else
-  echo "pkill not found; skipping pre-test process cleanup"
+fi
+# Also kill by port to handle processes that don't match the pattern
+if command -v lsof >/dev/null 2>&1; then
+  lsof -ti :3001 | xargs kill 2>/dev/null || true
+  lsof -ti :3002 | xargs kill 2>/dev/null || true
 fi
 sleep 2
 
