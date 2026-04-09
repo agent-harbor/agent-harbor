@@ -2651,16 +2651,23 @@ esac
             "start_session should succeed when already inside target session"
         );
 
-        // Give the command time to execute.
-        thread::sleep(Duration::from_millis(500));
-
-        // Verify the command was sent by capturing pane content.
+        // Poll for the marker to appear in the pane content.
+        // The shell inside the tmux session may take a while to
+        // initialise (especially under Nix/direnv), so a fixed sleep
+        // is not reliable.
         let pane_target = format!("{}:0.0", session_name);
-        let capture = tmux_command().args(["capture-pane", "-t", &pane_target, "-p"]).output();
-
-        let pane_content = capture
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+        let mut pane_content = String::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(500));
+            let capture = tmux_command().args(["capture-pane", "-t", &pane_target, "-p"]).output();
+            pane_content = capture
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if pane_content.contains(&marker) {
+                break;
+            }
+        }
 
         assert!(
             pane_content.contains(&marker),
