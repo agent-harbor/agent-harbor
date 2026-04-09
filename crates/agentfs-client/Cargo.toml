@@ -16,3 +16,6 @@ ah-logging = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+ah-ipc = { workspace = true }

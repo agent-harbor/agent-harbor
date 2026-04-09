@@ -80,7 +80,14 @@ impl ResourcePool {
                 .join("agent-harbor")
                 .join("resource-pool")
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            dirs::cache_dir()
+                .unwrap_or_else(|| PathBuf::from(std::env::temp_dir()))
+                .join("agent-harbor")
+                .join("resource-pool")
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             std::env::var("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)

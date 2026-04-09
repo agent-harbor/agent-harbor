@@ -15,7 +15,7 @@
 //!
 //! - **macOS**: Interpose, FUSE, and FSKit modes are supported
 //! - **Linux**: Only FUSE mode is supported
-//! - **Windows**: Only WinFSP mode is supported
+//! - **Windows**: WinFSP and Interpose modes are supported
 
 mod fskit;
 mod fuse;
@@ -34,6 +34,10 @@ pub use winfsp::WinFspMode;
 // Re-export utility functions for macOS interpose mode
 #[cfg(target_os = "macos")]
 pub use interpose::{find_daemon_path, find_dylib_path};
+
+// Re-export utility functions for Windows interpose mode
+#[cfg(target_os = "windows")]
+pub use interpose::{find_daemon_path, find_dll_path};
 
 // Re-export FUSE host path finder for tests
 #[cfg(any(target_os = "linux", target_os = "macos"))]

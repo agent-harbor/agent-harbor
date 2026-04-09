@@ -11,11 +11,13 @@ pub mod daemon;
 pub mod handshake;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(windows)]
+pub mod named_pipe;
 pub mod watch_service;
 
 // Re-export the main daemon types
 pub use daemon::AgentFsDaemon;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use daemon::handle_client_connection;
 pub use daemon::send_fd_response;
 pub use watch_service::{WatchService, WatchServiceEventSink};

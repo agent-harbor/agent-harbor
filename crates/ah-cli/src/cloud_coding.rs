@@ -2027,7 +2027,10 @@ async fn execute_cli_wrapper<T: for<'de> Deserialize<'de>>(args: &[String]) -> R
     cmd_args.extend(args.iter().cloned());
 
     // Execute npx tsx
-    let output = Command::new("npx")
+    // On Windows, bare "npx" resolves to a bash shim that Rust's
+    // Command (CreateProcessW) cannot execute directly. Use "npx.cmd" instead.
+    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
+    let output = Command::new(npx)
         .arg("tsx")
         .args(&cmd_args)
         .output()

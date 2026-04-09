@@ -8,4 +8,10 @@ fn main() {
     if std::env::var("TARGET").unwrap().contains("apple") {
         println!("cargo:rustc-link-lib=framework=CoreServices");
     }
+
+    // Enable the stackable_hooks_internal_export cfg so the hook! macro generates
+    // complete hook implementations (shared state, attach, dispatch) rather than
+    // just extern declarations. This is needed for any crate that defines hooks.
+    println!("cargo:rustc-cfg=stackable_hooks_internal_export");
+    println!("cargo:rustc-check-cfg=cfg(stackable_hooks_internal_export)");
 }

@@ -4088,6 +4088,7 @@ impl FsCore {
         self.fd_open_inner(pid, path, flags, _mode, 0)
     }
 
+    #[cfg(unix)]
     fn fd_open_inner(
         &self,
         pid: u32,

@@ -26,7 +26,9 @@ use tracing::debug;
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(not(unix))]
+#[cfg(windows)]
+use agentfs_daemon::named_pipe::SyncNamedPipeStream;
+#[cfg(not(any(unix, windows)))]
 type UnixStream = std::net::TcpStream;
 
 /// Configuration describing how a client should identify itself to the daemon.
@@ -247,6 +249,11 @@ impl ProcessConfig {
 
 /// Handshake connection to the AgentFS daemon.
 pub struct AgentFsClient {
+    #[cfg(unix)]
+    stream: UnixStream,
+    #[cfg(windows)]
+    stream: SyncNamedPipeStream,
+    #[cfg(not(any(unix, windows)))]
     stream: UnixStream,
     handshake_ack: Vec<u8>,
 }
@@ -254,7 +261,7 @@ pub struct AgentFsClient {
 impl AgentFsClient {
     /// Establish a handshake and return a ready-to-use client.
     pub fn connect(socket_path: &Path, config: &ClientConfig) -> Result<Self> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (socket_path, config);
             return Err(anyhow!(
@@ -263,9 +270,9 @@ impl AgentFsClient {
         }
 
         #[cfg(unix)]
-        {
+        let mut stream = {
             let socket_display = socket_path.display();
-            let mut stream = UnixStream::connect(socket_path)
+            let stream = UnixStream::connect(socket_path)
                 .with_context(|| format!("failed to connect to {}", socket_display))?;
 
             if let Some(timeout) = config.read_timeout {
@@ -278,34 +285,50 @@ impl AgentFsClient {
                     format!("failed to set write timeout on {}", socket_display)
                 })?;
             }
-
-            let handshake = build_handshake(config)?;
-            let handshake_bytes = encode_ssz_message(&handshake);
-            let handshake_len = handshake_bytes.len() as u32;
-
             stream
-                .write_all(&handshake_len.to_le_bytes())
-                .and_then(|_| stream.write_all(&handshake_bytes))
-                .with_context(|| format!("failed to send handshake to {}", socket_display))?;
+        };
 
-            let mut ack_buf = vec![0u8; 1024];
-            let ack_len = stream.read(&mut ack_buf).with_context(|| {
-                format!(
-                    "failed to read handshake acknowledgement from {}",
-                    socket_display
-                )
-            })?;
-            ack_buf.truncate(ack_len);
+        #[cfg(windows)]
+        let mut stream = {
+            let pipe_name = ah_ipc::to_pipe_name(socket_path);
+            SyncNamedPipeStream::connect(&pipe_name)
+                .with_context(|| format!("failed to connect to named pipe {}", pipe_name))?
+        };
 
-            Ok(Self {
-                stream,
-                handshake_ack: ack_buf,
-            })
-        }
+        let socket_display = socket_path.display();
+        let handshake = build_handshake(config)?;
+        let handshake_bytes = encode_ssz_message(&handshake);
+        let handshake_len = handshake_bytes.len() as u32;
+
+        stream
+            .write_all(&handshake_len.to_le_bytes())
+            .and_then(|_| stream.write_all(&handshake_bytes))
+            .with_context(|| format!("failed to send handshake to {}", socket_display))?;
+
+        let mut ack_buf = vec![0u8; 1024];
+        let ack_len = stream.read(&mut ack_buf).with_context(|| {
+            format!(
+                "failed to read handshake acknowledgement from {}",
+                socket_display
+            )
+        })?;
+        ack_buf.truncate(ack_len);
+
+        Ok(Self {
+            stream,
+            handshake_ack: ack_buf,
+        })
     }
 
     /// Raw access to the underlying socket (consumes the client).
+    #[cfg(unix)]
     pub fn into_stream(self) -> UnixStream {
+        self.stream
+    }
+
+    /// Raw access to the underlying pipe stream (consumes the client).
+    #[cfg(windows)]
+    pub fn into_stream(self) -> SyncNamedPipeStream {
         self.stream
     }
 

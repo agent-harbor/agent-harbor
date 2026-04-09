@@ -286,6 +286,41 @@ pub mod attr_ops {
 }
 
 #[cfg(not(unix))]
+pub mod overlay_ops {
+    pub fn test_overlay_read_lower(_args: &[String]) {
+        eprintln!("overlay-read-lower is unsupported on this platform");
+        std::process::exit(0);
+    }
+    pub fn test_overlay_copy_up(_args: &[String]) {
+        eprintln!("overlay-copy-up is unsupported on this platform");
+        std::process::exit(0);
+    }
+    pub fn test_overlay_whiteout(_args: &[String]) {
+        eprintln!("overlay-whiteout is unsupported on this platform");
+        std::process::exit(0);
+    }
+    pub fn test_overlay_readdir_merge(_args: &[String]) {
+        eprintln!("overlay-readdir-merge is unsupported on this platform");
+        std::process::exit(0);
+    }
+    pub fn test_overlay_recreate(_args: &[String]) {
+        eprintln!("overlay-recreate is unsupported on this platform");
+        std::process::exit(0);
+    }
+    pub fn test_overlay_comprehensive(_args: &[String]) {
+        eprintln!("overlay-comprehensive is unsupported on this platform");
+        std::process::exit(0);
+    }
+    pub fn test_overlay_metadata_mutation(_args: &[String]) {
+        eprintln!("overlay-metadata-mutation is unsupported on this platform");
+        std::process::exit(0);
+    }
+}
+
+#[cfg(not(unix))]
+pub mod gap_ops {}
+
+#[cfg(not(unix))]
 pub mod special {
     use std::io::{Read, Write};
 

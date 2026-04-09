@@ -273,7 +273,12 @@ fn transport_available(transport: Transport) -> bool {
             // Check if daemon and dylib exist
             agentfs::modes::find_daemon_path().is_ok() && agentfs::modes::find_dylib_path().is_ok()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        Transport::Interpose => {
+            // Check if daemon.exe and interpose DLL exist
+            agentfs::modes::find_daemon_path().is_ok() && agentfs::modes::find_dll_path().is_ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         Transport::Interpose => false,
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
