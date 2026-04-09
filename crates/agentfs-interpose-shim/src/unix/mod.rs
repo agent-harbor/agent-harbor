@@ -196,6 +196,28 @@ fn daemon_error_to_errno(error_msg: &str) -> c_int {
     }
 }
 
+/// Get errno portably across Unix platforms.
+#[cfg(target_os = "macos")]
+unsafe fn get_errno() -> c_int {
+    unsafe { *libc::__error() }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn get_errno() -> c_int {
+    unsafe { *libc::__errno_location() }
+}
+
+/// Set errno portably across Unix platforms.
+#[cfg(target_os = "macos")]
+unsafe fn set_errno(val: c_int) {
+    unsafe { *libc::__error() = val };
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn set_errno(val: c_int) {
+    unsafe { *libc::__errno_location() = val };
+}
+
 // FSEvents type definitions (CoreFoundation types)
 type CFAllocatorRef = *mut libc::c_void;
 type CFArrayRef = *mut libc::c_void;
@@ -2527,7 +2549,7 @@ mod interpose {
                     } else {
                         // open is path-based - NEVER fall back to real syscall
                         log_message(&format!("open failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -2554,7 +2576,7 @@ mod interpose {
                 Ok(cstr) => cstr,
                 Err(_) => {
                     log_message("openat: failed to create CString for resolved path");
-                    unsafe { *libc::__error() = libc::EINVAL };
+                    unsafe { set_errno(libc::EINVAL) };
                     return -1;
                 }
             };
@@ -2580,7 +2602,7 @@ mod interpose {
                     } else {
                         // openat is path-based - NEVER fall back to real syscall
                         log_message(&format!("openat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -2613,7 +2635,7 @@ mod interpose {
                     } else {
                         // creat is path-based - NEVER fall back to real syscall
                         log_message(&format!("creat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -2630,7 +2652,7 @@ mod interpose {
             log_message("interposing fopen() - not yet implemented, failing with ENOSYS (no fallback)");
 
             // Per critical requirements: fail rather than fall back
-            unsafe { *libc::__error() = libc::ENOSYS };
+            unsafe { set_errno(libc::ENOSYS) };
             std::ptr::null_mut()
         }
     }
@@ -2644,7 +2666,7 @@ mod interpose {
             log_message("interposing freopen() - not yet implemented, failing with ENOSYS (no fallback)");
 
             // Per critical requirements: fail rather than fall back
-            unsafe { *libc::__error() = libc::ENOSYS };
+            unsafe { set_errno(libc::ENOSYS) };
             std::ptr::null_mut()
         }
     }
@@ -2675,7 +2697,7 @@ mod interpose {
                     // CRITICAL: Do NOT fall back - propagate error
                     log_message(&format!("opendir failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     std::ptr::null_mut()
                 }
             }
@@ -2692,7 +2714,7 @@ mod interpose {
 
             // Per critical requirements: fail rather than fall back
             // TODO: Implement proper fdopendir support
-            unsafe { *libc::__error() = libc::ENOSYS };
+            unsafe { set_errno(libc::ENOSYS) };
             std::ptr::null_mut()
         }
     }
@@ -2729,7 +2751,7 @@ mod interpose {
                     } else {
                         log_message(&format!("readdir failed: {} - failing with errno (no fallback)", err));
                         let errno = daemon_error_to_errno(&err);
-                        unsafe { *libc::__error() = errno };
+                        unsafe { set_errno(errno) };
                         std::ptr::null_mut()
                     }
                 }
@@ -2762,7 +2784,7 @@ mod interpose {
                     } else {
                         log_message(&format!("closedir failed: {} - failing with errno (no fallback)", err));
                         let errno = daemon_error_to_errno(&err);
-                        unsafe { *libc::__error() = errno };
+                        unsafe { set_errno(errno) };
                         -1
                     }
                 }
@@ -2799,7 +2821,7 @@ mod interpose {
                     // CRITICAL: Do NOT fall back - propagate error
                     log_message(&format!("readlink failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
             }
@@ -2821,7 +2843,7 @@ mod interpose {
 
             // Per critical requirements: fail rather than fall back
             // TODO: Implement proper readlinkat support
-            unsafe { *libc::__error() = libc::ENOSYS };
+            unsafe { set_errno(libc::ENOSYS) };
             -1
         }
     }
@@ -3411,20 +3433,20 @@ mod interpose {
                     // Daemon returned an error - propagate to application
                     log_message(&format!("stat failed (daemon error): {}", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
                 Err(InterposeError::InheritedFd(_)) => {
                     // This shouldn't happen for path-based operations
                     log_message("stat failed: unexpected InheritedFd error for path operation");
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     // Connection failed - CRITICAL: do NOT fall back, fail with EIO
                     // Per AgentFS.md critical requirements, no fallback for path operations
                     log_message(&format!("stat failed (connection): {} - failing with EIO (no fallback)", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -3489,20 +3511,20 @@ mod interpose {
                     // Daemon returned an error - propagate to application
                     log_message(&format!("lstat failed (daemon error): {}", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
                 Err(InterposeError::InheritedFd(_)) => {
                     // This shouldn't happen for path-based operations
                     log_message("lstat failed: unexpected InheritedFd error for path operation");
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     // Connection failed - CRITICAL: do NOT fall back, fail with EIO
                     // Per AgentFS.md critical requirements, no fallback for path operations
                     log_message(&format!("lstat failed (connection): {} - failing with EIO (no fallback)", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -3579,7 +3601,7 @@ mod interpose {
                     // Daemon returned an error - propagate to application
                     log_message(&format!("fstat failed (daemon error): {}", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
                 Err(InterposeError::InheritedFd(err)) => {
@@ -3591,7 +3613,7 @@ mod interpose {
                 Err(InterposeError::ConnectionFailed(err)) => {
                     // Connection failed - fail with EIO (can't verify if FD is daemon-managed or not)
                     log_message(&format!("fstat failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -3656,7 +3678,7 @@ mod interpose {
                     // CRITICAL: Do NOT fall back - propagate error
                     log_message(&format!("fstatat failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
             }
@@ -3706,7 +3728,7 @@ mod interpose {
                     // CRITICAL: Do NOT fall back - propagate error
                     log_message(&format!("statfs failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
             }
@@ -3758,12 +3780,12 @@ mod interpose {
                 }
                 Err(InterposeError::DaemonError(err)) => {
                     log_message(&format!("fstatfs failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     log_message(&format!("fstatfs failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -3795,7 +3817,7 @@ mod interpose {
                     // CRITICAL: Do NOT fall back - propagate error
                     log_message(&format!("truncate failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
             }
@@ -3820,12 +3842,12 @@ mod interpose {
                 }
                 Err(InterposeError::DaemonError(err)) => {
                     log_message(&format!("ftruncate failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     log_message(&format!("ftruncate failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -3863,7 +3885,7 @@ mod interpose {
                     // CRITICAL: Do NOT fall back - propagate error
                     log_message(&format!("utimes failed: {} - failing with errno (no fallback)", err));
                     let errno = daemon_error_to_errno(&err);
-                    unsafe { *libc::__error() = errno };
+                    unsafe { set_errno(errno) };
                     -1
                 }
             }
@@ -3894,12 +3916,12 @@ mod interpose {
                 }
                 Err(InterposeError::DaemonError(err)) => {
                     log_message(&format!("futimes failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     log_message(&format!("futimes failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -3939,7 +3961,7 @@ mod interpose {
                     } else {
                         // utimensat is path-based - NEVER fall back to real syscall
                         log_message(&format!("utimensat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -3971,12 +3993,12 @@ mod interpose {
                 }
                 Err(InterposeError::DaemonError(err)) => {
                     log_message(&format!("futimens failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     log_message(&format!("futimens failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -4010,7 +4032,7 @@ mod interpose {
                     } else {
                         // chown is path-based - NEVER fall back to real syscall
                         log_message(&format!("chown failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4041,7 +4063,7 @@ mod interpose {
                     } else {
                         // lchown is path-based - NEVER fall back to real syscall
                         log_message(&format!("lchown failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4065,12 +4087,12 @@ mod interpose {
                 }
                 Err(InterposeError::DaemonError(err)) => {
                     log_message(&format!("fchown failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     log_message(&format!("fchown failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -4104,7 +4126,7 @@ mod interpose {
                     } else {
                         // fchownat is path-based (uses dirfd+path) - NEVER fall back to real syscall
                         log_message(&format!("fchownat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4135,7 +4157,7 @@ mod interpose {
                     } else {
                         // chmod is path-based - NEVER fall back to real syscall
                         log_message(&format!("chmod failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4162,13 +4184,13 @@ mod interpose {
                 Err(InterposeError::DaemonError(err)) => {
                     // Daemon returned an error - propagate it
                     log_message(&format!("fchmod failed (daemon): {} - propagating error", err));
-                    unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                    unsafe { set_errno(daemon_error_to_errno(&err)) };
                     -1
                 }
                 Err(InterposeError::ConnectionFailed(err)) => {
                     // Connection failed - fail with EIO (can't verify if FD is daemon-managed or not)
                     log_message(&format!("fchmod failed (connection): {} - failing with EIO", err));
-                    unsafe { *libc::__error() = libc::EIO };
+                    unsafe { set_errno(libc::EIO) };
                     -1
                 }
                 Err(InterposeError::NeverConnected(_)) => {
@@ -4204,7 +4226,7 @@ mod interpose {
                     } else {
                         // fchmodat is path-based (uses dirfd+path) - NEVER fall back to real syscall
                         log_message(&format!("fchmodat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4563,9 +4585,9 @@ mod interpose {
             match send_rename_request(c_old_path, c_new_path) {
                 Ok(()) => {
                     // Also rename on real filesystem to keep it in sync.
-                    let saved_errno = unsafe { *libc::__error() };
+                    let saved_errno = unsafe { get_errno() };
                     stackable_hooks::call_next!(old_path, new_path);
-                    unsafe { *libc::__error() = saved_errno };
+                    unsafe { set_errno(saved_errno) };
                     log_message("rename succeeded");
                     0 // Success
                 }
@@ -4577,7 +4599,7 @@ mod interpose {
                     } else {
                         // rename is path-based - NEVER fall back to real syscall
                         log_message(&format!("rename failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4598,9 +4620,9 @@ mod interpose {
 
             match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
                 Ok(()) => {
-                    let saved_errno = unsafe { *libc::__error() };
+                    let saved_errno = unsafe { get_errno() };
                     stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
-                    unsafe { *libc::__error() = saved_errno };
+                    unsafe { set_errno(saved_errno) };
                     log_message("renameat succeeded");
                     0 // Success
                 }
@@ -4612,7 +4634,7 @@ mod interpose {
                     } else {
                         // renameat is path-based - NEVER fall back to real syscall
                         log_message(&format!("renameat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4633,9 +4655,9 @@ mod interpose {
 
             match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
                 Ok(()) => {
-                    let saved_errno = unsafe { *libc::__error() };
+                    let saved_errno = unsafe { get_errno() };
                     stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
-                    unsafe { *libc::__error() = saved_errno };
+                    unsafe { set_errno(saved_errno) };
                     log_message("renameatx_np succeeded");
                     0 // Success
                 }
@@ -4647,7 +4669,7 @@ mod interpose {
                     } else {
                         // renameatx_np is path-based - NEVER fall back to real syscall
                         log_message(&format!("renameatx_np failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4679,7 +4701,7 @@ mod interpose {
                     } else {
                         // link is path-based - NEVER fall back to real syscall
                         log_message(&format!("link failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4711,7 +4733,7 @@ mod interpose {
                     } else {
                         // linkat is path-based - NEVER fall back to real syscall
                         log_message(&format!("linkat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4743,7 +4765,7 @@ mod interpose {
                     } else {
                         // symlink is path-based - NEVER fall back to real syscall
                         log_message(&format!("symlink failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4775,7 +4797,7 @@ mod interpose {
                     } else {
                         // symlinkat is path-based - NEVER fall back to real syscall
                         log_message(&format!("symlinkat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4806,7 +4828,7 @@ mod interpose {
                     } else {
                         // unlink is path-based - NEVER fall back to real syscall
                         log_message(&format!("unlink failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4837,7 +4859,7 @@ mod interpose {
                     } else {
                         // unlinkat is path-based - NEVER fall back to real syscall
                         log_message(&format!("unlinkat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4868,7 +4890,7 @@ mod interpose {
                     } else {
                         // remove is path-based - NEVER fall back to real syscall
                         log_message(&format!("remove failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4891,9 +4913,9 @@ mod interpose {
                     // Also create the directory on the real filesystem so that
                     // chdir and other kernel-level operations can see it.
                     // Ignore errors — the VFS is the source of truth.
-                    let saved_errno = unsafe { *libc::__error() };
+                    let saved_errno = unsafe { get_errno() };
                     stackable_hooks::call_next!(path, mode);
-                    unsafe { *libc::__error() = saved_errno };
+                    unsafe { set_errno(saved_errno) };
                     log_message("mkdir succeeded");
                     0 // Success
                 }
@@ -4905,7 +4927,7 @@ mod interpose {
                     } else {
                         // mkdir is path-based - NEVER fall back to real syscall
                         log_message(&format!("mkdir failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4928,9 +4950,9 @@ mod interpose {
             match send_rmdir_request(c_path) {
                 Ok(()) => {
                     // Also remove from real filesystem to stay in sync.
-                    let saved_errno = unsafe { *libc::__error() };
+                    let saved_errno = unsafe { get_errno() };
                     stackable_hooks::call_next!(path);
-                    unsafe { *libc::__error() = saved_errno };
+                    unsafe { set_errno(saved_errno) };
                     log_message("rmdir succeeded");
                     0 // Success
                 }
@@ -4942,7 +4964,7 @@ mod interpose {
                     } else {
                         // rmdir is path-based - NEVER fall back to real syscall
                         log_message(&format!("rmdir failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -4963,9 +4985,9 @@ mod interpose {
             match send_mkdirat_request(dirfd, c_path, mode) {
                 Ok(()) => {
                     // Also create on real filesystem for chdir compatibility.
-                    let saved_errno = unsafe { *libc::__error() };
+                    let saved_errno = unsafe { get_errno() };
                     stackable_hooks::call_next!(dirfd, path, mode);
-                    unsafe { *libc::__error() = saved_errno };
+                    unsafe { set_errno(saved_errno) };
                     log_message("mkdirat succeeded");
                     0 // Success
                 }
@@ -4977,7 +4999,7 @@ mod interpose {
                     } else {
                         // mkdirat is path-based - NEVER fall back to real syscall
                         log_message(&format!("mkdirat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -5008,7 +5030,7 @@ mod interpose {
                     } else {
                         // mkfifo is path-based - NEVER fall back to real syscall
                         log_message(&format!("mkfifo failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -5039,7 +5061,7 @@ mod interpose {
                     } else {
                         // mkfifoat is path-based - NEVER fall back to real syscall
                         log_message(&format!("mkfifoat failed: {} - propagating error (no fallback)", err));
-                        unsafe { *libc::__error() = daemon_error_to_errno(&err) };
+                        unsafe { set_errno(daemon_error_to_errno(&err)) };
                         -1
                     }
                 }
@@ -5228,7 +5250,7 @@ mod interpose {
                         return -1;
                     } else if value_len > size {
                         // Buffer too small
-                        unsafe { *libc::__error() = libc::ERANGE };
+                        unsafe { set_errno(libc::ERANGE) };
                         return -1;
                     } else {
                         // Copy value to buffer
@@ -5280,7 +5302,7 @@ mod interpose {
                     } else if value.is_null() {
                         return -1;
                     } else if value_len > size {
-                        unsafe { *libc::__error() = libc::ERANGE };
+                        unsafe { set_errno(libc::ERANGE) };
                         return -1;
                     } else {
                         unsafe {
@@ -5328,7 +5350,7 @@ mod interpose {
                     } else if value.is_null() {
                         return -1;
                     } else if value_len > size {
-                        unsafe { *libc::__error() = libc::ERANGE };
+                        unsafe { set_errno(libc::ERANGE) };
                         return -1;
                     } else {
                         unsafe {
@@ -5475,7 +5497,7 @@ mod interpose {
                     } else if namebuf.is_null() {
                         return -1;
                     } else if names_len > size {
-                        unsafe { *libc::__error() = libc::ERANGE };
+                        unsafe { set_errno(libc::ERANGE) };
                         return -1;
                     } else {
                         unsafe {
@@ -5524,7 +5546,7 @@ mod interpose {
                     } else if namebuf.is_null() {
                         return -1;
                     } else if names_len > size {
-                        unsafe { *libc::__error() = libc::ERANGE };
+                        unsafe { set_errno(libc::ERANGE) };
                         return -1;
                     } else {
                         unsafe {
@@ -5566,7 +5588,7 @@ mod interpose {
                     } else if namebuf.is_null() {
                         return -1;
                     } else if names_len > size {
-                        unsafe { *libc::__error() = libc::ERANGE };
+                        unsafe { set_errno(libc::ERANGE) };
                         return -1;
                     } else {
                         unsafe {

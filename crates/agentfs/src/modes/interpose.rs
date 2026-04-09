@@ -650,8 +650,7 @@ mod windows_impl {
             );
 
             // Start the daemon
-            let daemon =
-                start_daemon(config, &pipe_path, &working_dir, temp_dir.path()).await?;
+            let daemon = start_daemon(config, &pipe_path, &working_dir, temp_dir.path()).await?;
 
             // Wait for pipe to be ready
             wait_for_pipe(&pipe_path, config.timeout).await?;
@@ -726,7 +725,9 @@ mod windows_impl {
             let duration = start.elapsed();
             debug!(
                 "Command '{}' completed in {:?} with exit code {:?}",
-                command, duration, output.status.code()
+                command,
+                duration,
+                output.status.code()
             );
 
             Ok(CommandOutput {
@@ -756,7 +757,6 @@ mod windows_impl {
             Self::new()
         }
     }
-
 }
 
 // =============================================================================

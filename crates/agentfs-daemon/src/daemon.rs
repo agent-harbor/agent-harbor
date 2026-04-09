@@ -243,27 +243,27 @@ fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
 fn fs_error_to_errno(e: &agentfs_core::error::FsError) -> u32 {
     use agentfs_core::error::FsError;
     match e {
-        FsError::NotFound => 2,            // ENOENT
-        FsError::AlreadyExists => 17,      // EEXIST
-        FsError::AccessDenied => 13,       // EACCES
+        FsError::NotFound => 2,              // ENOENT
+        FsError::AlreadyExists => 17,        // EEXIST
+        FsError::AccessDenied => 13,         // EACCES
         FsError::OperationNotPermitted => 1, // EPERM
-        FsError::InvalidArgument => 22,    // EINVAL
-        FsError::InvalidName => 22,        // EINVAL
-        FsError::NotADirectory => 20,      // ENOTDIR
-        FsError::IsADirectory => 21,       // EISDIR
-        FsError::Busy => 16,              // EBUSY
-        FsError::DirectoryNotEmpty => 39,  // ENOTEMPTY
-        FsError::TooManyOpenFiles => 24,   // EMFILE
-        FsError::BadFileDescriptor => 9,   // EBADF
-        FsError::NoSpace => 28,           // ENOSPC
-        FsError::Unsupported => 95,       // ENOTSUP
-        FsError::NotImplemented => 38,    // ENOSYS
+        FsError::InvalidArgument => 22,      // EINVAL
+        FsError::InvalidName => 22,          // EINVAL
+        FsError::NotADirectory => 20,        // ENOTDIR
+        FsError::IsADirectory => 21,         // EISDIR
+        FsError::Busy => 16,                 // EBUSY
+        FsError::DirectoryNotEmpty => 39,    // ENOTEMPTY
+        FsError::TooManyOpenFiles => 24,     // EMFILE
+        FsError::BadFileDescriptor => 9,     // EBADF
+        FsError::NoSpace => 28,              // ENOSPC
+        FsError::Unsupported => 95,          // ENOTSUP
+        FsError::NotImplemented => 38,       // ENOSYS
         FsError::PathOutsideWorkspace => 13, // EACCES
         FsError::ReadOnlyFilesystem => 30,   // EROFS
         FsError::TooManySymlinks => 40,      // ELOOP
         FsError::NameTooLong => 36,          // ENAMETOOLONG
         FsError::CrossDeviceLink => 18,      // EXDEV
-        FsError::Io(_) => 5,                // EIO
+        FsError::Io(_) => 5,                 // EIO
     }
 }
 
@@ -340,15 +340,19 @@ fn string_error_to_errno_portable(msg: &str) -> u32 {
     const EISDIR: u32 = 21;
     const EINVAL: u32 = 22;
     const ENAMETOOLONG: u32 = 36;
-    const ENOTEMPTY: u32 = 39;  // macOS value; Linux=39 too
-    const ELOOP: u32 = 40;     // macOS value
+    const ENOTEMPTY: u32 = 39; // macOS value; Linux=39 too
+    const ELOOP: u32 = 40; // macOS value
     const EXDEV: u32 = 18;
     const EROFS: u32 = 30;
     const EIO: u32 = 5;
 
-    if msg.contains("File exists") || msg.contains("already exists") || msg.contains("AlreadyExists") {
+    if msg.contains("File exists")
+        || msg.contains("already exists")
+        || msg.contains("AlreadyExists")
+    {
         EEXIST
-    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file") {
+    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file")
+    {
         ENOENT
     } else if msg.contains("Permission denied")
         || msg.contains("Access denied")
@@ -359,15 +363,24 @@ fn string_error_to_errno_portable(msg: &str) -> u32 {
         EACCES
     } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
         EROFS
-    } else if msg.contains("not a directory") || msg.contains("NotADirectory") || msg.contains("Parent is not a directory") {
+    } else if msg.contains("not a directory")
+        || msg.contains("NotADirectory")
+        || msg.contains("Parent is not a directory")
+    {
         ENOTDIR
-    } else if msg.contains("name too long") || msg.contains("File name too long") || msg.contains("NameTooLong") {
+    } else if msg.contains("name too long")
+        || msg.contains("File name too long")
+        || msg.contains("NameTooLong")
+    {
         ENAMETOOLONG
     } else if msg.contains("cross-device") || msg.contains("CrossDeviceLink") {
         EXDEV
     } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
         EISDIR
-    } else if msg.contains("Not empty") || msg.contains("NotEmpty") || msg.contains("Directory not empty") {
+    } else if msg.contains("Not empty")
+        || msg.contains("NotEmpty")
+        || msg.contains("Directory not empty")
+    {
         ENOTEMPTY
     } else if msg.contains("TooManySymlinks") || msg.contains("too many levels of symbolic links") {
         ELOOP
@@ -386,9 +399,13 @@ fn string_error_to_errno_portable(msg: &str) -> u32 {
 #[cfg(not(unix))]
 #[allow(dead_code)]
 fn string_error_to_win32_errno(msg: &str) -> u32 {
-    if msg.contains("File exists") || msg.contains("already exists") || msg.contains("AlreadyExists") {
+    if msg.contains("File exists")
+        || msg.contains("already exists")
+        || msg.contains("AlreadyExists")
+    {
         183 // ERROR_ALREADY_EXISTS
-    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file") {
+    } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file")
+    {
         2 // ERROR_FILE_NOT_FOUND
     } else if msg.contains("Permission denied")
         || msg.contains("Access denied")
@@ -399,13 +416,22 @@ fn string_error_to_win32_errno(msg: &str) -> u32 {
         5 // ERROR_ACCESS_DENIED
     } else if msg.contains("Read-only filesystem") || msg.contains("ReadOnlyFilesystem") {
         19 // ERROR_WRITE_PROTECT
-    } else if msg.contains("not a directory") || msg.contains("NotADirectory") || msg.contains("Parent is not a directory") {
+    } else if msg.contains("not a directory")
+        || msg.contains("NotADirectory")
+        || msg.contains("Parent is not a directory")
+    {
         267 // ERROR_DIRECTORY
-    } else if msg.contains("name too long") || msg.contains("File name too long") || msg.contains("NameTooLong") {
+    } else if msg.contains("name too long")
+        || msg.contains("File name too long")
+        || msg.contains("NameTooLong")
+    {
         206 // ERROR_FILENAME_EXCED_RANGE
     } else if msg.contains("Is a directory") || msg.contains("IsADirectory") {
         5 // ERROR_ACCESS_DENIED (Windows uses this for "is a directory" on file ops)
-    } else if msg.contains("Not empty") || msg.contains("NotEmpty") || msg.contains("Directory not empty") {
+    } else if msg.contains("Not empty")
+        || msg.contains("NotEmpty")
+        || msg.contains("Directory not empty")
+    {
         145 // ERROR_DIR_NOT_EMPTY
     } else if msg.contains("InvalidArgument") || msg.contains("Invalid argument") {
         87 // ERROR_INVALID_PARAMETER
@@ -3245,7 +3271,8 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                 "truncate",
                             ) {
                                 Ok(fd) => {
-                                    let truncate_result = truncate_fd(fd, truncate_req.length as i64);
+                                    let truncate_result =
+                                        truncate_fd(fd, truncate_req.length as i64);
                                     close_fd(fd);
                                     truncate_result
                                 }
@@ -3313,7 +3340,8 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                                     "ftruncate",
                                 ) {
                                     Ok(fd) => {
-                                        let truncate_result = truncate_fd(fd, ftruncate_req.length as i64);
+                                        let truncate_result =
+                                            truncate_fd(fd, ftruncate_req.length as i64);
                                         close_fd(fd);
                                         truncate_result
                                     }
@@ -3731,7 +3759,10 @@ fn truncate_fd(fd: RawFd, length: i64) -> Result<(), String> {
     if result == 0 {
         Ok(())
     } else {
-        Err(format!("truncate failed: {}", std::io::Error::last_os_error()))
+        Err(format!(
+            "truncate failed: {}",
+            std::io::Error::last_os_error()
+        ))
     }
 }
 
