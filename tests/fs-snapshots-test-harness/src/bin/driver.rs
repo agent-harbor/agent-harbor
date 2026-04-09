@@ -6,12 +6,12 @@ use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use fs_snapshots_test_harness::agentfs::{self, Transport};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::env;
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
 use std::fs;
 use tracing::info;
 
@@ -73,15 +73,20 @@ fn main() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+#[cfg(target_os = "linux")]
+const PRELOAD_ENV: &str = "LD_PRELOAD";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_shim_smoke() -> Result<()> {
     let shim_path = assert_interpose_shim_exists()?;
-    env::set_var("DYLD_INSERT_LIBRARIES", &shim_path);
+    env::set_var(PRELOAD_ENV, &shim_path);
 
     info!(path = %shim_path.display(), "shim located");
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run_shim_smoke() -> Result<()> {
     info!("shim smoke test unsupported on this platform");
     Ok(())
@@ -93,15 +98,15 @@ fn run_provider_matrix(provider: String) -> Result<()> {
     if provider == "agentfs" {
         match agentfs::requested_transport() {
             Transport::Interpose => {
-                #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
                 {
                     // Check if the interpose shim is already configured by the test harness.
-                    // When launched from the test with DYLD_INSERT_LIBRARIES already set,
+                    // When launched from the test with the preload env var already set,
                     // the shim is active and AGENTFS_INTERPOSE_SOCKET should be configured.
                     // In that case, skip the redundant setup to avoid creating directories
                     // outside the workspace (which would fail due to path restrictions).
                     let already_configured = env::var("AGENTFS_INTERPOSE_SOCKET").is_ok()
-                        && env::var("DYLD_INSERT_LIBRARIES").is_ok();
+                        && env::var(PRELOAD_ENV).is_ok();
 
                     if already_configured {
                         info!(
@@ -111,12 +116,12 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                         env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
                     } else {
                         let shim_path = assert_interpose_shim_exists()?;
-                        env::set_var("DYLD_INSERT_LIBRARIES", &shim_path);
+                        env::set_var(PRELOAD_ENV, &shim_path);
                         env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
                         // Create a socket directory hint for the harness to use when mounting.
                         // IMPORTANT: We use a separate HINT env var instead of AGENTFS_INTERPOSE_SOCKET
                         // because setting AGENTFS_INTERPOSE_SOCKET would activate the interpose shim
-                        // (via DYLD_INSERT_LIBRARIES) before the daemon is ready, causing broken pipe errors.
+                        // (via the preload env var) before the daemon is ready, causing broken pipe errors.
                         // The harness will set AGENTFS_INTERPOSE_SOCKET after the daemon is confirmed ready.
                         let socket_dir =
                             env::temp_dir().join(format!("agentfs-driver-{}", std::process::id()));
@@ -133,7 +138,10 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                     }
                 }
 
-                #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                #[cfg(not(all(
+                    feature = "agentfs",
+                    any(target_os = "macos", target_os = "linux")
+                )))]
                 {
                     info!("AgentFS interpose transport unavailable on this platform");
                     return Ok(());

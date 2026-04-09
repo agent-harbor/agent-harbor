@@ -87,10 +87,10 @@ pub fn assert_driver_exists() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Ensure the AgentFS interpose shim dylib is present (macOS only).
-#[cfg(target_os = "macos")]
+/// Ensure the AgentFS interpose shim library is present (macOS and Linux).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
-    let path = agentfs_e2e_tests::find_dylib_path();
+    let path = agentfs_e2e_tests::find_shim_path();
     if !Path::new(&path).exists() {
         anyhow::bail!(
             "AgentFS interpose shim not found at {}. Build the agentfs-interpose-shim crate.",
@@ -101,9 +101,9 @@ pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
 }
 
 /// No-op stub for platforms without the interpose shim.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn assert_interpose_shim_exists() -> Result<PathBuf> {
-    anyhow::bail!("AgentFS interpose shim is only available on macOS");
+    anyhow::bail!("AgentFS interpose shim is only available on macOS and Linux");
 }
 
 /// Helper function to check provider-matrix success and print output when it fails.

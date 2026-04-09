@@ -16,7 +16,7 @@ use agentfs_core::config::BackstoreMode;
 use agentfs_daemon::handshake::{
     AllowlistInfo, HandshakeData, HandshakeMessage, ProcessInfo, ShimInfo,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use agentfs_e2e_tests::{decode_ssz_message, encode_ssz_message};
 use agentfs_proto::{
     BackstoreStatus, DaemonStateBackstoreRequest, DaemonStateResponse, DaemonStateResponseWrapper,
@@ -28,7 +28,7 @@ use tracing::debug;
 #[cfg(test)]
 use tracing::info;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod ssz_helpers {
     use ssz::{Decode, Encode};
 
@@ -41,7 +41,7 @@ mod ssz_helpers {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use ssz_helpers::{decode_ssz_message, encode_ssz_message};
 
 /// Find the path to the agentfs-daemon binary
@@ -237,12 +237,12 @@ fn execute_test_scenario(
     args: &[&str],
 ) -> std::process::ExitStatus {
     let test_helper_path = find_test_helper_path();
-    let dylib_path = find_dylib_path();
+    let shim_path = find_shim_path();
 
     let mut cmd = Command::new(&test_helper_path);
     cmd.arg(scenario)
         .args(args)
-        .env("DYLD_INSERT_LIBRARIES", &dylib_path)
+        .env(PRELOAD_ENV, &shim_path)
         .env("AGENTFS_INTERPOSE_SOCKET", socket_path.to_str().unwrap())
         .env("AGENTFS_INTERPOSE_ALLOWLIST", "*")
         .env("AGENTFS_INTERPOSE_LOG", "1")
@@ -253,10 +253,32 @@ fn execute_test_scenario(
     output.status
 }
 
-/// Find the path to the interposition dylib
+/// Platform-specific constant for the library preload environment variable
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+const PRELOAD_ENV: &str = "LD_PRELOAD";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
+const PRELOAD_ENV: &str = "LD_PRELOAD"; // fallback, won't actually be used
+
+/// Platform-specific shim library extension
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+const SHIM_EXT: &str = "dylib";
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+const SHIM_EXT: &str = "so";
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
+const SHIM_EXT: &str = "so"; // fallback, won't actually be used
+
+/// Find the path to the interposition shim library
 #[cfg(test)]
 #[allow(dead_code)]
-fn find_dylib_path() -> std::path::PathBuf {
+fn find_shim_path() -> std::path::PathBuf {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -265,14 +287,14 @@ fn find_dylib_path() -> std::path::PathBuf {
         .join(&profile)
         .join("deps");
 
-    let dylib_path = root.join("libagentfs_interpose_shim.dylib");
+    let shim_path = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
     assert!(
-        dylib_path.exists(),
-        "agentfs interpose dylib not found at {}. Make sure to build the agentfs-interpose-shim crate.",
-        dylib_path.display()
+        shim_path.exists(),
+        "agentfs interpose shim not found at {}. Make sure to build the agentfs-interpose-shim crate.",
+        shim_path.display()
     );
 
-    dylib_path
+    shim_path
 }
 
 /// Find the path to the agentfs-e2e-test-helper binary
@@ -298,7 +320,7 @@ fn find_test_helper_path() -> std::path::PathBuf {
 
 // Removed unused helper function `query_daemon_state_structured` (was never invoked)
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use std::thread;

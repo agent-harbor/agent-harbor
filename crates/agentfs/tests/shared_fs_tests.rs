@@ -268,17 +268,17 @@ fn create_mode(transport: Transport) -> Box<dyn AgentFsMode> {
 /// Check if the given transport is available on this platform.
 fn transport_available(transport: Transport) -> bool {
     match transport {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Transport::Interpose => {
-            // Check if daemon and dylib exist
-            agentfs::modes::find_daemon_path().is_ok() && agentfs::modes::find_dylib_path().is_ok()
+            // Check if daemon and shim library exist
+            agentfs::modes::find_daemon_path().is_ok() && agentfs::modes::find_shim_path().is_ok()
         }
         #[cfg(target_os = "windows")]
         Transport::Interpose => {
             // Check if daemon.exe and interpose DLL exist
             agentfs::modes::find_daemon_path().is_ok() && agentfs::modes::find_dll_path().is_ok()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         Transport::Interpose => false,
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]

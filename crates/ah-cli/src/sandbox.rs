@@ -1602,7 +1602,10 @@ pub async fn prepare_workspace_with_fallback(
             }
         }
         FsProviderArg::AgentfsInterpose => {
-            #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "windows")))]
+            #[cfg(all(
+                feature = "agentfs",
+                any(target_os = "macos", target_os = "linux", target_os = "windows")
+            ))]
             {
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
@@ -1655,12 +1658,11 @@ pub async fn prepare_workspace_with_fallback(
             }
             #[cfg(all(
                 feature = "agentfs",
-                not(any(target_os = "macos", target_os = "windows"))
+                not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
             ))]
             {
                 return Err(anyhow::anyhow!(
-                    "AgentFS interpose mode is only supported on macOS and Windows. \
-                     Use --fs-snapshots=agentfs-fuse on Linux."
+                    "AgentFS interpose mode is not supported on this platform."
                 ));
             }
             #[cfg(not(feature = "agentfs"))]

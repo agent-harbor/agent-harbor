@@ -62,7 +62,7 @@ fs-snapshots-test-harness = { workspace = true, features = [
   "agentfs",
 ] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 agentfs = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-e2e-tests = { workspace = true }

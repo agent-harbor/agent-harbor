@@ -4,7 +4,7 @@
 
 use anyhow::Context;
 use ci_skip_tracker::skip_in_ci_result;
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
 #[cfg(feature = "btrfs")]
@@ -74,10 +74,10 @@ fn configure_agentfs_env(
         .expect("failed to create temporary directory")
 }
 
-/// Verifies macOS interpose shim is located and DYLD_INSERT_LIBRARIES is set.
-#[cfg(target_os = "macos")]
+/// Verifies interpose shim is located and preload env var is set.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread")]
-async fn harness_driver_sets_dyld_insert_libraries() -> anyhow::Result<()> {
+async fn harness_driver_sets_preload_env() -> anyhow::Result<()> {
     use ah_logging::test_utils::strip_ansi_codes;
 
     let driver = assert_driver_exists()?;
@@ -131,8 +131,8 @@ async fn harness_driver_sets_dyld_insert_libraries() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies driver gracefully reports unsupported shim-smoke on non-macOS platforms.
-#[cfg(not(target_os = "macos"))]
+/// Verifies driver gracefully reports unsupported shim-smoke on unsupported platforms.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn harness_driver_reports_unsupported() -> anyhow::Result<()> {
     let driver = assert_driver_exists()?;
@@ -625,11 +625,11 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     validate_agentfs_matrix_result(result, "FSKit")
 }
 
-/// Verifies AgentFS provider matrix exits successfully on Linux.
+/// Verifies AgentFS FUSE provider matrix exits successfully on Linux.
 /// On Linux this may still skip internally when the FUSE daemon is unavailable.
 #[cfg(all(feature = "agentfs", target_os = "linux"))]
 #[test]
-fn agentfs_provider_matrix_linux() -> anyhow::Result<()> {
+fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
     skip_in_ci_result!("AgentFS FUSE daemon not available in CI");
 
     let driver = assert_driver_exists()?;
@@ -637,8 +637,43 @@ fn agentfs_provider_matrix_linux() -> anyhow::Result<()> {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("agentfs")
+        .env("AGENTFS_TRANSPORT", "fuse")
         .output()
-        .context("failed to run harness driver provider-matrix agentfs")?;
+        .context("failed to run harness driver provider-matrix agentfs (fuse)")?;
+
+    assert!(
+        output.status.success(),
+        "driver exited with status {:?}",
+        output.status.code()
+    );
+
+    Ok(())
+}
+
+/// Verifies AgentFS interpose provider matrix exits successfully on Linux.
+/// Skips if the interpose shim library is not built.
+#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[test]
+fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
+    skip_in_ci_result!("AgentFS interpose shim not available in CI");
+
+    let shim_path = match assert_interpose_shim_exists() {
+        Ok(path) => path,
+        Err(e) => {
+            info!("Skipping AgentFS interpose provider matrix on Linux: {}", e);
+            return Ok(());
+        }
+    };
+
+    let driver = assert_driver_exists()?;
+    let output = StdCommand::new(driver)
+        .arg("provider-matrix")
+        .arg("--provider")
+        .arg("agentfs")
+        .env("AGENTFS_TRANSPORT", "interpose")
+        .env("LD_PRELOAD", &shim_path)
+        .output()
+        .context("failed to run harness driver provider-matrix agentfs (interpose)")?;
 
     assert!(
         output.status.success(),

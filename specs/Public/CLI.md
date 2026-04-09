@@ -74,7 +74,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
   - `--quiet`: Reduce output
   - `--log-level <debug|info|warn|error>`: Defaults to `info` in release builds and `debug` in debug builds.
   - `--no-color`: Automatically enabled when not running inside a TTY. Otherwise, enabled by default.
-  - `--fs-snapshots <auto|zfs|btrfs|agentfs|git|disable>`: Select snapshot strategy (default: `auto`).
+  - `--fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>`: Select snapshot strategy (default: `auto`). The `agentfs` value auto-selects the best AgentFS transport for the platform; `agentfs-fuse` forces FUSE, `agentfs-interpose` forces library injection (macOS and Linux), and `agentfs-fskit` forces Apple FSKit (macOS 15.4+).
   - `--overlay-materialization <lazy|eager|clone-eager>`: Control when files are copied from the base layer to the overlay layer (default: `lazy`). Only applies when `--fs-snapshots agentfs` is active. See [AgentFS Overlay Materialization](AgentFS/AgentFS.md#overlay-materialization-modes) for details on isolation guarantees. Use `lazy` in controlled environments (CI, containers); use `eager` or `clone-eager` on user machines where user or background activity may modify the base layer.
   - `--working-copy <auto|cow-overlay|worktree|in-place>`: Select how the agent's workspace is presented (default: `auto`).
   - `--experimental-features <gemini|copilot|cursor-cli|goose>`: Enable experimental features (can be specified multiple times). Currently supported: `gemini` (Google Gemini agent), `copilot` (GitHub Copilot CLI agent), `cursor-cli` (Cursor CLI agent), `goose` (Block's Goose agent).
@@ -2086,7 +2086,7 @@ OPTIONS
   --overlay <PATH>...               Promote read-only paths to copy-on-write overlays
   --env <KEY=VALUE>...              Inject environment variables (policy filtered)
   --timeout <DURATION>              Auto-terminate sandbox after wall-clock timeout
-  --fs-snapshots <auto|zfs|btrfs|agentfs|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
                                     Filesystem snapshot provider (default: auto)
   --overlay-materialization <lazy|eager|clone-eager>
                                     When to copy files from base layer to AgentFS overlay (default: lazy)
@@ -2172,7 +2172,7 @@ OPTIONS
   --repo <PATH>                 Repository path (auto-detected if omitted)
   --working-copy <auto|cow-overlay|worktree|in-place>
                                  Working copy mode for isolation (default: auto)
-  --fs-snapshots <auto|zfs|btrfs|agentfs|git|disable>
+  --fs-snapshots <auto|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|git|disable>
                                  Filesystem snapshot provider (default: auto)
   --sandbox <local|devcontainer|vm|disabled>
                                  Sandbox profile to use (default: local)
@@ -2576,7 +2576,7 @@ OPTIONS
                                  cow-overlay: Copy-on-write overlay preserving original paths
                                  worktree: Git worktree-based isolation
                                  in-place: No isolation, work directly on repository
-  --fs-snapshots <auto|git|zfs|btrfs|agentfs|disable>
+  --fs-snapshots <auto|git|zfs|btrfs|agentfs|agentfs-fuse|agentfs-interpose|agentfs-fskit|disable>
                                  Filesystem snapshot provider (default: auto)
                                  auto: Auto-detect best available provider
                                  git: Git-based snapshots using worktrees

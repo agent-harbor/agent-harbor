@@ -36,54 +36,62 @@ pub fn find_daemon_path() -> std::path::PathBuf {
     daemon_path
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 use once_cell::sync::Lazy;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use once_cell::sync::OnceCell;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::ffi::OsStr;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::{self, Read, Write};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::net::UnixStream;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::{Arc, Mutex};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use agentfs_daemon::*;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use agentfs_proto::*;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use agentfs_proto::{Request, Response};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 const LOG_PREFIX: &str = "[agentfs-interpose-e2e]";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 static ENV_GUARD: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+// Platform-specific constant for the library preload environment variable
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
+const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+const PRELOAD_ENV: &str = "LD_PRELOAD";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg(test)]
 fn set_env_var(key: &str, value: &str) {
     unsafe { std::env::set_var(key, value) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 fn remove_env_var(key: &str) {
     unsafe { std::env::remove_var(key) };
@@ -99,7 +107,7 @@ fn remove_env_var(key: &str) {
 ///
 /// The test_helper binary itself contains rich assertions and will exit with
 /// non-zero status if AgentFS behavior doesn't match expectations.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 fn execute_test_scenario(
     socket_path: &std::path::Path,
@@ -117,7 +125,7 @@ fn execute_test_scenario(
     let _ = writeln!(io::stdout(), "Running test scenario: {}", command);
 
     let mut cmd = Command::new(&helper);
-    cmd.env("DYLD_INSERT_LIBRARIES", find_dylib_path())
+    cmd.env(PRELOAD_ENV, find_shim_path())
         .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
         .env("AGENTFS_INTERPOSE_ALLOWLIST", "*")
         .env("AGENTFS_INTERPOSE_LOG", "1")
@@ -150,7 +158,7 @@ fn execute_test_scenario(
     output.status
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[allow(dead_code)]
 fn execute_test_scenario(
     socket_path: &std::path::Path,
@@ -158,14 +166,14 @@ fn execute_test_scenario(
     args: &[&str],
 ) -> std::process::ExitStatus {
     let _ = (socket_path, command, args);
-    unimplemented!("agentfs interpose test scenarios are only supported on macOS");
+    unimplemented!("agentfs interpose test scenarios are only supported on macOS and Linux");
 }
 
 /// Query daemon state for verification (structured SSZ-based)
 ///
 /// This function connects to the daemon and queries its internal state
 /// using structured SSZ types for integration test verification.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 fn query_daemon_state_structured(
     socket_path: &std::path::Path,
@@ -244,36 +252,42 @@ fn query_daemon_state_structured(
         .map_err(|e| format!("Failed to decode response: {:?}", e))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[allow(dead_code)]
 fn query_daemon_state_structured(
     socket_path: &std::path::Path,
     request: Request,
 ) -> Result<Response, String> {
     let _ = (socket_path, request);
-    Err("agentfs interpose daemon queries are only supported on macOS".to_string())
+    Err("agentfs interpose daemon queries are only supported on macOS and Linux".to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 fn log_message(msg: &str) {
     let _ = writeln!(io::stderr(), "{} {}", LOG_PREFIX, msg);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 fn encode_ssz<T: Encode>(value: &T) -> Vec<u8> {
     value.as_ssz_bytes()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 fn decode_ssz<T: Decode>(bytes: &[u8]) -> Result<T, ssz::DecodeError> {
     T::from_ssz_bytes(bytes)
 }
 
+// Platform-specific shim library extension
 #[cfg(target_os = "macos")]
-pub fn find_dylib_path() -> PathBuf {
+const SHIM_EXT: &str = "dylib";
+#[cfg(target_os = "linux")]
+const SHIM_EXT: &str = "so";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn find_shim_path() -> PathBuf {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -281,7 +295,7 @@ pub fn find_dylib_path() -> PathBuf {
         .join("target")
         .join(&profile);
 
-    let direct = root.join("libagentfs_interpose_shim.dylib");
+    let direct = root.join(format!("libagentfs_interpose_shim.{}", SHIM_EXT));
     if direct.exists() {
         return direct;
     }
@@ -291,7 +305,9 @@ pub fn find_dylib_path() -> PathBuf {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(OsStr::to_str) {
-                if name.starts_with("libagentfs_interpose_shim") && name.ends_with(".dylib") {
+                if name.starts_with("libagentfs_interpose_shim")
+                    && name.ends_with(&format!(".{}", SHIM_EXT))
+                {
                     return path;
                 }
             }
@@ -299,12 +315,18 @@ pub fn find_dylib_path() -> PathBuf {
     }
 
     panic!(
-        "Interpose shim dylib not found. Make sure to run the appropriate justfile target to build test dependencies. Expected at: {:?}",
+        "Interpose shim library not found. Make sure to run the appropriate justfile target to build test dependencies. Expected at: {:?}",
         direct
     );
 }
 
+// Keep backward-compatible alias for macOS callers
 #[cfg(target_os = "macos")]
+pub fn find_dylib_path() -> PathBuf {
+    find_shim_path()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn find_helper_binary() -> PathBuf {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -323,7 +345,7 @@ pub fn find_helper_binary() -> PathBuf {
     direct
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,7 +524,7 @@ mod tests {
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         let output = Command::new(&helper)
-            .env("DYLD_INSERT_LIBRARIES", find_dylib_path())
+            .env(PRELOAD_ENV, find_shim_path())
             .env("AGENTFS_INTERPOSE_SOCKET", &socket_path)
             .env("AGENTFS_INTERPOSE_ALLOWLIST", "agentfs-e2e-test-helper")
             .env("AGENTFS_INTERPOSE_LOG", "1")
@@ -588,7 +610,7 @@ mod tests {
         set_env_var("AGENTFS_INTERPOSE_LOG", "1");
 
         let _status = Command::new(&helper)
-            .env("DYLD_INSERT_LIBRARIES", find_dylib_path())
+            .env(PRELOAD_ENV, find_shim_path())
             .env("AGENTFS_INTERPOSE_SOCKET", &socket_path)
             .env("AGENTFS_INTERPOSE_ALLOWLIST", "some-other-binary")
             .env("AGENTFS_INTERPOSE_LOG", "1")
@@ -2537,7 +2559,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env(
-                    "DYLD_INSERT_LIBRARIES",
+                    PRELOAD_ENV,
                     find_shim_library_path().to_string_lossy().to_string(),
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
@@ -2828,7 +2850,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env(
-                    "DYLD_INSERT_LIBRARIES",
+                    PRELOAD_ENV,
                     find_shim_library_path().to_string_lossy().to_string(),
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", "/tmp/agentfs-test.sock")
@@ -2992,7 +3014,7 @@ mod tests {
         } else {
             info!("⚠️  Milestone 4: kevent hook + injectable queue - SKIPPED");
             info!("   - Test timed out (may require manual setup of DYLD environment)");
-            info!("   - This test requires DYLD_INSERT_LIBRARIES to work properly");
+            info!("   - This test requires {} to work properly", PRELOAD_ENV);
         }
     }
 
@@ -3065,7 +3087,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env(
-                    "DYLD_INSERT_LIBRARIES",
+                    PRELOAD_ENV,
                     find_shim_library_path().to_string_lossy().to_string(),
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
@@ -3240,7 +3262,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env(
-                    "DYLD_INSERT_LIBRARIES",
+                    PRELOAD_ENV,
                     find_shim_library_path().to_string_lossy().to_string(),
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)
@@ -3417,7 +3439,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env(
-                    "DYLD_INSERT_LIBRARIES",
+                    PRELOAD_ENV,
                     find_shim_library_path().to_string_lossy().to_string(),
                 )
                 .env("AGENTFS_INTERPOSE_SOCKET", socket_path)

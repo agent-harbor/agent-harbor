@@ -111,7 +111,7 @@ pub enum FsSnapshotsType {
     Agentfs,
     /// AgentFS using FUSE (requires libfuse on Linux or macFUSE on macOS)
     AgentfsFuse,
-    /// AgentFS using interpose/DYLD injection (macOS only)
+    /// AgentFS using interpose/library injection (macOS and Linux)
     AgentfsInterpose,
     /// AgentFS using FSKit (macOS 15.4+ only, Apple's native filesystem framework)
     AgentfsFskit,
