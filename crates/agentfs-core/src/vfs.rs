@@ -7907,6 +7907,16 @@ impl FsCore {
             }
         }
 
+        // Validate PATH_MAX early before any path resolution to ensure ENAMETOOLONG
+        // is returned rather than NotFound from intermediate directory resolution.
+        #[cfg(target_os = "macos")]
+        const PATH_MAX: usize = 1024;
+        #[cfg(not(target_os = "macos"))]
+        const PATH_MAX: usize = 4096;
+        if old.as_os_str().len() > PATH_MAX || new.as_os_str().len() > PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
+
         if old == new {
             return Ok(());
         }

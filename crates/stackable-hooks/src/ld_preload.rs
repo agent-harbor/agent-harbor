@@ -715,7 +715,11 @@ mod stub_dispatchers {
 
     crate::hook! {
         priority: STUB_PRIORITY,
-        unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int
+        // Use c_ulong for the third argument because fcntl is variadic and the
+        // actual argument may be either an int (F_DUPFD, F_SETFD, etc.) or a
+        // pointer to a struct (F_SETLK, F_GETLK, etc.). Using c_int would
+        // truncate pointer values on 64-bit platforms, causing EFAULT.
+        unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_ulong) -> libc::c_int
             => __stackable_stub_fcntl {
             call_next!(fd, cmd, arg)
         }
