@@ -1,0 +1,9 @@
+{
+  "name": "agent-harbor-electron-fixture",
+  "version": "1.0.0",
+  "description": "Minimal Electron test fixture for computer-use accessibility testing",
+  "main": "main.js",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "dependencies": {}
+}

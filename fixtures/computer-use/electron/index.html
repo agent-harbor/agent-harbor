@@ -1,0 +1,131 @@
+<!doctype html>
+<!--
+  Copyright 2025 Schelling Point Labs Inc
+  SPDX-License-Identifier: AGPL-3.0-only
+
+  Electron test fixture: login form with accessibility labels,
+  disabled button, status text, scrollable list, slider, and canvas.
+-->
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Login</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 24px;
+      }
+      .form-group {
+        margin-bottom: 12px;
+      }
+      label {
+        display: block;
+        margin-bottom: 4px;
+      }
+      input,
+      button {
+        padding: 6px 12px;
+      }
+      #status {
+        margin-top: 16px;
+        font-weight: bold;
+      }
+      #scrollable-list {
+        height: 120px;
+        overflow-y: scroll;
+        border: 1px solid #ccc;
+        margin-top: 16px;
+        padding: 8px;
+      }
+      #slider-container {
+        margin-top: 16px;
+      }
+      canvas {
+        border: 1px solid #ccc;
+        margin-top: 16px;
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Agent Harbor Test Fixture</h1>
+
+    <form id="login-form" aria-label="Login">
+      <div class="form-group">
+        <label for="username">Username</label>
+        <input
+          type="text"
+          id="username"
+          name="username"
+          aria-label="Username"
+          autocomplete="username"
+        />
+      </div>
+
+      <div class="form-group">
+        <label for="password">Password</label>
+        <input
+          type="password"
+          id="password"
+          name="password"
+          aria-label="Password"
+          autocomplete="current-password"
+        />
+      </div>
+
+      <button type="submit" id="login-btn" aria-label="Login">Login</button>
+      <button type="button" id="disabled-btn" disabled aria-label="Disabled Action">
+        Disabled Action
+      </button>
+    </form>
+
+    <div id="status" role="status" aria-live="polite">Status: Ready</div>
+
+    <div id="scrollable-list" role="list" aria-label="Items">
+      <div role="listitem">Item 1</div>
+      <div role="listitem">Item 2</div>
+      <div role="listitem">Item 3</div>
+      <div role="listitem">Item 4</div>
+      <div role="listitem">Item 5</div>
+      <div role="listitem">Item 6</div>
+      <div role="listitem">Item 7</div>
+      <div role="listitem">Item 8</div>
+      <div role="listitem">Item 9</div>
+      <div role="listitem">Item 10</div>
+    </div>
+
+    <div id="slider-container">
+      <label for="slider">Drag Slider</label>
+      <input type="range" id="slider" min="0" max="100" value="50" aria-label="Drag Slider" />
+    </div>
+
+    <canvas id="canvas" width="200" height="100" aria-label="Canvas"></canvas>
+
+    <script>
+      const form = document.getElementById('login-form');
+      const status = document.getElementById('status');
+
+      form.addEventListener('submit', e => {
+        e.preventDefault();
+        status.textContent = 'Status: Logged in';
+      });
+
+      // Draw a simple rectangle on the canvas so click tests have a target.
+      const ctx = document.getElementById('canvas').getContext('2d');
+      ctx.fillStyle = '#4a90d9';
+      ctx.fillRect(50, 25, 100, 50);
+
+      // Timer-driven dialog: appears after 1 second (for desktop_wait tests).
+      setTimeout(() => {
+        const dialog = document.createElement('div');
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-label', 'Timer Dialog');
+        dialog.textContent = 'Timer dialog appeared';
+        dialog.style.cssText =
+          'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);' +
+          'background:#fff;border:2px solid #333;padding:24px;z-index:1000;';
+        document.body.appendChild(dialog);
+      }, 1000);
+    </script>
+  </body>
+</html>

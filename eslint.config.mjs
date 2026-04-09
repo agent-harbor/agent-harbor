@@ -22,6 +22,7 @@ export default defineConfig(
     'vendor',
     '.obsidian',
     'electron-app',
+    'fixtures',
   ]),
   {
     files: ['**/*.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],

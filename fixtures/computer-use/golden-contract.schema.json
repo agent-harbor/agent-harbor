@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "$id": "golden-contract-schema",
+  "title": "Golden Fixture Contract",
+  "description": "Describes the expected accessibility tree shape for a computer-use test fixture.",
+  "type": "object",
+  "required": ["$schema", "fixture", "platform", "version", "tree", "requiredRoles", "requiredStates"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "const": "golden-contract-schema"
+    },
+    "fixture": {
+      "type": "string",
+      "enum": ["electron", "gtk", "appkit", "wpf"]
+    },
+    "platform": {
+      "type": "string",
+      "enum": ["linux", "macos", "windows", "shared"]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "tree": {
+      "$ref": "#/$defs/node"
+    },
+    "requiredRoles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1
+    },
+    "requiredStates": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": ["role", "name"],
+      "properties": {
+        "role": { "type": "string" },
+        "name": { "type": "string" },
+        "states": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

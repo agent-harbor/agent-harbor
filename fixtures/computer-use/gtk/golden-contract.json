@@ -1,0 +1,30 @@
+{
+  "$schema": "golden-contract-schema",
+  "fixture": "gtk",
+  "platform": "linux",
+  "version": "1.0.0",
+  "tree": {
+    "role": "application",
+    "name": "Agent Harbor Test Fixture",
+    "children": [
+      {
+        "role": "frame",
+        "name": "Login",
+        "children": [
+          { "role": "text", "name": "Username", "states": ["enabled", "focusable"] },
+          { "role": "password text", "name": "Password", "states": ["enabled", "focusable"] },
+          { "role": "push button", "name": "Login", "states": ["enabled", "focusable"] },
+          { "role": "push button", "name": "Disabled Action", "states": ["disabled"] },
+          { "role": "label", "name": "Status: Ready" }
+        ]
+      },
+      { "role": "scroll pane", "name": "Items", "children": [
+        { "role": "list item", "name": "Item 1" }
+      ]},
+      { "role": "slider", "name": "Drag Slider", "states": ["enabled", "focusable"] },
+      { "role": "canvas", "name": "Canvas" }
+    ]
+  },
+  "requiredRoles": ["application", "frame", "text", "password text", "push button", "label", "scroll pane", "slider", "canvas"],
+  "requiredStates": ["enabled", "disabled", "focusable", "focused"]
+}

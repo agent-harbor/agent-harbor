@@ -1,0 +1,50 @@
+<!-- Copyright 2025 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!--
+  WPF test fixture for computer-use accessibility testing (Windows).
+  Login form with username, password, buttons, status text, and Ctrl+S shortcut.
+-->
+<Window x:Class="AgentHarbor.Fixture.Wpf.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Agent Harbor Test Fixture"
+        Width="480" Height="360">
+
+    <Window.InputBindings>
+        <KeyBinding Key="S" Modifiers="Control" Command="{Binding SaveCommand}" />
+    </Window.InputBindings>
+
+    <StackPanel Margin="24">
+        <GroupBox Header="Login">
+            <StackPanel Margin="12">
+                <Label Content="Username"
+                       AutomationProperties.Name="Username Label" />
+                <TextBox Name="UsernameBox"
+                         AutomationProperties.Name="Username"
+                         Margin="0,0,0,12" />
+
+                <Label Content="Password"
+                       AutomationProperties.Name="Password Label" />
+                <PasswordBox Name="PasswordBox"
+                             AutomationProperties.Name="Password"
+                             Margin="0,0,0,12" />
+
+                <StackPanel Orientation="Horizontal">
+                    <Button Content="Login"
+                            AutomationProperties.Name="Login"
+                            Click="LoginButton_Click"
+                            Margin="0,0,8,0" />
+                    <Button Content="Disabled Action"
+                            AutomationProperties.Name="Disabled Action"
+                            IsEnabled="False" />
+                </StackPanel>
+            </StackPanel>
+        </GroupBox>
+
+        <TextBlock Name="StatusText"
+                   Text="Status: Ready"
+                   AutomationProperties.Name="Status"
+                   Margin="0,16,0,0"
+                   FontWeight="Bold" />
+    </StackPanel>
+</Window>

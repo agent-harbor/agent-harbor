@@ -5447,6 +5447,10 @@ query-docs pattern:
 computer-use-smoke:
     tests/computer-use/smoke_flake_builds_pinned_runtimes.sh
 
+# Smoke test: verify computer-use fixture apps exist and golden contracts are well-formed
+computer-use-fixtures-smoke:
+    tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh
+
 # Run the unified E2E test
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}

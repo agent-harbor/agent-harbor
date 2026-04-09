@@ -1,0 +1,25 @@
+{
+  "$schema": "golden-contract-schema",
+  "fixture": "wpf",
+  "platform": "windows",
+  "version": "1.0.0",
+  "tree": {
+    "role": "application",
+    "name": "Agent Harbor Test Fixture",
+    "children": [
+      {
+        "role": "frame",
+        "name": "Agent Harbor Test Fixture",
+        "children": [
+          { "role": "text", "name": "Username", "states": ["enabled", "focusable"] },
+          { "role": "password text", "name": "Password", "states": ["enabled", "focusable"] },
+          { "role": "push button", "name": "Login", "states": ["enabled", "focusable"] },
+          { "role": "push button", "name": "Disabled Action", "states": ["disabled"] },
+          { "role": "label", "name": "Status: Ready" }
+        ]
+      }
+    ]
+  },
+  "requiredRoles": ["application", "frame", "text", "password text", "push button", "label"],
+  "requiredStates": ["enabled", "disabled", "focusable", "focused"]
+}
