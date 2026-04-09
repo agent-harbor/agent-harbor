@@ -271,6 +271,8 @@ pub fn vm_with_events(
     for event in events {
         vm.handle_session_event(&event);
     }
+    // Freeze the render clock so snapshot elapsed times are deterministic (always 00:00).
+    vm.set_render_now(Some(std::time::Instant::now()));
     vm
 }
 

@@ -79,6 +79,7 @@ fn vm_with_events(
     for event in events {
         vm.handle_session_event(&event);
     }
+    vm.set_render_now(Some(std::time::Instant::now()));
     vm
 }
 

@@ -819,7 +819,12 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
     ContentLine::with_spans(spans)
 }
 
-fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> Card {
+fn format_activity_row(
+    row: &AgentActivityRow,
+    theme: &Theme,
+    _dimmed: bool,
+    render_now: Option<std::time::Instant>,
+) -> Card {
     match row {
         AgentActivityRow::AgentThought { thought } => {
             // Parse markdown content for thought cards
@@ -998,7 +1003,9 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                 crate::view_model::task_execution::format_elapsed_time(*end - *start_time)
             } else {
                 // Running: compute live elapsed time
-                crate::view_model::task_execution::format_elapsed_time(start_time.elapsed())
+                crate::view_model::task_execution::format_elapsed_time(
+                    render_now.unwrap_or_else(std::time::Instant::now) - *start_time,
+                )
             };
 
             // Standard control segments: Copy, Expand, Timestamp
@@ -1286,6 +1293,7 @@ pub fn render_agent_session(
         h.clear();
     }
 
+    let render_now = vm.render_now();
     let area = frame.area();
     // Paint the entire viewport with the base color (matches `scripts/tui_mockup.py`).
     frame.render_widget(Clear, area);
@@ -1306,7 +1314,7 @@ pub fn render_agent_session(
     let hero_idx = vm.activity().len().saturating_sub(1);
     let hero_row = vm.activity().get(hero_idx);
     let hero_height = hero_row
-        .map(|row| card_height(&format_activity_row(row, theme, false)))
+        .map(|row| card_height(&format_activity_row(row, theme, false, render_now)))
         .unwrap_or(6);
 
     let header_height = 2u16;
@@ -1375,7 +1383,7 @@ pub fn render_agent_session(
     for idx in visible_indices.iter().rev() {
         let row = &vm.activity()[*idx];
         let dimmed = vm.is_event_dimmed(*idx);
-        let data = format_activity_row(row, theme, dimmed);
+        let data = format_activity_row(row, theme, dimmed, render_now);
         let height = card_height(&data);
         // Check if this card fits (including 1px gap)
         let needed = if card_data.is_empty() {
@@ -1434,7 +1442,7 @@ pub fn render_agent_session(
 
     // Hero card pinned above instructions
     if let Some(hero) = hero_row {
-        let data = format_activity_row(hero, theme, false);
+        let data = format_activity_row(hero, theme, false, render_now);
         let [hero_left, hero_center_raw, hero_right] = split_with_spines(layout[2]);
         render_spine(frame, hero_left, theme);
         render_spine(frame, hero_right, theme);
@@ -1695,6 +1703,7 @@ mod tests {
             },
             &theme,
             false,
+            None,
         );
 
         // With the new card_rendering integration, we now have a single line
@@ -1750,6 +1759,7 @@ mod tests {
             },
             &theme,
             true, // dimmed flag
+            None,
         );
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
         terminal
@@ -1826,7 +1836,7 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false);
+        let card = format_activity_row(&row, &theme, false, None);
 
         // The first content line should be a command line with colored spans
         let first_line = &card.content_area.lines[0];
@@ -1888,7 +1898,7 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false);
+        let card = format_activity_row(&row, &theme, false, None);
         let first_line = &card.content_area.lines[0];
 
         // Verify colors for each segment
@@ -1961,7 +1971,7 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false);
+        let card = format_activity_row(&row, &theme, false, None);
         let first_line = &card.content_area.lines[0];
 
         // Verify output size is displayed
@@ -2039,7 +2049,7 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false);
+        let card = format_activity_row(&row, &theme, false, None);
         let first_line = &card.content_area.lines[0];
 
         // Find the 'head' command span (skipped command)
@@ -2188,7 +2198,7 @@ mod tests {
             end_time: None,
         };
 
-        let running_card = format_activity_row(&running_row, &theme, false);
+        let running_card = format_activity_row(&running_row, &theme, false, None);
 
         // Verify title says "RUNNING" not "RAN"
         if let Some(ref title_box) = running_card.title_box {
@@ -2235,7 +2245,7 @@ mod tests {
             end_time: Some(now),
         };
 
-        let completed_card = format_activity_row(&completed_row, &theme, false);
+        let completed_card = format_activity_row(&completed_row, &theme, false, None);
 
         // Verify title says "RAN" not "RUNNING"
         if let Some(ref title_box) = completed_card.title_box {
@@ -2282,7 +2292,7 @@ mod tests {
             thought: "Tasks to complete:\n- First task\n- Second task\n* Third task".to_string(),
         };
 
-        let card = format_activity_row(&thought_row, &theme, false);
+        let card = format_activity_row(&thought_row, &theme, false, None);
 
         // Verify that bullet points are converted to "• "
         let bullet_lines: Vec<_> =
@@ -2324,7 +2334,7 @@ mod tests {
                 .to_string(),
         };
 
-        let card = format_activity_row(&thought_row, &theme, false);
+        let card = format_activity_row(&thought_row, &theme, false, None);
 
         // Find the code block header line (should have spans with language and copy button)
         let header_line = card.content_area.lines.iter().find(|l| {
@@ -2388,7 +2398,7 @@ mod tests {
             range: Some("40-50".into()),
         };
 
-        let card = format_activity_row(&read_row, &theme, false);
+        let card = format_activity_row(&read_row, &theme, false, None);
 
         assert!(
             !card.content_area.lines.is_empty(),
@@ -2433,7 +2443,7 @@ mod tests {
             description: None,
         };
 
-        let card = format_activity_row(&edit_row, &theme, false);
+        let card = format_activity_row(&edit_row, &theme, false, None);
 
         assert!(
             !card.content_area.lines.is_empty(),
@@ -2481,7 +2491,7 @@ mod tests {
             lines_removed: 150,
         };
 
-        let card = format_activity_row(&delete_row, &theme, false);
+        let card = format_activity_row(&delete_row, &theme, false, None);
 
         assert!(
             !card.content_area.lines.is_empty(),
@@ -2528,7 +2538,7 @@ mod tests {
             thought: "# Main Header\n## Sub Header\nRegular text".to_string(),
         };
 
-        let card = format_activity_row(&thought_row, &theme, false);
+        let card = format_activity_row(&thought_row, &theme, false, None);
 
         // Find header lines (they should have primary color with bold)
         let header_lines: Vec<_> = card

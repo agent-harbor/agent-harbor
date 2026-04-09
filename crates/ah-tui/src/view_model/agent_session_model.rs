@@ -109,6 +109,10 @@ pub struct AgentSessionViewModel {
     /// "docked" and is rendered in a fixed position immediately above the
     /// Instructions Card. The user can "undock" to return to normal view.
     is_hero_docked: bool,
+    /// Optional override for "now" used when computing elapsed time during rendering.
+    /// When `Some`, the render layer uses this instant instead of `Instant::now()`,
+    /// making snapshot tests deterministic (no timer flicker between 00:00 and 00:01).
+    render_now: Option<std::time::Instant>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -181,7 +185,19 @@ impl AgentSessionViewModel {
             output_modal: None,
             show_task_entry: true, // Default to showing task entry
             is_hero_docked: false, // Hero card starts undocked
+            render_now: None,
         }
+    }
+
+    /// Override the "now" instant used for elapsed-time display during rendering.
+    /// Set to `Some(instant)` to freeze time (useful in snapshot tests).
+    pub fn set_render_now(&mut self, now: Option<std::time::Instant>) {
+        self.render_now = now;
+    }
+
+    /// Returns the render-time override, if set.
+    pub fn render_now(&self) -> Option<std::time::Instant> {
+        self.render_now
     }
 
     /// Set whether the task entry card should be shown.
