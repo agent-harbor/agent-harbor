@@ -62,6 +62,10 @@ import { defineConfig, devices } from '@playwright/test';
 
 // Shared Chromium args for CI and Wayland environments
 const chromiumArgs = [
+  // macOS 26 Tahoe: Chromium crashes with EXC_BAD_ACCESS in ImageIO when
+  // processing Google Fonts loaded via CSS @import. Disabling remote fonts
+  // prevents the crash. E2E tests don't need custom fonts for correctness.
+  ...(process.platform === 'darwin' ? ['--disable-remote-fonts'] : []),
   // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
   ...(process.env.CI
     ? [
