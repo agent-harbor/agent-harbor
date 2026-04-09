@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow -->
 
 ## Computer Use Automation
 
@@ -274,14 +274,14 @@ The central challenge for isolated sessions is _creating_ a second interactive d
 
 ##### macOS Options
 
-| Approach                                                        | How it works                                                                                                                                                                   | Evaluation                                                                                                                                                                                          |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Apple Remote Management virtual-display** (primary candidate) | Enable Remote Management, initiate a localhost ARD connection authenticating as `agent-harbor` with "Connect to a virtual display." macOS creates a real Aqua desktop session. | **Most promising public-API path.** Creates a genuine interactive session. Caveats: enablement may require MDM since macOS 12.1; session persistence after disconnect needs probe. Evaluated in M0. |
-| **Fast User Switching — manual one-time login** (fallback)      | User does Switch User → log in as `agent-harbor` → switch back. Session persists indefinitely while logged in. `launchctl asuser`/`bootstrap` manage services.                 | **Reliable but not zero-touch.** Requires one manual step at first use. Acceptable fallback if ARD proves unviable.                                                                                 |
-| `CGSCreateLoginSession` (private API)                           | Calls a private CoreGraphics API to create a background login session.                                                                                                         | **Rejected.** Private API, may break across macOS versions, not App Store compatible, no documentation.                                                                                             |
-| `launchctl asuser <uid>` alone                                  | Execute commands in an existing user's bootstrap context.                                                                                                                      | **Insufficient.** Does not create a GUI session — only works after one already exists.                                                                                                              |
-| VNC/Screen Sharing localhost session                            | Use macOS built-in Screen Sharing to create a virtual display session.                                                                                                         | **Worth probing alongside ARD.** Uses the same underlying mechanism. May be simpler to automate via `open vnc://localhost` or the Screen Sharing framework. Evaluated in M0.                        |
-| Headless Quartz compositor                                      | Attempt to run a headless compositor similar to Linux's approach.                                                                                                              | **Not feasible.** macOS has no supported mechanism for user-space Quartz compositor instances.                                                                                                      |
+| Approach                                                                 | How it works                                                                                                                                                                                                                                         | Evaluation                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`SLSCreateLoginSession` (private API)** (first experimental candidate) | Load `SkyLight.framework` via `dlopen`/`dlsym` and call `SLSCreateLoginSession` (modern name) or fall back to `CGSCreateLoginSession` / `CGSCreateLoginSessionWithDataAndVisibility` (older spellings). Creates a WindowServer login session object. | **Highest potential for zero-touch local bootstrap.** Risks: private API — ABI may drift across macOS releases, incompatible with Mac App Store distribution, no Apple documentation. Must be isolated in a tiny helper binary behind a runtime probe. If it works, it is the fastest path to unattended session creation on local machines. Evaluated first in M0. |
+| **Apple Remote Management virtual-display** (public-API candidate)       | Enable Remote Management, initiate a localhost ARD connection authenticating as `agent-harbor` with "Connect to a virtual display." macOS creates a real Aqua desktop session.                                                                       | **Most promising public-API path.** Creates a genuine interactive session. Caveats: enablement may require MDM since macOS 12.1; session persistence after disconnect needs probe. Evaluated in M0.                                                                                                                                                                 |
+| **VNC/Screen Sharing localhost session**                                 | Use macOS built-in Screen Sharing to create a virtual display session.                                                                                                                                                                               | **Worth probing alongside ARD.** Uses the same underlying mechanism. May be simpler to automate via `open vnc://localhost` or the Screen Sharing framework. Evaluated in M0.                                                                                                                                                                                        |
+| **Fast User Switching — manual one-time login** (last-resort fallback)   | User does Switch User → log in as `agent-harbor` → switch back. Session persists indefinitely while logged in. `launchctl asuser`/`bootstrap` manage services.                                                                                       | **Reliable but not zero-touch.** Requires one manual step at first use. Acceptable fallback if all automated approaches prove unviable.                                                                                                                                                                                                                             |
+| `launchctl asuser <uid>` alone                                           | Execute commands in an existing user's bootstrap context.                                                                                                                                                                                            | **Insufficient.** Does not create a GUI session — only works after one already exists.                                                                                                                                                                                                                                                                              |
+| Headless Quartz compositor                                               | Attempt to run a headless compositor similar to Linux's approach.                                                                                                                                                                                    | **Not feasible.** macOS has no supported mechanism for user-space Quartz compositor instances.                                                                                                                                                                                                                                                                      |
 
 ##### Windows Options
 
@@ -320,28 +320,51 @@ macOS supports `current_user` mode everywhere. `isolated_executor_session` mode 
 
 ##### Session Creation Primitive
 
-The hard problem on macOS is _creating_ a second logged-in interactive desktop session. Apple's `launchctl` GUI/login domains (`gui/<uid>`, `login/<asid>`) are tied to an already-existing GUI login — `launchctl asuser` executes in an existing user's bootstrap context but does not create a GUI login session. Private APIs such as `CGSCreateLoginSession` are not used.
+The hard problem on macOS is _creating_ a second logged-in interactive desktop session. Apple's `launchctl` GUI/login domains (`gui/<uid>`, `login/<asid>`) are tied to an already-existing GUI login — `launchctl asuser` executes in an existing user's bootstrap context but does not create a GUI login session.
 
-The primary session creation path for managed executors is **Apple Remote Management virtual-display login**. When Remote Management is enabled and a connection authenticates as a different user with "Connect to a virtual display," macOS creates a real interactive Aqua desktop session for that user while the primary user's session continues undisrupted. This is documented Apple behavior and does not require private APIs.
+M0 evaluates multiple session creation approaches in order of preference:
 
-The session creation flow on managed executor images is:
+**1. Private SkyLight API (experimental, first candidate)**
 
-1. The `agent-harbor` account is created during image provisioning.
-2. Remote Management is enabled on the managed image (via MDM or `kickstart` where supported).
-3. Agent Harbor initiates a localhost Apple Remote Management session authenticated as `agent-harbor`, requesting a virtual display.
-4. macOS creates an interactive Aqua session for `agent-harbor` with its own `gui/<uid>` domain.
-5. A per-user LaunchAgent inside the `agent-harbor` account starts the Agent Harbor bridge service and publishes a heartbeat.
-6. Once the session exists, `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>` are used for ongoing service management.
-7. RustDesk is attached to that session for user-facing remote intervention.
+The modern symbol `SLSCreateLoginSession` in `/System/Library/PrivateFrameworks/SkyLight.framework` (and older spellings `CGSCreateLoginSession`, `CGSCreateLoginSessionWithDataAndVisibility`) is a WindowServer/loginwindow primitive that can create a GUI login session programmatically. This is the only known path to fully unattended zero-touch session creation on arbitrary local macOS machines.
 
-The session persists as long as the `agent-harbor` account remains logged in (even when switched out). Whether the Remote Management connection must stay attached for the session to persist is validated by an early feasibility probe (see milestones).
+The approach uses `dlopen`/`dlsym` (not direct linking) to load the symbol at runtime, making it safe to probe and fail gracefully. A successful call creates a session object, but that alone does not guarantee the resulting desktop is stable for Appium, screen capture, accessibility, and RustDesk attachment — those are separately validated by the M0 probe.
+
+If proven viable, the private API helper is:
+
+- Isolated in a tiny helper binary with a strict runtime version-gate.
+- Continuously probed in CI across every supported macOS version.
+- Not the sole path — the public-API fallbacks remain available.
+
+**Risks**: ABI may drift across macOS releases with no warning. Incompatible with Mac App Store distribution (direct distribution via notarization is unaffected in practice, but is not an Apple guarantee). Historical evidence shows the symbol area has evolved (CGS → SLS naming).
+
+**2. Apple Remote Management virtual-display (public-API candidate)**
+
+When Remote Management is enabled and a connection authenticates as a different user with "Connect to a virtual display," macOS creates a real interactive Aqua desktop session for that user while the primary user's session continues undisrupted. This is documented Apple behavior.
+
+**3. macOS Screen Sharing localhost virtual-display (public-API candidate)**
+
+Same underlying mechanism as ARD but potentially simpler to automate via the Screen Sharing framework or `open vnc://localhost`.
+
+**4. One-time manual Fast User Switching login (last-resort fallback)**
+
+User does Switch User → log in as `agent-harbor` → switch back. Session persists indefinitely while logged in.
+
+##### Session Lifecycle (After Creation)
+
+Regardless of which creation method succeeds:
+
+1. A per-user LaunchAgent inside the `agent-harbor` account starts the Agent Harbor bridge service and publishes a heartbeat.
+2. `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>` are used for ongoing service management.
+3. RustDesk is attached to that session for user-facing remote intervention.
+4. The session persists as long as the `agent-harbor` account remains logged in. Whether the creating connection (ARD/VNC/private API) must stay attached is validated by the M0 probes.
 
 ##### First-Use Experience
 
-- **Managed executor images**: Fully automated — the image is pre-provisioned with Remote Management enabled and the `agent-harbor` account.
-- **Unmanaged local macOS hosts**: Zero-touch isolated session creation is **not a supported v1 guarantee**. On general-purpose local macOS hosts, version 1 support is `current_user` mode only. Since macOS 12.1, full Remote Management enablement is not fully scriptable with `kickstart` — Apple points to MDM for managed enablement.
-
-> **Note:** If the Apple Remote Management virtual-display approach proves unviable or too restrictive for the target macOS versions, the fallback is requiring a one-time manual Fast User Switching login for the `agent-harbor` account, after which Agent Harbor can keep targeting that still-logged-in session. This is validated by the M0 feasibility probes.
+- **If private API probe succeeds**: Fully automated zero-touch on any macOS machine — no pre-provisioning or manual login required.
+- **If ARD/Screen Sharing probe succeeds on managed images**: Automated on managed executor images pre-provisioned with Remote Management enabled.
+- **If only manual login works**: One-time manual Fast User Switching login for `agent-harbor`, after which Agent Harbor keeps targeting that still-logged-in session.
+- **Unmanaged local macOS hosts without a working automated path**: `current_user` mode only in version 1.
 
 #### Windows: Managed Executor Sessions
 
@@ -666,7 +689,7 @@ The following questions from earlier drafts have been resolved:
 
 - **Appium version and driver policy**: Appium 3 pinned, with a thin driver-adapter layer. See [Appium as the Automation Engine](#appium-as-the-automation-engine).
 - **Wayland input simulation**: Scoped to Agent Harbor managed sway sessions only. GNOME/KWin host-session automation deferred.
-- **macOS background sessions**: Resolved as managed executor model using Apple Remote Management virtual-display login as the session creation primitive, with `launchctl` for ongoing management. No private APIs. Zero-touch isolated sessions are not guaranteed on unmanaged local macOS. See [macOS: Managed Executor Sessions](#macos-managed-executor-sessions).
+- **macOS background sessions**: Resolved with a tiered approach. The private `SLSCreateLoginSession` API (SkyLight.framework) is the first experimental candidate for zero-touch local session creation. Apple Remote Management virtual-display login is the public-API candidate. Manual Fast User Switching is the last-resort fallback. M0 feasibility probes evaluate each approach. See [macOS: Managed Executor Sessions](#macos-managed-executor-sessions).
 - **Windows Home limitations**: Windows Home is out of scope for isolated executor sessions in version 1. See [Windows: Managed Executor Sessions](#windows-managed-executor-sessions).
 - **RustDesk fork scope**: No fork required for version 1. Upstream RustDesk is the baseline. See [RustDesk Baseline Policy](#rustdesk-baseline-policy).
 - **Cookie/profile sharing**: Replaced with agent-owned profiles. No cross-account sharing required. See [Agent-Owned Browser Profiles](#agent-owned-browser-profiles).

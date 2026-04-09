@@ -30,10 +30,15 @@
     - [ ] Add deterministic fixture applications: one shared Electron fixture, one GTK fixture for Linux, one AppKit fixture for macOS, and one WPF fixture for Windows.
     - [ ] Run session-creation feasibility probes on all three OSs (hard gate — results inform all later milestones):
       - Linux: prove zero-touch session bootstrap (nested sway + private AT-SPI bus + RustDesk host attachment + fixture reachable via Appium, no prior manual step).
-      - macOS: evaluate candidate approaches on a managed test image:
-        (a) Apple Remote Management virtual-display login — does it create a real gui/<uid> domain? Does the session persist after ARD disconnect?
-        (b) macOS Screen Sharing localhost virtual-display — same questions, potentially simpler automation.
-        (c) If both prove unviable, document the one-time manual Fast User Switching fallback and update the spec.
+      - macOS: evaluate candidate approaches in two stages.
+        Stage A (symbol and session-object probe): build a minimal C helper using dlopen/dlsym against SkyLight.framework to probe SLSCreateLoginSession (modern), CGSCreateLoginSession, and CGSCreateLoginSessionWithDataAndVisibility (older). For each symbol found, call it, check return code and session ID, and verify the session list changes via SLSCopySessionList.
+        Stage B (full session viability): for each approach that passes stage A or creates a session through remoting, verify that (1) launchctl print gui/<uid> succeeds for agent-harbor, (2) a per-user LaunchAgent auto-starts and publishes a heartbeat, (3) a fixture app launched in that session is reachable through Appium/NSAccessibility, (4) screen capture works, (5) RustDesk can attach, (6) the session persists after the creating connection disconnects.
+        Approaches to evaluate in order of preference:
+        (a) Private SkyLight API (SLSCreateLoginSession and older spellings) — highest potential for zero-touch on local machines. Probe on every supported macOS version.
+        (b) Apple Remote Management virtual-display login — does it create a real gui/<uid> domain? Does the session persist after ARD disconnect?
+        (c) macOS Screen Sharing localhost virtual-display — same questions, potentially simpler automation.
+        (d) One-time manual Fast User Switching as baseline reference and last-resort fallback.
+        Record pass/fail and session-persistence behavior for each. Update spec with selected primary and fallback paths.
       - Windows: evaluate candidate approaches on a managed Pro/Enterprise/Server image:
         (a) RDP logon for agent-harbor — does it create a genuinely interactive and isolated WinSta0? Does the session persist after RDP disconnect?
         (b) CreateProcessAsUser + LogonUser targeting winsta0\default with ACLs — compare interactivity and isolation with the RDP path.
@@ -52,8 +57,12 @@
       description: Integration test. Start a nested sway compositor, a private AT-SPI bus, and a RustDesk host process, then launch the GTK fixture into the session and assert it is reachable through Appium and that the RustDesk viewer can attach — all without any prior manual step or second OS login. Construct by running the full bootstrap sequence from a clean state and validating reachability through the public desktop API and the remote-view connection.
       status: pending
 
+    - test_name: e2e_macos_private_api_session_probe
+      description: Integration test (Stage A). On each supported macOS version, build the minimal SkyLight dlopen/dlsym probe binary, resolve SLSCreateLoginSession (and CGSCreateLoginSession/CGSCreateLoginSessionWithDataAndVisibility as fallbacks), call SLSCopySessionList before and after the create call, and assert that a new session ID is returned and the session count increases. Also resolve SLSReleaseSession and verify cleanup. Record which symbol names exist on which macOS versions and which produce a successful session object.
+      status: pending
+
     - test_name: e2e_macos_session_creation_approach_evaluation
-      description: Integration test. On a managed macOS test image, evaluate each candidate session-creation approach. For each approach: create the agent-harbor account, verify gui/<uid> is absent before any GUI login, attempt to create an interactive Aqua session, assert whether gui/<uid> appears and a per-user LaunchAgent starts and publishes a heartbeat, launch a fixture app, verify it is reachable through Appium/NSAccessibility, then disconnect the remoting client and verify session persistence. Approaches to evaluate in order: (a) Apple Remote Management virtual-display login, (b) macOS Screen Sharing localhost virtual-display, (c) manual Fast User Switching as baseline reference. Record pass/fail and session-persistence behavior for each.
+      description: Integration test (Stage B). On a managed macOS test image, evaluate each candidate session-creation approach that passes Stage A or creates a session through remoting. For each approach: create the agent-harbor account, verify gui/<uid> is absent before any GUI login, attempt to create an interactive Aqua session, assert whether gui/<uid> appears and a per-user LaunchAgent starts and publishes a heartbeat, launch a fixture app, verify it is reachable through Appium/NSAccessibility, verify screen capture and RustDesk attachment work, then disconnect the creating connection and verify session persistence. Approaches to evaluate in order: (a) private SkyLight API, (b) Apple Remote Management virtual-display login, (c) macOS Screen Sharing localhost virtual-display, (d) manual Fast User Switching as baseline reference. Record pass/fail and session-persistence behavior for each.
       status: pending
 
     - test_name: e2e_windows_session_creation_approach_evaluation
@@ -80,7 +89,8 @@
     - [ ] Freeze the `doctor --json` schema before implementing feature-specific CLI or MCP behavior.
     - [ ] Keep the macOS managed image artifact versioned so a coding agent can select it by image ID and never depend on an unscripted workstation.
     - [ ] Session-creation probes are a hard gate: do not proceed to M1 or feature milestones until each probe has a clear pass/fail result and the spec is updated to reflect what actually works.
-    - [ ] If macOS ARD virtual-display proves unviable, update the spec to require one-time manual Fast User Switching login and adjust all downstream milestones accordingly.
+    - [ ] If the private SkyLight API probe succeeds, wrap it in a version-gated helper binary and add CI jobs for every supported macOS version. Document the ABI risk and keep the public-API fallbacks.
+    - [ ] If the private API probe fails and ARD/Screen Sharing virtual-display also prove unviable, update the spec to require one-time manual Fast User Switching login and adjust all downstream milestones accordingly.
     - [ ] If Windows CreateProcessAsUser fallback does not produce full session parity with RDP, document the limitation and require RDP as the sole session creation path.
 
 ** M1: Cross-platform isolated-session proof and baseline RustDesk contract
