@@ -158,6 +158,8 @@
           #      (this was broken in a flake update in December 2025; Recheck on the next update)
           # MITM proxy for inspecting HTTPS traffic
           pkgs.mitmproxy
+          # ALSA audio library (required by alsa-sys crate for whisper/voice features)
+          pkgs.alsa-lib
           # Seccomp library for sandboxing functionality
           pkgs.libseccomp # Required for seccomp-based sandboxing
           pkgs.pkg-config # Required for libseccomp-sys to find libseccomp

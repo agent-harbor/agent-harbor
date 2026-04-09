@@ -12,6 +12,7 @@
 
 // ── Cross-platform unit tests ───────────────────────────────────────────────
 
+#[cfg(windows)]
 mod resource_unit_tests {
     use ah_sandbox_windows::job_object::{CpuRateLimit, JobMetrics, JobObjectConfig};
     use ah_sandbox_windows::session_registry::{SessionRecord, SessionRegistry};

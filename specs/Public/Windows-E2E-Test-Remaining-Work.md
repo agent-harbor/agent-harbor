@@ -2,16 +2,16 @@
 
 ## Status Summary
 
-| Area | State | Notes |
-|------|-------|-------|
-| Sandbox (interpose mode) | Complete | M0-M7, 208 tests |
-| ACP transport (ah-ipc) | Complete | Named pipes on Windows |
-| WinFsp host binary | Complete | Builds, mounts, control plane works |
-| WinFsp in DIY toolchain | Complete | Auto-installed via env.ps1 sync |
-| Test filesystem scripts | Complete | PowerShell Start-Process + WinFsp bin on PATH |
-| Overlay mode in E2E matrix | Not started | Detection wired, but no scenarios run overlay on Windows yet |
-| NativeTui harness | Not available | Requires ConPTY integration |
-| Electron E2E on Windows | Not started | electron-builder configured, tests not ported |
+| Area                       | State         | Notes                                                        |
+| -------------------------- | ------------- | ------------------------------------------------------------ |
+| Sandbox (interpose mode)   | Complete      | M0-M7, 208 tests                                             |
+| ACP transport (ah-ipc)     | Complete      | Named pipes on Windows                                       |
+| WinFsp host binary         | Complete      | Builds, mounts, control plane works                          |
+| WinFsp in DIY toolchain    | Complete      | Auto-installed via env.ps1 sync                              |
+| Test filesystem scripts    | Complete      | PowerShell Start-Process + WinFsp bin on PATH                |
+| Overlay mode in E2E matrix | Not started   | Detection wired, but no scenarios run overlay on Windows yet |
+| NativeTui harness          | Not available | Requires ConPTY integration                                  |
+| Electron E2E on Windows    | Not started   | electron-builder configured, tests not ported                |
 
 ## Recommended reading
 

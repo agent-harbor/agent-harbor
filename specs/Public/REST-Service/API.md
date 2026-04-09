@@ -293,12 +293,14 @@ Notes:
   - If the fleet requirements cannot be satisfied, the server returns `409 Conflict` with details on unmet requirements
 
 - `taskExecutor` (optional): Configures the task execution engine:
+
   ```json
   "taskExecutor": {
     "engine": "agent-harbor",
     "nodejsInterpreter": "auto"
   }
   ```
+
   - `engine`: Execution mode
     - `"native"` (default for REST API): Execute directly — the server creates sessions and spawns agents immediately.
     - `"agent-harbor"`: Launch the TypeScript Loop Driver for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: startup agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty.
@@ -1028,15 +1030,11 @@ Endpoints for querying registered executor hosts and fleet availability.
     },
     "macos": {
       "available": 0,
-      "hosts": [
-        { "name": "macos-arm64-01", "status": "busy", "currentSession": "01HVZ..." }
-      ]
+      "hosts": [{ "name": "macos-arm64-01", "status": "busy", "currentSession": "01HVZ..." }]
     },
     "windows": {
       "available": 1,
-      "hosts": [
-        { "name": "windows-11-01", "status": "available" }
-      ]
+      "hosts": [{ "name": "windows-11-01", "status": "available" }]
     }
   }
   ```
@@ -1065,9 +1063,7 @@ Endpoints for querying registered executor hosts and fleet availability.
         { "name": "linux-build-01", "assignment": "required" },
         { "name": "linux-build-02", "assignment": "shape" }
       ],
-      "macos": [
-        { "name": "macos-arm64-01", "assignment": "shape" }
-      ]
+      "macos": [{ "name": "macos-arm64-01", "assignment": "shape" }]
     }
   }
   ```
@@ -1077,9 +1073,7 @@ Endpoints for querying registered executor hosts and fleet availability.
   ```json
   {
     "satisfiable": false,
-    "unmet": [
-      { "os": "macos", "required": 1, "available": 0 }
-    ],
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }],
     "unavailableHosts": [
       { "name": "macos-arm64-01", "reason": "busy", "currentSession": "01HVZ..." }
     ]

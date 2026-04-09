@@ -405,10 +405,12 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         runtime: {
           type: 'devcontainer' as const,
         },
-        agent: {
-          type: primaryAgent.type,
-          version: primaryAgent.version,
-        },
+        agents: [
+          {
+            type: primaryAgent.type,
+            version: primaryAgent.version,
+          },
+        ],
         output: {
           format: 'text',
           flavor: 'native',

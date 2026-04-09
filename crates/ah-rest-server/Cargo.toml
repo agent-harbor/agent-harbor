@@ -43,9 +43,9 @@ ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
-ah-semantic-index = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
+ah-semantic-index = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
 ah-workspace-delta = { workspace = true }

@@ -506,7 +506,7 @@ if [[ "$(uname -s)" == MSYS_NT* ]] || [[ "$(uname -s)" == MINGW* ]]; then
       mkdir -p "$CACHE_DIR"
       WIN_CONFIG_FILE="$CACHE_DIR/winfsp-config.json"
       BACKING_DIR_WIN="$(cygpath -w "$BACKING_DIR" | sed 's/\\/\\\\/g')"
-      cat > "$WIN_CONFIG_FILE" <<JSONEOF
+      cat >"$WIN_CONFIG_FILE" <<JSONEOF
 {
   "case_sensitivity": "InsensitivePreserving",
   "memory": {
@@ -537,7 +537,7 @@ JSONEOF
         WINFSP_HOST_COPY_WIN="$(cygpath -w "$WINFSP_HOST_COPY")"
         WIN_CONFIG_FILE_WIN="$(cygpath -w "$WIN_CONFIG_FILE")"
         WINFSP_PID=$(powershell.exe -NoProfile -Command "\$p = Start-Process -FilePath '$WINFSP_HOST_COPY_WIN' -ArgumentList '${WIN_TEST_DRIVE}','--config','$WIN_CONFIG_FILE_WIN' -PassThru -WindowStyle Hidden; Write-Output \$p.Id")
-        echo "$WINFSP_PID" > "$WIN_WINFSP_PID_FILE"
+        echo "$WINFSP_PID" >"$WIN_WINFSP_PID_FILE"
 
         # Wait for mount to appear
         for i in $(seq 1 30); do

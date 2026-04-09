@@ -28,18 +28,28 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(windows)]
 pub mod appcontainer;
 pub mod cache_paths;
+#[cfg(windows)]
 pub mod conpty;
+#[cfg(windows)]
 pub mod drive_subst;
+#[cfg(windows)]
 pub mod job_object;
+#[cfg(windows)]
 pub mod launcher;
+#[cfg(windows)]
 pub mod orphan_cleanup;
 pub mod path_classifier;
 pub mod policy;
+#[cfg(windows)]
 pub mod process_security;
+#[cfg(windows)]
 pub mod session_registry;
+#[cfg(windows)]
 pub mod supervisor;
+#[cfg(windows)]
 pub mod token;
 pub mod virtualization;
 pub mod wfp;

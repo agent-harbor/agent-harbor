@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![allow(non_snake_case)] // Allow FFI/macOS symbol-style names for interposed functions
 #![allow(clippy::too_many_arguments)] // Many interposed libc symbols exceed clippy's arg threshold
+#![allow(clippy::unnecessary_cast)] // Cross-platform casts: mode_t is u16 on macOS, u32 on Linux
 #![allow(unused_doc_comments)] // Macro-generated hooks don't retain doc comments
 
-use libc::{c_int, c_void};
-use once_cell::sync::{Lazy, OnceCell};
+use libc::c_int;
+#[cfg(target_os = "macos")]
+use libc::c_void;
+#[cfg(any(target_os = "macos", test))]
+use once_cell::sync::Lazy;
+#[cfg(target_os = "macos")]
+use once_cell::sync::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{Read, Write};
@@ -15,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use core_foundation::{base::TCFType, declare_TCFType, impl_TCFType};
+#[cfg(target_os = "macos")]
 use scopeguard::guard;
 
 // SSZ imports
@@ -25,12 +33,21 @@ use ssz::{Decode, Encode};
 // AgentFS proto imports
 use agentfs_proto::messages::{
     AclDeleteDefFileRequest, AclGetFdRequest, AclGetFileRequest, AclSetFdRequest,
-    AclSetFileRequest, ChflagsRequest, ClonefileRequest, CopyfileRequest, DirEntry,
-    FchflagsRequest, FclonefileatRequest, FcopyfileRequest, FgetxattrRequest, FlistxattrRequest,
-    FremovexattrRequest, FsEventBroadcastRequest, FsetxattrRequest, GetattrlistRequest,
-    GetattrlistbulkRequest, GetxattrRequest, LchflagsRequest, ListxattrRequest, RemovexattrRequest,
-    Request, Response, SetattrlistRequest, SetxattrRequest, StatData, StatfsData,
-    SynthesizedKevent, TimespecData, WatchRegisterFSEventsRequest,
+    AclSetFileRequest, DirEntry, FgetxattrRequest, FlistxattrRequest, FremovexattrRequest,
+    FsetxattrRequest, GetxattrRequest, ListxattrRequest, RemovexattrRequest, Request, Response,
+    SetxattrRequest, StatData, StatfsData, TimespecData,
+};
+
+#[cfg(target_os = "macos")]
+use agentfs_proto::messages::{
+    ChflagsRequest, ClonefileRequest, CopyfileRequest, FchflagsRequest, FclonefileatRequest,
+    FcopyfileRequest, FsEventBroadcastRequest, GetattrlistRequest, GetattrlistbulkRequest,
+    LchflagsRequest, SetattrlistRequest, SynthesizedKevent, WatchRegisterFSEventsRequest,
+};
+
+#[cfg(target_os = "linux")]
+use agentfs_proto::messages::{
+    LgetxattrRequest, LlistxattrRequest, LremovexattrRequest, LsetxattrRequest,
 };
 
 // Error codes for interpose forwarding failures
@@ -218,75 +235,119 @@ unsafe fn set_errno(val: c_int) {
     unsafe { *libc::__errno_location() = val };
 }
 
-// FSEvents type definitions (CoreFoundation types)
-type CFAllocatorRef = *mut libc::c_void;
-type CFArrayRef = *mut libc::c_void;
-type CFTimeInterval = f64;
-type FSEventStreamEventFlags = u32;
-type FSEventStreamRef = *mut libc::c_void;
+// ===========================================================================
+// macOS-only: CoreFoundation, FSEvents, kqueue types, constants, and structs
+// ===========================================================================
+#[cfg(target_os = "macos")]
+mod macos_cf {
+    #![allow(non_snake_case)]
+    #![allow(non_upper_case_globals)]
+    #![allow(non_camel_case_types)]
+    #![allow(dead_code)]
 
-// FSEvents flag constants
-#[allow(non_upper_case_globals)]
-const kFSEventStreamEventFlagItemCreated: FSEventStreamEventFlags = 0x00000100;
-#[allow(non_upper_case_globals)]
-const kFSEventStreamEventFlagItemRemoved: FSEventStreamEventFlags = 0x00000200;
-#[allow(non_upper_case_globals)]
-const kFSEventStreamEventFlagItemModified: FSEventStreamEventFlags = 0x00001000;
-#[allow(non_upper_case_globals)]
-const kFSEventStreamEventFlagItemRenamed: FSEventStreamEventFlags = 0x00000800;
-#[allow(non_upper_case_globals, dead_code)]
-const kFSEventStreamEventFlagItemIsFile: FSEventStreamEventFlags = 0x00010000;
-#[allow(non_upper_case_globals, dead_code)]
-const kFSEventStreamEventFlagItemIsDir: FSEventStreamEventFlags = 0x00020000;
-type FSEventStreamCallback = extern "C" fn(
-    stream_ref: FSEventStreamRef,
-    client_callback_info: *mut libc::c_void,
-    num_events: libc::size_t,
-    event_paths: *mut libc::c_void, // CFArrayRef
-    event_flags: *const FSEventStreamEventFlags,
-    event_ids: *const u64,
-);
-#[repr(C)]
-struct FSEventStreamContext {
-    version: CFIndex,
-    info: *mut libc::c_void,
-    retain: Option<extern "C" fn(info: *const libc::c_void) -> *const libc::c_void>,
-    release: Option<extern "C" fn(info: *const libc::c_void)>,
-    copy_description: Option<extern "C" fn(info: *const libc::c_void) -> CFStringRef>,
+    // FSEvents type definitions (CoreFoundation types)
+    pub type CFAllocatorRef = *mut libc::c_void;
+    pub type CFArrayRef = *mut libc::c_void;
+    pub type CFTimeInterval = f64;
+    pub type FSEventStreamEventFlags = u32;
+    pub type FSEventStreamRef = *mut libc::c_void;
+
+    // FSEvents flag constants
+    pub const kFSEventStreamEventFlagItemCreated: FSEventStreamEventFlags = 0x00000100;
+    pub const kFSEventStreamEventFlagItemRemoved: FSEventStreamEventFlags = 0x00000200;
+    pub const kFSEventStreamEventFlagItemModified: FSEventStreamEventFlags = 0x00001000;
+    pub const kFSEventStreamEventFlagItemRenamed: FSEventStreamEventFlags = 0x00000800;
+    pub const kFSEventStreamEventFlagItemIsFile: FSEventStreamEventFlags = 0x00010000;
+    pub const kFSEventStreamEventFlagItemIsDir: FSEventStreamEventFlags = 0x00020000;
+
+    pub type FSEventStreamCallback = extern "C" fn(
+        stream_ref: FSEventStreamRef,
+        client_callback_info: *mut libc::c_void,
+        num_events: libc::size_t,
+        event_paths: *mut libc::c_void, // CFArrayRef
+        event_flags: *const FSEventStreamEventFlags,
+        event_ids: *const u64,
+    );
+    #[repr(C)]
+    pub struct FSEventStreamContext {
+        pub version: CFIndex,
+        pub info: *mut libc::c_void,
+        pub retain: Option<extern "C" fn(info: *const libc::c_void) -> *const libc::c_void>,
+        pub release: Option<extern "C" fn(info: *const libc::c_void)>,
+        pub copy_description: Option<extern "C" fn(info: *const libc::c_void) -> CFStringRef>,
+    }
+    pub type CFStringRef = *mut libc::c_void;
+    pub type CFMessagePortRef = *mut libc::c_void;
+    pub type CFRunLoopRef = *mut libc::c_void;
+    pub type CFRunLoopSourceRef = *mut libc::c_void;
+    pub type CFDataRef = *mut libc::c_void;
+    pub type CFIndex = isize;
+    pub type SInt32 = i32;
+    pub type Boolean = u8;
+    pub type dev_t = u32; // macOS style typedef
+
+    // kqueue/kevent types and constants
+    pub type KeventStruct = libc::kevent;
+    pub const EVFILT_VNODE: i16 = -4; // vnode events
+    pub const EVFILT_USER: i16 = -5; // user events
+    pub const EV_ADD: u16 = 0x0001; // add event to kq (implies enable)
+    pub const EV_DELETE: u16 = 0x0002; // delete event from kq
+    pub const EV_ENABLE: u16 = 0x0004; // enable event
+    pub const EV_CLEAR: u16 = 0x0020; // disable event after reporting
+    pub const NOTE_TRIGGER: u32 = 0x01000000; // trigger the event
+
+    pub const KCFSTRINGENCODING_UTF8: u32 = 0x0800_0100;
+
+    pub type CFMessagePortCallBack = extern "C" fn(
+        local: CFMessagePortRef,
+        msgid: SInt32,
+        data: CFDataRef,
+        info: *mut std::ffi::c_void,
+    ) -> CFDataRef;
+
+    #[repr(C)]
+    pub struct CFMessagePortContext {
+        pub version: CFIndex,
+        pub info: *mut std::ffi::c_void,
+        pub retain: Option<extern "C" fn(info: *const std::ffi::c_void) -> *const std::ffi::c_void>,
+        pub release: Option<extern "C" fn(info: *const std::ffi::c_void)>,
+        pub copy_description: Option<extern "C" fn(info: *const std::ffi::c_void) -> CFStringRef>,
+    }
 }
-type CFStringRef = *mut libc::c_void;
-type CFMessagePortRef = *mut libc::c_void;
-type CFRunLoopRef = *mut libc::c_void;
-type CFRunLoopSourceRef = *mut libc::c_void;
-type CFDataRef = *mut libc::c_void;
-type CFIndex = isize;
-type SInt32 = i32;
-type Boolean = u8;
-#[allow(non_camel_case_types)]
-type dev_t = u32; // macOS style typedef
 
-// Wrapper types for thread-safe CF objects
+#[cfg(target_os = "macos")]
+use macos_cf::*;
+
+// Wrapper types for thread-safe CF objects — macOS only
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 struct CFMessagePortWrapper(CFMessagePortRef);
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 struct CFRunLoopSourceWrapper(CFRunLoopSourceRef);
+#[cfg(target_os = "macos")]
 #[derive(Hash, Eq, PartialEq)]
 struct CFRunLoopSourceKey(CFRunLoopRef, CFStringRef);
 
 // RAII wrapper for CFMessagePort with proper invalidation and release
+#[cfg(target_os = "macos")]
 #[inline]
 fn cf_message_port_get_type_id() -> usize {
     unsafe { CFMessagePortGetTypeID() as usize }
 }
 
+#[cfg(target_os = "macos")]
 declare_TCFType!(CFMessagePort, CFMessagePortRef);
+#[cfg(target_os = "macos")]
 impl_TCFType!(CFMessagePort, CFMessagePortRef, cf_message_port_get_type_id);
 
 // RAII wrapper for CF objects with release capability (like auto_ptr.release())
+#[cfg(target_os = "macos")]
 struct OwnedCFRef {
     ptr: Option<*mut libc::c_void>,
 }
 
+#[cfg(target_os = "macos")]
 impl OwnedCFRef {
     fn new(ptr: *mut libc::c_void) -> Self {
         Self { ptr: Some(ptr) }
@@ -299,6 +360,7 @@ impl OwnedCFRef {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for OwnedCFRef {
     fn drop(&mut self) {
         if let Some(ptr) = self.ptr {
@@ -307,12 +369,16 @@ impl Drop for OwnedCFRef {
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe impl Send for OwnedCFRef {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for OwnedCFRef {}
 
 // RAII wrapper for CFString
+#[cfg(target_os = "macos")]
 struct OwnedCFString(CFStringRef);
 
+#[cfg(target_os = "macos")]
 impl OwnedCFString {
     fn new(ptr: CFStringRef) -> Self {
         Self(ptr)
@@ -323,6 +389,7 @@ impl OwnedCFString {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for OwnedCFString {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -331,14 +398,18 @@ impl Drop for OwnedCFString {
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe impl Send for OwnedCFString {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for OwnedCFString {}
 
 // Outer wrapper that ensures invalidation happens before CFRelease
+#[cfg(target_os = "macos")]
 struct OwnedMessagePort {
     inner: CFMessagePort,
 }
 
+#[cfg(target_os = "macos")]
 impl OwnedMessagePort {
     fn new(port: CFMessagePortRef) -> Self {
         Self {
@@ -348,9 +419,12 @@ impl OwnedMessagePort {
 }
 
 // CF objects are thread-safe according to Apple's documentation
+#[cfg(target_os = "macos")]
 unsafe impl Send for OwnedMessagePort {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for OwnedMessagePort {}
 
+#[cfg(target_os = "macos")]
 impl Drop for OwnedMessagePort {
     fn drop(&mut self) {
         unsafe { CFMessagePortInvalidate(self.inner.as_concrete_TypeRef()) };
@@ -359,14 +433,21 @@ impl Drop for OwnedMessagePort {
 }
 
 // CF objects are thread-safe according to Apple's documentation
+#[cfg(target_os = "macos")]
 unsafe impl Send for CFMessagePortWrapper {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for CFMessagePortWrapper {}
+#[cfg(target_os = "macos")]
 unsafe impl Send for CFRunLoopSourceWrapper {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for CFRunLoopSourceWrapper {}
+#[cfg(target_os = "macos")]
 unsafe impl Send for CFRunLoopSourceKey {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for CFRunLoopSourceKey {}
 
 // CoreFoundation extern declarations for CFMessagePort
+#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
@@ -447,36 +528,8 @@ extern "C" {
     ) -> bool;
 }
 
-const KCFSTRINGENCODING_UTF8: u32 = 0x0800_0100;
-
-type CFMessagePortCallBack = extern "C" fn(
-    local: CFMessagePortRef,
-    msgid: SInt32,
-    data: CFDataRef,
-    info: *mut std::ffi::c_void,
-) -> CFDataRef;
-
-#[repr(C)]
-struct CFMessagePortContext {
-    version: CFIndex,
-    info: *mut std::ffi::c_void,
-    retain: Option<extern "C" fn(info: *const std::ffi::c_void) -> *const std::ffi::c_void>,
-    release: Option<extern "C" fn(info: *const std::ffi::c_void)>,
-    copy_description: Option<extern "C" fn(info: *const std::ffi::c_void) -> CFStringRef>,
-}
-
-// kqueue/kevent types and constants
-type KeventStruct = libc::kevent;
-const EVFILT_VNODE: i16 = -4; // vnode events
-const EVFILT_USER: i16 = -5; // user events
-const EV_ADD: u16 = 0x0001; // add event to kq (implies enable)
-const EV_DELETE: u16 = 0x0002; // delete event from kq
-const EV_ENABLE: u16 = 0x0004; // enable event
-const EV_CLEAR: u16 = 0x0020; // disable event after reporting
-#[allow(dead_code)]
-const NOTE_TRIGGER: u32 = 0x01000000; // trigger the event
-
 /// Wrapper for storing original FSEvents callback information
+#[cfg(target_os = "macos")]
 struct FSEventsCallbackInfo {
     original_callback: FSEventStreamCallback,
     original_context: usize, // Store context as usize to avoid Send/Sync issues
@@ -484,10 +537,12 @@ struct FSEventsCallbackInfo {
 }
 
 /// Global storage for FSEvents callback information, keyed by stream reference
+#[cfg(target_os = "macos")]
 static FSEVENTS_CALLBACKS: Lazy<Mutex<HashMap<usize, FSEventsCallbackInfo>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Counter for generating unique FSEvents stream IDs
+#[cfg(target_os = "macos")]
 static FSEVENTS_STREAM_ID_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -495,15 +550,18 @@ static FSEVENTS_STREAM_ID_COUNTER: std::sync::atomic::AtomicU64 =
 /// This distinguishes between "never connected" (should fall back to native syscalls)
 /// and "was connected but connection lost" (should fail with EIO for security).
 /// Default is `false` - set to `true` only after successful handshake.
+#[cfg(target_os = "macos")]
 static EVER_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const LOG_PREFIX: &str = "[agentfs-interpose]";
+#[cfg(target_os = "macos")]
 const ENV_ENABLED: &str = "AGENTFS_INTERPOSE_ENABLED";
 const ENV_SOCKET: &str = "AGENTFS_INTERPOSE_SOCKET";
 const ENV_ALLOWLIST: &str = "AGENTFS_INTERPOSE_ALLOWLIST";
 const ENV_LOG_LEVEL: &str = "AGENTFS_INTERPOSE_LOG";
 const ENV_FAIL_FAST: &str = "AGENTFS_INTERPOSE_FAIL_FAST";
 const ENV_BRANCH_ID: &str = "AGENTFS_BRANCH_ID";
+#[cfg(target_os = "macos")]
 const DEFAULT_BANNER: &str = "AgentFS interpose shim loaded";
 
 /// Check if the socket environment variable is configured.
@@ -560,6 +618,7 @@ impl DirfdMapping {
 }
 
 /// Generate a random doorbell ident for kqueue
+#[cfg(target_os = "macos")]
 fn generate_doorbell_ident() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     // Use current time as randomness source (good enough for this use case)
@@ -570,6 +629,7 @@ fn generate_doorbell_ident() -> u64 {
 }
 
 /// Translate FSEvents paths from overlay to backstore paths
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 fn translate_fsevent_paths(_paths_to_watch: CFArrayRef) -> Result<Vec<Vec<u8>>, String> {
     // TODO: Implement CoreFoundation array manipulation to extract paths from CFArray
@@ -592,6 +652,7 @@ fn translate_fsevent_paths(_paths_to_watch: CFArrayRef) -> Result<Vec<Vec<u8>>, 
 }
 
 /// Replacement FSEvents callback that intercepts and modifies events
+#[cfg(target_os = "macos")]
 extern "C" fn fsevents_replacement_callback(
     stream_ref: FSEventStreamRef,
     _client_callback_info: *mut libc::c_void,
@@ -727,6 +788,7 @@ extern "C" fn fsevents_replacement_callback(
 }
 
 /// Queue an FSEvents broadcast for injection into the callback
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 fn queue_fsevents_broadcast(stream_id: u64, broadcast: FsEventBroadcastRequest) {
     let mut queue = FSEVENTS_QUEUE.lock().unwrap();
@@ -734,12 +796,14 @@ fn queue_fsevents_broadcast(stream_id: u64, broadcast: FsEventBroadcastRequest) 
 }
 
 /// Get and clear queued FSEvents broadcasts for a stream
+#[cfg(target_os = "macos")]
 fn drain_fsevents_broadcasts(stream_id: u64) -> Vec<FsEventBroadcastRequest> {
     let mut queue = FSEVENTS_QUEUE.lock().unwrap();
     queue.remove(&stream_id).unwrap_or_default()
 }
 
 /// CFMessagePort callback for receiving FSEvents batches from daemon
+#[cfg(target_os = "macos")]
 extern "C" fn fsevents_message_port_callback(
     _local: CFMessagePortRef,
     msgid: SInt32,
@@ -759,6 +823,7 @@ extern "C" fn fsevents_message_port_callback(
 }
 
 /// Implementation of the message port callback with RAII cleanup
+#[cfg(target_os = "macos")]
 fn fsevents_message_port_callback_impl(
     _local: CFMessagePortRef,
     msgid: SInt32,
@@ -1122,6 +1187,7 @@ fn fsevents_message_port_callback_impl(
 }
 
 /// Create the per-process CFMessagePort for FSEvents delivery
+#[cfg(target_os = "macos")]
 fn create_fsevents_message_port() -> Result<(), String> {
     let mut port_guard = FSEVENTS_MESSAGE_PORT.lock().unwrap();
     if port_guard.is_some() {
@@ -1169,6 +1235,7 @@ fn create_fsevents_message_port() -> Result<(), String> {
 }
 
 /// Send the message port name to the daemon
+#[cfg(target_os = "macos")]
 fn send_port_name_to_daemon(port_name: &str) -> Result<(), String> {
     use agentfs_proto::messages::{Response, WatchRegisterFSEventsPortRequest};
 
@@ -1189,6 +1256,7 @@ fn send_port_name_to_daemon(port_name: &str) -> Result<(), String> {
 }
 
 /// Add message port source to a run loop
+#[cfg(target_os = "macos")]
 fn add_port_to_run_loop(run_loop: CFRunLoopRef, mode: CFStringRef) -> Result<(), String> {
     let port_guard = FSEVENTS_MESSAGE_PORT.lock().unwrap();
     let port = match port_guard.as_ref() {
@@ -1287,6 +1355,7 @@ fn resolve_at_path(dirfd: RawFd, path: &CStr) -> PathBuf {
     })
 }
 
+#[cfg(target_os = "macos")]
 static INIT_GUARD: OnceCell<()> = OnceCell::new();
 static STREAM: Mutex<Option<Arc<Mutex<UnixStream>>>> = Mutex::new(None);
 
@@ -1314,18 +1383,22 @@ static FD_HANDLE_MAP: std::sync::LazyLock<Mutex<HashMap<c_int, u32>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Queue for FSEvents broadcasts received from daemon: stream_id -> Vec<FsEventBroadcastRequest>
+#[cfg(target_os = "macos")]
 static FSEVENTS_QUEUE: std::sync::LazyLock<Mutex<HashMap<u64, Vec<FsEventBroadcastRequest>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Per-process CFMessagePort for FSEvents delivery
+#[cfg(target_os = "macos")]
 static FSEVENTS_MESSAGE_PORT: Mutex<Option<OwnedMessagePort>> = Mutex::new(None);
 
 /// Run-loop sources for the message port: (run_loop, mode) -> source
+#[cfg(target_os = "macos")]
 static FSEVENTS_RUN_LOOP_SOURCES: std::sync::LazyLock<
     Mutex<HashMap<CFRunLoopSourceKey, CFRunLoopSourceWrapper>>,
 > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Message port name for this process
+#[cfg(target_os = "macos")]
 static FSEVENTS_PORT_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use std::time::{SystemTime, UNIX_EPOCH};
     let timestamp =
@@ -1349,6 +1422,7 @@ fn remove_env_var(key: &str) {
     unsafe { std::env::remove_var(key) };
 }
 
+#[cfg(target_os = "macos")]
 #[ctor::ctor]
 fn initialize() {
     if INIT_GUARD.set(()).is_err() {
@@ -1439,6 +1513,7 @@ fn initialize() {
 #[ctor::ctor]
 fn initialize() {}
 
+#[cfg(target_os = "macos")]
 fn is_enabled() -> bool {
     match std::env::var(ENV_ENABLED) {
         Ok(value) => matches!(value.as_str(), "1" | "true" | "TRUE" | "True"),
@@ -1478,6 +1553,7 @@ pub extern "C" fn agentfs_interpose_force_reconnect() {
 
 #[derive(Debug)]
 struct AllowDecision {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     allowed: bool,
     matched_entry: Option<String>,
     raw_entries: Option<Vec<String>>,
@@ -1914,6 +1990,7 @@ mod tests {
     }
 
     /// Verifies that the FSEvents path translation stub returns an empty vector for null input.
+    #[cfg(target_os = "macos")]
     #[test]
     fn fsevents_translate_paths_stub_implementation() {
         // Test that the translate_fsevent_paths function returns an empty vec
@@ -1925,6 +2002,7 @@ mod tests {
     }
 
     /// Verifies that FSEvents hook functions are properly defined and compile successfully.
+    #[cfg(target_os = "macos")]
     #[test]
     fn fsevents_hooks_are_defined() {
         // Test that the FSEvents hooks are compiled and available
@@ -1940,11 +2018,14 @@ mod tests {
 // Interposition implementation for file operations
 mod interpose {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use libc::c_uint;
     use libc::{
         CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET, c_char, c_int,
-        c_uint, c_void, gid_t, iovec, mode_t, msghdr, off_t, size_t, ssize_t, timespec, uid_t,
+        c_void, gid_t, iovec, mode_t, msghdr, off_t, size_t, ssize_t, timespec, uid_t,
     };
     // Re-export kqueue types from parent scope for use in this module
+    #[cfg(target_os = "macos")]
     use super::EVFILT_VNODE;
 
     // ACL types - these may need to be defined manually for macOS
@@ -1953,7 +2034,8 @@ mod interpose {
     #[allow(non_camel_case_types)]
     type acl_t = *mut c_void;
 
-    // attrlist types for getattrlist operations
+    // attrlist types for getattrlist operations (macOS only)
+    #[cfg(target_os = "macos")]
     #[repr(C)]
     #[allow(non_camel_case_types)] // Preserve C struct name required for FFI correctness
     struct attrlist {
@@ -1966,19 +2048,120 @@ mod interpose {
         forkattr: u32,
     }
 
-    // copyfile types for copyfile operations
+    // copyfile types for copyfile operations (macOS only)
+    #[cfg(target_os = "macos")]
     #[allow(non_camel_case_types)]
     type copyfile_state_t = *mut c_void;
+    #[cfg(target_os = "macos")]
     #[allow(non_camel_case_types)]
     type copyfile_flags_t = u32;
 
     // Additional type aliases for macOS
+    #[cfg(target_os = "macos")]
     #[allow(non_camel_case_types)]
     type u_long = usize;
+    #[cfg(target_os = "macos")]
     #[allow(non_camel_case_types)]
     type u_int64_t = u64;
     use std::io::Read;
     use std::mem;
+
+    /// Convert StatData to libc::stat in a platform-aware way.
+    ///
+    /// macOS and Linux have different stat struct layouts (field types and extra fields).
+    fn stat_data_to_libc_stat(stat_data: &StatData, size_override: Option<u64>) -> libc::stat {
+        let st_size = size_override.unwrap_or(stat_data.st_size);
+
+        #[cfg(target_os = "macos")]
+        {
+            libc::stat {
+                st_dev: stat_data.st_dev as i32,
+                st_ino: stat_data.st_ino,
+                st_mode: stat_data.st_mode as u16,
+                st_nlink: stat_data.st_nlink as u16,
+                st_uid: stat_data.st_uid,
+                st_gid: stat_data.st_gid,
+                st_rdev: stat_data.st_rdev as i32,
+                st_size: st_size as i64,
+                st_blksize: stat_data.st_blksize as i32,
+                st_blocks: stat_data.st_blocks as i64,
+                st_atime: stat_data.st_atime as i64,
+                st_atime_nsec: stat_data.st_atime_nsec as i64,
+                st_mtime: stat_data.st_mtime as i64,
+                st_mtime_nsec: stat_data.st_mtime_nsec as i64,
+                st_ctime: stat_data.st_ctime as i64,
+                st_ctime_nsec: stat_data.st_ctime_nsec as i64,
+                st_birthtime: 0,
+                st_birthtime_nsec: 0,
+                st_flags: 0,
+                st_gen: 0,
+                st_lspare: 0,
+                st_qspare: [0; 2],
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut s: libc::stat = unsafe { std::mem::zeroed() };
+            s.st_dev = stat_data.st_dev;
+            s.st_ino = stat_data.st_ino;
+            s.st_mode = stat_data.st_mode;
+            s.st_nlink = stat_data.st_nlink as u64;
+            s.st_uid = stat_data.st_uid;
+            s.st_gid = stat_data.st_gid;
+            s.st_rdev = stat_data.st_rdev;
+            s.st_size = st_size as i64;
+            s.st_blksize = stat_data.st_blksize as i64;
+            s.st_blocks = stat_data.st_blocks as i64;
+            s.st_atime = stat_data.st_atime as i64;
+            s.st_atime_nsec = stat_data.st_atime_nsec as i64;
+            s.st_mtime = stat_data.st_mtime as i64;
+            s.st_mtime_nsec = stat_data.st_mtime_nsec as i64;
+            s.st_ctime = stat_data.st_ctime as i64;
+            s.st_ctime_nsec = stat_data.st_ctime_nsec as i64;
+            s
+        }
+    }
+
+    /// Convert StatfsData to libc::statfs in a platform-aware way.
+    fn statfs_data_to_libc_statfs(statfs_data: &StatfsData) -> libc::statfs {
+        #[cfg(target_os = "macos")]
+        {
+            libc::statfs {
+                f_bsize: statfs_data.f_bsize,
+                f_iosize: 0,
+                f_blocks: statfs_data.f_blocks,
+                f_bfree: statfs_data.f_bfree,
+                f_bavail: statfs_data.f_bavail,
+                f_files: statfs_data.f_files,
+                f_ffree: statfs_data.f_ffree,
+                f_fsid: unsafe { std::mem::zeroed() },
+                f_owner: 0,
+                f_type: 0,
+                f_flags: statfs_data.f_flag as u32,
+                f_fssubtype: 0,
+                f_fstypename: [0; 16],
+                f_mntonname: [0; 1024],
+                f_mntfromname: [0; 1024],
+                f_flags_ext: 0,
+                f_reserved: [0; 7],
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+            s.f_bsize = statfs_data.f_bsize as i64;
+            s.f_blocks = statfs_data.f_blocks;
+            s.f_bfree = statfs_data.f_bfree;
+            s.f_bavail = statfs_data.f_bavail;
+            s.f_files = statfs_data.f_files;
+            s.f_ffree = statfs_data.f_ffree;
+            s.f_type = 0;
+            s.f_namelen = 255;
+            s
+        }
+    }
 
     /// Generic function to send a request and receive a response
     /// Send dir_open request and receive directory handle
@@ -2326,7 +2509,7 @@ mod interpose {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_buf.len() as u32;
+        msg.msg_controllen = cmsg_buf.len() as _;
 
         let bytes_received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
         if bytes_received < 0 {
@@ -2478,7 +2661,7 @@ mod interpose {
         let cmsg_space = unsafe { CMSG_SPACE(mem::size_of::<RawFd>() as libc::c_uint) } as usize;
         let mut cmsg_buf = vec![0u8; cmsg_space];
         msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_space as libc::c_uint;
+        msg.msg_controllen = cmsg_space as _;
 
         let cmsg = unsafe { CMSG_FIRSTHDR(&msg) };
         if cmsg.is_null() {
@@ -2486,7 +2669,7 @@ mod interpose {
         }
 
         unsafe {
-            (*cmsg).cmsg_len = CMSG_LEN(mem::size_of::<RawFd>() as libc::c_uint);
+            (*cmsg).cmsg_len = CMSG_LEN(mem::size_of::<RawFd>() as libc::c_uint) as _;
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             *(CMSG_DATA(cmsg) as *mut RawFd) = fd;
@@ -3394,36 +3577,7 @@ mod interpose {
             match send_stat_request_typed(c_path) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
-                    let libc_stat = libc::stat {
-                        st_dev: stat_data.st_dev as i32,
-                        st_ino: stat_data.st_ino,
-                        st_mode: stat_data.st_mode as u16,
-                        st_nlink: stat_data.st_nlink as u16,
-                        st_uid: stat_data.st_uid,
-                        st_gid: stat_data.st_gid,
-                        st_rdev: stat_data.st_rdev as i32,
-                        st_size: stat_data.st_size as i64,
-                        st_blksize: stat_data.st_blksize as i32,
-                        st_blocks: stat_data.st_blocks as i64,
-                        st_atime: stat_data.st_atime as i64,
-                        st_atime_nsec: stat_data.st_atime_nsec as i64,
-                        st_mtime: stat_data.st_mtime as i64,
-                        st_mtime_nsec: stat_data.st_mtime_nsec as i64,
-                        st_ctime: stat_data.st_ctime as i64,
-                        st_ctime_nsec: stat_data.st_ctime_nsec as i64,
-
-                        st_birthtime: 0, // Not provided by AgentFS yet
-
-                        st_birthtime_nsec: 0,
-
-                        st_flags: 0,
-
-                        st_gen: 0,
-
-                        st_lspare: 0,
-
-                        st_qspare: [0; 2],
-                    };
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, None);
 
                     unsafe { *buf = libc_stat };
                     log_message("stat succeeded");
@@ -3472,36 +3626,7 @@ mod interpose {
             match send_lstat_request_typed(c_path) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
-                    let libc_stat = libc::stat {
-                        st_dev: stat_data.st_dev as i32,
-                        st_ino: stat_data.st_ino,
-                        st_mode: stat_data.st_mode as u16,
-                        st_nlink: stat_data.st_nlink as u16,
-                        st_uid: stat_data.st_uid,
-                        st_gid: stat_data.st_gid,
-                        st_rdev: stat_data.st_rdev as i32,
-                        st_size: stat_data.st_size as i64,
-                        st_blksize: stat_data.st_blksize as i32,
-                        st_blocks: stat_data.st_blocks as i64,
-                        st_atime: stat_data.st_atime as i64,
-                        st_atime_nsec: stat_data.st_atime_nsec as i64,
-                        st_mtime: stat_data.st_mtime as i64,
-                        st_mtime_nsec: stat_data.st_mtime_nsec as i64,
-                        st_ctime: stat_data.st_ctime as i64,
-                        st_ctime_nsec: stat_data.st_ctime_nsec as i64,
-
-                        st_birthtime: 0, // Not provided by AgentFS yet
-
-                        st_birthtime_nsec: 0,
-
-                        st_flags: 0,
-
-                        st_gen: 0,
-
-                        st_lspare: 0,
-
-                        st_qspare: [0; 2],
-                    };
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, None);
 
                     unsafe { *buf = libc_stat };
                     log_message("lstat succeeded");
@@ -3562,36 +3687,7 @@ mod interpose {
 
                     // Convert StatData to libc::stat, using VFS metadata for
                     // mode/uid/gid/times but real file size from kernel.
-                    let libc_stat = libc::stat {
-                        st_dev: stat_data.st_dev as i32,
-                        st_ino: stat_data.st_ino,
-                        st_mode: stat_data.st_mode as u16,
-                        st_nlink: stat_data.st_nlink as u16,
-                        st_uid: stat_data.st_uid,
-                        st_gid: stat_data.st_gid,
-                        st_rdev: stat_data.st_rdev as i32,
-                        st_size: real_size as i64,
-                        st_blksize: stat_data.st_blksize as i32,
-                        st_blocks: stat_data.st_blocks as i64,
-                        st_atime: stat_data.st_atime as i64,
-                        st_atime_nsec: stat_data.st_atime_nsec as i64,
-                        st_mtime: stat_data.st_mtime as i64,
-                        st_mtime_nsec: stat_data.st_mtime_nsec as i64,
-                        st_ctime: stat_data.st_ctime as i64,
-                        st_ctime_nsec: stat_data.st_ctime_nsec as i64,
-
-                        st_birthtime: 0, // Not provided by AgentFS yet
-
-                        st_birthtime_nsec: 0,
-
-                        st_flags: 0,
-
-                        st_gen: 0,
-
-                        st_lspare: 0,
-
-                        st_qspare: [0; 2],
-                    };
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, Some(real_size));
 
                     unsafe { *buf = libc_stat };
                     log_message(&format!("fstat succeeded for fd {}", fd));
@@ -3639,36 +3735,7 @@ mod interpose {
             match send_fstatat_request(dirfd, c_path, flags) {
                 Ok(stat_data) => {
                     // Convert StatData to libc::stat
-                    let libc_stat = libc::stat {
-                        st_dev: stat_data.st_dev as i32,
-                        st_ino: stat_data.st_ino,
-                        st_mode: stat_data.st_mode as u16,
-                        st_nlink: stat_data.st_nlink as u16,
-                        st_uid: stat_data.st_uid,
-                        st_gid: stat_data.st_gid,
-                        st_rdev: stat_data.st_rdev as i32,
-                        st_size: stat_data.st_size as i64,
-                        st_blksize: stat_data.st_blksize as i32,
-                        st_blocks: stat_data.st_blocks as i64,
-                        st_atime: stat_data.st_atime as i64,
-                        st_atime_nsec: stat_data.st_atime_nsec as i64,
-                        st_mtime: stat_data.st_mtime as i64,
-                        st_mtime_nsec: stat_data.st_mtime_nsec as i64,
-                        st_ctime: stat_data.st_ctime as i64,
-                        st_ctime_nsec: stat_data.st_ctime_nsec as i64,
-
-                        st_birthtime: 0, // Not provided by AgentFS yet
-
-                        st_birthtime_nsec: 0,
-
-                        st_flags: 0,
-
-                        st_gen: 0,
-
-                        st_lspare: 0,
-
-                        st_qspare: [0; 2],
-                    };
+                    let libc_stat = stat_data_to_libc_stat(&stat_data, None);
 
                     unsafe { *buf = libc_stat };
                     log_message("fstatat succeeded");
@@ -3700,25 +3767,7 @@ mod interpose {
             match send_statfs_request(c_path) {
                 Ok(statfs_data) => {
                     // Convert StatfsData to libc::statfs
-                    let libc_statfs = libc::statfs {
-                        f_bsize: statfs_data.f_bsize,
-                        f_iosize: 0, // Not provided by AgentFS
-                        f_blocks: statfs_data.f_blocks,
-                        f_bfree: statfs_data.f_bfree,
-                        f_bavail: statfs_data.f_bavail,
-                        f_files: statfs_data.f_files,
-                        f_ffree: statfs_data.f_ffree,
-                        f_fsid: unsafe { std::mem::zeroed() }, // Not provided by AgentFS
-                        f_owner: 0, // Not provided by AgentFS
-                        f_type: 0, // Not provided by AgentFS
-                        f_flags: statfs_data.f_flag as u32,
-                        f_fssubtype: 0, // Not provided by AgentFS
-                        f_fstypename: [0; 16], // Not provided by AgentFS
-                        f_mntonname: [0; 1024], // Not provided by AgentFS
-                        f_mntfromname: [0; 1024], // Not provided by AgentFS
-                        f_flags_ext: 0, // Not provided by AgentFS
-                        f_reserved: [0; 7], // Not provided by AgentFS
-                    };
+                    let libc_statfs = statfs_data_to_libc_statfs(&statfs_data);
 
                     unsafe { *buf = libc_statfs };
                     log_message("statfs succeeded");
@@ -3749,25 +3798,7 @@ mod interpose {
             match send_fstatfs_request_typed(fd) {
                 Ok(statfs_data) => {
                     // Convert StatfsData to libc::statfs
-                    let libc_statfs = libc::statfs {
-                        f_bsize: statfs_data.f_bsize,
-                        f_iosize: 0, // Not provided by AgentFS
-                        f_blocks: statfs_data.f_blocks,
-                        f_bfree: statfs_data.f_bfree,
-                        f_bavail: statfs_data.f_bavail,
-                        f_files: statfs_data.f_files,
-                        f_ffree: statfs_data.f_ffree,
-                        f_fsid: unsafe { std::mem::zeroed() }, // Not provided by AgentFS
-                        f_owner: 0, // Not provided by AgentFS
-                        f_type: 0, // Not provided by AgentFS
-                        f_flags: statfs_data.f_flag as u32,
-                        f_fssubtype: 0, // Not provided by AgentFS
-                        f_fstypename: [0; 16], // Not provided by AgentFS
-                        f_mntonname: [0; 1024], // Not provided by AgentFS
-                        f_mntfromname: [0; 1024], // Not provided by AgentFS
-                        f_flags_ext: 0, // Not provided by AgentFS
-                        f_reserved: [0; 7], // Not provided by AgentFS
-                    };
+                    let libc_statfs = statfs_data_to_libc_statfs(&statfs_data);
 
                     unsafe { *buf = libc_statfs };
                     log_message(&format!("fstatfs succeeded for fd {}", fd));
@@ -5863,6 +5894,7 @@ mod interpose {
     }
 
     /// Interposed chflags function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn chflags(path: *const c_char, flags: libc::c_uint) -> c_int => my_chflags {
             if path.is_null() {
@@ -5892,6 +5924,7 @@ mod interpose {
     }
 
     /// Interposed lchflags function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn lchflags(path: *const c_char, flags: libc::c_uint) -> c_int => my_lchflags {
             if path.is_null() {
@@ -5921,6 +5954,7 @@ mod interpose {
     }
 
     /// Interposed fchflags function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn fchflags(fd: c_int, flags: libc::c_uint) -> c_int => my_fchflags {
             log_message(&format!("interposing fchflags({}, {:#x})", fd, flags));
@@ -5943,6 +5977,7 @@ mod interpose {
     }
 
     /// Interposed getattrlist function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn getattrlist(path: *const c_char, attr_list: *mut attrlist, attr_buf: *mut c_void, attr_buf_size: size_t, options: u_long) -> c_int => my_getattrlist {
             if path.is_null() || attr_list.is_null() {
@@ -5995,6 +6030,7 @@ mod interpose {
     }
 
     /// Interposed setattrlist function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn setattrlist(path: *const c_char, attr_list: *mut attrlist, attr_buf: *mut c_void, attr_buf_size: size_t, options: u_long) -> c_int => my_setattrlist {
             if path.is_null() || attr_list.is_null() {
@@ -6040,6 +6076,7 @@ mod interpose {
     }
 
     /// Interposed getattrlistbulk function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn getattrlistbulk(dirfd: c_int, attr_list: *mut attrlist, attr_buf: *mut c_void, attr_buf_size: size_t, options: u_int64_t) -> c_int => my_getattrlistbulk {
             if attr_list.is_null() {
@@ -6097,6 +6134,7 @@ mod interpose {
     }
 
     /// Interposed copyfile function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn copyfile(from: *const c_char, to: *const c_char, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int => my_copyfile {
             if from.is_null() || to.is_null() {
@@ -6136,6 +6174,7 @@ mod interpose {
     }
 
     /// Interposed fcopyfile function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn fcopyfile(from_fd: c_int, to_fd: c_int, state: copyfile_state_t, flags: copyfile_flags_t) -> c_int => my_fcopyfile {
             log_message(&format!("interposing fcopyfile({}, {}, state={:p}, flags={:#x})",
@@ -6168,6 +6207,7 @@ mod interpose {
     }
 
     /// Interposed clonefile function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn clonefile(from: *const c_char, to: *const c_char, flags: c_int) -> c_int => my_clonefile {
             if from.is_null() || to.is_null() {
@@ -6199,6 +6239,7 @@ mod interpose {
     }
 
     /// Interposed fclonefileat function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn fclonefileat(from_fd: c_int, to_fd: c_int, to: *const c_char, flags: c_int) -> c_int => my_fclonefileat {
             if to.is_null() {
@@ -6231,6 +6272,7 @@ mod interpose {
     }
 
     /// Interposed FSEventStreamCreate function - translate overlay paths to backstore paths
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn FSEventStreamCreate(allocator: CFAllocatorRef, callback: FSEventStreamCallback, context: *const FSEventStreamContext, paths_to_watch: CFArrayRef, since_when: FSEventStreamEventFlags, latency: CFTimeInterval, flags: FSEventStreamEventFlags) -> FSEventStreamRef => my_fsevent_stream_create {
             log_message(&format!("interposing FSEventStreamCreate(since_when={}, latency={}, flags={:#x})",
@@ -6312,6 +6354,7 @@ mod interpose {
     }
 
     /// Interposed FSEventStreamCreateRelativeToDevice function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn FSEventStreamCreateRelativeToDevice(allocator: CFAllocatorRef, callback: FSEventStreamCallback, context: *const FSEventStreamContext, device_to_watch: dev_t, paths_to_watch_relative_to_device: CFArrayRef, since_when: FSEventStreamEventFlags, latency: CFTimeInterval, flags: FSEventStreamEventFlags) -> FSEventStreamRef => my_fsevent_stream_create_relative_to_device {
             log_message(&format!("interposing FSEventStreamCreateRelativeToDevice(device={}, since_when={}, latency={}, flags={:#x})",
@@ -6361,6 +6404,7 @@ mod interpose {
     }
 
     /// Interposed FSEventStreamScheduleWithRunLoop function
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn FSEventStreamScheduleWithRunLoop(stream_ref: FSEventStreamRef, run_loop: CFRunLoopRef, run_loop_mode: CFStringRef) -> () => my_fsevent_stream_schedule_with_run_loop {
             log_message(&format!("interposing FSEventStreamScheduleWithRunLoop for stream {:p}", stream_ref));
@@ -6381,6 +6425,7 @@ mod interpose {
     }
 
     /// Interposed FSEventStreamStop function - clean up callback information
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn FSEventStreamStop(stream_ref: FSEventStreamRef) -> () => my_fsevent_stream_stop {
             log_message(&format!("interposing FSEventStreamStop for stream {:p}", stream_ref));
@@ -6396,6 +6441,7 @@ mod interpose {
     }
 
     /// Interposed FSEventStreamInvalidate function - clean up callback information
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef) -> () => my_fsevent_stream_invalidate {
             log_message(&format!("interposing FSEventStreamInvalidate for stream {:p}", stream_ref));
@@ -6411,6 +6457,7 @@ mod interpose {
     }
 
     /// Interposed kevent function - filter and inject vnode events based on AgentFS state
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn kevent(kq: c_int, changelist: *const KeventStruct, nchanges: c_int, eventlist: *mut KeventStruct, nevents: c_int, timeout: *const libc::timespec) -> c_int => my_kevent {
             log_message(&format!("interposing kevent(kq={}, nchanges={}, nevents={})",
@@ -6561,7 +6608,7 @@ mod interpose {
     }
 
     /// Interposed kqueue function - setup doorbell channel to daemon
-
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn kqueue() -> c_int => my_kqueue {
             log_message("interposing kqueue() - setting up doorbell channel");
@@ -6619,6 +6666,7 @@ mod interpose {
     }
 
     /// Send a request to daemon with FD passing via SCM_RIGHTS
+    #[cfg(target_os = "macos")]
     fn send_request_with_fd(request: Request, fd_to_send: c_int) -> Result<(), String> {
         use std::os::unix::io::AsRawFd;
 
@@ -6693,6 +6741,7 @@ mod interpose {
     }
 
     /// Request pending synthesized events from the daemon for a specific kqueue
+    #[cfg(target_os = "macos")]
     fn request_pending_events(kq_fd: c_int) -> Vec<SynthesizedKevent> {
         let pid = std::process::id();
 
@@ -6719,6 +6768,7 @@ mod interpose {
     }
 
     /// Interposed kevent64 function (64-bit variant)
+    #[cfg(target_os = "macos")]
     stackable_hooks::hook! {
         unsafe fn kevent64(kq: c_int, changelist: *const KeventStruct, nchanges: c_int, eventlist: *mut KeventStruct, nevents: c_int, flags: c_uint, timeout: *const libc::timespec) -> c_int => my_kevent64 {
             log_message(&format!("interposing kevent64(kq={}, nchanges={}, nevents={}, flags={:#x})",

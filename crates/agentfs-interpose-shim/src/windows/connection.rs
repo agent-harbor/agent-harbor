@@ -26,11 +26,9 @@ impl DaemonConnection {
         .build()
         .map_err(|e| format!("failed to build client config: {}", e))?;
 
-        let client = agentfs_client::AgentFsClient::connect(
-            std::path::Path::new(pipe_name),
-            &config,
-        )
-        .map_err(|e| format!("handshake failed: {}", e))?;
+        let client =
+            agentfs_client::AgentFsClient::connect(std::path::Path::new(pipe_name), &config)
+                .map_err(|e| format!("handshake failed: {}", e))?;
 
         let stream = client.into_stream();
         Ok(Self { stream })
