@@ -13,7 +13,7 @@ The system is exposed as both:
 
 ### Motivation
 
-Agent Harbor already automates cloud AI services through browser automation (see [Browser-Automation](Browser-Automation/README.md)). However, many development tools are native desktop applications — IDEs, simulators, design tools, system settings, terminal emulators — that have no web interface. AI agents currently cannot interact with these tools. Computer use automation fills this gap using the same architectural patterns established by browser automation.
+Agent Harbor already automates cloud AI services through browser automation (see [Browser-Automation](../Browser-Automation/README.md)). However, many development tools are native desktop applications — IDEs, simulators, design tools, system settings, terminal emulators — that have no web interface. AI agents currently cannot interact with these tools. Computer use automation fills this gap using the same architectural patterns established by browser automation.
 
 ### Goals
 
@@ -22,7 +22,7 @@ Agent Harbor already automates cloud AI services through browser automation (see
 - **Appium as the automation engine**: Use [Appium](https://github.com/appium/appium) for all platform abstraction. Extend Appium where it falls short rather than building an alternative.
 - **Dual interface**: Expose the same capabilities through both an MCP server (for agent-driven use) and a CLI (for scripting and CI).
 - **Script-based execution**: Both the MCP server and CLI accept JavaScript/TypeScript scripts that produce one or more outputs. This mirrors how Playwright scripts drive browser automation.
-- **Electron Node.js reuse**: Run Appium and automation scripts using the Node.js runtime bundled with Agent Harbor's Electron app, following the same pattern used for browser automation (see [Using-Electron-As-NodeJS](../Research/Electron-Packaging/Using-Electron-As-NodeJS.md)).
+- **Electron Node.js reuse**: Run Appium and automation scripts using the Node.js runtime bundled with Agent Harbor's Electron app, following the same pattern used for browser automation (see [Using-Electron-As-NodeJS](../../Research/Electron-Packaging/Using-Electron-As-NodeJS.md)).
 - **Isolated agent desktop sessions**: Agents run in separate desktop sessions that don't disrupt the user's normal work.
 - **Session recording and remote access**: Record video of agent desktop sessions for archival, and provide low-latency remote desktop access for user intervention.
 
@@ -105,7 +105,7 @@ Both commands:
 
 #### Executor and OS Targeting
 
-When Agent Harbor is connected to a server with enrolled executors (see [Executor-Enrollment](Executor-Enrollment.md)), automation scripts can be dispatched to a specific executor or operating system. This enables cross-platform workflows — e.g., running a macOS GUI automation from a Linux host.
+When Agent Harbor is connected to a server with enrolled executors (see [Executor-Enrollment](../Executor-Enrollment.md)), automation scripts can be dispatched to a specific executor or operating system. This enables cross-platform workflows — e.g., running a macOS GUI automation from a Linux host.
 
 ```bash
 # Run on a specific executor
@@ -132,7 +132,7 @@ ah use browser --os windows path/to/browser-script.ts
 
 When none of these flags are provided, the script runs locally on the current machine.
 
-The executor targeting reuses the existing fleet infrastructure: `GET /api/v1/executors` for discovery, `POST /api/v1/tasks` with `executionHostId` for dispatch, and the QUIC control plane for secure communication (see [REST-Service/API](REST-Service/API.md) and [Executor-Enrollment](Executor-Enrollment.md)).
+The executor targeting reuses the existing fleet infrastructure: `GET /api/v1/executors` for discovery, `POST /api/v1/tasks` with `executionHostId` for dispatch, and the QUIC control plane for secure communication (see [REST-Service/API](../REST-Service/API.md) and [Executor-Enrollment](../Executor-Enrollment.md)).
 
 For MCP tools, the same targeting is available via optional parameters on every tool:
 
@@ -323,7 +323,7 @@ The recommended approach is to ensure both accounts use the same encryption cont
 - **macOS**: The most practical approach is to perform authentication in the user's session and export the required cookies/tokens to a format the agent session can consume. Alternatively, share a Keychain item between the two accounts using Keychain Access Groups.
 - **Windows**: Similar to macOS — authenticate in the user's session and transfer tokens. DPAPI keys cannot be shared across accounts without domain-level backup keys.
 
-The exact mechanism for each platform requires further prototyping to determine the best balance of security and usability. See [Agent-Browser-Profiles](Agent%20Browsers/Agent-Browser-Profiles.md) for the existing profile convention.
+The exact mechanism for each platform requires further prototyping to determine the best balance of security and usability. See [Agent-Browser-Profiles](../Agent%20Browsers/Agent-Browser-Profiles.md) for the existing profile convention.
 
 ### Session Recording
 
@@ -488,11 +488,11 @@ When the agent-harbor account is used for isolated sessions, it must have access
 
 ### Related Specifications
 
-- [Browser-Automation](Browser-Automation/README.md) — Web application automation via Playwright
-- [Agent-Browser-Profiles](Agent%20Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
-- [Cloud-Automation](Cloud-Automation.status.md) — Cloud agent integration status
-- [CLI](CLI.md) — Command-line interface specification
-- [Configuration](Configuration.md) — Configuration system
+- [Browser-Automation](../Browser-Automation/README.md) — Web application automation via Playwright
+- [Agent-Browser-Profiles](../Agent%20Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
+- [Cloud-Automation](../Cloud-Automation.status.md) — Cloud agent integration status
+- [CLI](../CLI.md) — Command-line interface specification
+- [Configuration](../Configuration.md) — Configuration system
 
 ### References
 
