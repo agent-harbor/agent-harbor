@@ -8,6 +8,7 @@ pub mod appium_manager;
 pub mod doctor;
 pub mod elements;
 pub mod linux_substrate;
+pub mod pointer;
 pub mod rustdesk_provider;
 pub mod session_supervisor;
 pub mod tree;
@@ -42,4 +43,10 @@ pub enum DesktopCommands {
     Type(actions::TypeArgs),
     /// Press a key combination (e.g., "ctrl+s", "Return")
     Key(actions::KeyArgs),
+    /// Click at screen coordinates
+    Click(pointer::ClickArgs),
+    /// Scroll at screen coordinates
+    Scroll(pointer::ScrollArgs),
+    /// Drag from one coordinate to another
+    Drag(pointer::DragArgs),
 }
