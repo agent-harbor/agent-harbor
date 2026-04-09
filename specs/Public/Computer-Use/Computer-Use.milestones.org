@@ -254,22 +254,31 @@
 
 ** M1.a1: DesktopSession schema and unit validation
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M0.b
    :END:
 
 *** Deliverables
-    - [ ] Define the normative `DesktopSession` contract with stable fields: `sessionId`, `hostId`, `executionMode`, `ownerAccount`, `displayHandle`, `accessibilityHandle`, `appiumEndpoint`, `remoteView`, `artifactsDir`, and `state`.
-    - [ ] Remote-view attach/detach and Appium restarts must not change `sessionId`.
+    - [X] Define the normative `DesktopSession` contract with stable fields: `sessionId`, `hostId`, `executionMode`, `ownerAccount`, `displayHandle`, `accessibilityHandle`, `appiumEndpoint`, `remoteView`, `artifactsDir`, and `state`.
+    - [X] Remote-view attach/detach and Appium restarts must not change `sessionId`.
 
 *** Verification
     - test_name: test_desktop_session_schema_validates
       description: Unit test. Construct valid and invalid DesktopSession JSON payloads and assert the schema validator accepts/rejects them correctly.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    The =DesktopSession= struct and its supporting enums (=ExecutionMode=,
+    =DesktopSessionState=, =RemoteViewState=) and =RemoteView= struct are defined in a
+    new =desktop_session= module within =ah-domain-types=.  All types derive
+    =Serialize= / =Deserialize= with =camelCase= field renaming to match the spec JSON
+    contract.  A =validate()= method checks that required string fields are non-empty.
+    Three unit tests cover: valid/invalid JSON deserialization (schema validation),
+    remote-view state changes preserving =session_id=, and empty-field rejection.
 
 *** Key Source Files
+    - =crates/ah-domain-types/src/desktop_session.rs= — DesktopSession types, validation, and tests
+    - =crates/ah-domain-types/src/lib.rs= — module registration
 
 ** M1.a2: Session supervisor lifecycle smoke
    :PROPERTIES:
