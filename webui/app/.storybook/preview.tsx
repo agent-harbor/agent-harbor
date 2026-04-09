@@ -37,6 +37,7 @@ const withRouter = (Story: () => any) => (
 
 const preview: Preview = {
   decorators: [withRouter],
+
   parameters: {
     controls: {
       matchers: {
@@ -46,12 +47,11 @@ const preview: Preview = {
     },
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [
-        { name: 'dark', value: '#030712' },
-        { name: 'terminal', value: '#0d1117' },
-        { name: 'light', value: '#ffffff' },
-      ],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+        terminal: { name: 'terminal', value: '#0d1117' },
+        light: { name: 'light', value: '#ffffff' },
+      },
     },
     docs: {
       theme: create({
@@ -60,7 +60,14 @@ const preview: Preview = {
       }),
     },
   },
+
   tags: ['autodocs'],
+
+  initialGlobals: {
+    backgrounds: {
+      value: 'dark',
+    },
+  },
 };
 
 export default preview;

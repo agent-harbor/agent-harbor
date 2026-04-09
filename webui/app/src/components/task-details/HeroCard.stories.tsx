@@ -27,6 +27,7 @@ import { ThoughtCard } from './cards/ThoughtCard';
 export default {
   title: 'Task Details/HeroCard',
   component: HeroCard,
+
   decorators: [
     (Story: () => any) => (
       <div class="w-[600px] p-4 bg-gray-950 min-h-[300px]">
@@ -34,11 +35,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof HeroCard>;

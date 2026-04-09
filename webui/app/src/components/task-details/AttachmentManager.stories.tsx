@@ -22,13 +22,16 @@ import type { Attachment } from '~/viewmodel/attachment-manager-vm';
 export default {
   title: 'Components/TaskDetails/AttachmentManager',
   component: AttachmentManager,
+
   parameters: {
     layout: 'padded',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#1a1a2e' }],
+      options: {
+        dark: { name: 'dark', value: '#1a1a2e' },
+      },
     },
   },
+
   decorators: [
     (Story: () => any) => (
       <div class="p-8 max-w-2xl">
@@ -36,6 +39,12 @@ export default {
       </div>
     ),
   ],
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
+    },
+  },
 } satisfies Meta<typeof AttachmentManager>;
 
 type Story = StoryObj<typeof AttachmentManager>;

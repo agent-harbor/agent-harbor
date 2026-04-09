@@ -26,11 +26,19 @@ import { ConversationSearch, type SearchableMessage } from './ConversationSearch
 export default {
   title: 'Task Details/ConversationSearch',
   component: ConversationSearch,
+
   parameters: {
     layout: 'fullscreen',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof ConversationSearch>;

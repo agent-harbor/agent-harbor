@@ -16,10 +16,11 @@ import type { ModifiedFile } from './file-types';
 export default {
   title: 'Components/TaskDetails/FileDiff',
   component: FileDiff,
+
   parameters: {
     layout: 'centered',
-    backgrounds: { default: 'dark' },
   },
+
   decorators: [
     (Story: () => any) => (
       <div class="max-w-5xl w-full bg-[#0d1117] rounded-xl border border-gray-800 overflow-hidden">
@@ -27,6 +28,12 @@ export default {
       </div>
     ),
   ],
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
+    },
+  },
 } satisfies Meta<typeof FileDiff>;
 
 type Story = StoryObj<typeof FileDiff>;

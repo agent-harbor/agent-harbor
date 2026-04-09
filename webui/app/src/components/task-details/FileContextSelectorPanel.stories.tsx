@@ -22,11 +22,19 @@ import type { FileEntry, MarkdownSection } from '~/viewmodel/file-context-select
 export default {
   title: 'Components/TaskDetails/FileContextSelectorPanel',
   component: FileContextSelectorPanel,
+
   parameters: {
     layout: 'fullscreen',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#1a1a2e' }],
+      options: {
+        dark: { name: 'dark', value: '#1a1a2e' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof FileContextSelectorPanel>;

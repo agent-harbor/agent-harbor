@@ -26,6 +26,7 @@ import { FileIcon } from './FileIcon';
 export default {
   title: 'Common/FileIcon',
   component: FileIcon,
+
   decorators: [
     (Story: () => any) => (
       <div class="flex items-center gap-4 p-8 bg-gray-950">
@@ -33,11 +34,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof FileIcon>;

@@ -82,6 +82,7 @@ const longNamePath: SessionPathEntry[] = [
 export default {
   title: 'Task Details/SessionBreadcrumbs',
   component: SessionBreadcrumbs,
+
   decorators: [
     (Story: () => any) => (
       <div class="w-[800px] p-4 bg-gray-950">
@@ -89,11 +90,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof SessionBreadcrumbs>;

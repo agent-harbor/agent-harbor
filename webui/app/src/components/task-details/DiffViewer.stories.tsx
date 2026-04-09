@@ -15,10 +15,11 @@ import { DiffViewer } from './DiffViewer';
 export default {
   title: 'Components/TaskDetails/DiffViewer',
   component: DiffViewer,
+
   parameters: {
     layout: 'centered',
-    backgrounds: { default: 'dark' },
   },
+
   decorators: [
     (Story: () => any) => (
       <div class="max-w-4xl w-full bg-[#0d1117] rounded-xl border border-gray-800 overflow-hidden">
@@ -26,6 +27,12 @@ export default {
       </div>
     ),
   ],
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
+    },
+  },
 } satisfies Meta<typeof DiffViewer>;
 
 type Story = StoryObj<typeof DiffViewer>;

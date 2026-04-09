@@ -28,6 +28,7 @@ import { RanCard } from './cards/RanCard';
 export default {
   title: 'Task Details/BranchInsertionPoint',
   component: BranchInsertionPoint,
+
   decorators: [
     (Story: () => any) => (
       <div class="w-[600px] p-4 bg-gray-950 space-y-4">
@@ -35,11 +36,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof BranchInsertionPoint>;

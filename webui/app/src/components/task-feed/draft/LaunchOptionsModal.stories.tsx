@@ -11,11 +11,19 @@ import { LaunchOptionsModal, type LaunchOptions } from './LaunchOptionsModal';
 export default {
   title: 'Task Feed/LaunchOptionsModal',
   component: LaunchOptionsModal,
+
   parameters: {
     layout: 'fullscreen',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof LaunchOptionsModal>;

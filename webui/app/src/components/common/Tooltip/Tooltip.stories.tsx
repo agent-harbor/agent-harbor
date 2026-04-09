@@ -26,6 +26,7 @@ import { Tooltip } from './Tooltip';
 export default {
   title: 'Common/Tooltip',
   component: Tooltip,
+
   decorators: [
     (Story: () => any) => (
       <div class="flex items-center justify-center min-h-[200px] p-8 bg-gray-950">
@@ -33,11 +34,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof Tooltip>;

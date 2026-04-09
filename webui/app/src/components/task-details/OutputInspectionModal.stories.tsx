@@ -29,11 +29,19 @@ import { OutputInspectionModal, type OutputLine } from './OutputInspectionModal'
 export default {
   title: 'Task Details/OutputInspectionModal',
   component: OutputInspectionModal,
+
   parameters: {
     layout: 'fullscreen',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof OutputInspectionModal>;

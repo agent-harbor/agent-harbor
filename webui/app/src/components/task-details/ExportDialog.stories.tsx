@@ -27,11 +27,19 @@ import type { ConversationData } from '~/viewmodel/conversation-export-vm';
 export default {
   title: 'Task Details/ExportDialog',
   component: ExportDialog,
+
   parameters: {
     layout: 'fullscreen',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof ExportDialog>;

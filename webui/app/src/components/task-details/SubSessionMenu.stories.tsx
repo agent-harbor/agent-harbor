@@ -156,6 +156,7 @@ const longNames: SubSessionInfo[] = [
 export default {
   title: 'Task Details/SubSessionMenu',
   component: SubSessionMenu,
+
   decorators: [
     (Story: () => any) => (
       <div class="w-[600px] h-[500px] p-4 bg-gray-950 relative">
@@ -163,11 +164,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof SubSessionMenu>;

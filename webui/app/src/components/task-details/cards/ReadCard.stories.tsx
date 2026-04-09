@@ -27,6 +27,7 @@ import { ReadCard, type ReadFileEntry } from './ReadCard';
 export default {
   title: 'Task Details/Cards/ReadCard',
   component: ReadCard,
+
   decorators: [
     (Story: () => any) => (
       <div class="w-[600px] p-4 bg-gray-950">
@@ -34,11 +35,19 @@ export default {
       </div>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#030712' }],
+      options: {
+        dark: { name: 'dark', value: '#030712' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof ReadCard>;

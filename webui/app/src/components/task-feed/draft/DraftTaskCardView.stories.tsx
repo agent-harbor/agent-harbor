@@ -67,6 +67,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
 export default {
   title: 'Components/DraftTaskCardView',
   component: DraftTaskCardView,
+
   decorators: [
     (Story: () => any) => (
       <StorybookProviders>
@@ -76,11 +77,19 @@ export default {
       </StorybookProviders>
     ),
   ],
+
   parameters: {
     layout: 'centered',
     backgrounds: {
-      default: 'dark',
-      values: [{ name: 'dark', value: '#0d1117' }],
+      options: {
+        dark: { name: 'dark', value: '#0d1117' },
+      },
+    },
+  },
+
+  globals: {
+    backgrounds: {
+      value: 'dark',
     },
   },
 } satisfies Meta<typeof DraftTaskCardView>;
