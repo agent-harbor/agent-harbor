@@ -78,17 +78,32 @@ const chromiumArgs = [
   ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
 ];
 
-// Shared Nix browser launch options - used by all projects that need the Nix-provided Chromium
-// Debug: uncomment to trace browser discovery
-// console.log(`Config: CHROMIUM_EXE=${process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || '(unset)'}`);
-const nixBrowserLaunchOptions = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+// On macOS 26+ (Tahoe), Chromium crashes with SIGBUS on complex pages.
+// start-servers.sh sets PLAYWRIGHT_USE_FIREFOX=1 when this is detected.
+const useFirefox = process.env.PLAYWRIGHT_USE_FIREFOX === '1';
+if (useFirefox) {
+  console.log('ℹ️  Config: using Firefox (Chromium crashes on this platform)');
+}
+
+// Device configuration: Desktop Chrome by default, Desktop Firefox on macOS
+const desktopDevice = useFirefox ? devices['Desktop Firefox'] : devices['Desktop Chrome'];
+const desktopBrowserName = useFirefox ? ('firefox' as const) : ('chromium' as const);
+
+// Browser launch options
+const nixBrowserLaunchOptions = useFirefox
   ? {
       launchOptions: {
-        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-        args: chromiumArgs,
+        executablePath: process.env.PLAYWRIGHT_FIREFOX_EXECUTABLE,
       },
     }
-  : {};
+  : process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+    ? {
+        launchOptions: {
+          executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+          args: chromiumArgs,
+        },
+      }
+    : {};
 
 export default defineConfig({
   testDir: './tests',
@@ -134,8 +149,8 @@ export default defineConfig({
       name: 'browser-tests',
       fullyParallel: false,
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },
@@ -154,8 +169,8 @@ export default defineConfig({
       name: 'admin-tests',
       fullyParallel: false,
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },
@@ -164,8 +179,8 @@ export default defineConfig({
     {
       name: 'visual-regression-tests',
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },
@@ -174,8 +189,8 @@ export default defineConfig({
     {
       name: 'performance-tests',
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },

@@ -140,34 +140,19 @@ fi
 # which is the default for headless mode since Playwright 1.49+.
 # See: https://github.com/microsoft/playwright/issues/33566
 if [ "$(uname)" = "Darwin" ]; then
-  # On macOS ARM64, the Nix-provided full "Google Chrome for Testing" binary
-  # crashes with SIGBUS (BUS_ADRALN). Playwright's default browser discovery
-  # from PLAYWRIGHT_BROWSERS_PATH prefers the full Chrome over headless shell,
-  # so we must clear ALL Nix browser env vars and let Playwright use its own
-  # bundled chromium (installed to ~/.cache/ms-playwright).
-  # On NixOS/Linux, the Nix browsers are required and work correctly.
-  # On macOS ARM64, the full "Google Chrome for Testing" binary (chromium-1200)
-  # crashes with SIGBUS (BUS_ADRALN). The headless shell works correctly.
-  # Force Playwright to use the headless shell instead.
-  HEADLESS_SHELL_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}/chromium_headless_shell"-*/chrome-headless-shell-mac-arm64 2>/dev/null | head -1)
-  if [ -z "$HEADLESS_SHELL_DIR" ]; then
-    # Fall back to Playwright's own installed headless shell
-    unset PLAYWRIGHT_BROWSERS_PATH PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
-    npx playwright install chromium 2>/dev/null || true
-    HEADLESS_SHELL_DIR=$(ls -d "$HOME/Library/Caches/ms-playwright/chromium_headless_shell"-*/chrome-headless-shell-mac-arm64 2>/dev/null | head -1)
-  fi
-  if [ -n "$HEADLESS_SHELL_DIR" ] && [ -x "$HEADLESS_SHELL_DIR/chrome-headless-shell" ]; then
-    export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$HEADLESS_SHELL_DIR/chrome-headless-shell"
-    # CRITICAL: Also clear PLAYWRIGHT_BROWSERS_PATH because Playwright's browser
-    # discovery from this path finds the FULL Chrome binary (which crashes) and
-    # uses it instead of our executablePath override for certain operations.
-    unset PLAYWRIGHT_BROWSERS_PATH
-    echo "ℹ️  macOS: using headless shell at $PLAYWRIGHT_CHROMIUM_EXECUTABLE"
+  # On macOS 26+ (Tahoe) ARM64, ALL Chromium binaries (full Chrome AND headless
+  # shell) crash with SIGBUS when rendering complex SolidJS pages. Firefox works
+  # correctly. Set PLAYWRIGHT_FIREFOX_EXECUTABLE so the config can use Firefox
+  # as the browser for all browser-based test projects on macOS.
+  FIREFOX_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/firefox-*/firefox 2>/dev/null | head -1)
+  if [ -n "$FIREFOX_DIR" ] && [ -d "$FIREFOX_DIR/Nightly.app" ]; then
+    export PLAYWRIGHT_FIREFOX_EXECUTABLE="$FIREFOX_DIR/Nightly.app/Contents/MacOS/firefox"
+    export PLAYWRIGHT_USE_FIREFOX=1
+    echo "ℹ️  macOS: using Firefox at $PLAYWRIGHT_FIREFOX_EXECUTABLE (Chromium crashes with SIGBUS)"
   else
-    echo "⚠️  macOS: could not find chrome-headless-shell, tests may fail"
-    unset PLAYWRIGHT_CHROMIUM_EXECUTABLE
-    unset PLAYWRIGHT_BROWSERS_PATH
+    echo "⚠️  macOS: Firefox not found in PLAYWRIGHT_BROWSERS_PATH, Chromium tests may crash"
   fi
+  unset PLAYWRIGHT_CHROMIUM_EXECUTABLE
   unset PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH
 fi
 
