@@ -71,13 +71,13 @@ async fn e2e_mode_change_to_code() -> Result<()> {
         .scenario()
         .timeline
         .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::SetMode { .. }));
+        .any(|e| matches!(e.event, ah_scenario_format::TimelineEvent::SetMode { .. }));
 
     assert!(has_set_mode, "Expected setMode in scenario");
 
     // Verify the mode change
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = event {
+        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = &event.event {
             tracing::info!("Found setMode with mode_id: {}", set_mode.mode_id);
             assert_eq!(set_mode.mode_id, "code", "Expected mode_id to be 'code'");
         }
@@ -134,13 +134,13 @@ async fn e2e_mode_available_modes() -> Result<()> {
         .scenario()
         .timeline
         .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::SetMode { .. }));
+        .any(|e| matches!(e.event, ah_scenario_format::TimelineEvent::SetMode { .. }));
 
     assert!(has_set_mode, "Expected setMode in scenario");
 
     // Verify the mode change to "ask"
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = event {
+        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = &event.event {
             tracing::info!("Found setMode with mode_id: {}", set_mode.mode_id);
             assert_eq!(set_mode.mode_id, "ask", "Expected mode_id to be 'ask'");
         }
@@ -238,13 +238,13 @@ fn test_mode_change_validation() {
     let has_set_mode = scenario
         .timeline
         .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::SetMode { .. }));
+        .any(|e| matches!(e.event, ah_scenario_format::TimelineEvent::SetMode { .. }));
 
     assert!(has_set_mode, "Expected setMode in scenario");
 
     // Extract and verify the mode change
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = event {
+        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = &event.event {
             assert_eq!(set_mode.mode_id, "code");
             tracing::info!("Verified mode change to: {}", set_mode.mode_id);
         }
@@ -263,13 +263,13 @@ fn test_available_modes_scenario() {
     let has_set_mode = scenario
         .timeline
         .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::SetMode { .. }));
+        .any(|e| matches!(e.event, ah_scenario_format::TimelineEvent::SetMode { .. }));
 
     assert!(has_set_mode, "Expected setMode in scenario");
 
     // Extract and verify the mode change
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = event {
+        if let ah_scenario_format::TimelineEvent::SetMode { set_mode, .. } = &event.event {
             assert_eq!(set_mode.mode_id, "ask");
             tracing::info!("Verified mode change to: {}", set_mode.mode_id);
         }
@@ -277,7 +277,7 @@ fn test_available_modes_scenario() {
 
     // Verify the scenario mentions available modes in the response
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = event {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &event.event {
             for element in llm_response {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = element {
                     for chunk in assistant {

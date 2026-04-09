@@ -97,7 +97,7 @@ async fn error_malformed_response() -> Result<()> {
 
     // Verify that the scenario has malformed content (empty content)
     let has_empty_content = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             llm_response.iter().any(|item| {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = item {
                     assistant.iter().any(|chunk| {
@@ -125,7 +125,7 @@ async fn error_malformed_response() -> Result<()> {
 
     // Verify that the scenario also has recovery content
     let has_recovery_content = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             llm_response.iter().any(|item| {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = item {
                     assistant.iter().any(|chunk| {
@@ -226,7 +226,7 @@ async fn error_timeout_handling() -> Result<()> {
 
     // Verify that the scenario has delayed responses
     let has_delayed_response = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             llm_response.iter().any(|item| {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = item {
                     assistant.iter().any(|chunk| {
@@ -249,7 +249,7 @@ async fn error_timeout_handling() -> Result<()> {
 
     // Verify that the scenario has recovery/follow-up content
     let has_followup = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             llm_response.iter().any(|item| {
                 if let ah_scenario_format::ResponseElement::Assistant { assistant } = item {
                     assistant.iter().any(|chunk| {
@@ -340,7 +340,8 @@ async fn error_invalid_tool_call() -> Result<()> {
 
     // Analyze tool calls in the scenario
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             let status = agent_tool_use.status.as_deref().unwrap_or("unknown");
             tool_calls.push((agent_tool_use.tool_name.clone(), status.to_string()));
 
@@ -377,7 +378,7 @@ async fn error_invalid_tool_call() -> Result<()> {
 
     // Verify that invalid tool calls have error messages
     let has_error_messages = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if agent_tool_use.status.as_deref() == Some("error") {
                 // Check if result contains error information
                 if let Some(result) = &agent_tool_use.result {
@@ -455,7 +456,7 @@ async fn error_missing_file() -> Result<()> {
 
     // Verify that the scenario has a file not found error
     let has_file_error = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if agent_tool_use.status.as_deref() == Some("error") {
                 if let Some(serde_yaml::Value::String(s)) = &agent_tool_use.result {
                     return s.contains("not found") || s.contains("File not found");
@@ -472,7 +473,7 @@ async fn error_missing_file() -> Result<()> {
 
     // Verify that the scenario has recovery with a successful operation
     let has_recovery = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.status.as_deref() == Some("ok")
         } else {
             false
@@ -528,7 +529,7 @@ async fn error_permission_denied() -> Result<()> {
 
     // Verify that the scenario has a permission error
     let has_permission_error = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if agent_tool_use.status.as_deref() == Some("error") {
                 if let Some(serde_yaml::Value::String(s)) = &agent_tool_use.result {
                     return s.contains("Permission denied") || s.contains("permission");
@@ -545,7 +546,7 @@ async fn error_permission_denied() -> Result<()> {
 
     // Verify that the scenario has recovery with a successful operation
     let has_successful_write = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.tool_name == "Write" && agent_tool_use.status.as_deref() == Some("ok")
         } else {
             false

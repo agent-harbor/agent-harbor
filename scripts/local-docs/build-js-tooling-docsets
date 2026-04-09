@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build Dash/Zeal-compatible docsets for JavaScript tooling packages.
+#
+# Uses TypeDoc to generate HTML from TypeScript definitions in node_modules,
+# then dashing to create docsets. For Tailwind CSS, generates a config
+# reference docset from the package's stub config.
+#
+# Usage:
+#   build-js-tooling-docsets <tool>     # Build one: vite, playwright, vitest, zod, tailwind
+#   build-js-tooling-docsets --all      # Build all tools
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+DASHING_CONFIGS="$REPO_ROOT/local-docs/dashing-configs"
+
+mkdir -p "$DOCSET_DIR"
+
+build_typedoc_docset() {
+    local name="$1"
+    local package="$2"
+    shift 2
+    local entry_points=("$@")
+
+    echo "Building docset for: $name"
+
+    local pkg_path
+    pkg_path="$(cd "$REPO_ROOT" && node -e "console.log(require.resolve('${package}/package.json'))" 2>/dev/null | xargs dirname)" || {
+        echo "  Error: Package $package not found." >&2
+        return 1
+    }
+
+    echo "  Package at: $pkg_path"
+
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+
+    local ep_args=()
+    for ep in "${entry_points[@]}"; do
+        local full_path="$pkg_path/$ep"
+        if [[ -f "$full_path" ]]; then
+            ep_args+=(--entryPoints "$full_path")
+        else
+            echo "  Warning: Entry point $ep not found" >&2
+        fi
+    done
+
+    if [[ ${#ep_args[@]} -eq 0 ]]; then
+        echo "  Error: No valid entry points for $name" >&2
+        return 1
+    fi
+
+    echo "  Running TypeDoc..."
+    npx typedoc "${ep_args[@]}" \
+        --out "$work_dir/docs" \
+        --name "$name" \
+        --excludePrivate \
+        --excludeProtected 2>/dev/null || {
+        echo "  Warning: TypeDoc failed for $name" >&2
+        return 1
+    }
+
+    local config_file="$DASHING_CONFIGS/${name,,}.json"
+    if [[ -f "$config_file" ]]; then
+        cp "$config_file" "$work_dir/docs/dashing.json"
+    else
+        cat > "$work_dir/docs/dashing.json" << DASHEOF
+{
+  "name": "$name",
+  "package": "${name,,}",
+  "index": "index.html",
+  "selectors": {
+    ".tsd-kind-function": "Function",
+    ".tsd-kind-class": "Class",
+    ".tsd-kind-interface": "Interface",
+    ".tsd-kind-type-alias": "Type",
+    ".tsd-kind-variable": "Variable"
+  },
+  "ignore": []
+}
+DASHEOF
+    fi
+
+    (cd "$work_dir/docs" && dashing build "$name")
+
+    rm -rf "${DOCSET_DIR:?}/${name}.docset"
+    mv "$work_dir/docs/${name}.docset" "$DOCSET_DIR/"
+
+    local count
+    count=$(sqlite3 "$DOCSET_DIR/${name}.docset/Contents/Resources/docSet.dsidx" \
+        "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+    echo "  Installed: $DOCSET_DIR/${name}.docset ($count entries)"
+}
+
+build_tailwind() {
+    echo "Building docset for: Tailwind CSS"
+
+    local pkg_path
+    pkg_path="$(cd "$REPO_ROOT" && node -e "console.log(require.resolve('tailwindcss/package.json'))" 2>/dev/null | xargs dirname)" || {
+        echo "  Error: tailwindcss not found." >&2
+        return 1
+    }
+
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+    mkdir -p "$work_dir/html"
+
+    # Generate HTML from the default config (documents all utilities)
+    if [[ -f "$pkg_path/stubs/config.full.js" ]]; then
+        echo "  Generating config reference..."
+        pandoc "$pkg_path/stubs/config.full.js" \
+            --metadata "title=Tailwind CSS Configuration" \
+            -s -o "$work_dir/html/config.html" 2>/dev/null
+    fi
+
+    # Create index
+    cat > "$work_dir/html/index.html" << 'INDEXEOF'
+<!DOCTYPE html>
+<html>
+<head><title>Tailwind CSS</title></head>
+<body>
+<h1>Tailwind CSS</h1>
+<ul>
+<li><a href="config.html">Default Configuration</a></li>
+</ul>
+</body>
+</html>
+INDEXEOF
+
+    local config_file="$DASHING_CONFIGS/tailwind.json"
+    if [[ -f "$config_file" ]]; then
+        cp "$config_file" "$work_dir/html/dashing.json"
+    else
+        cat > "$work_dir/html/dashing.json" << 'DASHEOF'
+{
+  "name": "Tailwind",
+  "package": "tailwind",
+  "index": "index.html",
+  "selectors": {
+    "h1": "Guide",
+    "h2": "Section"
+  },
+  "ignore": []
+}
+DASHEOF
+    fi
+
+    (cd "$work_dir/html" && dashing build "Tailwind")
+
+    rm -rf "${DOCSET_DIR:?}/Tailwind.docset"
+    mv "$work_dir/html/Tailwind.docset" "$DOCSET_DIR/"
+    echo "  Installed: $DOCSET_DIR/Tailwind.docset"
+}
+
+build_vite()       { build_typedoc_docset "Vite" "vite" "dist/node/index.d.ts"; }
+build_playwright() { build_typedoc_docset "Playwright" "@playwright/test" "index.d.ts"; }
+build_vitest()     { build_typedoc_docset "Vitest" "vitest" "dist/index.d.ts"; }
+build_zod()        { build_typedoc_docset "Zod" "zod" "lib/index.d.ts"; }
+
+case "${1:-}" in
+    vite)       build_vite ;;
+    playwright) build_playwright ;;
+    vitest)     build_vitest ;;
+    zod)        build_zod ;;
+    tailwind)   build_tailwind ;;
+    --all)
+        echo "Building all JS tooling docsets..."
+        for tool in vite playwright vitest zod tailwind; do
+            echo ""
+            "build_${tool}" || echo "  ($tool failed, continuing)" >&2
+        done
+        echo ""
+        echo "Done."
+        ;;
+    *)
+        echo "Usage: build-js-tooling-docsets {vite|playwright|vitest|zod|tailwind|--all}" >&2
+        exit 1
+        ;;
+esac

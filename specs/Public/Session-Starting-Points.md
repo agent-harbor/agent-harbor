@@ -743,7 +743,7 @@ Checking starting points...
 
 ## Implementation Status
 
-See [Session-Starting-Points.status.org](Session-Starting-Points.status.org) for implementation milestones and progress tracking.
+See [Session-Starting-Points.plan.org](Session-Starting-Points.plan.org) for implementation milestones and progress tracking.
 
 ## Related Specifications
 

@@ -266,6 +266,14 @@ pub struct TaskCreateArgs {
     #[arg(long = "prompt-file", value_name = "FILE")]
     pub prompt_file: Option<PathBuf>,
 
+    /// Record voice, transcribe + correct, and use as task prompt
+    #[arg(long)]
+    pub voice_input: bool,
+
+    /// Use a pre-recorded audio file as the task prompt (transcribe + correct)
+    #[arg(long = "voice-prompt-file", value_name = "FILE")]
+    pub voice_prompt_file: Option<PathBuf>,
+
     /// Record the dev shell name in the commit
     #[arg(
         short = 's',
@@ -527,8 +535,19 @@ impl TaskCreateArgs {
         fs_snapshots: crate::tui::FsSnapshotsType,
     ) -> Result<()> {
         // Validate mutually exclusive options
-        if self.prompt.is_some() && self.prompt_file.is_some() {
-            anyhow::bail!("Error: --prompt and --prompt-file are mutually exclusive");
+        let prompt_sources = [
+            self.prompt.is_some(),
+            self.prompt_file.is_some(),
+            self.voice_input,
+            self.voice_prompt_file.is_some(),
+        ]
+        .iter()
+        .filter(|&&v| v)
+        .count();
+        if prompt_sources > 1 {
+            anyhow::bail!(
+                "Error: --prompt, --prompt-file, --voice-input, and --voice-prompt-file are mutually exclusive"
+            );
         }
 
         // Parse boolean-ish task options
@@ -1226,7 +1245,8 @@ impl TaskCreateArgs {
         );
     }
 
-    /// Get prompt content from --prompt or --prompt-file options
+    /// Get prompt content from --prompt, --prompt-file, --voice-input, or
+    /// --voice-prompt-file options
     async fn get_prompt_content(&self) -> Result<Option<String>> {
         if let Some(prompt) = &self.prompt {
             Ok(Some(prompt.clone()))
@@ -1235,8 +1255,72 @@ impl TaskCreateArgs {
                 format!("Error: Failed to read prompt file: {}", file_path.display())
             })?;
             Ok(Some(content))
+        } else if self.voice_input {
+            let transcript = Self::voice_record_and_transcribe(5.0)?;
+            Ok(Some(transcript))
+        } else if let Some(audio_path) = &self.voice_prompt_file {
+            let transcript = Self::voice_transcribe_file(audio_path)?;
+            Ok(Some(transcript))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Record audio from the microphone, transcribe, and apply domain correction.
+    #[allow(clippy::disallowed_methods)] // CLI progress output to stderr
+    fn voice_record_and_transcribe(duration: f32) -> Result<String> {
+        eprintln!("Recording {duration}s of audio...");
+        let recorder = ah_voice::recorder::AudioRecorder::new();
+        let wav_data = recorder.record_duration(duration).context("Failed to record audio")?;
+        eprintln!(
+            "Recording complete ({} bytes). Transcribing...",
+            wav_data.len()
+        );
+        Self::voice_transcribe_wav(&wav_data)
+    }
+
+    /// Transcribe a WAV file and apply domain correction.
+    #[allow(clippy::disallowed_methods)] // CLI progress output to stderr
+    fn voice_transcribe_file(path: &std::path::Path) -> Result<String> {
+        if !path.exists() {
+            anyhow::bail!("Audio file not found: {}", path.display());
+        }
+        let wav_data =
+            std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        eprintln!("Transcribing {}...", path.display());
+        Self::voice_transcribe_wav(&wav_data)
+    }
+
+    /// Transcribe WAV data using Whisper and apply domain correction.
+    #[allow(clippy::disallowed_methods, clippy::needless_return)] // CLI progress output to stderr; return needed for cfg branches
+    fn voice_transcribe_wav(wav_data: &[u8]) -> Result<String> {
+        let model_path =
+            ah_voice::model_manager::ensure_model(ah_voice::model_manager::WhisperModel::Tiny)
+                .context("Whisper model not available")?;
+
+        #[cfg(feature = "local-whisper")]
+        {
+            use ah_voice::transcription::TranscriptionProvider;
+            let provider = ah_voice::whisper_local::WhisperLocalProvider::new(&model_path)
+                .context("Failed to initialise Whisper provider")?;
+            let text = provider.transcribe(wav_data).context("Transcription failed")?;
+
+            // Apply lightweight domain correction (empty vocabulary -- no
+            // semantic index available in this sync context).
+            let corrector = ah_voice::correction::DomainErrorCorrector::new(vec![]);
+            let corrected = corrector.correct(&text);
+            eprintln!("Transcription: {corrected}");
+            return Ok(corrected);
+        }
+
+        #[cfg(not(feature = "local-whisper"))]
+        {
+            let _ = model_path;
+            let _ = wav_data;
+            anyhow::bail!(
+                "Voice input requires the 'local-whisper' feature.\n\
+                 Build with: cargo build --features ah-voice/local-whisper"
+            );
         }
     }
 
@@ -1740,6 +1824,8 @@ mod tests {
             branch: None,
             prompt: None,
             prompt_file: None,
+            voice_input: false,
+            voice_prompt_file: None,
             devshell: None,
             push_to_remote: None,
             non_interactive: false,
@@ -2548,6 +2634,8 @@ Ensure MFA is enforced
             mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
             starting_point: None,
             from_snapshot: None,
+            voice_input: false,
+            voice_prompt_file: None,
         };
 
         // Change to repo directory
@@ -2687,6 +2775,8 @@ Ensure MFA is enforced
             mcp_config: Some(config_path.clone()),
             starting_point: None,
             from_snapshot: None,
+            voice_input: false,
+            voice_prompt_file: None,
         };
 
         // Change to repo directory

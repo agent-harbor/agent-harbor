@@ -1,19 +1,19 @@
 ---
 title: Implementation Agent
 status: Draft
-last_updated: 2026-01-16
+last_updated: 2026-04-05
 ---
 
 # Implementation Agent
 
-The Implementation Agent is the primary coding agent responsible for executing milestone work in the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) system. It reads a status file, implements the required deliverables, and signals completion by updating the status file.
+The Implementation Agent is the primary coding agent responsible for executing milestone work in the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) system. It reads a milestone file, implements the required deliverables, and signals completion by updating the milestone file.
 
 ## Role and Responsibilities
 
-1. **Understand the Milestone**: Read the status file and comprehend the current milestone goals, deliverables, and verification criteria.
+1. **Understand the Milestone**: Read the milestone file and comprehend the current milestone goals, deliverables, and verification criteria.
 2. **Implement Deliverables**: Write code to complete each unchecked deliverable, marking them complete as work progresses.
 3. **Verify Correctness**: Run verification commands to confirm the implementation works as expected.
-4. **Update Status**: Keep the status file up to date, signaling completion when all deliverables pass verification.
+4. **Update Status**: Keep the milestone file up to date, signaling completion when all deliverables pass verification.
 
 ## Prompt
 
@@ -22,8 +22,8 @@ You are an AI coding agent working on a long-horizon development task.
 
 # YOUR TASK
 
-Read the status file at `${status_file_path}` and implement the next incomplete
-milestone. The status file follows the format described in Status-Files.md.
+Read the milestone file at `${milestone_file_path}` and implement the next incomplete
+milestone. The milestone file follows the format described in Milestone-Files.md.
 
 # WORKFLOW
 
@@ -45,23 +45,23 @@ milestone. The status file follows the format described in Status-Files.md.
 
 - Stay focused on the current milestone. Do not skip ahead.
 - If you encounter a blocking technical challenge you cannot resolve, document
-  it clearly in the status file and proceed with what you can complete.
-- Keep the status file up to date—it is your primary communication channel with
+  it clearly in the milestone file and proceed with what you can complete.
+- Keep the milestone file up to date—it is your primary communication channel with
   the orchestration system.
 
-# STATUS FILE
-${status_file_path}
+# MILESTONE FILE
+${milestone_file_path}
 ```
 
 **Variables:**
 
-- `${status_file_path}`: The absolute path to the `.status.org` file being executed.
+- `${milestone_file_path}`: The absolute path to the `.milestones.org` file being executed.
 
 ## Completion Detection
 
 The loop driver monitors the ACP session for completion signals:
 
-1. **Explicit Signal**: Agent updates milestone status to "completed" in the status file
+1. **Explicit Signal**: Agent updates milestone status to "completed" in the milestone file
 2. **Session End**: Agent terminates normally (exit code 0)
 3. **Implicit Idle**: Agent produces no tool calls for a configured duration (with anti-halting measures having been attempted)
 
@@ -84,5 +84,5 @@ max_session_duration = "2h"
 ## See Also
 
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Main specification
-- [Status-Files.md](Status-Files.md) - Status file format specification
+- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied to implementation sessions

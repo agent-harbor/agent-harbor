@@ -200,6 +200,30 @@ export const LoopConfigSchema = z.object({
 
   /** Custom loop modifications from Start-Up Agent */
   customLoop: z.record(z.string(), z.unknown()).optional(),
+
+  /** ACP agent launch command override. When set, all sessions use this
+   * command instead of auto-discovered ACP agents. */
+  acpAgentCmd: z.string().optional(),
+
+  /** Skip the startup phase (strategy already decided by REST server). */
+  skipStartup: z.boolean().optional().default(false),
+
+  /** Path to pre-computed startup decision JSON file.
+   *  When skipStartup is true, this file is read to obtain the StartupDecision
+   *  instead of running the Start-Up Agent. */
+  startupDecisionPath: z.string().optional(),
+
+  /** LLM provider configuration forwarded to spawned agent sessions.
+   *  When set, all createTask calls include this provider so agents
+   *  route through the configured LLM endpoint (e.g. the LLM API Proxy). */
+  llmProvider: z
+    .object({
+      apiStyle: z.enum(['openai', 'anthropic']),
+      baseUrl: z.string(),
+      apiKey: z.string(),
+      model: z.string().optional(),
+    })
+    .optional(),
 });
 export type LoopConfig = z.infer<typeof LoopConfigSchema>;
 

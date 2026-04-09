@@ -443,6 +443,7 @@ impl ah_core::RestApiClient for MockRestClient {
         match self.launch_task(params).await {
             ah_core::TaskLaunchResult::Success { session_ids, .. } => {
                 Ok(ah_rest_api_contract::CreateTaskResponse {
+                    task_id: uuid::Uuid::new_v4().to_string(),
                     session_ids: session_ids.clone(),
                     status: ah_rest_api_contract::SessionStatus::Queued,
                     links: ah_rest_api_contract::TaskLinks {

@@ -44,6 +44,7 @@ import type {
   SessionRole,
   CreateTaskRequest,
 } from '../types.js';
+import { parseAcpCmd } from './utils.js';
 
 // =============================================================================
 // Types
@@ -1112,13 +1113,16 @@ export class PlanningStrategy implements ExecutionStrategy {
       runtime: {
         type: 'local' as const,
       },
-      agent: {
-        type: config.agentType,
-        version: 'latest',
-        settings: {
-          model: config.model,
+      agents: [
+        {
+          type: config.agentType,
+          version: 'latest',
+          settings: {
+            model: config.model,
+          },
+          ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
         },
-      },
+      ],
       workspace_path: config.workspace,
       working_copy_mode: config.workingCopyMode,
       output: {
@@ -1126,6 +1130,17 @@ export class PlanningStrategy implements ExecutionStrategy {
         flavor: 'ah' as const,
         nonInteractive: true,
       },
+      ...(config.llmProvider
+        ? {
+            llmProvider: {
+              ...config.llmProvider,
+              // Override API key with role-specific key for LlmMockServer routing
+              apiKey: config.llmProvider.apiKey.startsWith('test-key-')
+                ? `test-key-${role}`
+                : config.llmProvider.apiKey,
+            },
+          }
+        : {}),
       labels: {
         'loop-driver': 'true',
         'loop-id': state.loopId,

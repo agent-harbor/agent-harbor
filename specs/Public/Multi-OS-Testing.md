@@ -20,9 +20,9 @@ Enable agents to validate builds and tests across multiple operating systems in 
 ### Terminology
 
 - **End-User**: The user invoking the `ah task` command and the software components being part of this executable.
-- **Executor Access Point**: A server started with `ah serve` that offers the end-user a set of APIs for launching agentic coding tasks on one or more executors. The end-user specifies the address of the access point through the `remote-server` configuration option.
-- **Logical Coordinator** is the union of the end user’s `ah` client and the access point servers, listed in the fleet config. The fleet config fully determines which fleet members are managed directly by the end user and which are managed by the configured `remote-server` on the user’s behalf.
-- **Executors**: Executors typically run `ah agent enroll`, registering themselves with the access point and maintaining a persistent QUIC control connection. See [Executor Enrollment](Executor-Enrollment.md) for mode details. The server running `ah serve` can also act as an executor. Executors are long‑lived and expected to be "always‑on" and ready to start tasks quickly, leveraging the FS Snapshot mechanisms defined in [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md).
+- **Server**: A server started with `ah serve` that offers the end-user a set of APIs for launching agentic coding tasks on one or more executors. The end-user specifies the address of the server through the `remote-server` configuration option.
+- **Logical Coordinator** is the union of the end user’s `ah` client and the servers, listed in the fleet config. The fleet config fully determines which fleet members are managed directly by the end user and which are managed by the configured `remote-server` on the user’s behalf.
+- **Executors**: Executors typically run `ah executor enroll`, registering themselves with the server and maintaining a persistent QUIC control connection. See [Executor Enrollment](Executor-Enrollment.md) for mode details. The server running `ah serve` can also act as an executor. Executors are long‑lived and expected to be "always‑on" and ready to start tasks quickly, leveraging the FS Snapshot mechanisms defined in [FS Snapshots Overview](FS-Snapshots/FS-Snapshots-Overview.md).
 - **Leader**: The primary executor in a fleet (Linux preferred) that owns FsSnapshots and initiates `sync-fence` and `run‑everywhere`.
 - **Followers**: Secondary executors un a fleet (Windows/macOS/Linux) that execute commands and validate builds/tests.
 - **Sync Fence**: An explicit operation ensuring all follower file trees match the leader FsSnapshot before execution.
@@ -44,8 +44,8 @@ Enable agents to validate builds and tests across multiple operating systems in 
 
 Initiator:
 
-- Default: The leader connects with SSH to followers using persistent connections. If a follower is directly reachable by TCP per policy, the leader may connect directly; otherwise it uses HTTP CONNECT via the access point.
-- Hybrid: When the fleet spans multiple access points, the logical coordinator (ah client) relays bytes between CONNECT streams as needed.
+- Default: The leader connects with SSH to followers using persistent connections. If a follower is directly reachable by TCP per policy, the leader may connect directly; otherwise it uses HTTP CONNECT via the server.
+- Hybrid: When the fleet spans multiple servers, the logical coordinator (ah client) relays bytes between CONNECT streams as needed.
 
 ### Targeting and Selectors (overview)
 
@@ -209,7 +209,7 @@ The execution of tests can be accelerated by adding more followers.
 
 ### Purpose
 
-Provide reliable, low‑friction connectivity for run‑everywhere and Mutagen between the leader and follower hosts across Linux, macOS, and Windows — without dynamic VPNs. Control plane uses QUIC between executors and access points; data plane uses SSH tunneled via HTTP CONNECT (with optional client‑side multi‑hop relay in hybrid fleets).
+Provide reliable, low‑friction connectivity for run‑everywhere and Mutagen between the leader and follower hosts across Linux, macOS, and Windows — without dynamic VPNs. Control plane uses QUIC between executors and servers; data plane uses SSH tunneled via HTTP CONNECT (with optional client‑side multi‑hop relay in hybrid fleets).
 
 **Wire format:** All control-plane and run-everywhere IPC messages use length‑prefixed SSZ unions on the wire. JSON remains for REST/SSE surfaces only.
 
@@ -222,13 +222,13 @@ Key properties:
 
 The following assumptions are normative and apply to all connectivity modes (local, remote, hybrid):
 
-1. Coordinator reachability: The coordinator can execute control‑plane remote procedure calls against the access point (HTTPS/QUIC on :443). All executors are reachable for control and SSH tunneling through the access point.
+1. Coordinator reachability: The coordinator can execute control‑plane remote procedure calls against the server (HTTPS/QUIC on :443). All executors are reachable for control and SSH tunneling through the server.
 
 2. Hybrid coordination: A hybrid mode is supported where the end user reaches some executors directly, while the remote server acts as coordinator on behalf of the user for others.
 
-3. Logical coordinator: In all cases, the logical coordinator (the combination of the end user plus the remote server) can execute control‑plane RPCs via the access point; through it, the logical coordinator can reach all executors.
+3. Logical coordinator: In all cases, the logical coordinator (the combination of the end user plus the remote server) can execute control‑plane RPCs via the server; through it, the logical coordinator can reach all executors.
 
-4. Data plane: The leader connects to followers over SSH. Direct TCP dials are preferred when reachable and allowed by policy; otherwise, use HTTP CONNECT via the access point. No dynamic VPNs are provisioned by the system. In hybrid fleets, relaying through the client (and possibly a second access point hop) is allowed.
+4. Data plane: The leader connects to followers over SSH. Direct TCP dials are preferred when reachable and allowed by policy; otherwise, use HTTP CONNECT via the server. No dynamic VPNs are provisioned by the system. In hybrid fleets, relaying through the client (and possibly a second server hop) is allowed.
 
 5. Pre‑connected executors: A long‑lived executor may already be connected to the desired fleet peers; in such cases, connection steps are skipped and verification/probing proceeds directly.
 
@@ -238,9 +238,9 @@ The following assumptions are normative and apply to all connectivity modes (loc
 
 ### Transport Summary
 
-- Control: QUIC (mutually‑authenticated, SPIFFE by default) between executors and access points.
-- SSH/Mutagen: Direct SSH dials from the leader to followers are preferred when reachable and allowed by policy. Otherwise, use HTTP CONNECT through the access point, bridged over QUIC to each executor’s local sshd.
-- Hybrid: When a fleet spans multiple access points, the client relays bytes between two CONNECT streams (multi‑hop) to stitch endpoints.
+- Control: QUIC (mutually‑authenticated, SPIFFE by default) between executors and servers.
+- SSH/Mutagen: Direct SSH dials from the leader to followers are preferred when reachable and allowed by policy. Otherwise, use HTTP CONNECT through the server, bridged over QUIC to each executor’s local sshd.
+- Hybrid: When a fleet spans multiple servers, the client relays bytes between two CONNECT streams (multi‑hop) to stitch endpoints.
 
 ### Operational Guidance
 
@@ -273,21 +273,21 @@ Sequence (CONNECT path):
 
 1. Establish CONNECT and QUIC control channels; no key distribution or VPN enrollment is performed by the system.
 
-Fallback (hybrid relay): If endpoints live behind different access points, the client opens two CONNECT streams and relays bytes between them.
+Fallback (hybrid relay): If endpoints live behind different servers, the client opens two CONNECT streams and relays bytes between them.
 
 ### Client-relay workflow
 
 Followers do not initiate outbound connections to other executors.
 The leader dials followers directly over SSH when reachable; otherwise it tunnels
-over HTTP CONNECT via the relevant access point(s). When followers belong to
-different access points, the access point coordinates and may instruct the
+over HTTP CONNECT via the relevant server(s). When followers belong to
+different servers, the server coordinates and may instruct the
 end‑user client to relay by opening two CONNECT streams and copying bytes between
-them. If both executors belong to the same access point, the access point bridges
+them. If both executors belong to the same server, the server bridges
 internally over QUIC. The relay is session‑scoped and ephemeral; the CLI tears it down when the action completes.
 
 Policy and security:
 
-- The client authenticates to each access point with user OIDC/JWT; ACLs ensure it can open tunnels only to authorized executors.
+- The client authenticates to each server with user OIDC/JWT; ACLs ensure it can open tunnels only to authorized executors.
 - Host key verification remains end‑to‑end to each executor.
 
 ### Session setup details
@@ -319,13 +319,13 @@ High‑Level Stages
 
 #### Stage 1: Session initialization
 
-1. QUIC control connections are established (executors already run `ah agent enroll`).
+1. QUIC control connections are established (executors already run `ah executor enroll`).
 2. The leader (or logical coordinator) creates persistent SSH masters to followers via CONNECT (multiplexing enabled).
 3. The leader writes a Mutagen project file covering all followers and starts it.
 
 #### Stage 2: SSH path
 
-Use HTTP CONNECT via the relevant access point(s). In hybrid, stitch endpoints with client‑side multi‑hop relay. No dynamic VPNs are provisioned by the system.
+Use HTTP CONNECT via the relevant server(s). In hybrid, stitch endpoints with client‑side multi‑hop relay. No dynamic VPNs are provisioned by the system.
 
 #### Stage 3: SSH Liveness Check
 
@@ -353,7 +353,7 @@ During the session:
 
 - Health probe every 30s: `ssh ... echo ok` with timeout 1s; tolerate 3 consecutive failures before marking path degraded.
 - On degradation, attempt seamless re‑route by re‑running Stage 2 starting from the last successful method, then earlier priorities. Emit `connect.path.degraded` and `connect.path.restored` events.
-- If an access point changes addressing, reconnect CONNECT streams; SSH masters are re‑established automatically by ControlPersist.
+- If a server changes addressing, reconnect CONNECT streams; SSH masters are re‑established automatically by ControlPersist.
 
 #### Reverse path (rare)
 
@@ -372,9 +372,9 @@ If an executor cannot keep a QUIC control connection, the session cannot proceed
 
 ```pseudo
 function establish_paths(fleet):
-  # Assume executors are connected over QUIC to access points
+  # Assume executors are connected over QUIC to servers
   for follower in fleet.followers:
-    # Always use CONNECT via access point; in hybrid, open two CONNECT streams and relay
+    # Always use CONNECT via server; in hybrid, open two CONNECT streams and relay
     open_connect_stream(fleet.leader, follower)
     start_ssh_control_master(fleet.leader, follower)  # ControlMaster/ControlPersist
   write_mutagen_project(fleet)

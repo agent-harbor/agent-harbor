@@ -261,6 +261,10 @@ impl MockServerDependencies {
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: Some(mock_control_state.clone()),
             starting_point_provider: None,
+            host_registry: Arc::new(
+                crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
+            ),
+            server_port: None,
         };
 
         Ok(Self {
@@ -955,6 +959,28 @@ impl ScenarioSessionStore {
                     ),
                 )?;
             }
+            PlaybackEventKind::ChannelInbound { data } => {
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("channel inbound: {:?}", data),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
+            PlaybackEventKind::PresenceChange { data } => {
+                self.push_event(
+                    session_id,
+                    SessionEvent::log(
+                        SessionLogLevel::Info,
+                        format!("presence change: {:?}", data),
+                        None,
+                        timestamp_ms,
+                    ),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1417,6 +1443,10 @@ impl RealAgentDependencies {
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,
             starting_point_provider: None,
+            host_registry: Arc::new(
+                crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
+            ),
+            server_port: None,
         };
 
         Ok(Self {

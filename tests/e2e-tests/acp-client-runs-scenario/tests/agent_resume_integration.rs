@@ -397,7 +397,7 @@ fn test_resume_scenarios_load_correctly() {
         let has_session_start = scenario
             .timeline
             .iter()
-            .any(|e| matches!(e, TimelineEvent::SessionStart { .. }));
+            .any(|e| matches!(e.event, TimelineEvent::SessionStart { .. }));
 
         assert!(
             has_session_start,

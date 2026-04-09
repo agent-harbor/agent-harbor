@@ -2,7 +2,7 @@
 
 **Report Date:** 2026-01-27
 **Milestone:** M11 - Verify Performance Improvements
-**Related Document:** [WebUI-Test-Migration.status.org](./WebUI-Test-Migration.status.org)
+**Related Document:** [WebUI-Test-Migration.plan.org](./WebUI-Test-Migration.plan.org)
 
 ## Executive Summary
 

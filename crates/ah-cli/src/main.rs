@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
                 || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
     );
     is_access_point = is_access_point
+        || matches!(cli.command, Commands::Server(_))
         || matches!(
             cli.command,
             Commands::Agent { ref subcommand } if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
@@ -208,10 +209,50 @@ async fn main() -> Result<()> {
         // for exhaustiveness.
         Commands::Completions(_) => unreachable!("completions handled before config loading"),
         Commands::Repo(args) => args.run(cli.config.as_deref()).await,
+        Commands::Search(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::search::run(args, &repo_root).await
+        }
+        Commands::Server(args) => args.run().await,
         Commands::Executor(args) => args.run().await,
         Commands::Gc(args) => args.run().await,
+        Commands::Lint(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::lint::run(args, &repo_root).await
+        }
+        Commands::Manager(ref args) => {
+            let workspace_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::manager::run(args, &workspace_root).await
+        }
+        Commands::Milestone(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::milestone::run(args, &repo_root).await
+        }
         Commands::StartingPoints(args) => args.run().await,
         Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),
+        Commands::Voice(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            ah_cli::voice::run(args, &repo_root).await
+        }
+        Commands::Workspace(ref args) => {
+            let cwd = std::env::current_dir()?;
+            ah_cli::workspace_cmd::run(args, &cwd).await
+        }
     }
 }

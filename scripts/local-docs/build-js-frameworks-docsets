@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build Dash/Zeal-compatible docsets for JavaScript core frameworks.
+#
+# Uses TypeDoc to generate HTML from TypeScript definitions in node_modules,
+# then dashing to create docsets. Requires: npx, typedoc, dashing.
+#
+# Usage:
+#   build-js-frameworks-docsets <framework>    # Build one: react, solidjs, next
+#   build-js-frameworks-docsets --all          # Build all frameworks
+#
+# Examples:
+#   build-js-frameworks-docsets react
+#   build-js-frameworks-docsets --all
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+DASHING_CONFIGS="$REPO_ROOT/local-docs/dashing-configs"
+
+mkdir -p "$DOCSET_DIR"
+
+# TypeDoc dashing selectors (shared by all TypeDoc-generated docs)
+TYPEDOC_SELECTORS='{
+  "selectors": {
+    ".tsd-kind-function": "Function",
+    ".tsd-kind-class": "Class",
+    ".tsd-kind-interface": "Interface",
+    ".tsd-kind-type-alias": "Type",
+    ".tsd-kind-variable": "Variable",
+    ".tsd-kind-enum": "Enum",
+    ".tsd-kind-method": "Method",
+    ".tsd-kind-property": "Property"
+  },
+  "ignore": []
+}'
+
+build_typedoc_docset() {
+    local name="$1"
+    local package="$2"
+    shift 2
+    local entry_points=("$@")
+
+    echo "Building docset for: $name"
+
+    # Find package location
+    local pkg_path
+    pkg_path="$(cd "$REPO_ROOT" && node -e "console.log(require.resolve('${package}/package.json'))" 2>/dev/null | xargs dirname)" || {
+        echo "  Error: Package $package not found in node_modules." >&2
+        echo "  Run 'yarn install' first, or check the package name." >&2
+        return 1
+    }
+
+    echo "  Package at: $pkg_path"
+
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+
+    # Build entry point args
+    local ep_args=()
+    for ep in "${entry_points[@]}"; do
+        local full_path="$pkg_path/$ep"
+        if [[ -f "$full_path" ]]; then
+            ep_args+=(--entryPoints "$full_path")
+        else
+            echo "  Warning: Entry point $ep not found at $full_path" >&2
+        fi
+    done
+
+    if [[ ${#ep_args[@]} -eq 0 ]]; then
+        echo "  Error: No valid entry points found for $name" >&2
+        return 1
+    fi
+
+    # Generate HTML docs with TypeDoc
+    echo "  Running TypeDoc..."
+    npx typedoc "${ep_args[@]}" \
+        --out "$work_dir/docs" \
+        --name "$name" \
+        --excludePrivate \
+        --excludeProtected 2>/dev/null || {
+        echo "  Warning: TypeDoc failed for $name" >&2
+        return 1
+    }
+
+    # Use custom dashing config if available, otherwise generate one
+    local config_file="$DASHING_CONFIGS/${name,,}.json"
+    if [[ -f "$config_file" ]]; then
+        cp "$config_file" "$work_dir/docs/dashing.json"
+    else
+        # Generate default TypeDoc dashing config
+        cat > "$work_dir/docs/dashing.json" << DASHEOF
+{
+  "name": "$name",
+  "package": "${name,,}",
+  "index": "index.html",
+  ${TYPEDOC_SELECTORS#\{}
+DASHEOF
+    fi
+
+    # Build docset
+    (cd "$work_dir/docs" && dashing build "$name")
+
+    rm -rf "${DOCSET_DIR:?}/${name}.docset"
+    mv "$work_dir/docs/${name}.docset" "$DOCSET_DIR/"
+
+    local count
+    count=$(sqlite3 "$DOCSET_DIR/${name}.docset/Contents/Resources/docSet.dsidx" \
+        "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+    echo "  Installed: $DOCSET_DIR/${name}.docset ($count entries)"
+}
+
+build_react() {
+    build_typedoc_docset "React" "react" "index.d.ts"
+}
+
+build_solidjs() {
+    build_typedoc_docset "SolidJS" "solid-js" "types/index.d.ts" "types/reactive/signal.d.ts"
+}
+
+build_nextjs() {
+    build_typedoc_docset "Next.js" "next" "dist/shared/lib/router/router.d.ts" "dist/client/index.d.ts"
+}
+
+case "${1:-}" in
+    react)    build_react ;;
+    solidjs)  build_solidjs ;;
+    next)     build_nextjs ;;
+    --all)
+        echo "Building all JS framework docsets..."
+        for fw in react solidjs nextjs; do
+            echo ""
+            "build_${fw}" || echo "  ($fw failed, continuing)" >&2
+        done
+        echo ""
+        echo "Done."
+        ;;
+    *)
+        echo "Usage: build-js-frameworks-docsets {react|solidjs|next|--all}" >&2
+        exit 1
+        ;;
+esac

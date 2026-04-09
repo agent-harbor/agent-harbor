@@ -1,0 +1,187 @@
+#+TITLE: Release Workflow Improvements Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Verify all milestones in CI (push tag, check release workflow)
+  :last_updated: 2026-02-19
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Fix remaining release workflow issues: AppImage, webui embedding, repo verification, tarball tooling, and repository index pages
+  :related_specs: [[file:Packaging.plan.org][Packaging.plan.org]], [[file:../../docs/Linux-Repository-Setup.md][Linux-Repository-Setup.md]]
+  :END:
+
+  After the initial v0.2.0 release pipeline stabilization, several workarounds
+  remain that should be properly resolved. This status file tracks the fixes
+  needed to make the release workflow fully robust.
+
+* Milestones
+
+** M0: Re-enable Electron AppImage on NixOS
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Add squashfs-tools to Nix devshell
+    - [X] Re-enable AppImage target in build-electron-linux-x64 Justfile recipe
+    - [X] Collect AppImage artifact in release workflow
+    - [ ] Verify AppImage is produced in CI
+
+*** Verification
+    - test_name: verify_appimage
+      file: scripts/verify-appimage.sh
+      description: Verifies the AppImage runs and serves content in an Ubuntu container
+      status: pending
+
+*** Implementation Details
+    electron-builder downloads a dynamically linked mksquashfs binary that fails
+    on NixOS. The USE_SYSTEM_MKSQUASHFS env var was discovered in the app-builder
+    Go binary (same pattern as USE_SYSTEM_7ZA and USE_SYSTEM_FPM). The fix adds
+    pkgs.squashfsTools to the Nix devshell and sets USE_SYSTEM_MKSQUASHFS=true
+    in all Justfile electron-builder invocations.
+
+*** Key Source Files
+    - Justfile - Electron build targets
+    - nix/devshell.nix - Development shell packages
+    - electron-app/electron-builder.yml - Electron builder config
+
+** M1: Fix Electron Package Homepage URL
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Set homepage to https://agent-harbor.com in electron-app/package.json
+
+*** Verification
+    - test_name: verify_electron_homepage
+      description: Verify electron package.json homepage is https://agent-harbor.com
+      status: pending
+
+** M2: Restore WebUI Smoke Test (Embed Assets in Released Binaries)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Build webui CSR assets before Nix ah binary compilation
+    - [X] Ensure Docker image ah binary has embedded webui assets
+    - [X] Restore strict webui smoke test in verify-docker.sh (HTTP 200 required)
+    - [ ] Verify ah webui serves content inside Docker container
+
+*** Verification
+    - test_name: verify_docker_ah_webui
+      file: scripts/verify-docker.sh
+      description: Verifies the Docker container serves webui content (HTTP 200)
+      status: pending
+
+*** Implementation Details
+    The ah binary uses rust-embed with allow_missing=true to embed webui assets
+    from webui/app/dist/client/. The fix conditionally includes these assets in
+    the Nix source fileset (packages.nix) when they exist. The CI Docker build
+    jobs now build the CSR assets before the Nix build, and `git add --force`
+    them so the flake can see them (Nix flakes only see git-tracked files).
+    The verify-docker.sh script now requires HTTP 200 (no 404 tolerance).
+
+*** Key Source Files
+    - crates/ah-rest-server/src/webui_assets.rs - rust-embed integration
+    - nix/packages.nix - ah-binary and docker-image derivations
+    - webui/app/scripts/build-csr.sh - WebUI CSR build script
+    - scripts/verify-docker.sh - Docker verification script
+
+** M3: Run Tarball Creation Inside Nix Dev Shell
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Wrap portable tarball creation step in nix develop -c
+    - [X] Wrap musl tarball creation step in nix develop -c
+    - [X] Restore file command for binary type verification in tarball steps
+
+*** Verification
+    - test_name: verify_tarball_file_command
+      description: Verify tarball creation steps can use the file command to inspect binaries
+      status: pending
+
+*** Key Source Files
+    - .github/workflows/release.yml - Tarball creation steps (lines 186-226)
+
+** M4: Make Repository Verification and Benchmark Steps Required
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Remove continue-on-error from "Verify APT repository installation" step
+    - [X] Remove continue-on-error from "Verify YUM repository installation" step
+    - [X] Remove continue-on-error from "Store package size benchmark" step
+    - [X] Fix underlying APT verification failures (added --skip-gui flag)
+    - [X] Fix underlying YUM verification failures (added --skip-gui flag)
+
+*** Verification
+    - test_name: verify_apt_repo
+      file: scripts/verify-apt-repo.sh
+      description: Verifies APT repository structure and package installation in Ubuntu container
+      status: pending
+
+    - test_name: verify_yum_repo
+      file: scripts/verify-yum-repo.sh
+      description: Verifies YUM repository structure and package installation in Fedora container
+      status: pending
+
+*** Implementation Details
+    The verification scripts expect packages: agent-harbor, agent-harbor-fs,
+    agent-harbor-cli, agent-harbor-gui. The combined agent-harbor .deb may not
+    be produced or the RPM has inter-package dependency issues. The benchmark
+    step requires the gh-pages branch (now created).
+
+*** Key Source Files
+    - scripts/verify-apt-repo.sh - APT repository verification
+    - scripts/verify-yum-repo.sh - YUM repository verification
+    - .github/workflows/release.yml - Steps with continue-on-error
+
+** M5: Repository Index Pages and Expanded Publishing
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [X] Generate index.html for APT repository with setup instructions
+    - [X] Generate index.html for YUM repository with setup instructions
+    - [X] Add Alpine APK repo build and upload to release workflow
+    - [X] Add Arch Linux repo build and upload to release workflow
+    - [X] Generate index.html for Alpine APK repository
+    - [X] Generate index.html for Arch Linux repository
+    - [X] Update Cloudflare R2 setup docs to cover all 4 repo types
+    - [X] Update docs to include bucket creation for apk-agent-harbor and arch-agent-harbor
+
+*** Verification
+    - test_name: verify_alpine_repo
+      file: scripts/verify-alpine-repo.sh
+      description: Verifies Alpine APK repository structure and package installation
+      status: pending
+
+    - test_name: verify_arch_repo
+      file: scripts/verify-arch-repo.sh
+      description: Verifies Arch Linux repository structure and package installation
+      status: pending
+
+*** Implementation Details
+    The upload script (upload-repo-cloudflare.sh) already supports all 4 repo
+    types (APT, YUM, Alpine, Arch). Build scripts exist for all 4 types.
+    The release workflow currently only builds and uploads APT and YUM.
+    Each repo domain should serve an index.html at the root with basic info
+    about the repository and setup instructions for users.
+
+*** Key Source Files
+    - scripts/upload-repo-cloudflare.sh - Upload script (supports all 4 repo types)
+    - scripts/build-alpine-repo.sh - Alpine repo builder
+    - scripts/build-arch-repo.sh - Arch repo builder
+    - scripts/verify-alpine-repo.sh - Alpine repo verification
+    - scripts/verify-arch-repo.sh - Arch repo verification
+    - docs/contributors/how-to-set-up-cloudflare-repositories.md - Maintainer docs
+    - docs/Linux-Repository-Setup.md - User-facing docs

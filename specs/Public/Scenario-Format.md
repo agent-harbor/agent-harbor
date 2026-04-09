@@ -4,7 +4,7 @@
 
 Define a single scenario format used by and compatible with existing scenarios:
 
-- CLI E2E tests with mock agent (Testing-Architecture)
+- CLI E2E tests with `AcpScenarioPlaybackAgent` (`mock-agent`) (Testing-Architecture)
 - TUI automated and interactive runners (see [TUI-Testing-Architecture.md](TUI-Testing-Architecture.md))
 - Mock API server responses and test orchestration (where applicable)
 
@@ -16,12 +16,16 @@ The testing infrastructure consists of several components working together acros
 
 #### Core Components
 
-- **Mock-Agent**: A deterministic agent implementation that executes
-  scenarios and modifies the test workspace
+- **`AcpScenarioPlaybackAgent`** (legacy binary: `mock-agent`): A deterministic agent implementation that
+  replays scripted tool calls from scenario files while executing real tools on real filesystems.
+  See Glossary for full definition.
+- **`TuiScenarioPlayer`** (legacy binary: `mock-agent`): A visual replay tool that streams
+  pre-recorded scenario events through the TUI/WebUI for demos and UI testing. No real tool execution.
 - **Mock API Server**: Implements the [Agent Harbor REST API](REST-Service/API.md)
   for CLI/WebUI/TUI testing
-- **Mock LLM API Server**: Simulates external LLM services (Anthropic, OpenAI,
-  etc.) that coding agents communicate with
+- **`LlmMockServer`** (binary: `llm-api-proxy test-server`): Returns scripted LLM responses
+  from scenario files instead of forwarding to a real LLM API. Not to be confused with
+  `LlmApiProxy` (proxy mode).
 - **Test Executor**: Orchestrates scenario execution and handles user
   interactions
 - **Mock ACP Server**: Implements the ACP agent side for ACP-client testing. It translates scenario events into ACP messages sent to the client, including terminal and filesystem client methods, permission requests, and passthrough sandbox commands.
@@ -31,15 +35,15 @@ The testing infrastructure consists of several components working together acros
 The scenario format supports three distinct testing modes, each with different
 execution semantics:
 
-1. **Mock-Agent Integration Tests**: Test the Agent Harbor CLI/TUI/WebUI with a
-   deterministic mock agent that simulates LLM responses and executes actual
+1. **`AcpScenarioPlaybackAgent` Integration Tests**: Test the Agent Harbor CLI/TUI/WebUI with the
+   playback agent that replays scripted tool calls and executes actual
    tools to produce real side-effects in the test environment.
 
 2. **Real-Agent Integration Tests**: Test actual coding agents (Claude Code,
-   Codex, etc.) against the Agent Harbor infrastructure using mocked LLM API
-   responses while the agents execute real tools.
+   Codex, etc.) against the Agent Harbor infrastructure using the `LlmMockServer`
+   for scripted LLM responses while the agents execute real tools.
 
-3. **Simulation Mode**: Fully simulate complete coding sessions by streaming
+3. **Simulation Mode (`TuiScenarioPlayer`)**: Fully simulate complete coding sessions by streaming
    pre-scripted events through the mock Agent Harbor REST API without executing
    any tools, for UI testing and demonstration purposes.
 
@@ -78,7 +82,7 @@ rules:
 
 #### Symbol-Based Conditions
 
-Rules support conditional configuration based on symbols provided by the test runner or mock-agent CLI via `--define` options. Conditions use simple expressions:
+Rules support conditional configuration based on symbols provided by the test runner or `mock-agent` CLI via `--define` options. Conditions use simple expressions:
 
 - **Symbol existence**: `$symbol_name` - true if the symbol is defined via `--define symbol`
 - **Numeric comparison**: `$symbol == value`, `$symbol != value`, `$symbol < value`, `$symbol <= value`, `$symbol > value`, `$symbol >= value`
@@ -207,7 +211,7 @@ ah:
 server:
   mode: 'none'
 acp:
-  # ACP-specific configuration for mock-agent testing
+  # ACP-specific configuration for AcpScenarioPlaybackAgent (mock-agent) testing
   # Working directory for the session (can be overridden by --cwd CLI parameter)
   cwd: '/tmp/workspace'
   # MCP servers to connect to (can be overridden by --mcp-servers CLI parameter)
@@ -269,8 +273,8 @@ expect:
   - `coalesceThinkingWithToolUse`: `true|false` (only used for Anthropic,
     defaults to `true`).
   - Optional seed objects for mock server endpoints.
-- **acp**: ACP-specific configuration for mock-agent testing (only used when testing ACP agents):
-  - `capabilities`: Agent capabilities to advertise during initialization (interpreted by test runner to configure mock-agent launch):
+- **acp**: ACP-specific configuration for `AcpScenarioPlaybackAgent` testing (only used when testing ACP agents):
+  - `capabilities`: Agent capabilities to advertise during initialization (interpreted by test runner to configure `mock-agent` launch):
     - `loadSession`: Whether the agent supports `session/load` method
     - `promptCapabilities`: Object specifying support for rich content types. ACP baseline requires `text` and `resource_link` (see [ACP prompt capabilities](../../resources/acp-specs/docs/protocol/initialization.mdx#prompt-capabilities)); runners MUST assume these are available and MAY validate scenarios accordingly.
       - `image`: Support for image content in prompts
@@ -298,7 +302,7 @@ automatically converts this into a sequence of incremental streaming events
 with preserved timing.
 
 **Important**: When an `llmResponse` event is immediately followed by
-`agentToolUse` events in the timeline, the mock LLM API server must include
+`agentToolUse` events in the timeline, the `LlmMockServer` must include
 tool use suggestions in the LLM response using the appropriate API format
 (OpenAI `tool_calls` array or Anthropic `tool_use` content blocks). This
 ensures that real agents receive tool use instructions as part of their LLM
@@ -318,7 +322,7 @@ longer supported.
   - Object: Rich content block with `type`, `text`, `mimeType`, `data`, etc. (see Content Types below)
 - `error`: Error response element for modeling LLM API error conditions (rate
   limiting, invalid requests, etc.). Generates an appropriate HTTP error response
-  from the mock LLM API server. Fields:
+  from the `LlmMockServer`. Fields:
   - `errorType`: String identifier for the error type (e.g., "rate_limit_exceeded",
     "invalid_request", "tool_not_found")
   - `statusCode`: Optional HTTP status code (defaults to 400)
@@ -405,7 +409,7 @@ scenario-directory/
     └── instructions.mp3
 ```
 
-All paths in content blocks are resolved relative to the scenario file's directory. The mock-agent will load the referenced files at runtime and encode them appropriately for the ACP protocol.
+All paths in content blocks are resolved relative to the scenario file's directory. The `AcpScenarioPlaybackAgent` (`mock-agent`) will load the referenced files at runtime and encode them appropriately for the ACP protocol.
 
 **Text Content:**
 
@@ -631,7 +635,7 @@ Events that control test execution and validation.
 
 #### Client-Side ACP Method Simulation Events
 
-Execution model: the mock-agent plays the **agent** role and will emit these ACP client-facing calls; the **test executor** plays the client and returns the responses defined in the event. Use these to exercise bidirectional flows without a real client UI.
+Execution model: the `AcpScenarioPlaybackAgent` (`mock-agent`) plays the **agent** role and will emit these ACP client-facing calls; the **test executor** plays the client and returns the responses defined in the event. Use these to exercise bidirectional flows without a real client UI.
 
 - `agentFileReads`: Simulates file read operations from the agent. Takes a list of files to read and translates to one or more ACP `fs/read_text_file` method calls depending on the tool profile (e.g., when tools allow reading one file at a time, this will result in multiple separate calls).
   - `files[]`: Array of file read specifications:
@@ -677,7 +681,7 @@ execution events without actually executing tools.
 
 ### Assertions
 
-Assertions verify that the expected outcomes of previous responses have been met. They execute **before the next response is returned** only in the mock LLM server in order to ensure filesystem state and other conditions are validated after the expected actions of the agent in handling a previous llmResponse.
+Assertions verify that the expected outcomes of previous responses have been met. They execute **before the next response is returned** only in the `LlmMockServer` in order to ensure filesystem state and other conditions are validated after the expected actions of the agent in handling a previous llmResponse.
 
 - `assert.fs.exists[]`: Paths that must exist.
 - `assert.fs.notExists[]`: Paths that must not exist.
@@ -724,25 +728,25 @@ Each event maps to an ACP role. Use this table as the source of truth when wirin
 
 Key clarifications:
 
-- `agentToolUse`: the **agent** creates the tool call and any terminal/fs requests; the **client** (test harness) returns results. In ACP mock-agent mode there are three patterns: (1) fully simulated clients return the scripted execution/result from the scenario, (2) clients may actually run tools and stream real output back, or (3) ACP server mode (see ACP.server.status.md) asks the client to launch `ah show-sandbox-execution "<cmd>" --id <exec_id>` as a follower terminal so Harbor’s recorder streams the real sandboxed run. When testing real agents (non-ACP mock), `agentToolUse` is only used to seed tool-use suggestions inside `llmResponse` from the mock LLM API Proxy.
+- `agentToolUse`: the **agent** creates the tool call and any terminal/fs requests; the **client** (test harness) returns results. In `AcpScenarioPlaybackAgent` mode there are three patterns: (1) fully simulated clients return the scripted execution/result from the scenario, (2) clients may actually run tools and stream real output back, or (3) ACP server mode (see ACP.server.status.md) asks the client to launch `ah show-sandbox-execution "<cmd>" --id <exec_id>` as a follower terminal so Harbor’s recorder streams the real sandboxed run. When testing real agents (non-ACP playback), `agentToolUse` is only used to seed tool-use suggestions inside `llmResponse` from the `LlmMockServer`.
 - `setMode`/`setModel`: these are **client-originated** ACP methods, not agent notifications.
 - `userCancelSession`: the client sends `session/cancel`; the agent must return `stopReason=cancelled` for that prompt turn.
 
-#### 1. Mock-Agent Integration Tests
+#### 1. `AcpScenarioPlaybackAgent` Integration Tests
 
-In this mode, the Agent Harbor CLI/TUI/WebUI is tested end-to-end using a
-deterministic mock agent that simulates LLM responses while executing real tools
+In this mode, the Agent Harbor CLI/TUI/WebUI is tested end-to-end using the
+`AcpScenarioPlaybackAgent` (playback agent) that replays scripted tool calls while executing real tools
 to produce actual side-effects in the test environment. The test executor
-simulates user interactions, and the mock agent handles both LLM response
+simulates user interactions, and the playback agent handles both LLM response
 simulation and tool execution.
 
-**Mock-Agent Component:**
+**`AcpScenarioPlaybackAgent` Component (`mock-agent` binary):**
 
 - **Configuration**: Reads the `acp` section of the scenario file to determine how to launch and configure itself:
   - Uses `acp.capabilities` to advertise specific ACP capabilities during initialization (loadSession, prompt content types, MCP transport support)
   - Uses `acp.cwd` as the working directory for the ACP session
   - Uses `acp.mcpServers` to configure MCP server connections
-  - These configuration values are interpreted only by the test runner, which uses them to decide how to launch the mock-agent process with appropriate CLI parameters
+  - These configuration values are interpreted only by the test runner, which uses them to decide how to launch the `mock-agent` process with appropriate CLI parameters
 - Processes `llmResponse` events by printing thinking and assistant messages
   directly to the terminal/console to simulate LLM API responses (no actual LLM
   API calls are made)
@@ -762,12 +766,12 @@ simulation and tool execution.
 
 **Mock API Server (Agent Harbor REST API):**
 
-- Not used in mock-agent integration tests (server mode is `none`)
+- Not used in playback agent integration tests (server mode is `none`)
 - All interactions happen directly through the CLI/TUI components
 
-**Mock LLM API Server:**
+**`LlmMockServer`:**
 
-- Not used in mock-agent integration tests (the mock agent simulates LLM
+- Not used in playback agent integration tests (the playback agent simulates LLM
   responses internally)
 
 **Test Executor:**
@@ -784,21 +788,20 @@ simulation and tool execution.
 
 **Event Processing Summary:**
 
-- `llmResponse` → Mock-Agent (simulated output only, including error responses)
-- `agentActions` → Mock-Agent (real execution)
+- `llmResponse` → `AcpScenarioPlaybackAgent` (simulated output only, including error responses)
+- `agentActions` → `AcpScenarioPlaybackAgent` (real execution)
 - `userActions` → Test Executor (simulated user interactions)
 - Test/Control events → Test Executor
 
 #### 2. Real-Agent Integration Tests
 
 In this mode, actual coding agents (Claude Code, Codex, etc.) are tested against
-the Agent Harbor infrastructure. The mock LLM API server provides deterministic
+the Agent Harbor infrastructure. The `LlmMockServer` provides deterministic
 responses while the real agents execute actual tools. This validates that real
-agents correctly interpret the output of the Agent Harbor LLM API proxy and mock
-server and that they are properly set up to create FS snapshots after each edit
-and tool use.
+agents correctly interpret the output of the `LlmMockServer` and that they are
+properly set up to create FS snapshots after each edit and tool use.
 
-**Mock-Agent Component:**
+**`AcpScenarioPlaybackAgent` Component:**
 
 - Not used in real-agent integration tests
 
@@ -809,7 +812,7 @@ and tool use.
 - If used, streams session events based on real agent activity rather than
   scenario events
 
-**Mock LLM API Server:**
+**`LlmMockServer`:**
 
 - Processes `llmResponse` events and converts them into proper API responses for
   the target LLM API style (OpenAI or Anthropic)
@@ -831,12 +834,12 @@ and tool use.
 - For `userEdits`, applies patches to the workspace
 - For `userCommand`, executes shell commands that affect the agent environment
 - Handles test control events for timing, screenshots, and assertions
-- The real agent processes its own tool executions and file edits based on mock
-  LLM responses
+- The real agent processes its own tool executions and file edits based on
+  scripted LLM responses from the `LlmMockServer`
 
 **Real Agent Behavior:**
 
-- Receives `llmResponse` events through the mock LLM API server
+- Receives `llmResponse` events through the `LlmMockServer`
 - Interprets assistant messages and thinking (if exposed by API style)
 - Executes tools based on tool use instructions in LLM responses
 - Performs file edits as directed by the scenario
@@ -844,20 +847,20 @@ and tool use.
 
 **Event Processing Summary:**
 
-- `llmResponse` → Mock LLM API Server (converted to real API responses for the
+- `llmResponse` → `LlmMockServer` (converted to real API responses for the
   agent, including error responses)
 - `agentActions` → Real Agent (executes actual tools and file operations)
 - `userActions` → Test Executor (simulates user interactions with real agent)
 - Test/Control events → Test Executor
 
-#### 3. Simulation Mode
+#### 3. Simulation Mode (`TuiScenarioPlayer`)
 
-In this mode, the mock Agent Harbor REST API server fully simulates complete
+In this mode, the `TuiScenarioPlayer` (or mock Agent Harbor REST API server) fully simulates complete
 coding sessions by streaming pre-scripted events without executing any actual
 tools. This is used for UI testing, demonstrations, and validating the REST API
 event streaming behavior with realistic timing.
 
-**Mock-Agent Component:**
+**`AcpScenarioPlaybackAgent` Component:**
 
 - Not used in simulation mode
 
@@ -881,7 +884,7 @@ event streaming behavior with realistic timing.
 - Does not execute any actual tools or modify files - everything is event
   streaming only
 
-**Mock LLM API Server:**
+**`LlmMockServer`:**
 
 - Not used in simulation mode (simulation happens at the REST API level)
 
@@ -1202,7 +1205,7 @@ timeline:
   - complete: true
 ```
 
-When `session/load` is called with this scenario's name, the mock-agent will:
+When `session/load` is called with this scenario's name, the `AcpScenarioPlaybackAgent` (`mock-agent`) will:
 
 1. Replay all events before `sessionStart` as historical conversation
 2. Continue streaming events after `sessionStart` as live activity

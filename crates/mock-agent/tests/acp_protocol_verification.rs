@@ -46,7 +46,8 @@ fn scenario_with_timeline(name: &str, timeline: Vec<TimelineEvent>) -> Arc<Scena
         server: None,
         acp: None,
         rules: None,
-        timeline,
+        fleet: None,
+        timeline: timeline.into_iter().map(Into::into).collect(),
         expect: None,
     })
 }
@@ -73,7 +74,8 @@ fn scenario_with_acp_caps(
             models: None,
         }),
         rules: None,
-        timeline,
+        fleet: None,
+        timeline: timeline.into_iter().map(Into::into).collect(),
         expect: None,
     })
 }
@@ -1002,7 +1004,8 @@ fn test_session_mcp_server_integration() {
             models: None,
         }),
         rules: None,
-        timeline,
+        fleet: None,
+        timeline: timeline.into_iter().map(Into::into).collect(),
         expect: None,
     });
 
@@ -1255,7 +1258,8 @@ fn test_acp_session_model_switching() {
             models: None,
         }),
         rules: None,
-        timeline,
+        fleet: None,
+        timeline: timeline.into_iter().map(Into::into).collect(),
         expect: None,
     });
 
@@ -1473,6 +1477,7 @@ fn test_scenario_format_exhaustive_coverage() {
                 json: None,
                 git: None,
                 acp: None,
+                channel_outbound: None,
             },
         },
         TimelineEvent::Complete { complete: true },
@@ -2093,7 +2098,7 @@ fn test_client_permission_request_simulation() {
     let scenario = scenario_with_timeline("test_permission", timeline);
 
     // Verify permission request data is valid
-    let timeline_event = &scenario.timeline[0];
+    let timeline_event = &scenario.timeline[0].event;
     if let TimelineEvent::AgentPermissionRequest {
         agent_permission_request,
         ..

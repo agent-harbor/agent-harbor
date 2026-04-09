@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Community Docset Registry Client (stub).
+#
+# Looks up pre-built docsets from a community registry. Currently a stub
+# that always returns "not available". When a real registry exists, replace
+# the stub logic with HTTP lookups.
+#
+# Usage:
+#   registry-client <ecosystem> <package>    # Look up a docset
+#   registry-client --status                 # Check if registry is enabled
+#
+# Examples:
+#   registry-client crates.io tokio
+#   registry-client npm @playwright/test
+#   registry-client pypi pydantic
+#
+# Returns one of:
+#   "disabled"       — registry lookups are disabled (default)
+#   "not_available"  — no pre-built docset for this package
+#   JSON object      — docset available (url, sha256, version)
+#
+# Configuration:
+#   LOCALDOCS_REGISTRY_ENABLED=true    # Enable lookups (default: false)
+#   LOCALDOCS_REGISTRY_URL=<url>       # Registry endpoint (future)
+#
+# Registry Protocol (for future implementers):
+#
+#   GET <registry>/v1/lookup?ecosystem=<eco>&package=<pkg>
+#
+#   Response (found):
+#     {"status":"available","ecosystem":"crates.io","package":"tokio",
+#      "version":"1.35.0","url":"https://...","sha256":"abc123...",
+#      "generated":"2026-01-15T10:00:00Z","generator":"cargo-docset-0.3.1"}
+#
+#   Response (not found):
+#     {"status":"not_available","ecosystem":"crates.io","package":"tokio"}
+
+set -euo pipefail
+
+# Check if registry is enabled
+if [[ "${1:-}" == "--status" ]]; then
+    if [[ "${LOCALDOCS_REGISTRY_ENABLED:-false}" == "true" ]]; then
+        echo "enabled (url: ${LOCALDOCS_REGISTRY_URL:-<not configured>})"
+    else
+        echo "disabled"
+    fi
+    exit 0
+fi
+
+if [[ $# -lt 2 ]]; then
+    echo "Usage: registry-client <ecosystem> <package>" >&2
+    echo "       registry-client --status" >&2
+    exit 1
+fi
+
+# Check if registry is disabled
+if [[ "${LOCALDOCS_REGISTRY_ENABLED:-false}" != "true" ]]; then
+    echo "disabled"
+    exit 0
+fi
+
+ECOSYSTEM="$1"
+PACKAGE="$2"
+
+# === STUB IMPLEMENTATION ===
+# Always returns not_available.
+# Replace this section with real HTTP lookup when registry exists.
+echo "not_available"
+exit 0
+
+# Future real implementation:
+# REGISTRY_URL="${LOCALDOCS_REGISTRY_URL:?LOCALDOCS_REGISTRY_URL must be set}"
+# response=$(curl -sf "${REGISTRY_URL}/v1/lookup?ecosystem=${ECOSYSTEM}&package=${PACKAGE}" 2>/dev/null) || {
+#     echo "not_available"
+#     exit 0
+# }
+# echo "$response"

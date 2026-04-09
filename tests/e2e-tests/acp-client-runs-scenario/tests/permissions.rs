@@ -69,7 +69,7 @@ async fn e2e_permission_request_allow() -> Result<()> {
     // Verify that permission request was captured in the scenario
     let has_permission_request = matcher.scenario().timeline.iter().any(|e| {
         matches!(
-            e,
+            e.event,
             ah_scenario_format::TimelineEvent::AgentPermissionRequest { .. }
         )
     });
@@ -84,7 +84,7 @@ async fn e2e_permission_request_allow() -> Result<()> {
         if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
             agent_permission_request,
             ..
-        } = event
+        } = &event.event
         {
             tracing::info!("Found permission request");
 
@@ -160,7 +160,7 @@ async fn e2e_permission_request_reject() -> Result<()> {
         if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
             agent_permission_request,
             ..
-        } = event
+        } = &event.event
         {
             tracing::info!("Found permission request");
 
@@ -227,7 +227,7 @@ async fn e2e_permission_request_cancelled() -> Result<()> {
         if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
             agent_permission_request,
             ..
-        } = event
+        } = &event.event
         {
             tracing::info!("Found permission request");
 
@@ -289,7 +289,7 @@ async fn e2e_permission_options_parsing() -> Result<()> {
         if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
             agent_permission_request,
             ..
-        } = event
+        } = &event.event
         {
             tracing::info!("Found permission request");
 

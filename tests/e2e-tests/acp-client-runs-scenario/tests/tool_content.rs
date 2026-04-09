@@ -66,11 +66,12 @@ async fn e2e_tool_content_text() -> Result<()> {
     }
 
     // Verify that the scenario has a tool use
-    let has_tool_use = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_use = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     assert!(has_tool_use, "Expected tool use in scenario");
 
@@ -113,17 +114,18 @@ async fn e2e_tool_content_diff() -> Result<()> {
     }
 
     // Verify that the scenario has agentEdits
-    let has_edits = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentEdits { .. }));
+    let has_edits = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentEdits { .. }
+        )
+    });
 
     assert!(has_edits, "Expected agentEdits in scenario");
 
     // Extract the expected diff information
     for event in matcher.scenario().timeline.iter() {
-        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &event.event {
             let specs: Vec<FileEditSpec> = match agent_edits {
                 AgentEditsData::Extended(ext) => ext.files.clone(),
                 AgentEditsData::Simple(simple) => vec![FileEditSpec {
@@ -187,7 +189,7 @@ async fn e2e_tool_content_terminal() -> Result<()> {
 
     // Verify that the scenario has tool execution
     let has_execution = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.tool_execution.is_some()
         } else {
             false
@@ -240,7 +242,7 @@ async fn e2e_tool_location_file_line() -> Result<()> {
 
     // Verify that the scenario has tool use with location (line number in args)
     let has_location = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.args.contains_key("line")
         } else {
             false
@@ -293,17 +295,18 @@ async fn e2e_agent_edits_to_diff() -> Result<()> {
     }
 
     // Verify that the scenario has agentEdits
-    let has_edits = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentEdits { .. }));
+    let has_edits = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentEdits { .. }
+        )
+    });
 
     assert!(has_edits, "Expected agentEdits in realistic scenario");
 
     // Log the expected diff stats from agentEdits
     for event in matcher.scenario().timeline.iter() {
-        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &event.event {
             let specs: Vec<FileEditSpec> = match agent_edits {
                 AgentEditsData::Extended(ext) => ext.files.clone(),
                 AgentEditsData::Simple(simple) => vec![FileEditSpec {
@@ -425,7 +428,7 @@ fn test_agent_edits_in_scenario() {
     // Verify agentEdits is present in the timeline and extract file specs
     let mut all_specs: Vec<FileEditSpec> = Vec::new();
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentEdits { agent_edits, .. } = &event.event {
             let specs: Vec<FileEditSpec> = match agent_edits {
                 AgentEditsData::Extended(ext) => ext.files.clone(),
                 AgentEditsData::Simple(simple) => vec![FileEditSpec {

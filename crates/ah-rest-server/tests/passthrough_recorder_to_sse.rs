@@ -45,7 +45,9 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::dependencies::TaskController;
 use ah_rest_server::models::{InMemorySessionStore, SessionStore};
-use ah_rest_server::{Server, ServerConfig, config::AcpConfig, state::AppState};
+use ah_rest_server::{
+    Server, ServerConfig, config::AcpConfig, fleet_assignment::DynamicHostRegistry, state::AppState,
+};
 use common::test_controller::TestTaskController;
 use reqwest::Client;
 use tokio::task::JoinHandle;
@@ -100,6 +102,8 @@ impl PassthroughRecorderTestHarness {
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,
             starting_point_provider: None,
+            host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+            server_port: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

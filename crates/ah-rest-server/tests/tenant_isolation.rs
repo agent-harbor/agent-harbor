@@ -623,6 +623,7 @@ fn test_enrollment_record_includes_tenant() {
         os: OperatingSystem::Linux,
         tags: vec![],
         transports: TransportMethod::preference_order(),
+        workspace_dir: None,
     };
 
     // Test with explicit tenant

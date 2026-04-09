@@ -20,17 +20,19 @@
 
 use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
-use crate::fleet_assignment::{FleetAssignmentError, HostRegistry, MockHostRegistry, assign_fleet};
+use crate::fleet_assignment::{FleetAssignmentError, assign_fleet};
 use crate::state::AppState;
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_core::task_executor::TaskExecutor as _;
+use ah_domain_types::AgentSoftware;
 use ah_local_db::{
     CreateTaskParams, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
-    CreateTaskResponse, FleetAssignment, LongHorizonTaskListResponse, LongHorizonTaskResponse,
-    PauseTaskRequest, ResumeTaskRequest, SessionStatus, TaskControlResponse,
-    TaskExecutorEngineConfig, TaskFilterQuery, TaskLinks, TaskSessionsResponse,
+    CreateTaskResponse, FleetAssignment, LlmApiStyle, LlmProviderConfig,
+    LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest, ResumeTaskRequest,
+    SessionStatus, TaskControlResponse, TaskDiffResponse, TaskExecutorEngineConfig,
+    TaskFilterQuery, TaskLinks, TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
@@ -136,20 +138,13 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
 // Fleet Host Registry
 // =============================================================================
 
-/// Get or create a host registry for fleet assignment.
+/// Get the host registry from AppState for fleet assignment.
 ///
-/// In production, this would query the executor registry service for available
-/// hosts. For now, we use a mock registry that provides a standard multi-OS
-/// setup for testing. This can be replaced with a real registry when the
-/// executor enrollment service is available.
-fn get_host_registry(_state: &AppState) -> Box<dyn HostRegistry> {
-    // TODO: Replace with real executor registry from AppState when available.
-    // The executor registry would track enrolled execution hosts with their
-    // OS, availability status, and capabilities.
-    //
-    // For now, use a mock registry with a standard multi-OS setup.
-    // This allows the fleet assignment code path to be exercised in tests.
-    Box::new(MockHostRegistry::standard_multi_os())
+/// Returns a reference to the dynamic host registry, which is pre-populated
+/// with standard multi-OS hosts by default and can be updated at runtime
+/// via register/unregister calls (e.g., from QUIC enrollment or E2E tests).
+fn get_host_registry(state: &AppState) -> &dyn crate::fleet_assignment::HostRegistry {
+    state.host_registry.as_ref()
 }
 
 // =============================================================================
@@ -186,8 +181,55 @@ fn get_host_registry(_state: &AppState) -> Box<dyn HostRegistry> {
 pub async fn create_task(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
-    Json(request): Json<CreateTaskRequest>,
+    body_bytes: axum::body::Bytes,
 ) -> ServerResult<Json<CreateTaskResponse>> {
+    // Debug: log raw request body before deserialization
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    tracing::debug!(
+        raw_body_len = body_str.len(),
+        "Raw task creation request body"
+    );
+    if body_str.contains("acpStdioLaunchCommand") {
+        tracing::info!("Request body contains acpStdioLaunchCommand");
+    } else {
+        tracing::debug!("Request body does NOT contain acpStdioLaunchCommand");
+    }
+    let request: CreateTaskRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
+        tracing::error!(error = %e, body = %body_str.chars().take(500).collect::<String>(), "Failed to deserialize CreateTaskRequest");
+        ServerError::BadRequest(format!("Invalid request body: {e}"))
+    })?;
+    // Debug: log agent details for E2E test debugging
+    for (i, agent) in request.agents.iter().enumerate() {
+        tracing::debug!(
+            agent_idx = i,
+            software = ?agent.agent.software,
+            model = %agent.model,
+            has_acp_cmd = agent.acp_stdio_launch_command.is_some(),
+            acp_cmd = ?agent.acp_stdio_launch_command,
+            agent_json = %serde_json::to_string(agent).unwrap_or_default(),
+            "Task request agent config"
+        );
+    }
+
+    // Inject default LLM provider if not specified in request
+    let mut request = request;
+    if request.llm_provider.is_none() {
+        if let Some(ref default_url) = state.config.execution.default_llm_provider_url {
+            tracing::info!(
+                default_llm_provider_url = %default_url,
+                "Injecting default LLM provider URL into task request"
+            );
+            request.llm_provider = Some(LlmProviderConfig {
+                api_style: LlmApiStyle::Anthropic,
+                base_url: default_url
+                    .parse()
+                    .expect("default-llm-provider-url must be a valid URL"),
+                api_key: "default-key".to_string(),
+                model: None,
+            });
+        }
+    }
+
     // Validate prompt is not empty
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -224,7 +266,7 @@ pub async fn create_task(
         let registry = get_host_registry(&state);
 
         // Perform fleet assignment
-        let assignment = assign_fleet(fleet_config, &*registry).map_err(|e| {
+        let assignment = assign_fleet(fleet_config, registry).map_err(|e| {
             tracing::warn!(
                 error = %e,
                 fleet_mode = ?fleet_config.mode,
@@ -302,28 +344,107 @@ pub async fn create_task(
             })?
         }
         TaskExecutorEngineConfig::AgentHarbor => {
-            // Agent-harbor executor: Create a single session with the start-up agent.
-            // The start-up agent analyzes the task and selects the execution strategy.
-            // We use an ACP agent type as the startup agent is a TypeScript-based agent
-            // that communicates via ACP.
-            let startup_agent = AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Acp,
-                    version: "latest".to_string(),
-                },
-                model: "startup-agent".to_string(),
-                count: 1,
-                settings: Default::default(),
-                display_name: Some("Startup Agent".to_string()),
-                acp_stdio_launch_command: None, // Loop driver will configure this
-            };
+            // Agent-harbor executor: Enrich the prompt with semantic search results
+            // and agent memory, then spawn the loop driver in a background task.
+            // The loop driver will create its own sessions via the REST API, so
+            // we return an empty session_ids list — the client should use the task_id
+            // to discover sessions as they are created.
 
-            // Create a modified request with the startup agent
-            let startup_request = CreateTaskRequest {
-                agents: vec![startup_agent],
-                ..request.clone()
-            };
+            let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
+            // Step 1: Query semantic index for relevant specs
+            let semantic_results =
+                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
+                    .await;
+
+            // Step 2: Load agent memory files
+            let memory_files =
+                super::manager_agent::load_memory_files(std::path::Path::new(&workspace_path));
+
+            // Step 3: Build enriched manager agent prompt
+            let manager_prompt = super::manager_agent::build_manager_prompt(
+                &workspace_path,
+                &request.prompt,
+                &semantic_results,
+                &memory_files,
+            );
+
+            tracing::info!(
+                semantic_hits = semantic_results.len(),
+                memory_files = memory_files.len(),
+                prompt_len = manager_prompt.len(),
+                "Built enriched manager prompt for AgentHarbor executor"
+            );
+
+            // Determine server port: prefer AppState, fall back to AH_SERVER_PORT env var.
+            let server_port: Option<u16> = state
+                .server_port
+                .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+
+            // NOTE: The enriched manager_prompt will be used when we wire the
+            // manager agent as a separate ACP session (before the loop driver).
+            // For now, pass the original user prompt to the loop driver, which
+            // still runs its own startup phase.
+            // TODO: Run manager agent ACP session with manager_prompt, read
+            // strategy decision, then launch loop driver with --skip-startup.
+            let _ = &manager_prompt; // suppress unused warning
+
+            let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
+                .working_dir(PathBuf::from(&workspace_path))
+                .task_prompt(request.prompt.clone())
+                .agent(AgentSoftware::Acp)
+                .non_interactive(true);
+
+            if let Some(port) = server_port {
+                executor_config = executor_config.server_port(port);
+            }
+
+            if let Some(ref llm) = request.llm_provider {
+                executor_config = executor_config.llm_provider(llm.clone());
+            }
+
+            // Forward the ACP agent command from the first agent config, if present.
+            if let Some(acp_cmd) =
+                request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
+            {
+                executor_config = executor_config.acp_agent_cmd(acp_cmd.to_command_string());
+            }
+
+            let executor_config = executor_config.build().map_err(|e| {
+                ServerError::Internal(format!("Failed to build executor config: {e}"))
+            })?;
+
+            let executor = ah_core::task_executor::AgentHarborExecutor::new(
+                &ah_domain_types::NodejsInterpreter::Auto,
+                server_port,
+            )
+            .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
+
+            let task_id_for_bg = task_id.clone();
+            tokio::spawn(async move {
+                match executor.execute(executor_config).await {
+                    Ok(output) => {
+                        tracing::info!(
+                            task_id = %task_id_for_bg,
+                            exit_code = output.exit_code,
+                            "AgentHarbor executor completed"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            task_id = %task_id_for_bg,
+                            error = %e,
+                            "AgentHarbor executor failed"
+                        );
+                    }
+                }
+            });
+
+            // Create a startup session in the session store so SSE subscribers can
+            // connect immediately. Use in_place mode to avoid workspace provisioning
+            // (the AgentHarbor executor manages its own workspace).
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
             state.session_store.create_session(&startup_request).await.map_err(|e| {
                 tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
                 ServerError::Internal(format!("Failed to create startup session: {}", e))
@@ -412,6 +533,7 @@ pub async fn create_task(
     );
 
     Ok(Json(CreateTaskResponse {
+        task_id: task_id.clone(),
         session_ids,
         status: SessionStatus::Queued,
         links: TaskLinks {
@@ -508,4 +630,132 @@ pub async fn get_task_sessions(
     Err(ServerError::NotImplemented(
         "Task sessions are now managed by the loop driver.".to_string(),
     ))
+}
+
+// =============================================================================
+// Task Diff Endpoint
+// =============================================================================
+
+/// Get the accumulated git diff for a task's workspace.
+///
+/// `GET /api/v1/tasks/{id}/diff`
+///
+/// Looks up the task by ID to find its workspace path, then runs git commands
+/// to produce a unified diff of all changes (tracked and untracked) relative
+/// to HEAD. This captures every file written by agents during task execution.
+pub async fn get_task_diff(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<TaskDiffResponse>> {
+    tracing::debug!(task_id = %task_id, "Fetching task diff");
+
+    // 1. Look up the task to get its workspace_path
+    let task_store = ah_local_db::TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_id_typed = ah_local_db::TaskId(task_id.clone());
+    let task = task_store
+        .get(&task_id_typed)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    let workspace_path = task.workspace_path.ok_or_else(|| {
+        ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
+    })?;
+
+    let workspace_dir = FilePath::new(&workspace_path);
+    if !workspace_dir.is_dir() {
+        return Err(ServerError::BadRequest(format!(
+            "Workspace path '{}' does not exist or is not a directory",
+            workspace_path
+        )));
+    }
+
+    // 2. Get untracked files
+    let untracked_output = tokio::process::Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git ls-files: {e}")))?;
+
+    let untracked_files: Vec<String> = String::from_utf8_lossy(&untracked_output.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+
+    // 3. Stage all files (including untracked) so we can diff them
+    //    We use `git add -N` (intent-to-add) so untracked files appear in diff
+    //    without actually staging their content.
+    if !untracked_files.is_empty() {
+        let _ = tokio::process::Command::new("git")
+            .args(["add", "-N", "."])
+            .current_dir(&workspace_path)
+            .output()
+            .await;
+    }
+
+    // 4. Run `git diff HEAD` for the full unified diff
+    let diff_output = tokio::process::Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git diff: {e}")))?;
+
+    let diff = String::from_utf8_lossy(&diff_output.stdout).to_string();
+
+    // 5. Run `git diff --stat HEAD` for the summary
+    let stat_output = tokio::process::Command::new("git")
+        .args(["diff", "--stat", "HEAD"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git diff --stat: {e}")))?;
+
+    let stat = String::from_utf8_lossy(&stat_output.stdout).to_string();
+
+    // 6. Run `git diff --numstat HEAD` to get precise line counts
+    let numstat_output = tokio::process::Command::new("git")
+        .args(["diff", "--numstat", "HEAD"])
+        .current_dir(&workspace_path)
+        .output()
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to run git diff --numstat: {e}")))?;
+
+    let numstat = String::from_utf8_lossy(&numstat_output.stdout);
+    let mut files_changed: usize = 0;
+    let mut lines_added: usize = 0;
+    let mut lines_removed: usize = 0;
+
+    for line in numstat.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            files_changed += 1;
+            // Binary files show "-" instead of numbers
+            lines_added += parts[0].parse::<usize>().unwrap_or(0);
+            lines_removed += parts[1].parse::<usize>().unwrap_or(0);
+        }
+    }
+
+    tracing::debug!(
+        task_id = %task_id,
+        files_changed,
+        lines_added,
+        lines_removed,
+        untracked = untracked_files.len(),
+        "Task diff computed"
+    );
+
+    Ok(Json(TaskDiffResponse {
+        task_id,
+        workspace_path,
+        diff,
+        stat,
+        files_changed,
+        lines_added,
+        lines_removed,
+        untracked_files,
+    }))
 }

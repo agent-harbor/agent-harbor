@@ -116,11 +116,10 @@ async fn e2e_simple_text_response_long() -> Result<()> {
     // The scenario has 2 assistant chunks that should be reassembled
     assert!(
         !matcher.accumulated_response().is_empty()
-            || matcher
-                .scenario()
-                .timeline
-                .iter()
-                .any(|e| matches!(e, ah_scenario_format::TimelineEvent::LlmResponse { .. })),
+            || matcher.scenario().timeline.iter().any(|e| matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::LlmResponse { .. }
+            )),
         "Expected LLM response in timeline"
     );
 
@@ -155,11 +154,12 @@ async fn e2e_simple_text_response_unicode() -> Result<()> {
     tracing::info!("Scenario processing complete");
 
     // The unicode scenario should contain emoji and international characters
-    let has_llm_response = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::LlmResponse { .. }));
+    let has_llm_response = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::LlmResponse { .. }
+        )
+    });
 
     assert!(
         has_llm_response,
@@ -189,7 +189,7 @@ async fn e2e_prompt_response_stop_reason_end_turn() -> Result<()> {
 
     // Verify that the scenario has an expectedResponse with end_turn stop reason
     let has_expected_response = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 input
                     .expected_response

@@ -1,0 +1,65 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Full-loop E2E scenario for unified-e2e test.
+#
+# Single-role (implementation) scenario that:
+# 1. Creates a file via Write tool
+# 2. Runs a Bash command to create a second file
+# 3. Returns a completion response
+#
+# Used by mock-agent --scenario to replay deterministic tool execution
+# through the REST API -> ACP -> mock-agent pipeline.
+
+name: Unified E2E Full Loop
+description: Single-role scenario testing file creation and command execution end-to-end
+tags: [e2e, unified, full-loop]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create greeting.txt and run echo to make status.txt'
+        expectedResponse:
+          sessionId: 'unified-e2e-full-loop'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'unified-e2e-full-loop'
+
+  # Step 1: Write greeting.txt via agentEdits (triggers write_text_file ACP call)
+  - agentEdits:
+      files:
+        - path: 'greeting.txt'
+          content: |
+            Hello from the unified E2E test!
+            This file was created by mock-agent.
+          linesAdded: 2
+          linesRemoved: 0
+
+  # Step 2: Run a Bash command to create status.txt via runCmd tool
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: unified-bash-status
+      args:
+        cmd: 'echo "done" > status.txt'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Command executed successfully'
+      status: ok
+
+  # Step 3: Completion response
+  - llmResponse:
+      - assistant:
+          - relativeTime: 300
+            content: 'Created greeting.txt and status.txt. Task complete.'
+
+expect:
+  stopReason: end_turn

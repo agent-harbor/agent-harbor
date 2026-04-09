@@ -150,6 +150,13 @@ pub struct ExecutionConfig {
 
     /// Enable filesystem snapshot support (ZFS, Btrfs, etc.)
     pub fs_snapshots_enabled: bool,
+
+    /// Default LLM provider URL for all spawned agents.
+    ///
+    /// When set, tasks without an explicit `llmProvider` will use this URL
+    /// as their LLM provider base URL. This is primarily used in E2E tests
+    /// to route all agents through the `LlmMockServer`.
+    pub default_llm_provider_url: Option<String>,
 }
 
 impl Default for ExecutionConfig {
@@ -162,6 +169,7 @@ impl Default for ExecutionConfig {
             default_working_copy_mode: None,
             sandbox_enabled: true,
             fs_snapshots_enabled: true,
+            default_llm_provider_url: None,
         }
     }
 }
@@ -436,6 +444,9 @@ pub struct TomlExecutionConfig {
 
     /// Enable filesystem snapshots
     pub fs_snapshots_enabled: Option<bool>,
+
+    /// Default LLM provider URL
+    pub default_llm_provider_url: Option<String>,
 }
 
 /// ACP section of TOML config
@@ -547,6 +558,10 @@ impl ServerConfig {
 
         if let Some(snapshots) = toml.execution.fs_snapshots_enabled {
             config.execution.fs_snapshots_enabled = snapshots;
+        }
+
+        if let Some(ref url) = toml.execution.default_llm_provider_url {
+            config.execution.default_llm_provider_url = Some(url.clone());
         }
 
         // Merge ACP config

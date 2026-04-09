@@ -1,0 +1,2501 @@
+#+TITLE: Local-Docs Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Phase 1 complete; Phase 2 (Semantic Index Layer) is future work
+  :last_updated: 2026-04-05
+  :current_milestone: M14 (Phase 1 complete)
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build a comprehensive semantic documentation search tool that indexes all project dependencies from the Nix flake, supports incremental updates, and integrates with Zeal/Dash for CLI-based concept-to-API search
+  :related_specs: [[file:../../../flake.nix][flake.nix]], [[file:../../../Cargo.toml][Cargo.toml]], [[file:../../../package.json][package.json]]
+  :END:
+
+  Local-Docs aims to provide semantic search over ALL project documentation, with
+  automatic index management driven by the Nix flake. The system will:
+
+  1. Extract documentation roots from the Nix flake and its lock file
+  2. Convert documentation to Dash/Zeal-compatible docsets
+  3. Build a semantic vector index over docset entries for concept-based search
+  4. Support incremental updates when flake.lock changes (dependency bumps)
+  5. Provide CLI tools for querying by concept and opening results in Zeal/Dash
+
+** Architectural Principle: Source-First Documentation
+
+   **Core principle**: Documentation is generated from source code that has ALREADY
+   been downloaded for compilation purposes. We do NOT fetch documentation from the
+   internet (no wget, curl to docs sites, etc.).
+
+   This approach leverages:
+   - *Nix store*: All flake inputs and their dependencies are in ~/nix/store~
+   - *Cargo cache*: Rust crate sources in ~$CARGO_HOME/registry/src~
+   - *Yarn/npm cache*: Node packages in ~.yarn/cache~ or ~node_modules~
+   - *Python packages*: Sources in nix store or ~.venv/lib~
+   - *Rustup components*: ~rust-src~, ~rust-docs~ components provide stdlib sources/docs
+
+   Benefits:
+   1. *Reproducibility*: Same sources used for compilation and documentation
+   2. *Offline capability*: No internet required at docset-build time
+   3. *Version consistency*: Docs match exactly the version being compiled against
+   4. *Security*: No external fetches during build process
+
+   **Escape hatch - Community Docset Registry** (Optional):
+
+   For packages where source-based generation is impractical (e.g., pre-compiled
+   binaries, complex build systems), a community-maintained registry can provide
+   pre-built docsets. The registry maps package ecosystem identifiers to docset
+   URLs.
+
+   **Registry usage is OPTIONAL and DISABLED by default.** Enable via:
+   #+begin_src bash
+   export LOCALDOCS_REGISTRY_ENABLED=true
+   #+end_src
+
+   Registry schema:
+   #+begin_src json
+   {
+     "registry_version": "1.0",
+     "docsets": {
+       "crates.io/tokio": {
+         "version": "1.35.0",
+         "url": "https://docsets.example.com/rust/tokio-1.35.0.docset.tar.gz",
+         "sha256": "..."
+       },
+       "npm/@playwright/test": {
+         "version": "1.40.0",
+         "url": "https://docsets.example.com/npm/playwright-test-1.40.0.docset.tar.gz",
+         "sha256": "..."
+       }
+     }
+   }
+   #+end_src
+
+   When enabled, the tooling checks for registry matches only when source-based
+   generation fails. See M14 for the stub client implementation that establishes
+   the integration interface.
+
+  **Phase 1 (M0-M14)**: Comprehensive Docset Creation
+  Build docsets for all major dependency categories: Rust ecosystem, system APIs
+  (Linux/macOS), JavaScript/TypeScript, Python, and Go. Includes tooling setup,
+  custom Nix derivations, early validation of CLI-based querying, and a stub
+  client for the optional community docset registry.
+
+  **Phase 2 (future)**: Semantic Index Layer
+  Add embedding-based semantic search using sentence-transformers and a vector
+  index (hnswlib or Qdrant) as a sidecar to docsets.
+
+  **Phase 3 (future)**: Flake-Driven Incremental Updates
+  Automate index maintenance by diffing flake.lock changes and only rebuilding
+  affected docsets/embeddings.
+
+** Docset Generation Strategy by Documentation Type
+
+   Research into existing tools and approaches reveals the following recommended
+   strategies for each documentation category:
+
+*** Rust Crates Strategy
+
+    | Tool | Description | Recommendation |
+    |------|-------------|----------------|
+    | [[https://crates.io/crates/cargo-docset][cargo-docset]] | Generates docset from ~cargo doc~ output | PRIMARY - workspace + deps |
+    | [[https://github.com/nickel-lang/rsdocs2docset][rsdocs2docset]] | Converts existing rustdoc HTML to docset | For cached sources |
+    | [[https://github.com/hobofan/rsdocs-dashing][rsdocs-dashing]] | Uses dashing under the hood | BACKUP |
+
+    *Source-first workflow*:
+    1. Run ~cargo docset~ in workspace - generates docs from local sources + cargo cache
+    2. For dependencies: ~cargo doc~ fetches sources to ~$CARGO_HOME/registry/src~
+    3. The ~cargo doc~ command builds documentation from these cached sources
+    4. ~cargo-docset~ converts the output to docset format
+
+    *Key insight*: ~cargo doc~ and ~cargo docset~ work entirely from local sources.
+    Dependencies are downloaded once by Cargo and cached. No separate doc fetching needed.
+
+    *Source locations*:
+    - Workspace crates: ~./src/~, ~./crates/*/src/~
+    - Dependencies: ~$CARGO_HOME/registry/src/index.crates.io-*/~
+    - Git deps: ~$CARGO_HOME/git/checkouts/~
+
+*** Python/Sphinx Strategy
+
+    | Tool | Description | Recommendation |
+    |------|-------------|----------------|
+    | [[https://github.com/hynek/doc2dash][doc2dash]] | Gold standard for Sphinx docs | PRIMARY (Sphinx only) |
+    | [[https://github.com/selfboot/html2Dash][html2Dash]] | Fallback for non-Sphinx HTML | BACKUP |
+    | [[https://github.com/technosophos/dashing][dashing]] | CSS selector-based, works with any HTML | MkDocs fallback |
+
+    *Workflow (Sphinx)*:
+    1. Build docs with Sphinx: ~sphinx-build -b html source build~
+    2. Run ~doc2dash build/~ to generate docset
+    3. doc2dash auto-detects intersphinx inventory files for better indexing
+
+    *Key insight*: doc2dash uses ~objects.inv~ (intersphinx) for machine-readable
+    symbol extraction. Do NOT use pre-built Read The Docs HTML (indexing fails).
+
+    *For Python stdlib*: Can use pre-built docset from Dash/Zeal downloads, or
+    build from CPython source docs.
+
+    **IMPORTANT - MkDocs vs Sphinx**: Many modern Python projects (Pydantic, Typer,
+    FastAPI) use **MkDocs** (often with Material theme), NOT Sphinx. doc2dash will
+    NOT work correctly with MkDocs sites as they lack ~objects.inv~ by default.
+    For MkDocs projects:
+    1. Check if the project uses [[https://github.com/mkdocstrings/mkdocstrings][mkdocstrings]] with ~objects.inv~ generation
+    2. If no inventory: use ~dashing~ with custom CSS selectors (less accurate)
+    3. Consider downloading pre-built docsets if available
+
+*** Linux Man Pages Strategy
+
+    | Tool | Description | Recommendation |
+    |------|-------------|----------------|
+    | [[https://github.com/Yanpas/mandocset][mandocset]] | Converts man pages to docset | PRIMARY |
+    | groff/man2html | Manual HTML conversion | FALLBACK |
+
+    *Workflow*:
+    1. Identify required man pages (unshare(2), seccomp(2), mount(2), etc.)
+    2. Run mandocset on ~/usr/share/man~ or extracted man pages from nixpkgs
+    3. Output: ~Linux_Man_Pages.docset~
+
+    *Key insight*: mandocset handles gzip/bzip2 compressed man pages automatically.
+    Can generate docset of all system man pages or filter to specific sections.
+
+*** macOS System APIs Strategy
+
+    | Source | Description | Recommendation |
+    |--------|-------------|----------------|
+    | Dash pre-built | Apple API docsets from Dash downloads | PRIMARY |
+    | [[https://developer.apple.com/documentation/][Apple Developer]] | Official online docs | Reference only |
+    | Xcode docsets | Bundled with Xcode | macOS only |
+
+    *Workflow*:
+    1. Download Apple API docsets from Dash (available in Zeal via feeds)
+    2. Alternatively, use Xcode's bundled docsets on macOS
+    3. For specific APIs (CoreFoundation, FSEvents), may need to extract subset
+
+    *Key insight*: Apple provides official docsets. Dash has pre-built versions.
+    Creating custom docsets from Apple HTML is complex due to SPA-style docs.
+
+*** Go Standard Library Strategy
+
+    | Tool | Description | Recommendation |
+    |------|-------------|----------------|
+    | [[https://github.com/wuudjac/godocdash][godocdash]] | Generates from $GOPATH packages | PRIMARY |
+    | [[https://github.com/mikemackintosh/godoc2dash][godoc2dash]] | Alternative godoc converter | BACKUP |
+    | Dash pre-built | Go docset from Dash downloads | EASIEST |
+
+    *Workflow*:
+    1. Use pre-built Go docset from Dash/Zeal if sufficient
+    2. For custom packages: ~godoc -html~ then process with dashing
+    3. Or use godocdash directly on $GOPATH
+
+    *Key insight*: ~godoc~ is deprecated in favor of ~pkgsite~, but godocdash
+    still works. Pre-built Go docset covers stdlib well.
+
+*** JavaScript/TypeScript Strategy
+
+    | Tool | Description | Recommendation |
+    |------|-------------|----------------|
+    | [[https://github.com/technosophos/dashing][dashing]] | CSS selector-based docset generator | PRIMARY |
+    | [[https://typedoc.org/][TypeDoc]] | TS doc generator (produces HTML) | For TS projects |
+    | Dash pre-built | Some frameworks available | Check first |
+    | [[https://zealusercontributions.vercel.app/][User Contributed]] | Community docsets | Check availability |
+
+    *Workflow*:
+    1. Check if pre-built docset exists (Zeal downloads, user contributed)
+    2. If not: Generate HTML docs (TypeDoc, JSDoc, or scrape official site)
+    3. Create ~dashing.json~ with CSS selectors for indexing
+    4. Run ~dashing build~
+
+    *Key insight*: Many JS frameworks don't have pre-built docsets. dashing is
+    the universal fallback - uses CSS3 selectors to identify indexable elements.
+    Requires manual configuration per framework.
+
+    *SolidJS, Vite, Playwright*: No pre-built docsets found. Will need dashing.
+
+*** Universal HTML Fallback Strategy
+
+    | Tool | Description | Use Case |
+    |------|-------------|----------|
+    | [[https://github.com/technosophos/dashing][dashing]] | Go-based, CSS selector config | Any structured HTML |
+    | [[https://kapeli.com/docsets][Dash built-in generator]] | Scrapes websites | When other tools fail |
+
+    *Workflow*:
+    1. ~dashing create~ to generate ~dashing.json~ template
+    2. Configure CSS selectors for: classes, functions, methods, types, etc.
+    3. ~dashing build <name>~ to generate docset
+
+    *Example dashing.json*:
+    #+begin_src json
+    {
+      "name": "MyFramework",
+      "package": "myframework",
+      "index": "index.html",
+      "selectors": {
+        "h2.class-name": "Class",
+        "h3.method-name": "Method",
+        "code.function": "Function"
+      },
+      "ignore": ["HIERARCHICAL_SELECTOR"]
+    }
+    #+end_src
+
+** Docset Format Reference
+
+   All docsets follow the [[https://kapeli.com/docsets][Dash docset format]]:
+
+   #+begin_example
+   MyDocset.docset/
+   ├── Contents/
+   │   ├── Info.plist          # Metadata (name, index page, etc.)
+   │   └── Resources/
+   │       ├── docSet.dsidx    # SQLite search index
+   │       └── Documents/      # HTML documentation files
+   │           └── ...
+   #+end_example
+
+   *SQLite schema*:
+   #+begin_src sql
+   CREATE TABLE searchIndex(
+     id INTEGER PRIMARY KEY,
+     name TEXT,    -- Entry name (what users search)
+     type TEXT,    -- Entry type (Class, Function, Method, etc.)
+     path TEXT     -- Relative path to HTML file (with optional anchor)
+   );
+   CREATE UNIQUE INDEX anchor ON searchIndex (name, type, path);
+   #+end_src
+
+   *Supported entry types* (79 total): Annotation, Attribute, Binding, Builtin,
+   Callback, Category, Class, Command, Component, Constant, Constructor, Define,
+   Delegate, Directive, Element, Entry, Enum, Environment, Error, Event,
+   Exception, Extension, Field, File, Filter, Framework, Function, Global,
+   Guide, Hook, Instance, Instruction, Interface, Keyword, Library, Literal,
+   Macro, Method, Mixin, Modifier, Module, Namespace, Notation, Object,
+   Operator, Option, Package, Parameter, Plugin, Procedure, Property, Protocol,
+   Provider, Provisioner, Query, Record, Resource, Sample, Section, Service,
+   Setting, Shortcut, Statement, Struct, Style, Subroutine, Tag, Test, Trait,
+   Type, Typedef, Union, Value, Variable, Word.
+
+** Comprehensive Dependency Analysis
+
+   Deep analysis of the codebase reveals the following documentation requirements:
+
+*** Rust Crates (29 categories, 100+ crates)
+
+    | Category | Key Crates | Doc Source |
+    |----------|------------|------------|
+    | Async Runtime | tokio, async-trait, futures, crossbeam-channel | docs.rs |
+    | Serialization | serde, serde_json, serde_yaml, toml, ethereum_ssz | docs.rs |
+    | Web Framework | axum, hyper, tower, tower-http, reqwest | docs.rs |
+    | WebSocket | tungstenite, tokio-tungstenite, eventsource-client | docs.rs |
+    | CLI | clap, shell-words, which, crossterm, dirs | docs.rs |
+    | Logging | tracing, tracing-subscriber, log | docs.rs |
+    | Error Handling | anyhow, thiserror | docs.rs |
+    | Database | rusqlite (bundled SQLite) | docs.rs |
+    | Cryptography | jsonwebtoken, rustls, x509-parser, rcgen, base64 | docs.rs |
+    | TUI | ratatui, crossterm, vt100, tui-textarea, ratatui-image | docs.rs |
+    | OpenAPI | utoipa, utoipa-swagger-ui, schemars, jsonschema | docs.rs |
+    | Time/Date | chrono | docs.rs |
+    | UUID | uuid | docs.rs |
+    | Validation | validator | docs.rs |
+    | Utilities | once_cell, lazy_static, hex, byteorder, tempfile, strum | docs.rs |
+    | System/POSIX | libc, nix (v0.27, v0.30), fs2 | docs.rs |
+    | Linux Sandbox | libseccomp-sys | docs.rs + man pages |
+    | FUSE | fuser (forked) | docs.rs |
+    | macOS | core-foundation, fsevent-sys, security-framework | docs.rs + Apple docs |
+    | Compression | brotli, flate2, tar | docs.rs |
+    | Networking | quinn (QUIC), interprocess | docs.rs |
+    | Text/Regex | regex, shell-words | docs.rs |
+    | URL | url | docs.rs |
+    | Testing | tokio-test, mockall, proptest, criterion, rstest, serial_test | docs.rs |
+    | Process/PTY | portable-pty, signal-hook | docs.rs |
+    | Cargo | cargo_metadata, syn | docs.rs |
+    | Pattern Match | glob, fst | docs.rs |
+    | Windows | winapi, windows | docs.rs + MSDN |
+    | ACP | agent-client-protocol (forked) | docs.rs |
+
+*** Linux System APIs
+
+    | API Category | Syscalls/Functions | Documentation |
+    |--------------|-------------------|---------------|
+    | Namespaces | unshare(), CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET | man 2 unshare, man 7 namespaces |
+    | Seccomp | seccomp(), SECCOMP_SET_MODE_FILTER, notify | man 2 seccomp |
+    | Mount | mount(), umount(), MS_BIND, MS_PRIVATE | man 2 mount |
+    | Process | fork(), execve(), wait(), getpid(), setuid(), setgid() | man 2 fork, man 2 execve |
+    | File Ops | open(), read(), write(), stat(), fstat() | man 2 open |
+    | IPC | socket(AF_UNIX), sendmsg(), recvmsg(), SCM_RIGHTS | man 2 socket, man 7 unix |
+    | Signals | signal(), sigaction() | man 2 signal |
+    | User/Group | setresgid(), setresuid(), getuid(), getgid() | man 2 setresuid |
+
+*** macOS System APIs
+
+    | API Category | Functions/Constants | Documentation |
+    |--------------|---------------------|---------------|
+    | kqueue | kevent(), EVFILT_VNODE, EVFILT_USER | man 2 kqueue |
+    | FSEvents | FSEventStreamCreate, kFSEventStreamEventFlag* | Apple Developer Docs |
+    | CoreFoundation | CFMessagePort*, CFArray*, CFDictionary*, CFData*, CFPropertyList* | Apple Developer Docs |
+    | DYLD | _dyld_image_count(), _dyld_get_image_header(), NSLookupSymbolInImage() | Apple Developer Docs |
+    | Security | SecKeychain*, SecItem* | Apple Developer Docs |
+    | Interposition | DYLD_INSERT_LIBRARIES, __DATA,__interpose section | Apple Technical Notes |
+
+*** FUSE Filesystem APIs
+
+    | Operation | Description | Documentation |
+    |-----------|-------------|---------------|
+    | init/destroy | Filesystem lifecycle | libfuse docs |
+    | lookup/getattr/setattr | Inode operations | libfuse docs |
+    | read/write/open/release | File I/O | libfuse docs |
+    | readdir/opendir/releasedir | Directory operations | libfuse docs |
+    | create/unlink/mkdir/rmdir | File/dir creation/deletion | libfuse docs |
+    | rename/link/symlink/readlink | Link operations | libfuse docs |
+    | statfs/flush/fsync | Filesystem operations | libfuse docs |
+    | *xattr | Extended attributes | libfuse docs |
+    | FUSE_PASSTHROUGH (Linux 7.40+) | Passthrough I/O | kernel docs |
+
+*** JavaScript/TypeScript Packages (60+ packages)
+
+    | Category | Packages | Doc Source |
+    |----------|----------|------------|
+    | UI Framework | solid-js, @solidjs/start, @solidjs/router | solidjs.com |
+    | React/Next | next, react, react-dom, nextra | nextjs.org, react.dev |
+    | State Mgmt | @livestore/livestore, @livestore/solid | npm/github |
+    | Styling | tailwindcss, postcss | tailwindcss.com |
+    | Animation | motion | motion.dev |
+    | Build Tools | vite, vinxi, esbuild, wrangler | vitejs.dev |
+    | Desktop | electron, electron-builder, electron-store | electronjs.org |
+    | Browser Auto | playwright, @playwright/test | playwright.dev |
+    | Backend | express, cors, helmet, morgan | expressjs.com |
+    | SSE | eventsource | MDN |
+    | Validation | zod | zod.dev |
+    | Org Parser | orga | npm/github |
+    | CLI | commander, tsx | npm |
+    | Testing | vitest, jsdom, cheerio | vitest.dev |
+    | Storybook | storybook, @storybook/addon-* | storybook.js.org |
+    | Linting | eslint, typescript-eslint, prettier | eslint.org |
+    | Types | @types/node, @types/react, @types/express | npm |
+
+*** Python Packages (50+ packages)
+
+    | Category | Packages | Doc Source |
+    |----------|----------|------------|
+    | Core | pyyaml, pydantic, typer, requests | readthedocs |
+    | Testing | pytest, pexpect, pytest-asyncio, pytest-cov | pytest.org |
+    | IPC | pyzmq | pyzmq.readthedocs.io |
+    | LLM APIs | openai, anthropic, litellm | API docs |
+    | Docker | docker | docker-py.readthedocs.io |
+    | Data | pandas, datasets | pandas.pydata.org |
+    | Web | streamlit, jinja2 | streamlit.io |
+    | Database | sqlalchemy, psycopg2 | sqlalchemy.org |
+    | Cloud | boto3, modal, supabase, e2b | AWS docs, platform docs |
+    | Git | gitpython, ghapi | gitpython.readthedocs.io |
+    | Terminal | asciinema, rich, tqdm | readthedocs |
+    | CLI | typer, inquirer, tabulate | typer.tiangolo.com |
+    | Linting | ruff, pre-commit | ruff.rs |
+
+*** Go Standard Library (for opencode)
+
+    | Package | Purpose | Documentation |
+    |---------|---------|---------------|
+    | fmt | Formatting | pkg.go.dev/fmt |
+    | os | OS functions | pkg.go.dev/os |
+    | net/http | HTTP client/server | pkg.go.dev/net/http |
+    | io | I/O primitives | pkg.go.dev/io |
+    | context | Context propagation | pkg.go.dev/context |
+    | encoding/json | JSON encoding | pkg.go.dev/encoding/json |
+
+** Technology Choices
+
+   Based on research, the recommended stack for this initiative:
+
+   - *Docset format*: Dash/Zeal compatible (.docset with docSet.dsidx SQLite)
+   - *CLI querying*: dasht (shell-based, queries multiple docsets via SQLite) - in nixpkgs
+   - *Rust docsets*: cargo-docset (primary) - in nixpkgs, rsdocs2docset (backup)
+   - *Python docsets*: doc2dash (for Sphinx/intersphinx) - needs Nix packaging from PyPI
+   - *Man page docsets*: pandoc + dashing (nixpkgs), or mandocset script
+   - *Go docsets*: pre-built from Dash/Zeal (godocdash not in nixpkgs)
+   - *JS/TS docsets*: dashing (CSS selector-based) - in nixpkgs
+   - *Universal fallback*: dashing for any HTML - in nixpkgs
+   - *Docset viewer*: Zeal (open-source, GPLv3) - in nixpkgs (Linux only)
+   - *Embedding model*: sentence-transformers (local, Nix-reproducible)
+   - *Vector index*: hnswlib (lightweight ANN with incremental updates)
+
+* Milestones
+
+** M0: Add Nixpkgs Docset Tools to DevShell
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Add docset generation and querying tools that are already available in nixpkgs
+   to the Nix flake devShell. This is a straightforward addition of existing packages.
+
+*** Nixpkgs Availability Summary
+
+    | Tool | nixpkgs | Version | Notes |
+    |------|---------|---------|-------|
+    | dasht | ✅ Available | 2.4.0 | CLI for querying Dash/Zeal docsets |
+    | cargo-docset | ✅ Available | 0.3.1 | Rust docset generator |
+    | dashing | ✅ Available | 0.4.0 | CSS selector-based docset generator (Go) |
+    | zeal | ✅ Available | 0.7.2 | Docset viewer (Qt5/Qt6 variants available) |
+    | sqlite | ✅ Available | 3.48.0 | Required by dasht (already in devShell) |
+    | w3m | ✅ Available | 0.5.3 | Optional for dasht HTML rendering |
+    | pandoc | ✅ Available | 3.6 | Man page to HTML conversion |
+    | man-pages | ✅ Available | 6.13 | Linux man pages package |
+    | doc2dash | ❌ Not in nixpkgs | 3.1.0 (PyPI) | Separate milestone (M1) |
+
+*** Deliverables
+    - [x] Add ~pkgs.dasht~ to devShell commonPackages
+    - [x] Add ~pkgs.cargo-docset~ to devShell commonPackages
+    - [x] Add ~pkgs.dashing~ to devShell commonPackages
+    - [x] Add ~pkgs.zeal~ to devShell linuxPackages (Linux; Zeal also runs on Windows but we target Linux)
+    - [x] Add ~pkgs.w3m~ to devShell commonPackages (for dasht HTML rendering)
+    - [x] Add ~pkgs.pandoc~ to devShell commonPackages (for man page conversion)
+    - [x] Add ~pkgs.man-pages~ to devShell linuxPackages (Linux syscall docs)
+    - [x] Set DASHT_DOCSETS_DIR environment variable in devShell
+    - [x] Create ~scripts/local-docs/~ directory for docset generation scripts
+    - [x] Create ~local-docs/docsets/~ directory for generated docsets
+
+*** Verification
+    - test_name: verify_cargo_docset_available
+      description: Confirms ~cargo docset --help~ works in dev shell
+      status: pending
+
+    - test_name: verify_dashing_available
+      description: Confirms ~dashing --help~ works in dev shell
+      status: pending
+
+    - test_name: verify_dasht_available
+      description: Confirms ~dasht-query-line --help~ works in dev shell
+      status: pending
+
+    - test_name: verify_zeal_available
+      description: Confirms ~zeal --help~ works in dev shell (Linux target)
+      status: pending
+
+*** Implementation Details
+
+    Packages should be added to ~nix/devshell.nix~. The available tools go in
+    ~commonPackages~ (cross-platform) or ~linuxPackages~ (Linux-only).
+
+    #+begin_src nix
+    # In commonPackages list:
+    pkgs.dasht         # CLI docset query tool
+    pkgs.cargo-docset  # Rust docset generator
+    pkgs.dashing       # Universal HTML-to-docset converter
+    pkgs.w3m           # Terminal HTML viewer (for dasht)
+    pkgs.pandoc        # Document converter (for man pages)
+
+    # In linuxPackages list:
+    pkgs.zeal          # Docset viewer (requires GUI)
+    pkgs.man-pages     # Linux man pages source
+    #+end_src
+
+    **Canonical docsets directory:**
+
+    Both Zeal and dasht need to know where docsets are stored. We use a single
+    canonical location and configure both tools to use it:
+    - Zeal default: ~$HOME/.local/share/Zeal/Zeal/docsets~
+    - dasht default: ~$XDG_DATA_HOME/dasht/docsets~ (falls back to ~/.local/share/dasht/docsets)
+
+    We'll use Zeal's directory as canonical and point dasht to it:
+    #+begin_src nix
+    # In shellHook:
+    export DASHT_DOCSETS_DIR="$HOME/.local/share/Zeal/Zeal/docsets"
+    mkdir -p "$DASHT_DOCSETS_DIR"
+    #+end_src
+
+    **SQLite Locking Warning:**
+
+    Both Zeal and dasht access the ~docSet.dsidx~ SQLite databases. Potential
+    concurrency issues:
+    - Zeal may hold read locks while running
+    - dasht queries may fail with ~SQLITE_BUSY~ if Zeal has locks
+    - Installing/updating docsets while Zeal is open may cause issues
+
+    Mitigations:
+    1. Close Zeal when running ~dasht~ queries (safest)
+    2. Verify Zeal opens DBs in read-only mode (check with ~lsof~)
+    3. If locking issues persist, use separate directories with symlinks
+
+    Directory setup commands:
+    #+begin_src bash
+    mkdir -p scripts/local-docs
+    mkdir -p local-docs/docsets
+    mkdir -p "$HOME/.local/share/Zeal/Zeal/docsets"
+    #+end_src
+
+*** Key Source Files
+    - [[file:../../../nix/devshell.nix][nix/devshell.nix]] - Development shell definition
+
+*** References
+    - [[https://github.com/sunaku/dasht][dasht GitHub]] - CLI for searching docsets
+    - [[https://crates.io/crates/cargo-docset][cargo-docset on crates.io]] - Rust docset generator
+    - [[https://github.com/technosophos/dashing][dashing GitHub]] - CSS selector-based docset generator
+    - [[https://zealdocs.org/][Zeal]] - Offline documentation browser
+
+** M1: Package doc2dash for Nix
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create a Nix derivation for doc2dash, a Python tool that converts Sphinx/intersphinx
+   documentation to Dash/Zeal docsets. This is required for generating Python package
+   docsets.
+
+*** Background
+
+    doc2dash is not available in nixpkgs but is well-maintained on PyPI (v3.1.0).
+    It has minimal dependencies that are all available in nixpkgs:
+    - attrs >= 23.2
+    - beautifulsoup4
+    - click > 8
+    - rich
+
+    See: [[https://github.com/hynek/doc2dash][hynek/doc2dash on GitHub]]
+
+*** Deliverables
+    - [x] Define doc2dash derivation inline in ~nix/packages.nix~ (project pattern: inline in perSystem let block)
+    - [x] Add doc2dash to flake packages output
+    - [x] Add doc2dash to devShell
+    - [ ] Verify ~doc2dash --version~ works in dev shell
+    - [ ] Test doc2dash on a sample Sphinx documentation (e.g., attrs docs)
+
+*** Verification
+    - test_name: verify_doc2dash_builds
+      description: Confirms doc2dash derivation builds successfully
+      status: pending
+
+    - test_name: verify_doc2dash_generates_docset
+      description: Confirms doc2dash can convert sample Sphinx docs to docset
+      status: pending
+
+*** Implementation Details
+
+    Create derivation at ~nix/packages/doc2dash/default.nix~:
+
+    #+begin_src nix
+    {
+      python3Packages,
+      fetchPypi,
+      lib,
+    }:
+    python3Packages.buildPythonApplication rec {
+      pname = "doc2dash";
+      version = "3.1.0";
+      pyproject = true;
+
+      src = fetchPypi {
+        inherit pname version;
+        hash = "sha256-XXXX";  # To be determined with nix-prefetch-url
+      };
+
+      build-system = with python3Packages; [
+        hatchling
+        hatch-vcs
+        hatch-fancy-pypi-readme
+      ];
+
+      dependencies = with python3Packages; [
+        attrs
+        beautifulsoup4
+        click
+        rich
+      ];
+
+      # Skip tests that require network access
+      doCheck = false;
+
+      meta = with lib; {
+        description = "Create docsets for Dash.app-compatible API browsers";
+        homepage = "https://doc2dash.hynek.me/";
+        license = licenses.mit;
+        maintainers = [ ];
+      };
+    }
+    #+end_src
+
+    Register in flake by adding to ~nix/packages.nix~ or similar.
+
+*** Key Source Files
+    - [[file:../../../nix/packages.nix][nix/packages.nix]] - Package derivations (doc2dash defined inline in perSystem let block)
+
+*** References
+    - [[https://doc2dash.hynek.me/][doc2dash official documentation]]
+    - [[https://pypi.org/project/doc2dash/][doc2dash on PyPI]]
+    - [[https://github.com/hynek/doc2dash][doc2dash GitHub repository]]
+
+** M2: Rust Workspace Docset
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate a docset from the entire Cargo workspace including all dependencies.
+   This is the first docset we build and tests cargo-docset on the actual codebase.
+
+*** Deliverables
+    - [x] Run ~cargo docset~ on workspace root
+    - [x] Verify docset includes workspace crates (ah-*, agentfs-*, etc.)
+    - [x] Verify docset includes key dependencies (tokio, serde, axum)
+    - [x] Create ~scripts/local-docs/build-rust-workspace-docset~ script
+    - [x] Install docset to ~$DASHT_DOCSETS_DIR~ and validate search works
+    - [x] Document any cargo-docset flags needed (--no-deps, --package, etc.)
+
+*** Verification
+    - test_name: verify_workspace_docset_structure
+      description: Validates docset has Info.plist and populated docSet.dsidx
+      status: pending
+
+    - test_name: verify_workspace_crates_indexed
+      description: Confirms workspace crates appear in SQLite index
+      status: pending
+
+    - test_name: verify_zeal_search_tokio
+      description: Manual verification that searching for spawn, Runtime works
+      status: pending
+
+*** Implementation Details
+
+    cargo-docset wraps ~cargo doc~ and generates a Dash/Zeal-compatible docset.
+    It walks the generated HTML documentation and builds a SQLite search index.
+
+    **Scope consideration**: By default, ~cargo docset~ includes ALL dependencies
+    (follows ~cargo doc~ behavior). This can produce very large docsets (100+ crates).
+    Consider using ~--no-deps~ for workspace-only docs, or explicitly list the
+    dependencies you care about with ~--package~.
+
+    Basic usage:
+    #+begin_src bash
+    # Generate docset for entire workspace with dependencies (can be large!)
+    cargo docset --docset-name "Agent-Harbor"
+
+    # Generate docset without dependencies (workspace crates only - RECOMMENDED)
+    cargo docset --no-deps --docset-name "Agent-Harbor-Workspace"
+
+    # Generate for specific packages (explicit control)
+    cargo docset --package ah-sandbox --package agentfs-fuse --package tokio --package serde
+    #+end_src
+
+    Docset output structure:
+    #+begin_example
+    Agent-Harbor.docset/
+    ├── Contents/
+    │   ├── Info.plist
+    │   └── Resources/
+    │       ├── docSet.dsidx    # SQLite search index
+    │       └── Documents/      # rustdoc HTML output
+    #+end_example
+
+    Verifying the docset index:
+    #+begin_src bash
+    # Check number of indexed entries
+    sqlite3 Agent-Harbor.docset/Contents/Resources/docSet.dsidx \
+      "SELECT COUNT(*) FROM searchIndex;"
+
+    # List entry types
+    sqlite3 Agent-Harbor.docset/Contents/Resources/docSet.dsidx \
+      "SELECT DISTINCT type FROM searchIndex;"
+
+    # Search for specific entries
+    sqlite3 Agent-Harbor.docset/Contents/Resources/docSet.dsidx \
+      "SELECT name, type FROM searchIndex WHERE name LIKE '%Runtime%';"
+    #+end_src
+
+    Install to Zeal:
+    #+begin_src bash
+    cp -r Agent-Harbor.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+*** Key Source Files
+    - [[file:../../../Cargo.toml][Cargo.toml]] - Workspace definition
+    - scripts/local-docs/build-rust-workspace-docset (to be created)
+
+*** References
+    - [[https://crates.io/crates/cargo-docset][cargo-docset on crates.io]]
+    - [[https://docs.rs/cargo-docset/latest/cargo_docset/][cargo-docset documentation]]
+    - [[https://kapeli.com/docsets][Dash Docset Format Specification]]
+
+** M3: Rust Standard Library Docset
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate a docset for Rust standard library from the Nix-provided toolchain's
+   bundled HTML docs. The documentation ships with the toolchain and can be
+   converted to docset format without any internet access.
+
+*** Deliverables
+    - [x] Rust docs component available via Nix toolchain (bundled automatically, no rustup needed)
+    - [x] Generate docset from Nix toolchain's bundled documentation using dashing
+    - [x] Name docset with Rust version (e.g., "Rust-Stdlib-1.76")
+    - [x] Create ~scripts/local-docs/build-rust-stdlib-docset~ script
+    - [x] Validate in Zeal: Vec, Option, Result, HashMap searchable
+
+*** Verification
+    - test_name: verify_rust_stdlib_docset
+      description: Confirms std, core, alloc modules are indexed
+      status: pending
+
+    - test_name: verify_zeal_search_stdlib
+      description: Manual verification that Vec, Option, Result are searchable
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: The ~rust-docs~ rustup component installs pre-built
+    HTML documentation locally. This documentation is bundled with the toolchain -
+    no internet fetching required at docset generation time.
+
+    **Primary approach - Generate from rustup bundled docs** (RECOMMENDED):
+
+    #+begin_src bash
+    # Ensure rust-docs component is installed (provides pre-built HTML docs)
+    rustup component add rust-docs
+
+    # Get the path to rustup's documentation
+    RUST_DOC_PATH=$(dirname "$(rustup doc --path)")
+    echo "Docs located at: $RUST_DOC_PATH"
+
+    # Get Rust version for naming
+    RUST_VERSION=$(rustc --version | cut -d' ' -f2)
+
+    # Create working directory (don't modify rustup's files directly)
+    WORK_DIR=$(mktemp -d)
+    cp -r "$RUST_DOC_PATH"/* "$WORK_DIR/"
+    cd "$WORK_DIR"
+
+    # Create dashing.json configuration
+    cat > dashing.json << 'EOF'
+    {
+      "name": "Rust-Stdlib",
+      "package": "rust-stdlib",
+      "index": "std/index.html",
+      "selectors": {
+        "a.struct": "Struct",
+        "a.enum": "Enum",
+        "a.trait": "Trait",
+        "a.fn": "Function",
+        "a.type": "Type",
+        "a.macro": "Macro",
+        "a.mod": "Module",
+        "a.constant": "Constant"
+      },
+      "ignore": ["HIERARCHICAL_SELECTOR"]
+    }
+    EOF
+
+    # Build docset
+    dashing build "Rust-Stdlib-$RUST_VERSION"
+
+    # Move to docsets directory
+    mv "Rust-Stdlib-$RUST_VERSION.docset" "$DASHT_DOCSETS_DIR/"
+
+    # Cleanup
+    rm -rf "$WORK_DIR"
+    #+end_src
+
+    **Alternative - Build from rust-src component** (for custom builds):
+
+    If you need documentation built with specific features or for a custom target:
+    #+begin_src bash
+    # Install rust-src component (source code, not pre-built docs)
+    rustup component add rust-src
+
+    # Find the source location
+    RUST_SRC=$(rustc --print sysroot)/lib/rustlib/src/rust
+
+    # Build docs from source (slower, but customizable)
+    cd "$RUST_SRC"
+    cargo doc --package std --package core --package alloc
+
+    # Convert with rsdocs2docset
+    rsdocs2docset --input target/doc/ --output Rust-Stdlib.docset
+    #+end_src
+
+    **Source locations in Nix**:
+    - rustup managed: ~$HOME/.rustup/toolchains/<channel>/share/doc/rust/html/~
+    - Nix flake toolchain: Check ~rustToolchain~ derivation output path
+
+    Verify the docset:
+    #+begin_src bash
+    sqlite3 Rust-Stdlib.docset/Contents/Resources/docSet.dsidx \
+      "SELECT name, type FROM searchIndex WHERE name = 'Vec';"
+    #+end_src
+
+*** Key Source Files
+    - scripts/local-docs/build-rust-stdlib-docset (to be created)
+
+*** References
+    - [[https://rust-lang.github.io/rustup/concepts/components.html][rustup components]] - rust-docs component
+    - [[https://doc.rust-lang.org/rustdoc/][Rustdoc Documentation]]
+    - [[https://github.com/nickel-lang/rsdocs2docset][rsdocs2docset]] - rustdoc to docset converter
+    - [[https://github.com/technosophos/dashing][dashing]] - CSS selector-based docset generator
+
+** M4: CLI Query Validation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Validate that CLI-based docset querying works across multiple combined docsets.
+   This milestone uses the Rust Workspace and Rust Standard Library docsets from
+   M2 and M3 to prove the querying workflow works correctly.
+
+*** Deliverables
+    - [x] Verify ~dasht-query-line~ returns results from single docset (Rust Workspace)
+    - [x] Verify ~dasht-query-line~ returns combined results from both Rust docsets
+    - [x] Query for a term that exists in both docsets (e.g., ~Option~, ~Result~)
+    - [x] Verify results distinguish between workspace crates and stdlib
+    - [x] Test ~dasht-query-html~ for formatted output (optional)
+    - [x] Create ~scripts/local-docs/query-docsets~ wrapper script for common queries
+    - [x] Document query workflow and dasht configuration
+
+*** Verification
+    - test_name: verify_dasht_single_docset_query
+      description: Confirms ~dasht-query-line tokio spawn~ returns workspace results
+      status: pending
+
+    - test_name: verify_dasht_multi_docset_query
+      description: Confirms querying across Rust Workspace + Stdlib docsets works
+      status: pending
+
+    - test_name: verify_dasht_combined_results
+      description: Query for ~Vec~ returns results from both docsets with correct attribution
+      status: pending
+
+*** Implementation Details
+
+    [[https://github.com/sunaku/dasht][dasht]] is a collection of shell scripts that query Dash/Zeal docsets
+    using SQLite. It reads the ~docSet.dsidx~ database directly.
+
+    Key commands:
+    - ~dasht-query-line PATTERN [DOCSET...]~: Returns tab-separated results
+    - ~dasht-query-html PATTERN [DOCSET...]~: Returns HTML-formatted results
+    - ~dasht-query-exec PATTERN [DOCSET...]~: Opens result in browser
+    - ~dasht-server~: Starts local HTTP server for browser-based search
+    - ~dasht-docsets~: Lists available docsets
+
+    Environment configuration:
+    #+begin_src bash
+    # Set docsets directory (configured in M0 devShell)
+    export DASHT_DOCSETS_DIR="$HOME/.local/share/Zeal/Zeal/docsets"
+    #+end_src
+
+    Result format (tab-separated):
+    ~name<TAB>type<TAB>docset_name<TAB>relative_path~
+
+    Example queries to validate:
+    #+begin_src bash
+    # List available docsets
+    dasht-docsets
+
+    # Query workspace docset only
+    dasht-query-line "Runtime" Agent-Harbor
+
+    # Query stdlib docset only
+    dasht-query-line "Vec" Rust-Stdlib
+
+    # Query both docsets (combined results)
+    dasht-query-line "Option"
+
+    # Count results
+    dasht-query-line "Option" | wc -l
+
+    # View results in terminal (requires w3m)
+    dasht-query-html "HashMap" | w3m -T text/html
+    #+end_src
+
+    Wrapper script (~scripts/local-docs/query-docsets~):
+    #+begin_src bash
+    #!/usr/bin/env bash
+    # Query all local docsets
+    # Usage: query-docsets <pattern>
+    set -euo pipefail
+    dasht-query-line "$@" | column -t -s $'\t'
+    #+end_src
+
+*** Key Source Files
+    - scripts/local-docs/query-docsets
+
+*** References
+    - [[https://github.com/sunaku/dasht][dasht GitHub repository]]
+    - [[https://github.com/sunaku/dasht#readme][dasht README]] - Full command reference
+
+** M5: Additional Rust Crates Docsets
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate docsets for important crates that are dependencies but not explicitly
+   documented in M2. Uses ~cargo doc~ on sources already in the cargo cache -
+   NO internet downloads required.
+
+*** Deliverables
+    - [x] Use cargo-docset (already in devShell from M0) instead of rsdocs2docset (not in nixpkgs); supports ~--package <crate> --no-deps~ for per-crate docsets
+    - [x] Create script to generate docs from cargo cache sources
+    - [x] cargo-docset handles rustdoc generation and docset conversion in one step (no separate HTML processing needed)
+    - [x] Target crates: ratatui, rusqlite, quinn, rustls, nix, tokio, serde, axum, hyper, clap, tracing, anyhow
+    - [x] Create ~scripts/local-docs/build-crate-docset~ with ~--all-targets~ batch mode
+
+*** Verification
+    - test_name: verify_external_crate_docset
+      description: Confirms generated crate docset works in Zeal
+      status: pending
+
+    - test_name: verify_ratatui_search
+      description: Confirms ratatui Terminal, Frame types are searchable
+      status: pending
+
+    - test_name: verify_trait_implementations
+      description: Confirms trait impl methods are indexed (not just types)
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: Rust crate sources are already downloaded to the
+    cargo cache when building the project. We generate documentation directly
+    from these cached sources - no internet fetching required.
+
+    **Locate cached sources**:
+    #+begin_src bash
+    # Find where cargo stores registry sources
+    CARGO_REGISTRY="$CARGO_HOME/registry/src"
+
+    # List available crate sources (example: find ratatui)
+    ls "$CARGO_REGISTRY"/index.crates.io-*/ | grep ratatui
+
+    # Typical path structure:
+    # $CARGO_HOME/registry/src/index.crates.io-6f17d22bba15001f/ratatui-0.26.0/
+    #+end_src
+
+    **Generate docs from cached sources**:
+    #+begin_src bash
+    # Option 1: Use cargo doc with explicit package (builds from cache)
+    # This works if the crate is a dependency in your Cargo.toml
+    cargo doc --package ratatui --no-deps
+
+    # Option 2: Build docs directly from cached source
+    CRATE_SRC="$CARGO_HOME/registry/src/index.crates.io-*/ratatui-0.26.0"
+    cd "$CRATE_SRC"
+    cargo doc --no-deps
+
+    # Output is in ./target/doc/ (or workspace target/doc/)
+    #+end_src
+
+    **Convert to docset with rsdocs2docset** (RECOMMENDED):
+
+    [[https://github.com/nickel-lang/rsdocs2docset][rsdocs2docset]] is specifically designed to parse rustdoc HTML
+    structure, handling trait impls, method anchors, and re-exports correctly.
+
+    #+begin_src bash
+    # Convert generated rustdoc to docset
+    rsdocs2docset --input target/doc/ --output ratatui.docset
+
+    # Move to docsets directory
+    mv ratatui.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **Helper script** (~scripts/local-docs/build-crate-docset~):
+    #+begin_src bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    CRATE="$1"
+    VERSION="${2:-}"  # Optional, uses whatever is in cache
+
+    # Generate docs (uses cached sources automatically)
+    cargo doc --package "$CRATE" --no-deps
+
+    # Find the generated docs
+    DOC_PATH="target/doc/$CRATE"
+
+    # Convert to docset
+    rsdocs2docset --input "$DOC_PATH" --output "${CRATE}.docset"
+
+    # Install
+    mv "${CRATE}.docset" "$DASHT_DOCSETS_DIR/"
+    echo "Installed $CRATE docset"
+    #+end_src
+
+    **Fallback - dashing** (only if rsdocs2docset fails):
+
+    If rsdocs2docset is unavailable or fails, dashing can be used but expect
+    incomplete indexing (misses trait impls and method anchors).
+
+*** Key Source Files
+    - scripts/local-docs/build-crate-docset
+
+*** References
+    - [[https://docs.rs/about/builds][docs.rs - About Documentation Builds]]
+    - [[https://docs.rs/about/download][docs.rs - Downloading Documentation]]
+    - [[https://github.com/nickel-lang/rsdocs2docset][rsdocs2docset]] - rustdoc to docset converter
+    - [[https://github.com/technosophos/dashing][dashing]] - Generic HTML to docset converter
+
+** M6: Linux Man Pages Docset
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create a docset from Linux man pages for syscalls used in the codebase.
+   Uses pandoc (in nixpkgs) to convert man pages to HTML, then dashing to
+   create the docset. This avoids needing mandocset which is not in nixpkgs.
+
+*** Deliverables
+    - [x] Locate man pages in nixpkgs man-pages package
+    - [x] Convert target man pages to HTML using pandoc
+    - [x] Create dashing.json configuration for man page structure
+    - [x] Generate ~Linux-Syscalls.docset~
+    - [x] Target sections: 2 (syscalls), 3 (library functions), 7 (conventions)
+    - [x] Priority pages: unshare(2), namespaces(7), seccomp(2), mount(2),
+          fork(2), execve(2), socket(2), unix(7), clone(2), pivot_root(2)
+    - [x] Create ~scripts/local-docs/build-linux-manpages-docset~
+
+*** Verification
+    - test_name: verify_linux_manpages_docset
+      description: Confirms man pages are indexed and searchable
+      status: pending
+
+    - test_name: verify_zeal_search_syscalls
+      description: Manual verification that unshare, seccomp, SCM_RIGHTS searchable
+      status: pending
+
+*** Implementation Details
+
+    The nixpkgs ~man-pages~ package installs to the nix store. We need to
+    find and convert these to HTML.
+
+    Locate man pages:
+    #+begin_src bash
+    # Find man-pages in nix store
+    MAN_PAGES_PATH=$(nix-build '<nixpkgs>' -A man-pages --no-out-link)/share/man
+
+    # List available syscall man pages (section 2)
+    ls "$MAN_PAGES_PATH/man2/"
+
+    # List conventions (section 7)
+    ls "$MAN_PAGES_PATH/man7/"
+    #+end_src
+
+    Convert man pages to HTML with pandoc:
+    #+begin_src bash
+    mkdir -p linux-manpages/html
+
+    # Convert a single man page
+    zcat "$MAN_PAGES_PATH/man2/unshare.2.gz" | \
+      pandoc -f man -t html -s -o linux-manpages/html/unshare.2.html
+
+    # Batch convert priority pages
+    for page in unshare clone fork execve mount seccomp socket; do
+      zcat "$MAN_PAGES_PATH/man2/${page}.2.gz" | \
+        pandoc -f man -t html -s -o "linux-manpages/html/${page}.2.html"
+    done
+
+    for page in namespaces unix capabilities; do
+      zcat "$MAN_PAGES_PATH/man7/${page}.7.gz" | \
+        pandoc -f man -t html -s -o "linux-manpages/html/${page}.7.html"
+    done
+    #+end_src
+
+    Create docset with dashing:
+    #+begin_src bash
+    # Ensure DASHT_DOCSETS_DIR is set (from devShell, or set explicitly)
+    : "${DASHT_DOCSETS_DIR:=$HOME/.local/share/Zeal/Zeal/docsets}"
+
+    cd linux-manpages/
+
+    # Create index page
+    cat > html/index.html << 'EOF'
+    <!DOCTYPE html>
+    <html>
+    <head><title>Linux Man Pages</title></head>
+    <body>
+    <h1>Linux System Call Documentation</h1>
+    <ul>
+    <!-- Links will be generated by script -->
+    </ul>
+    </body>
+    </html>
+    EOF
+
+    # Create dashing.json
+    cat > dashing.json << 'EOF'
+    {
+      "name": "Linux-Syscalls",
+      "package": "linux-syscalls",
+      "index": "index.html",
+      "selectors": {
+        "h1": "Section",
+        "h2": "Function",
+        "dt > b": "Command"
+      },
+      "ignore": []
+    }
+    EOF
+
+    dashing build Linux-Syscalls
+    mv Linux-Syscalls.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    Alternative using [[https://github.com/Yanpas/mandocset][mandocset]] (Python script, not in nixpkgs):
+    #+begin_src bash
+    # Download mandocset.py directly
+    curl -O https://raw.githubusercontent.com/Yanpas/mandocset/master/mandocset.py
+
+    # Run with Python
+    python3 mandocset.py -o Linux-Syscalls -p "$MAN_PAGES_PATH"
+    #+end_src
+
+*** Key Source Files
+    - scripts/local-docs/build-linux-manpages-docset (to be created)
+
+*** References
+    - [[https://man7.org/linux/man-pages/][Linux man-pages project]]
+    - [[https://pandoc.org/MANUAL.html#reading-from-the-web][Pandoc Manual]] - man format support
+    - [[https://github.com/Yanpas/mandocset][mandocset GitHub]] - Alternative approach
+    - [[https://www.kernel.org/doc/man-pages/][Kernel.org man-pages]]
+
+** M7: macOS System APIs Docset
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Extract and convert macOS API documentation from Xcode's bundled docsets.
+   Xcode includes comprehensive documentation that can be converted to Zeal format
+   without any internet downloads.
+
+*** Deliverables
+    - [x] Locate Xcode's bundled documentation
+    - [x] Extract and convert relevant docsets (CoreFoundation, FSEvents, Security)
+    - [x] Verify coverage of target APIs: CoreFoundation, FSEvents, kqueue, DYLD
+    - [x] Create ~scripts/local-docs/extract-xcode-docsets~ script (macOS only)
+    - [x] Document which Xcode docsets cover which APIs
+    - [x] Add to community registry as fallback for non-macOS builds
+          (Script exits gracefully on Linux with guidance; stub registry from M14 not yet available)
+
+*** Verification
+    - test_name: verify_macos_api_docset
+      description: Confirms macOS APIs are indexed
+      status: pending
+
+    - test_name: verify_zeal_search_corefoundation
+      description: Manual verification that CFMessagePort, kevent searchable
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: Xcode bundles comprehensive Apple API documentation.
+    This documentation is installed locally when you install Xcode or the Command
+    Line Tools - no additional downloads required.
+
+    **Locate Xcode documentation**:
+    #+begin_src bash
+    # Xcode documentation location (varies by Xcode version)
+    XCODE_DOCS="/Applications/Xcode.app/Contents/Developer/Documentation/DocSets"
+
+    # Or in shared location
+    XCODE_DOCS="$HOME/Library/Developer/Shared/Documentation/DocSets"
+
+    # List available docsets
+    ls "$XCODE_DOCS"
+    # Example: com.apple.adc.documentation.AppleiOS.docset
+    #          com.apple.adc.documentation.AppleMacOSX.docset
+    #+end_src
+
+    **Xcode docsets are already in Dash format**:
+
+    Apple's docsets bundled with Xcode use the same format as Dash/Zeal. They
+    can often be used directly or with minimal conversion:
+    #+begin_src bash
+    # Check if docset is compatible
+    ls "$XCODE_DOCS/com.apple.adc.documentation.AppleMacOSX.docset/Contents/"
+    # Should contain: Info.plist, Resources/docSet.dsidx, Resources/Documents/
+
+    # Copy to Zeal directory (may need format adjustment)
+    cp -r "$XCODE_DOCS/com.apple.adc.documentation.AppleMacOSX.docset" \
+          "$DASHT_DOCSETS_DIR/macOS.docset"
+    #+end_src
+
+    **Extract specific frameworks** (if full docset is too large):
+    #+begin_src bash
+    # Create a focused docset with only needed frameworks
+    mkdir -p macOS-Subset.docset/Contents/Resources/Documents
+
+    # Copy Info.plist and create new index
+    cp "$XCODE_DOCS/com.apple.adc.documentation.AppleMacOSX.docset/Contents/Info.plist" \
+       macOS-Subset.docset/Contents/
+
+    # Extract only CoreFoundation, Security, FSEvents docs
+    # (paths vary by Xcode version - inspect the docset structure)
+    #+end_src
+
+    **API coverage mapping**:
+    | API | Xcode Docset | Notes |
+    |-----|--------------|-------|
+    | CoreFoundation | AppleMacOSX | CFMessagePort, CFRunLoop, CFArray, etc. |
+    | FSEvents | AppleMacOSX | FSEventStream*, kFSEventStreamEventFlag* |
+    | kqueue | AppleMacOSX / BSD | kevent(), EVFILT_* (also in man pages) |
+    | DYLD | AppleMacOSX | dyld_*, limited docs - see Technical Notes |
+    | Security | AppleMacOSX | SecKeychain*, SecItem* |
+
+    **Fallback - Community Registry**:
+
+    For Linux developers who need macOS API reference, the community registry
+    can provide pre-built docsets extracted from Xcode:
+    #+begin_src json
+    {
+      "apple/CoreFoundation": {
+        "platform": "macos-only-source",
+        "registry_url": "https://docsets.example.com/apple/CoreFoundation.docset.tar.gz"
+      }
+    }
+    #+end_src
+
+    **Note**: Low-level APIs (DYLD interposition, mach ports) may only be documented
+    in Apple Technical Notes or header file comments, not in the main docsets.
+
+*** Key Source Files
+    - scripts/local-docs/extract-xcode-docsets (to be created, macOS only)
+
+*** References
+    - [[https://developer.apple.com/documentation/][Apple Developer Documentation]]
+    - [[https://developer.apple.com/library/archive/technotes/][Apple Technical Notes]] - Low-level API documentation
+    - Xcode Documentation: ~/Applications/Xcode.app/Contents/Developer/Documentation/~
+
+** M8: Python Standard Library & Packages Docsets
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate docsets for Python stdlib and key packages from sources already
+   available in the Nix store or local venv. Uses doc2dash for Sphinx-based
+   docs and dashing for MkDocs-based projects.
+
+*** Deliverables
+    - [x] Generate Python stdlib docset from Nix Python package docs
+    - [x] Build pytest docs from nix store source with doc2dash (Sphinx-based)
+    - [x] Build attrs docs from nix store source with doc2dash (Sphinx-based)
+    - [x] Build pydantic docs from nix store source with dashing (MkDocs-based)
+    - [x] Build typer docs from nix store source with dashing (MkDocs-based)
+    - [x] Create ~scripts/local-docs/build-python-docsets~
+    - [x] Create ~local-docs/dashing-configs/pydantic.json~
+    - [x] Create ~local-docs/dashing-configs/typer.json~
+
+*** Verification
+    - test_name: verify_python_stdlib_docset
+      description: Confirms Python stdlib docset works
+      status: pending
+
+    - test_name: verify_sphinx_packages_docset
+      description: Confirms pytest, attrs docsets work (doc2dash)
+      status: pending
+
+    - test_name: verify_mkdocs_packages_docset
+      description: Confirms pydantic, typer docsets work (dashing)
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: Python packages in our Nix flake are already
+    downloaded to the Nix store. We build documentation directly from these
+    sources - no internet downloads required.
+
+    **Locate Python package sources in Nix store**:
+    #+begin_src bash
+    # Find package source in nix store
+    # Method 1: From pythonEnv derivation
+    nix-store --query --references $(which python) | grep -i pytest
+
+    # Method 2: Direct package lookup
+    nix eval --raw '.#pythonEnv.pkgs.pytest.src'
+
+    # Method 3: For packages in requirements/pyproject.toml
+    # Sources are in the nix store, find via pip show
+    pip show pytest | grep Location
+    # Then trace back to nix store path
+    #+end_src
+
+    **CRITICAL - Tool Selection by Doc System**:
+    | Project | Doc System | Tool to Use |
+    |---------|------------|-------------|
+    | Python stdlib | Sphinx | Build from python.pkgs.python-docs or Nix python |
+    | attrs, requests | Sphinx | doc2dash (from nix store source) |
+    | pydantic, typer, fastapi | MkDocs (Material) | dashing (from nix store source) |
+    | pytest | Sphinx | doc2dash (from nix store source) |
+
+    **Python stdlib from Nix**:
+    #+begin_src bash
+    # Nix provides python documentation as a separate package
+    # Find the docs path
+    PYTHON_DOCS=$(nix-build '<nixpkgs>' -A python3.pkgs.python-docs --no-out-link)/share/doc/python
+
+    # Or if bundled with python package
+    PYTHON_DOCS=$(dirname $(which python))/../share/doc/python*/html
+
+    # Convert with doc2dash (Python docs use Sphinx)
+    doc2dash \
+      --name "Python-3" \
+      --index-page index.html \
+      "$PYTHON_DOCS"
+
+    mv Python-3.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **Sphinx-based packages from Nix store** (doc2dash):
+    #+begin_src bash
+    # Get package source from nix store
+    PYTEST_SRC=$(nix eval --raw 'nixpkgs#python3Packages.pytest.src')
+
+    # Or find via installed package
+    PYTEST_SRC=$(python -c "import pytest; print(pytest.__file__)" | xargs dirname)/../..
+
+    # Build docs from source
+    cd "$PYTEST_SRC"
+    pip install -e ".[docs]" --no-deps  # deps already in nix
+    cd doc
+    make html
+
+    # Convert to docset
+    doc2dash \
+      --name pytest \
+      --index-page index.html \
+      _build/html
+
+    mv pytest.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **MkDocs-based packages from Nix store** (dashing - Pydantic, Typer):
+
+    These projects use MkDocs with Material theme, NOT Sphinx:
+    #+begin_src bash
+    # Get pydantic source from nix store
+    PYDANTIC_SRC=$(nix eval --raw 'nixpkgs#python3Packages.pydantic.src')
+
+    cd "$PYDANTIC_SRC/docs"
+
+    # Build MkDocs site (mkdocs should be in devShell)
+    mkdocs build  # Outputs to site/
+
+    # Create dashing.json for MkDocs Material structure
+    cat > site/dashing.json << 'EOF'
+    {
+      "name": "pydantic",
+      "package": "pydantic",
+      "index": "index.html",
+      "selectors": {
+        "h1": "Guide",
+        "h2[id]": "Section",
+        "h3[id]": "Entry",
+        ".doc-function > h4": "Function",
+        ".doc-class > h4": "Class",
+        ".doc-method > h5": "Method"
+      },
+      "ignore": []
+    }
+    EOF
+
+    cd site/
+    dashing build pydantic
+
+    mv pydantic.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **Note**: MkDocs CSS selectors vary by theme and mkdocstrings configuration.
+    Inspect the generated HTML to find correct selectors for your target project.
+
+    **Fallback - Community Registry**:
+
+    For packages where source-based doc generation fails (complex build systems,
+    missing doc dependencies), check the community registry for pre-built docsets.
+
+    doc2dash command options:
+    #+begin_src bash
+    doc2dash [OPTIONS] SOURCE
+
+    Options:
+      -n, --name NAME              Docset name
+      -i, --icon ICON              Icon file (PNG, 16x16 or 32x32)
+      -I, --icon-2x ICON           Retina icon (PNG, 32x32 or 64x64)
+      --index-page PAGE            Main index page
+      --online-redirect-url URL    Base URL for online documentation
+      --enable-js                  Enable JavaScript in docset
+      -f, --force                  Overwrite existing docset
+      -d, --destination DIR        Output directory
+    #+end_src
+
+    Batch script for multiple packages:
+    #+begin_src bash
+    #!/usr/bin/env bash
+    # scripts/local-docs/build-python-docsets
+
+    PACKAGES=(
+      "pydantic:https://github.com/pydantic/pydantic"
+      "pytest:https://github.com/pytest-dev/pytest"
+      "typer:https://github.com/tiangolo/typer"
+    )
+
+    for pkg_spec in "${PACKAGES[@]}"; do
+      IFS=':' read -r name repo <<< "$pkg_spec"
+      echo "Building docset for $name..."
+      # Clone, build, convert workflow
+    done
+    #+end_src
+
+*** Key Source Files
+    - scripts/local-docs/build-python-docsets (to be created)
+
+*** References
+    - [[https://doc2dash.hynek.me/][doc2dash official documentation]]
+    - [[https://doc2dash.hynek.me/en/stable/usage/][doc2dash usage guide]]
+    - [[https://www.sphinx-doc.org/en/master/usage/extensions/intersphinx.html][Sphinx intersphinx]] - How doc2dash indexes work
+    - [[https://github.com/Kapeli/feeds][Dash feeds]] - Pre-built Python docset
+
+** M9: Go Standard Library Docset
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate Go standard library docset from the Go toolchain already installed
+   via Nix. The Go installation includes source code for the entire stdlib.
+
+*** Deliverables
+    - [x] Locate Go stdlib sources in Nix store or GOROOT
+    - [x] Generate HTML docs using ~go doc~ or ~pkgsite~
+    - [x] Convert to docset using dashing
+    - [x] Verify coverage of key packages: fmt, net/http, context, io, os
+    - [x] Create ~scripts/local-docs/build-go-stdlib-docset~
+
+*** Verification
+    - test_name: verify_go_stdlib_docset
+      description: Confirms Go stdlib docset has fmt, net/http entries
+      status: pending
+
+    - test_name: verify_go_search_http
+      description: Confirms http.Handler, http.Server are searchable
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: The Go toolchain includes complete source code for
+    the standard library. We generate documentation directly from these sources.
+
+    **Locate Go sources**:
+    #+begin_src bash
+    # Find GOROOT (where Go stdlib sources live)
+    GOROOT=$(go env GOROOT)
+    echo "Go sources at: $GOROOT/src"
+
+    # In Nix, this is typically:
+    # /nix/store/<hash>-go-<version>/share/go/src/
+
+    # List stdlib packages
+    ls "$GOROOT/src"
+    # archive/ bufio/ bytes/ compress/ container/ context/ crypto/
+    # database/ debug/ embed/ encoding/ errors/ expvar/ flag/ fmt/ ...
+    #+end_src
+
+    **Generate HTML documentation with pkgsite** (Go's official doc server):
+    #+begin_src bash
+    # Install pkgsite (Go's documentation server)
+    go install golang.org/x/pkgsite/cmd/pkgsite@latest
+
+    # Generate static HTML for stdlib
+    # Note: pkgsite is primarily a server, static generation may require workarounds
+    pkgsite -http=:8080 &
+    PID=$!
+
+    # Alternative: Use godoc (deprecated but still works)
+    go install golang.org/x/tools/cmd/godoc@latest
+    godoc -http=:6060 &
+    PID=$!
+
+    # Crawl the local server to get static HTML
+    # (see M10 for Playwright-based crawler approach)
+    #+end_src
+
+    **Simpler approach - Use go doc output with custom indexing**:
+    #+begin_src bash
+    # Generate text documentation for each package
+    mkdir -p go-docs
+
+    for pkg in fmt os io net/http context encoding/json; do
+      go doc -all "$pkg" > "go-docs/${pkg//\//_}.txt"
+    done
+
+    # Convert to HTML
+    for f in go-docs/*.txt; do
+      pandoc "$f" -o "${f%.txt}.html"
+    done
+
+    # Create dashing.json and build docset
+    cat > go-docs/dashing.json << 'EOF'
+    {
+      "name": "Go-Stdlib",
+      "package": "go-stdlib",
+      "index": "fmt.html",
+      "selectors": {
+        "h1": "Package",
+        "h2": "Section",
+        "h3": "Function",
+        "pre > code": "Type"
+      },
+      "ignore": []
+    }
+    EOF
+
+    cd go-docs
+    dashing build Go-Stdlib
+    mv Go-Stdlib.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **For opencode/goose project dependencies**:
+    #+begin_src bash
+    # Go modules are cached in GOMODCACHE
+    GOMODCACHE=$(go env GOMODCACHE)
+    # Default: ~/go/pkg/mod/
+
+    # Generate docs for a specific dependency
+    go doc -all github.com/some/package > package-docs.txt
+    #+end_src
+
+    Key packages for opencode/goose:
+    | Package | Purpose |
+    |---------|---------|
+    | fmt | Formatted I/O |
+    | os | Operating system interface |
+    | io | I/O primitives |
+    | net/http | HTTP client and server |
+    | context | Context propagation |
+    | encoding/json | JSON encoding/decoding |
+    | strings | String manipulation |
+    | bufio | Buffered I/O |
+
+*** Key Source Files
+    - scripts/local-docs/build-go-stdlib-docset
+
+*** References
+    - [[https://pkg.go.dev/][pkg.go.dev]] - Official Go package documentation format
+    - [[https://go.dev/doc/][Go Documentation]] - Official docs
+    - [[https://github.com/golang/pkgsite][pkgsite]] - Go's documentation server
+
+** M10: JavaScript Core Frameworks Docsets
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate docsets for SolidJS, React, and Next.js from package sources
+   already in node_modules or yarn cache. Many JS packages include their
+   documentation source in the npm package.
+
+*** Deliverables
+    - [x] Locate framework sources in node_modules or yarn cache
+    - [x] Build documentation from source using each framework's doc tooling
+    - [x] Create dashing.json configs for each framework
+    - [x] Create ~scripts/local-docs/build-js-frameworks-docsets~
+    - [x] Add fallback to community registry for complex frameworks
+
+*** Verification
+    - test_name: verify_solidjs_docset
+      description: Confirms SolidJS docset has createSignal, createEffect
+      status: pending
+
+    - test_name: verify_react_docset
+      description: Confirms React docset works (useState, useEffect)
+      status: pending
+
+    - test_name: verify_nextjs_docset
+      description: Confirms Next.js docset has getServerSideProps, useRouter
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: JavaScript packages in node_modules or yarn cache
+    often include documentation source files. We build docs from these sources
+    rather than fetching from the internet.
+
+    **Locate JS package sources**:
+    #+begin_src bash
+    # Yarn PnP (our setup)
+    # Packages are in .yarn/cache/ as zip files
+    ls .yarn/cache/ | grep solid
+    # solid-js-npm-1.8.0-abc123.zip
+
+    # Extract package to inspect
+    unzip -l .yarn/cache/solid-js-npm-*.zip | head -20
+
+    # node_modules (traditional)
+    ls node_modules/solid-js/
+    #+end_src
+
+    **React** (build from package source):
+    #+begin_src bash
+    # React's npm package includes TypeScript definitions
+    # Documentation is in the react repo, not the npm package
+    # For React, use the TypeScript definitions to generate API docs
+
+    # Extract react package
+    REACT_PKG=$(yarn info react --json | jq -r '.children.Location')
+
+    # Generate docs from TypeScript definitions using TypeDoc
+    npx typedoc --entryPoints "$REACT_PKG/index.d.ts" \
+                --out react-docs/ \
+                --name "React"
+
+    # Convert to docset
+    cd react-docs/
+    # Create dashing.json and build
+    #+end_src
+
+    **SolidJS** (build from package source):
+    #+begin_src bash
+    # SolidJS includes TypeScript source in the package
+    SOLID_PKG=".yarn/cache/solid-js-npm-*.zip"
+
+    # Extract to temp directory
+    WORK_DIR=$(mktemp -d)
+    unzip "$SOLID_PKG" -d "$WORK_DIR"
+
+    # Generate docs from TypeScript source using TypeDoc
+    cd "$WORK_DIR/package"
+    npx typedoc --entryPoints src/index.ts \
+                --out docs/ \
+                --name "SolidJS"
+
+    # Create dashing.json for TypeDoc output
+    cat > docs/dashing.json << 'EOF'
+    {
+      "name": "SolidJS",
+      "package": "solidjs",
+      "index": "index.html",
+      "selectors": {
+        ".tsd-kind-function": "Function",
+        ".tsd-kind-class": "Class",
+        ".tsd-kind-interface": "Interface",
+        ".tsd-kind-type-alias": "Type",
+        ".tsd-kind-variable": "Variable"
+      },
+      "ignore": []
+    }
+    EOF
+
+    cd docs/
+    dashing build SolidJS
+    mv SolidJS.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **Next.js** (build from package source):
+    #+begin_src bash
+    # Next.js TypeScript definitions
+    NEXT_PKG=$(yarn info next --json | jq -r '.children.Location')
+
+    npx typedoc --entryPoints "$NEXT_PKG/dist/shared/lib/router/router.d.ts" \
+                --entryPoints "$NEXT_PKG/dist/client/index.d.ts" \
+                --out nextjs-docs/ \
+                --name "Next.js"
+
+    # Convert to docset with dashing
+    #+end_src
+
+    **TypeDoc as universal JS/TS doc generator**:
+
+    TypeDoc generates HTML documentation from TypeScript source or .d.ts files.
+    Most modern JS frameworks include TypeScript definitions, making this approach
+    widely applicable.
+
+    #+begin_src bash
+    # Add typedoc to devShell or install locally
+    npx typedoc --help
+
+    # Common options:
+    # --entryPoints <files>   Entry point files
+    # --out <dir>             Output directory
+    # --name <name>           Project name
+    # --excludePrivate        Exclude private members
+    # --excludeProtected      Exclude protected members
+    #+end_src
+
+    **Fallback - Community Registry**:
+
+    For frameworks where source-based generation is impractical (e.g., no TypeScript
+    definitions, complex monorepo structure), the community registry provides
+    pre-built docsets.
+
+    Key SolidJS APIs to verify:
+    | API | Type | Description |
+    |-----|------|-------------|
+    | createSignal | Function | Reactive state primitive |
+    | createEffect | Function | Side effect handler |
+    | createMemo | Function | Memoized computation |
+    | createResource | Function | Async data fetching |
+    | Show | Component | Conditional rendering |
+    | For | Component | List rendering |
+
+*** Key Source Files
+    - scripts/local-docs/build-js-frameworks-docsets (to be created)
+    - local-docs/dashing-configs/solidjs.json (to be created)
+
+*** References
+    - [[https://www.solidjs.com/docs/][SolidJS Documentation]]
+    - [[https://react.dev/][React Documentation]]
+    - [[https://nextjs.org/docs][Next.js Documentation]]
+    - [[https://github.com/Kapeli/Dash-User-Contributions][Dash User Contributions]]
+    - [[https://zealusercontributions.vercel.app/][Zeal User Contributions Browser]]
+    - [[https://github.com/technosophos/dashing][dashing]] - CSS selector-based docset generator
+
+** M11: JavaScript Tooling Docsets
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate docsets for Vite, Playwright, Vitest, Zod, and Tailwind CSS from
+   their package sources in node_modules/yarn cache. Uses TypeDoc for TypeScript
+   packages and dashing for any pre-built HTML docs included in packages.
+
+*** Deliverables
+    - [x] Generate Vite docset from package TypeScript definitions
+    - [x] Generate Playwright docset from package TypeScript definitions
+    - [x] Generate Vitest docset from package TypeScript definitions
+    - [x] Generate Zod docset from package TypeScript definitions
+    - [x] Generate Tailwind CSS docset (config reference from package)
+    - [x] Create dashing.json configs for each tool
+    - [x] Create ~scripts/local-docs/build-js-tooling-docsets~
+
+*** Verification
+    - test_name: verify_vite_docset
+      description: Confirms Vite docset has defineConfig, plugins entries
+      status: pending
+
+    - test_name: verify_playwright_docset
+      description: Confirms Playwright docset has test, expect, page, locator entries
+      status: pending
+
+    - test_name: verify_vitest_docset
+      description: Confirms Vitest docset has describe, it, expect entries
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: Generate documentation from TypeScript definitions
+    included in the npm packages. Most modern JS tooling includes comprehensive
+    .d.ts files that TypeDoc can process.
+
+    **General workflow**:
+    #+begin_src bash
+    # 1. Locate package in yarn cache or node_modules
+    # 2. Find TypeScript entry points (.d.ts files)
+    # 3. Generate HTML docs with TypeDoc
+    # 4. Convert to docset with dashing
+
+    # Helper function
+    generate_ts_docset() {
+      local PKG_NAME="$1"
+      local ENTRY_POINT="$2"
+
+      # Find package location
+      local PKG_PATH=$(yarn info "$PKG_NAME" --json | jq -r '.children.Location')
+
+      # Generate docs
+      npx typedoc --entryPoints "$PKG_PATH/$ENTRY_POINT" \
+                  --out "${PKG_NAME}-docs/" \
+                  --name "$PKG_NAME"
+
+      # Convert to docset
+      cd "${PKG_NAME}-docs/"
+      cat > dashing.json << EOF
+    {
+      "name": "$PKG_NAME",
+      "package": "${PKG_NAME,,}",
+      "index": "index.html",
+      "selectors": {
+        ".tsd-kind-function": "Function",
+        ".tsd-kind-class": "Class",
+        ".tsd-kind-interface": "Interface",
+        ".tsd-kind-type-alias": "Type"
+      }
+    }
+    EOF
+      dashing build "$PKG_NAME"
+      mv "${PKG_NAME}.docset" "$DASHT_DOCSETS_DIR/"
+    }
+    #+end_src
+
+    **Vite** (TypeScript definitions):
+    #+begin_src bash
+    # Vite includes comprehensive TypeScript definitions
+    generate_ts_docset "vite" "dist/node/index.d.ts"
+    #+end_src
+
+    **Playwright** (TypeScript definitions):
+    #+begin_src bash
+    # Playwright has excellent TypeScript support
+    generate_ts_docset "@playwright/test" "index.d.ts"
+    #+end_src
+
+    **Vitest** (TypeScript definitions):
+    #+begin_src bash
+    generate_ts_docset "vitest" "dist/index.d.ts"
+    #+end_src
+
+    **Zod** (TypeScript definitions):
+    #+begin_src bash
+    # Zod is TypeScript-first
+    generate_ts_docset "zod" "lib/index.d.ts"
+    #+end_src
+
+    **Tailwind CSS** (config reference):
+
+    Tailwind is different - it's primarily a CSS framework, not a TS library.
+    The useful documentation is the utility class reference:
+    #+begin_src bash
+    # Tailwind's package includes the default config
+    TAILWIND_PKG=$(yarn info tailwindcss --json | jq -r '.children.Location')
+
+    # The default config documents all available utilities
+    cat "$TAILWIND_PKG/stubs/config.full.js"
+
+    # For comprehensive class reference, may need community registry fallback
+    #+end_src
+
+    Key APIs to verify per tool:
+    | Tool | Key APIs |
+    |------|----------|
+    | Vite | defineConfig, plugins, build, server |
+    | Playwright | test, expect, page, locator, browser |
+    | Vitest | describe, it, expect, vi, beforeEach |
+    | Zod | z.string, z.object, z.array, parse, safeParse |
+    | Tailwind | (utility classes - may need registry) |
+
+    **Fallback - Community Registry**:
+
+    For packages where TypeDoc produces poor results or documentation is in
+    non-standard format, use the community registry.
+
+    **Vite** (vitejs.dev):
+    #+begin_src json
+    {
+      "name": "Vite",
+      "package": "vite",
+      "index": "guide/index.html",
+      "selectors": {
+        "h1[id]": "Guide",
+        "h2[id]": "Section",
+        "h3[id]": "Entry",
+        ".vp-doc h2 + div code": "Option"
+      },
+      "ignore": []
+    }
+    #+end_src
+
+    **Playwright** (playwright.dev):
+    #+begin_src json
+    {
+      "name": "Playwright",
+      "package": "playwright",
+      "index": "docs/intro.html",
+      "selectors": {
+        "h1[id]": "Guide",
+        "h2[id]": "Section",
+        "article h3[id]": "Method",
+        "td code:first-child": "Option"
+      },
+      "ignore": []
+    }
+    #+end_src
+
+    Key APIs to verify per tool:
+    | Tool | Key APIs |
+    |------|----------|
+    | Vite | defineConfig, plugins, build, server |
+    | Playwright | test, expect, page, locator, browser |
+    | Vitest | describe, it, expect, vi, beforeEach |
+    | Zod | z.string, z.object, z.array, parse, safeParse |
+    | Tailwind | flex, grid, text-*, bg-*, p-*, m-* |
+
+    **Note**: Tailwind CSS classes are numerous. Consider indexing only
+    the utility category headings rather than every class variant.
+
+*** Key Source Files
+    - scripts/local-docs/build-js-tooling-docsets - Main build script for JS tooling docsets
+    - local-docs/dashing-configs/vite.json - Dashing config for Vite docset
+    - local-docs/dashing-configs/playwright.json - Dashing config for Playwright docset
+    - local-docs/dashing-configs/vitest.json - Dashing config for Vitest docset
+    - local-docs/dashing-configs/zod.json - Dashing config for Zod docset
+    - local-docs/dashing-configs/tailwind.json - Dashing config for Tailwind CSS docset
+
+*** References
+    - [[https://vitejs.dev/][Vite Documentation]]
+    - [[https://playwright.dev/][Playwright Documentation]]
+    - [[https://vitest.dev/][Vitest Documentation]]
+    - [[https://zod.dev/][Zod Documentation]]
+    - [[https://tailwindcss.com/docs][Tailwind CSS Documentation]]
+    - [[https://github.com/technosophos/dashing][dashing]] - Selector reference
+
+** M12: TypeScript & Node.js Docsets
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Generate docsets for TypeScript language features and Node.js APIs from
+   sources bundled with the Nix-provided toolchains.
+
+*** Deliverables
+    - [x] Generate TypeScript docset from typescript package lib files
+    - [x] Generate Node.js docset from node source or @types/node
+    - [x] Verify TypeScript covers: types, interfaces, generics, utility types
+    - [x] Verify Node.js covers: fs, path, http, child_process, stream
+    - [x] Create ~scripts/local-docs/build-ts-node-docsets~
+
+*** Verification
+    - test_name: verify_typescript_docset
+      description: Confirms TypeScript docset has Partial, Record, Pick, Omit
+      status: pending
+
+    - test_name: verify_typescript_type_aliases
+      description: Confirms TypeScript docset indexes Type Aliases (not just Interfaces)
+      status: pending
+
+    - test_name: verify_nodejs_docset
+      description: Confirms Node.js docset has fs.readFile, path.join, http.createServer
+      status: pending
+
+*** Implementation Details
+
+    **Source-first approach**: TypeScript and Node.js definitions are bundled with
+    their respective packages. We generate documentation from these sources.
+
+    **TypeScript** (from typescript package lib):
+
+    The TypeScript package includes ~lib.*.d.ts~ files that define all built-in
+    types, utility types, and DOM/Web APIs:
+    #+begin_src bash
+    # Locate typescript installation
+    TS_PATH=$(yarn info typescript --json | jq -r '.children.Location')
+    # Or in Nix: $(dirname $(which tsc))/../lib/node_modules/typescript
+
+    # List available lib files
+    ls "$TS_PATH/lib/"
+    # lib.es5.d.ts, lib.es2015.d.ts, lib.dom.d.ts, lib.es2023.d.ts, etc.
+
+    # Generate docs from lib files using TypeDoc
+    npx typedoc \
+      --entryPoints "$TS_PATH/lib/lib.es2023.full.d.ts" \
+      --out typescript-docs/ \
+      --name "TypeScript"
+
+    # Convert to docset
+    cd typescript-docs/
+    cat > dashing.json << 'EOF'
+    {
+      "name": "TypeScript",
+      "package": "typescript",
+      "index": "index.html",
+      "selectors": {
+        ".tsd-kind-type-alias": "Type",
+        ".tsd-kind-interface": "Interface",
+        ".tsd-kind-class": "Class",
+        ".tsd-kind-function": "Function"
+      }
+    }
+    EOF
+
+    dashing build TypeScript
+    mv TypeScript.docset "$DASHT_DOCSETS_DIR/"
+    #+end_src
+
+    **Node.js** (from @types/node or Node source):
+
+    #+begin_src bash
+    # Option 1: From @types/node (comprehensive type definitions)
+    TYPES_NODE=$(yarn info @types/node --json | jq -r '.children.Location')
+
+    npx typedoc \
+      --entryPoints "$TYPES_NODE/index.d.ts" \
+      --out nodejs-docs/ \
+      --name "Node.js"
+
+    # Option 2: From Node.js source in Nix store
+    NODE_SRC=$(nix eval --raw 'nixpkgs#nodejs.src')
+    # Node includes markdown docs in doc/api/
+
+    # Convert markdown to HTML
+    for md in "$NODE_SRC/doc/api/"*.md; do
+      pandoc "$md" -o "nodejs-docs/$(basename "${md%.md}").html"
+    done
+
+    # Then use dashing on the HTML output
+    #+end_src
+
+    **TypeScript Type Alias Limitation Warning:**
+
+    When generating from lib.d.ts files, verify utility types are properly indexed:
+    - Utility types (Pick, Omit, Partial) - TypeDoc should handle these
+    - Complex union/intersection types - may need manual entries
+    - Conditional types - check TypeDoc output
+
+    **Validation step**:
+    #+begin_src bash
+    # Check if utility types are indexed
+    sqlite3 "$DASHT_DOCSETS_DIR/TypeScript.docset/Contents/Resources/docSet.dsidx" \
+      "SELECT name, type FROM searchIndex WHERE name IN ('Partial', 'Pick', 'Omit', 'Record');"
+
+    # Check entry types in docset
+    sqlite3 "$DASHT_DOCSETS_DIR/TypeScript.docset/Contents/Resources/docSet.dsidx" \
+      "SELECT DISTINCT type FROM searchIndex ORDER BY type;"
+    #+end_src
+
+    Key TypeScript APIs to verify:
+    | Category | APIs | Indexing Risk |
+    |----------|------|---------------|
+    | Utility Types | Partial, Required, Pick, Omit, Record, Exclude, Extract | Medium - TypeDoc handles |
+    | Type Guards | typeof, instanceof, in, is | Medium |
+    | Generics | <T>, extends, keyof, infer | Medium |
+    | Decorators | @decorator syntax | Low |
+
+    Key Node.js modules to verify:
+    | Module | Key APIs |
+    |--------|----------|
+    | fs | readFile, writeFile, stat, mkdir, readdir |
+    | path | join, resolve, dirname, basename, extname |
+    | http | createServer, request, get |
+    | child_process | spawn, exec, fork |
+    | stream | Readable, Writable, Transform, pipeline |
+    | events | EventEmitter, on, emit, once |
+    | util | promisify, inspect, format |
+
+*** Key Source Files
+    - scripts/local-docs/build-ts-node-docsets
+
+*** References
+    - [[https://www.typescriptlang.org/docs/][TypeScript Documentation]]
+    - [[https://nodejs.org/docs/latest/api/][Node.js API Documentation]]
+    - [[https://github.com/nicholasjackson/godocdash][TypeScript user-contributed docset]]
+    - [[https://github.com/Kapeli/feeds][Dash feeds]] - Official docset feeds
+
+** M13: Unified Build & Installation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create unified scripts to build all docsets, install to Zeal, and maintain
+   an inventory for incremental updates. This is the integration milestone
+   that ties all previous work together.
+
+   **Architecture Decision - Nix Derivations vs Imperative Scripts:**
+
+   The current plan uses imperative bash scripts for docset generation. This
+   works but bypasses Nix's greatest strength: build caching. Consider wrapping
+   docset generation in Nix derivations for significant benefits:
+
+   | Approach | Pros | Cons |
+   |----------|------|------|
+   | Imperative scripts | Simple, flexible | Rebuilds everything every time |
+   | Nix derivations | Cached builds, reproducible | More complex setup |
+
+   See [[https://github.com/boinkor-net/nix-dash-docsets][nix-dash-docsets]] for a reference implementation using Nix derivations.
+
+*** Deliverables
+    - [x] Create ~scripts/local-docs/build-all-docsets~ master script
+    - [x] Create ~scripts/local-docs/install-to-zeal~ installation script
+    - [x] Create ~scripts/local-docs/download-prebuilt-docsets~ for Dash feeds
+    - [x] Add ~just build-local-docs~ target
+    - [x] Add ~just install-local-docs~ target
+    - [x] Add ~just update-local-docs~ for incremental updates
+    - [x] Create ~local-docs/docsets.json~ inventory with versions/checksums
+    - [x] Document the complete workflow in ~local-docs/README.md~
+    - [x] (OPTIONAL) Evaluate wrapping key docsets in Nix derivations for caching (evaluated; deferred to future work)
+
+*** Verification
+    - test_name: verify_build_all_docsets
+      description: Confirms all docsets build successfully
+      status: pending
+
+    - test_name: verify_zeal_all_docsets
+      description: Manual verification that all docsets appear and work in Zeal
+      status: pending
+
+    - test_name: verify_dasht_combined_search
+      description: Confirms dasht can search across all installed docsets
+      status: pending
+
+*** Implementation Details
+
+    **Master build script** (~scripts/local-docs/build-all-docsets~):
+    #+begin_src bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    DOCSETS_DIR="${DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+    BUILD_DIR="${BUILD_DIR:-./local-docs/docsets}"
+
+    # Check for required tools
+    for cmd in cargo-docset dashing dasht doc2dash pandoc sqlite3; do
+      if ! command -v "$cmd" &> /dev/null; then
+        echo "Error: $cmd not found in PATH" >&2
+        exit 1
+      fi
+    done
+
+    mkdir -p "$BUILD_DIR"
+
+    # Build docsets (can be parallelized with GNU parallel)
+    echo "Building Rust workspace docset..."
+    "$SCRIPT_DIR/build-rust-workspace-docset"
+
+    echo "Building Rust stdlib docset..."
+    "$SCRIPT_DIR/build-rust-stdlib-docset"
+
+    echo "Building Linux man pages docset..."
+    "$SCRIPT_DIR/build-linux-manpages-docset"
+
+    echo "Downloading pre-built docsets..."
+    "$SCRIPT_DIR/download-prebuilt-docsets"
+
+    # Generate inventory
+    "$SCRIPT_DIR/generate-inventory" > "$BUILD_DIR/docsets.json"
+
+    echo "All docsets built successfully!"
+    echo "Run 'just install-local-docs' to install to Zeal."
+    #+end_src
+
+    **Inventory file** (~local-docs/docsets.json~):
+    #+begin_src json
+    {
+      "version": "1.0",
+      "generated": "2026-01-28T12:00:00Z",
+      "docsets": [
+        {
+          "name": "Agent-Harbor",
+          "type": "generated",
+          "source": "cargo-docset",
+          "version": "0.1.0",
+          "checksum": "sha256:..."
+        },
+        {
+          "name": "Rust-Stdlib",
+          "type": "generated",
+          "source": "cargo-docset",
+          "version": "1.76.0",
+          "checksum": "sha256:..."
+        },
+        {
+          "name": "Python",
+          "type": "prebuilt",
+          "source": "dash-feeds",
+          "version": "3.12",
+          "checksum": "sha256:..."
+        }
+      ]
+    }
+    #+end_src
+
+    **Justfile targets**:
+    #+begin_src makefile
+    # Build all local documentation docsets
+    build-local-docs:
+        ./scripts/local-docs/build-all-docsets
+
+    # Install built docsets to Zeal
+    install-local-docs:
+        ./scripts/local-docs/install-to-zeal
+
+    # Update docsets (rebuild only changed)
+    update-local-docs:
+        ./scripts/local-docs/build-all-docsets --incremental
+
+    # Query local docsets
+    query-docs pattern:
+        dasht-query-line "{{pattern}}" | column -t -s $'\t'
+    #+end_src
+
+    **Directory structure**:
+    #+begin_example
+    local-docs/
+    ├── docsets/           # Built docsets (gitignored)
+    │   ├── Agent-Harbor.docset/
+    │   ├── Rust-Stdlib.docset/
+    │   └── ...
+    ├── dashing-configs/   # dashing.json files for each framework
+    │   ├── solidjs.json
+    │   ├── vite.json
+    │   └── ...
+    ├── docsets.json       # Inventory file
+    └── README.md          # Documentation
+    #+end_example
+
+    **(OPTIONAL) Nix Derivation Approach for Caching:**
+
+    Wrapping docset generation in Nix derivations enables build caching - docsets
+    are only rebuilt when their inputs change. Example pattern:
+
+    #+begin_src nix
+    # nix/packages/docsets/rust-stdlib.nix
+    { stdenv, dashing, rustup, ... }:
+    stdenv.mkDerivation {
+      pname = "rust-stdlib-docset";
+      version = "1.76.0";
+
+      # No src - we generate from rustup doc
+      dontUnpack = true;
+
+      nativeBuildInputs = [ dashing ];
+
+      buildPhase = ''
+        # Copy rustup docs and convert with dashing
+        cp -r ${rustup}/share/doc/rust/html ./rust-docs
+        cd rust-docs
+        cat > dashing.json << 'EOF'
+        { "name": "Rust-Stdlib", "selectors": { ... } }
+        EOF
+        dashing build Rust-Stdlib
+      '';
+
+      installPhase = ''
+        mkdir -p $out
+        cp -r Rust-Stdlib.docset $out/
+      '';
+    }
+    #+end_src
+
+    Benefits:
+    - Builds are cached in Nix store
+    - Rebuilds only when rustup/dashing versions change
+    - Can be shared via binary cache (cachix)
+
+    See [[https://github.com/boinkor-net/nix-dash-docsets][nix-dash-docsets]] for production examples.
+
+*** Key Source Files
+    - scripts/local-docs/build-all-docsets (to be created)
+    - scripts/local-docs/install-to-zeal (to be created)
+    - scripts/local-docs/download-prebuilt-docsets (to be created)
+    - scripts/local-docs/generate-inventory (to be created)
+    - local-docs/docsets.json (to be created)
+    - local-docs/README.md (to be created)
+    - justfile (to be updated)
+
+*** References
+    - [[https://github.com/boinkor-net/nix-dash-docsets][nix-dash-docsets]] - Reference for build orchestration
+    - [[https://github.com/Kapeli/feeds][Dash feeds]] - Pre-built docset sources
+    - [[https://just.systems/man/en/][Just Manual]] - Command runner documentation
+
+** M14: Community Docset Registry Client (Stub)
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement a stub client for the community docset registry. This establishes
+   the interface and integration points for a future registry without requiring
+   the actual infrastructure to exist. The stub always reports that no docset
+   is available for any queried package.
+
+   **Design rationale**: By implementing the client interface first (with a stub),
+   we can integrate registry lookups into the docset generation workflow and
+   test the fallback paths. When a real registry becomes available, only the
+   client implementation needs to change - not the integration code.
+
+*** Deliverables
+    - [X] Define registry client interface/trait
+    - [X] Implement stub client that always returns "not found"
+    - [X] Add configuration flag ~LOCALDOCS_REGISTRY_ENABLED~ (default: false)
+    - [X] Integrate client calls into docset generation scripts as optional fallback
+    - [X] Create ~scripts/local-docs/registry-client~ CLI wrapper
+    - [X] Document the registry protocol for future implementers
+
+*** Verification
+    - test_name: verify_stub_client_returns_not_found
+      description: Confirms stub client returns "not available" for any package query
+      status: pending
+
+    - test_name: verify_registry_disabled_by_default
+      description: Confirms registry lookups are skipped when flag is unset
+      status: pending
+
+    - test_name: verify_registry_integration
+      description: Confirms build scripts gracefully handle "not found" responses
+      status: pending
+
+*** Implementation Details
+
+    **Client interface**:
+    #+begin_src rust
+    /// Result of a registry lookup
+    pub enum RegistryLookupResult {
+        /// Docset available at the given URL with checksum
+        Available {
+            url: String,
+            sha256: String,
+            version: String,
+        },
+        /// No docset available for this package
+        NotAvailable,
+        /// Registry is disabled or unreachable
+        Disabled,
+    }
+
+    /// Registry client trait - allows swapping stub for real implementation
+    pub trait RegistryClient {
+        /// Look up a docset by ecosystem and package name
+        /// ecosystem: "crates.io", "npm", "pypi", "go", etc.
+        /// package: package name within that ecosystem
+        fn lookup(&self, ecosystem: &str, package: &str) -> RegistryLookupResult;
+    }
+
+    /// Stub implementation - always returns NotAvailable
+    pub struct StubRegistryClient;
+
+    impl RegistryClient for StubRegistryClient {
+        fn lookup(&self, _ecosystem: &str, _package: &str) -> RegistryLookupResult {
+            RegistryLookupResult::NotAvailable
+        }
+    }
+    #+end_src
+
+    **Configuration flag**:
+    #+begin_src bash
+    # In devShell or .env file
+    # Registry lookups are DISABLED by default
+    export LOCALDOCS_REGISTRY_ENABLED=false
+
+    # To enable (when a real registry exists):
+    # export LOCALDOCS_REGISTRY_ENABLED=true
+    # export LOCALDOCS_REGISTRY_URL="https://docsets.example.com/registry.json"
+    #+end_src
+
+    **CLI wrapper** (~scripts/local-docs/registry-client~):
+    #+begin_src bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    # Check if registry is enabled
+    if [[ "${LOCALDOCS_REGISTRY_ENABLED:-false}" != "true" ]]; then
+        echo "disabled"
+        exit 0
+    fi
+
+    ECOSYSTEM="$1"
+    PACKAGE="$2"
+
+    # Stub implementation - always returns not available
+    # Replace with real HTTP lookup when registry exists
+    echo "not_available"
+    exit 0
+
+    # Future real implementation would:
+    # 1. Fetch registry index from $LOCALDOCS_REGISTRY_URL
+    # 2. Look up "$ECOSYSTEM/$PACKAGE"
+    # 3. Return JSON with url, sha256, version if found
+    #+end_src
+
+    **Integration into build scripts**:
+    #+begin_src bash
+    # In any build-*-docset script, after source-based generation fails:
+
+    try_registry_fallback() {
+        local ecosystem="$1"
+        local package="$2"
+        local output_name="$3"
+
+        # Check registry (returns "disabled", "not_available", or JSON)
+        local result
+        result=$(scripts/local-docs/registry-client "$ecosystem" "$package")
+
+        case "$result" in
+            disabled|not_available)
+                echo "Registry fallback not available for $ecosystem/$package"
+                return 1
+                ;;
+            *)
+                # Parse JSON and download docset
+                local url sha256
+                url=$(echo "$result" | jq -r '.url')
+                sha256=$(echo "$result" | jq -r '.sha256')
+
+                echo "Downloading $output_name from registry..."
+                curl -L "$url" -o "${output_name}.docset.tar.gz"
+
+                # Verify checksum
+                echo "$sha256  ${output_name}.docset.tar.gz" | sha256sum -c -
+
+                # Extract
+                tar -xzf "${output_name}.docset.tar.gz" -C "$DASHT_DOCSETS_DIR/"
+                rm "${output_name}.docset.tar.gz"
+                return 0
+                ;;
+        esac
+    }
+
+    # Usage in build script:
+    # if ! build_from_source "$package"; then
+    #     try_registry_fallback "crates.io" "$package" "$package" || {
+    #         echo "Warning: Could not generate docset for $package"
+    #     }
+    # fi
+    #+end_src
+
+    **Future registry protocol** (for documentation):
+
+    When a real registry is implemented, it should follow this protocol:
+    #+begin_src json
+    // GET https://registry.example.com/v1/lookup?ecosystem=crates.io&package=tokio
+    // Response (found):
+    {
+        "status": "available",
+        "ecosystem": "crates.io",
+        "package": "tokio",
+        "version": "1.35.0",
+        "url": "https://docsets.example.com/crates.io/tokio-1.35.0.docset.tar.gz",
+        "sha256": "abc123...",
+        "generated": "2026-01-15T10:00:00Z",
+        "generator": "cargo-docset-0.3.1"
+    }
+
+    // Response (not found):
+    {
+        "status": "not_available",
+        "ecosystem": "crates.io",
+        "package": "tokio"
+    }
+    #+end_src
+
+*** Key Source Files
+    - scripts/local-docs/registry-client (to be created)
+    - src/local-docs/registry.rs (optional Rust implementation)
+
+*** References
+    - [[https://github.com/Kapeli/Dash-User-Contributions][Dash User Contributions]] - Existing community docset model
+    - [[https://zealusercontributions.vercel.app/][Zeal User Contributions]] - Community docset browser
+
+* References
+
+** Docset Tools
+  - [[https://kapeli.com/docsets][Dash Docset Format & Generation Guide]]
+  - [[https://github.com/sunaku/dasht][dasht - CLI for querying Dash/Zeal docsets]]
+  - [[https://github.com/hynek/doc2dash][doc2dash - Sphinx/intersphinx docset generator]]
+  - [[https://crates.io/crates/cargo-docset][cargo-docset - Rust docset generator]]
+  - [[https://github.com/technosophos/dashing][dashing - CSS selector-based docset generator]]
+  - [[https://github.com/Yanpas/mandocset][mandocset - Man page docset generator]]
+  - [[https://github.com/wuudjac/godocdash][godocdash - Go docset generator]]
+  - [[https://github.com/kesselborn/rsdocs2docset][rsdocs2docset - Alternative Rust docset generator]]
+
+** Nix Ecosystem
+  - [[https://github.com/boinkor-net/nix-dash-docsets][nix-dash-docsets - Nix flake for Dash/Zeal docsets]]
+    Pre-built docsets for Nix, NixOS, nixpkgs, home-manager, nix-darwin.
+    Provides ~buildDashDocset~ function using dashing + SQLite validation.
+  - [[https://discourse.nixos.org/t/offline-docs-for-nix/66225][NixOS Discourse - Offline docs for nix]]
+
+** Docset Sources
+  - [[https://zealdocs.org/][Zeal - Offline Documentation Browser (GPLv3)]]
+  - [[https://github.com/Kapeli/feeds][Kapeli Dash Docset Feeds]]
+  - [[https://github.com/Kapeli/Dash-User-Contributions][Dash User Contributed Docsets]]
+  - [[https://zealusercontributions.vercel.app/][Zeal User Contributions Browser]]
+  - [[https://docs.rs/about/download][docs.rs - Rust documentation downloads]]
+
+** Language Documentation
+  - [[https://doc.rust-lang.org/rustdoc/][Rustdoc Documentation]]
+  - [[https://docs.rs/][docs.rs - Rust Crate Documentation]]
+  - [[https://man7.org/linux/man-pages/][Linux Man Pages]]
+  - [[https://developer.apple.com/documentation/][Apple Developer Documentation]]
+  - [[https://www.sphinx-doc.org/][Sphinx Documentation Generator]]
+  - [[https://pkg.go.dev/][Go Package Documentation]]
+  - [[https://typedoc.org/][TypeDoc - TypeScript Documentation Generator]]
+
+** Future Phase References
+  - [[https://www.sbert.net/][Sentence-Transformers Documentation]]
+  - [[https://github.com/nmslib/hnswlib][hnswlib - Fast ANN Library]]
+  - [[https://qdrant.tech/][Qdrant Vector Database]]

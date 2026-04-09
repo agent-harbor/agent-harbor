@@ -67,11 +67,12 @@ async fn e2e_tool_call_read_file() -> Result<()> {
     }
 
     // Verify that tool call was captured
-    let has_tool_call = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_call = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     assert!(has_tool_call, "Expected tool call in scenario");
 
@@ -115,7 +116,7 @@ async fn e2e_tool_call_status_progression() -> Result<()> {
 
     // Verify that the scenario has tool execution with progress
     let has_progress = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.progress.is_some()
         } else {
             false
@@ -166,7 +167,7 @@ async fn e2e_tool_call_with_raw_input_output() -> Result<()> {
 
     // Verify that the scenario has tool with args (which would become raw_input)
     let has_args = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             !agent_tool_use.args.is_empty()
         } else {
             false
@@ -214,7 +215,7 @@ async fn e2e_tool_call_failure() -> Result<()> {
 
     // Verify that the scenario has a failed tool call
     let has_failed = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.status.as_deref() == Some("failed")
         } else {
             false

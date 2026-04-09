@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Verify docset installation for Zeal.
+#
+# All build scripts already install to $DASHT_DOCSETS_DIR which is Zeal's
+# directory. This script lists installed docsets and verifies their integrity.
+#
+# Usage: scripts/local-docs/install-to-zeal
+
+set -euo pipefail
+
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+
+if [[ ! -d "$DOCSET_DIR" ]]; then
+    echo "Docset directory not found: $DOCSET_DIR" >&2
+    echo "Run build-all-docsets first." >&2
+    exit 1
+fi
+
+echo "Docset directory: $DOCSET_DIR"
+echo ""
+
+# List installed docsets with entry counts
+total=0
+for docset in "$DOCSET_DIR"/*.docset; do
+    [[ -d "$docset" ]] || continue
+    name=$(basename "$docset" .docset)
+    db="$docset/Contents/Resources/docSet.dsidx"
+    if [[ -f "$db" ]]; then
+        count=$(sqlite3 "$db" "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "?")
+        printf "  %-30s %s entries\n" "$name" "$count"
+        total=$((total + 1))
+    else
+        printf "  %-30s (no index)\n" "$name"
+    fi
+done
+
+if [[ $total -eq 0 ]]; then
+    echo "  (no docsets installed)"
+    echo ""
+    echo "Run: scripts/local-docs/build-all-docsets"
+else
+    echo ""
+    echo "Total: $total docsets installed"
+    echo ""
+    echo "Open Zeal to browse, or use: scripts/local-docs/query-docsets <pattern>"
+fi

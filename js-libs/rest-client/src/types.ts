@@ -125,6 +125,12 @@ export interface Agent {
   version: string;
   /** Agent-specific settings */
   settings?: Record<string, unknown>;
+  /** Optional explicit ACP stdio launch command. When set, the server uses
+   * this exact command instead of auto-discovering ACP agents. */
+  acpStdioLaunchCommand?: {
+    binary: string;
+    args: string[];
+  };
 }
 
 /**
@@ -173,8 +179,8 @@ export interface CreateTaskRequest {
   repo: Repository;
   /** Runtime configuration */
   runtime: Runtime;
-  /** Agent configuration */
-  agent: Agent;
+  /** Agent configuration(s) for task execution */
+  agents: Agent[];
   /** Local filesystem path for in-place task execution */
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
@@ -192,6 +198,18 @@ export interface CreateTaskRequest {
     /** Webhook URL */
     url: string;
   }>;
+  /**
+   * LLM provider configuration (API URL, key, style).
+   *
+   * When specified, spawned agents will use this provider instead of defaults.
+   * Used to route agents through the LLM API Proxy in E2E tests.
+   */
+  llmProvider?: {
+    apiStyle: 'openai' | 'anthropic';
+    baseUrl: string;
+    apiKey: string;
+    model?: string | undefined;
+  };
   /**
    * Task executor configuration for selecting execution mode.
    *

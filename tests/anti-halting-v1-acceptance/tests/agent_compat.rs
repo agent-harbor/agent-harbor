@@ -461,7 +461,12 @@ fn test_agent_loop_scenario() {
     let tool_use_count = scenario
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     info!("    agent_loop scenario has {} tool uses", tool_use_count);
@@ -482,7 +487,8 @@ fn test_agent_loop_scenario() {
 /// Checks if a scenario contains feedback with a specific classification.
 fn scenario_contains_feedback(scenario: &ah_scenario_format::Scenario, expected: &str) -> bool {
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(ref exec) = agent_tool_use.tool_execution {
                 for e in &exec.events {
                     if let Some(ref content) = e.content {

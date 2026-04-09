@@ -427,6 +427,7 @@ fn test_parity_follower_config_resolution() {
             value: "test".to_string(),
         }],
         transports: vec![TransportMethod::Connect, TransportMethod::Relay],
+        workspace_dir: None,
     };
 
     // Verify the EnrollArgs would produce the same configuration

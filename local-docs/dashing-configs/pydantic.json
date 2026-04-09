@@ -1,0 +1,14 @@
+{
+  "name": "pydantic",
+  "package": "pydantic",
+  "index": "index.html",
+  "selectors": {
+    "h1": "Guide",
+    "h2[id]": "Section",
+    "h3[id]": "Entry",
+    ".doc-function > h4": "Function",
+    ".doc-class > h4": "Class",
+    ".doc-method > h5": "Method"
+  },
+  "ignore": []
+}

@@ -246,16 +246,16 @@ repos:
         types: [file]
 
       # ========================================================================
-      # Status file linting
+      # Milestone/plan file linting
       # ========================================================================
-      - id: status-lint
-        name: Lint status.org files
+      - id: milestone-lint
+        name: Lint milestone and plan files
         # Uses pre-built binary from cargo build for fast execution.
         # The --skip-test-check flag avoids slow test verification on every commit.
-        # Full test verification can be done via `just lint-status-files`
+        # Full test verification can be done via `just lint-milestone-files`
         entry: ah-status-lint --skip-test-check --skip-path-check
         language: system
-        files: \.status\.org$
+        files: \.(milestones|plan)\.org$
         types: [file]
 
       # ========================================================================

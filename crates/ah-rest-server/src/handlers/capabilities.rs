@@ -4,8 +4,13 @@
 //! Capability discovery endpoints
 
 use crate::ServerResult;
-use ah_rest_api_contract::{AgentCapability, Executor, RuntimeCapability, RuntimeType};
+use crate::fleet_assignment::HostRegistry;
+use crate::state::AppState;
+use ah_rest_api_contract::{
+    AgentCapability, Executor, PaginationQuery, RuntimeCapability, RuntimeType,
+};
 use axum::Json;
+use axum::extract::{Query, State};
 use serde::Serialize;
 
 /// Response wrapper for list endpoints to match client expectations.
@@ -25,6 +30,13 @@ pub struct RuntimesListResponse {
 #[derive(Serialize)]
 pub struct ExecutorsListResponse {
     pub items: Vec<Executor>,
+    /// Total number of executors (before pagination).
+    pub total: usize,
+    /// Current page (1-based).
+    pub page: u32,
+    /// Items per page.
+    #[serde(rename = "perPage")]
+    pub per_page: u32,
 }
 
 /// List available agents
@@ -65,6 +77,10 @@ pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
 
 /// List available executors
 ///
+/// Returns executors from the dynamic host registry. The registry is
+/// pre-populated with standard multi-OS hosts and can be updated at runtime
+/// (e.g., by QUIC executor enrollment or E2E test setup).
+///
 /// In multi-tenant mode, this endpoint returns executors scoped to the
 /// requesting tenant. Each executor includes its bound tenant_id.
 ///
@@ -75,19 +91,36 @@ pub async fn list_runtimes() -> ServerResult<Json<RuntimesListResponse>> {
 /// 1. Filter which executors a tenant can see
 /// 2. Validate task assignments match executor tenant binding
 /// 3. Ensure fleet homogeneity (all fleet members same tenant)
-pub async fn list_executors() -> ServerResult<Json<ExecutorsListResponse>> {
-    // TODO(M5): In multi-tenant mode, filter executors by the tenant from TenantContext
-    // For now, return the local executor with the default tenant ID for backwards compatibility
-    let executors = vec![Executor {
-        id: "local-linux".to_string(),
-        os: "linux".to_string(),
-        arch: "x86_64".to_string(),
-        snapshot_capabilities: vec!["git".to_string(), "zfs".to_string(), "btrfs".to_string()],
-        health: "healthy".to_string(),
-        overlay: None,
-        // Default tenant for single-user mode
-        tenant_id: Some("00000000-0000-0000-0000-000000000000".to_string()),
-    }];
+pub async fn list_executors(
+    State(state): State<AppState>,
+    Query(pagination): Query<PaginationQuery>,
+) -> ServerResult<Json<ExecutorsListResponse>> {
+    let hosts = state.host_registry.get_available_hosts();
+    let all_executors: Vec<Executor> = hosts
+        .iter()
+        .map(|h| Executor {
+            id: h.name.clone(),
+            os: format!("{:?}", h.os).to_lowercase(),
+            arch: "x86_64".to_string(),
+            snapshot_capabilities: vec![],
+            health: "healthy".to_string(),
+            overlay: None,
+            tenant_id: None,
+        })
+        .collect();
 
-    Ok(Json(ExecutorsListResponse { items: executors }))
+    let total = all_executors.len();
+    let page = pagination.page.unwrap_or(1).max(1);
+    let per_page = pagination.per_page.unwrap_or(50).clamp(1, 200);
+
+    let start = ((page - 1) as usize) * (per_page as usize);
+    let items: Vec<Executor> =
+        all_executors.into_iter().skip(start).take(per_page as usize).collect();
+
+    Ok(Json(ExecutorsListResponse {
+        items,
+        total,
+        page,
+        per_page,
+    }))
 }

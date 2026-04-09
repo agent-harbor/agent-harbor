@@ -19,6 +19,7 @@ pub mod executor;
 pub mod fleet_assignment;
 pub mod handlers;
 pub mod middleware;
+pub mod milestone_parser;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;

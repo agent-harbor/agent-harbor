@@ -105,6 +105,14 @@
           pkgs.fzf
           pkgs.sqlite # For examining the databases of Cursor and VS Code
 
+          # Local-Docs: docset generation and querying tools (M0)
+          pkgs.dasht # CLI docset query tool (queries Dash/Zeal docsets via SQLite)
+          pkgs.cargo-docset # Rust docset generator (wraps cargo doc)
+          pkgs.dashing # Universal HTML-to-docset converter (CSS selector-based, Go)
+          pkgs.w3m # Terminal HTML viewer (used by dasht for formatted output)
+          pkgs.pandoc # Document converter (man pages → HTML for docset generation)
+          self'.packages.doc2dash # Sphinx/intersphinx to Dash docset converter (PyPI, M1)
+
           # Google Repo tool for managing vendored dependencies
           # Used by `just sync-vendor-deps` to clone repos from .repo-manifest.xml
           pkgs.git-repo
@@ -125,6 +133,11 @@
 
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
+
+          # libclang for whisper-rs-sys (ah-voice local-whisper feature)
+          # The whisper-rs crate uses bindgen which needs libclang to generate
+          # Rust FFI bindings from whisper.cpp C headers.
+          pkgs.llvmPackages.libclang
         ];
 
       # Linux-specific packages
@@ -170,6 +183,9 @@
           pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
           pkgs.dpkg # Provides dpkg-deb for extracting/repacking .deb files
+          # Local-Docs: Linux-only docset tools (M0)
+          pkgs.zeal # Offline documentation browser (Qt-based, requires GUI)
+          pkgs.man-pages # Linux man pages source (sections 2, 3, 7 for syscall docs)
         ]
       );
 
@@ -357,10 +373,17 @@
       mkDevShellHook = variant: ''
         export PATH="$PWD/dev-bin:$PATH:$PWD/target/debug"
 
+        # libclang for bindgen (used by whisper-rs-sys in ah-voice)
+        export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"
+
         # Enable dev mode for worktree-isolated daemon and database paths.
         # This prevents conflicts when multiple git worktrees have different daemon instances.
         # In production, AH_DEV_MODE is not set, so a single well-known path is used.
         export AH_DEV_MODE=1
+
+        # Local-Docs: canonical docsets directory shared by Zeal and dasht
+        export DASHT_DOCSETS_DIR="$HOME/.local/share/Zeal/Zeal/docsets"
+        mkdir -p "$DASHT_DOCSETS_DIR"
 
         # Make GCC runtime libraries available for pip-installed packages with native extensions
         # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6

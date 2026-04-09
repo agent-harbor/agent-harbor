@@ -23,12 +23,16 @@ pub(crate) mod display_session;
 pub mod executor;
 pub mod gc;
 pub mod health;
+pub mod lint;
+pub mod manager;
+pub mod milestone;
 pub mod onboard;
 pub(crate) mod parallel_query;
 pub(crate) mod provider_discovery;
 pub mod repo;
 pub mod research_cmd;
 pub mod sandbox;
+pub mod search;
 pub mod show_execution;
 pub mod starting_points;
 pub mod system;
@@ -39,7 +43,9 @@ pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
 pub mod vm;
+pub mod voice;
 pub mod webui;
+pub mod workspace_cmd;
 
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
@@ -122,13 +128,27 @@ pub enum Commands {
     Completions(completions::CompletionsArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
+    /// Search project documentation
+    Search(search::SearchArgs),
     /// Starting-point management commands
     #[command(name = "starting-points")]
     StartingPoints(starting_points::StartingPointsArgs),
+    /// Run the Agent Harbor server
+    ///
+    /// Starts the access-point server that accepts ACP connections and
+    /// dispatches them to agent processes. This is the canonical command;
+    /// `ah agent access-point` is a hidden backwards-compatibility alias.
+    Server(agent::access_point::AccessPointArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
     /// Garbage collection commands
     Gc(gc::GcArgs),
+    /// Lint AH-specific files (.milestones.org, .status.org, .plan.org)
+    Lint(lint::LintArgs),
+    /// Manager Agent communication channel commands
+    Manager(manager::ManagerArgs),
+    /// Milestone file management commands
+    Milestone(milestone::MilestoneArgs),
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -136,6 +156,10 @@ pub enum Commands {
     },
     /// VM management commands
     Vm(vm::VmArgs),
+    /// Voice pipeline debugging commands
+    Voice(voice::VoiceArgs),
+    /// Workspace management commands (list, show, create)
+    Workspace(workspace_cmd::WorkspaceArgs),
 }
 
 #[derive(Subcommand)]
@@ -148,11 +172,11 @@ pub enum AgentCommands {
     },
     Workspace(agent::workspace::WorkspaceArgs),
     Sandbox(sandbox::SandboxRunArgs),
+    /// (Hidden) Use `ah server` instead.
+    #[command(hide = true)]
     AccessPoint(agent::access_point::AccessPointArgs),
-    /// Enroll this host as a follower with a remote access point.
-    ///
-    /// Establishes a persistent QUIC connection to the access point and
-    /// maintains it to receive and execute RPC commands.
+    /// (Hidden) Use `ah executor enroll` instead.
+    #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
     Start(agent::start::AgentStartArgs),
     /// List available models for an agent
@@ -255,11 +279,18 @@ impl Cli {
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
+            Commands::Search(_) => {}
+            Commands::Server(_) => {}
             Commands::Executor(_) => {}
             Commands::Gc(_) => {}
+            Commands::Lint(_) => {}
+            Commands::Manager(_) => {}
+            Commands::Milestone(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::System { .. } => {}
             Commands::Vm(_) => {}
+            Commands::Voice(_) => {}
+            Commands::Workspace(_) => {}
         }
     }
 

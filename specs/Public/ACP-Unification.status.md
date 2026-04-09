@@ -512,6 +512,6 @@ Future work may focus on:
 ## References
 
 - [ACP.md](ACP.md) - Main ACP behavior specification
-- [ACP-Gaps.status.org](ACP-Gaps.status.org) - Completed milestones M0-M17
+- [ACP-Gaps.plan.org](ACP-Gaps.plan.org) - Completed milestones M0-M17
 - [Session-Events.md](Session-Events.md) - Event model specification
 - `crates/ah-agents/README.md` - ah-agents crate documentation

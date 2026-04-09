@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "unified-e2e"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+ah-core = { workspace = true }
+ah-rest-server = { workspace = true }
+ah-scenario-format = { workspace = true }
+ah-semantic-index = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+which = { workspace = true }
+wiremock = "0.6"
+
+[dev-dependencies]
+agent-client-protocol = { workspace = true }
+ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-local-db = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-rest-client = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }

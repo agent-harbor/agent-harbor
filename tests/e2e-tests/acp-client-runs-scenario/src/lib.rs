@@ -467,7 +467,9 @@ impl TestContext {
     pub fn new(scenario: ah_scenario_format::Scenario, config: TestConfig) -> Self {
         // Initialize filesystem manager and register expected files from scenario
         let mut filesystem_manager = filesystem::FilesystemManager::new(&config.working_directory);
-        filesystem_manager.register_expected_files(&scenario.timeline);
+        let plain_events: Vec<ah_scenario_format::TimelineEvent> =
+            scenario.timeline.iter().map(|t| t.event.clone()).collect();
+        filesystem_manager.register_expected_files(&plain_events);
 
         Self {
             scenario,
@@ -507,7 +509,7 @@ impl TestContext {
 
     /// Get the current timeline event
     pub fn current_event(&self) -> Option<&ah_scenario_format::TimelineEvent> {
-        self.scenario.timeline.get(self.timeline_position)
+        self.scenario.timeline.get(self.timeline_position).map(|t| &t.event)
     }
 
     /// Advance to the next timeline event
@@ -619,6 +621,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         };
         let config = TestConfig::new("test.yaml");
         let mut ctx = TestContext::new(scenario, config);

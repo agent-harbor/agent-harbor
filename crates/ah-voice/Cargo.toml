@@ -1,0 +1,44 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-voice"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[dependencies]
+cpal = "0.17"
+dirs = { workspace = true }
+hound = "3.5"
+strsim = "0.11"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dependencies.ah-core]
+workspace = true
+optional = true
+
+[dependencies.ah-semantic-index]
+workspace = true
+optional = true
+
+[dependencies.reqwest]
+workspace = true
+optional = true
+features = ["multipart"]
+
+[dependencies.whisper-rs]
+version = "0.16"
+optional = true
+
+[features]
+default = ["local-whisper"]
+local-whisper = ["dep:whisper-rs"]
+cloud-whisper = ["dep:reqwest"]
+communication-channel = ["dep:ah-core"]
+semantic-index = ["dep:ah-semantic-index"]
+
+[dev-dependencies]
+tempfile = { workspace = true }

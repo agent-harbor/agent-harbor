@@ -134,6 +134,7 @@ mod tests {
             rules: None,
             timeline: vec![],
             expect: None,
+            fleet: None,
         });
 
         let config = MockClientConfig {
@@ -173,14 +174,16 @@ mod tests {
                         meta: None,
                         expected_response: None,
                     }],
-                },
+                }
+                .into(),
                 TimelineEvent::SessionStart {
                     meta: None,
                     session_start: SessionStartData {
                         session_id: Some("sess-123".into()),
                         expected_prompt_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::LlmResponse {
                     meta: None,
                     llm_response: vec![ResponseElement::Assistant {
@@ -189,9 +192,11 @@ mod tests {
                             content: ContentBlock::Text("hi there".into()),
                         }],
                     }],
-                },
+                }
+                .into(),
             ],
             expect: None,
+            fleet: None,
         });
 
         let executor = ScenarioExecutor::new(scenario);
@@ -254,7 +259,8 @@ mod tests {
                         session_id: Some("s".into()),
                         expected_prompt_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::LlmResponse {
                     meta: None,
                     llm_response: vec![
@@ -288,9 +294,11 @@ mod tests {
                             },
                         },
                     ],
-                },
+                }
+                .into(),
             ],
             expect: None,
+            fleet: None,
         });
 
         let executor = ScenarioExecutor::new(scenario);
@@ -328,7 +336,8 @@ mod tests {
                         session_id: Some("s".into()),
                         expected_prompt_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::AgentToolUse {
                     meta: None,
                     agent_tool_use: ToolUseData {
@@ -344,9 +353,11 @@ mod tests {
                         tool_execution: None,
                         meta: None,
                     },
-                },
+                }
+                .into(),
             ],
             expect: None,
+            fleet: None,
         });
 
         let executor = ScenarioExecutor::new(scenario);
@@ -420,7 +431,8 @@ mod tests {
                         granted: Some(true),
                     },
                     meta: None,
-                },
+                }
+                .into(),
                 TimelineEvent::AgentFileReads {
                     agent_file_reads: AgentFileReadsData {
                         files: vec![FileReadSpec {
@@ -429,9 +441,11 @@ mod tests {
                         }],
                     },
                     meta: None,
-                },
+                }
+                .into(),
             ],
             expect: None,
+            fleet: None,
         });
 
         let executor = ScenarioExecutor::new(scenario);
@@ -464,14 +478,16 @@ mod tests {
                         meta: None,
                         expected_response: None,
                     }],
-                },
+                }
+                .into(),
                 TimelineEvent::SessionStart {
                     meta: None,
                     session_start: SessionStartData {
                         session_id: Some("sess".into()),
                         expected_prompt_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::LlmResponse {
                     meta: None,
                     llm_response: vec![ResponseElement::Assistant {
@@ -480,9 +496,11 @@ mod tests {
                             content: ContentBlock::Text("ok".into()),
                         }],
                     }],
-                },
+                }
+                .into(),
             ],
             expect: None,
+            fleet: None,
         });
 
         let executor = ScenarioExecutor::new(scenario);
@@ -559,16 +577,20 @@ mod tests {
             server: None,
             acp: None,
             rules: None,
-            timeline: vec![TimelineEvent::UserInputs {
-                user_inputs: vec![UserInputEntry {
-                    relative_time: 100,
-                    input: InputContent::Text("Hello agent".to_string()),
-                    target: None,
-                    meta: None,
-                    expected_response: None,
-                }],
-            }],
+            timeline: vec![
+                TimelineEvent::UserInputs {
+                    user_inputs: vec![UserInputEntry {
+                        relative_time: 100,
+                        input: InputContent::Text("Hello agent".to_string()),
+                        target: None,
+                        meta: None,
+                        expected_response: None,
+                    }],
+                }
+                .into(),
+            ],
             expect: None,
+            fleet: None,
         });
 
         let config = MockClientConfig {
@@ -616,7 +638,8 @@ mod tests {
                         meta: None,
                         expected_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::UserInputs {
                     user_inputs: vec![UserInputEntry {
                         relative_time: 100,
@@ -625,14 +648,16 @@ mod tests {
                         meta: None,
                         expected_response: None,
                     }],
-                },
+                }
+                .into(),
                 TimelineEvent::SessionStart {
                     meta: None,
                     session_start: ah_scenario_format::SessionStartData {
                         session_id: Some("sess-1".into()),
                         expected_prompt_response: None,
                     },
-                },
+                }
+                .into(),
                 TimelineEvent::LlmResponse {
                     meta: None,
                     llm_response: vec![ResponseElement::Assistant {
@@ -641,7 +666,8 @@ mod tests {
                             content: ContentBlock::Text("live reply".into()),
                         }],
                     }],
-                },
+                }
+                .into(),
                 TimelineEvent::AgentToolUse {
                     agent_tool_use: ToolUseData {
                         tool_name: "runCmd".into(),
@@ -654,9 +680,11 @@ mod tests {
                         meta: None,
                     },
                     meta: None,
-                },
+                }
+                .into(),
             ],
             expect: None,
+            fleet: None,
         });
 
         let executor = ScenarioExecutor::new(scenario);

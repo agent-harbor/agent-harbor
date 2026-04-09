@@ -80,7 +80,7 @@ async fn e2e_cancel_during_response() -> Result<()> {
     // Verify the scenario contains a userCancelSession event
     let has_cancel_event = matcher.scenario().timeline.iter().any(|e| {
         matches!(
-            e,
+            e.event,
             ah_scenario_format::TimelineEvent::UserCancelSession { .. }
         )
     });
@@ -92,7 +92,7 @@ async fn e2e_cancel_during_response() -> Result<()> {
 
     // Verify the expectedResponse specifies StopReason::Cancelled
     let has_cancelled_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let Some(expected_response) = &input.expected_response {
                     expected_response.stop_reason.as_deref() == Some("Cancelled")
@@ -159,15 +159,16 @@ async fn e2e_cancel_during_tool() -> Result<()> {
     }
 
     // Verify the scenario contains both a tool execution and cancellation
-    let has_tool_use = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_use = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     let has_cancel_event = matcher.scenario().timeline.iter().any(|e| {
         matches!(
-            e,
+            e.event,
             ah_scenario_format::TimelineEvent::UserCancelSession { .. }
         )
     });
@@ -180,7 +181,7 @@ async fn e2e_cancel_during_tool() -> Result<()> {
 
     // Verify the expectedResponse specifies StopReason::Cancelled
     let has_cancelled_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let Some(expected_response) = &input.expected_response {
                     expected_response.stop_reason.as_deref() == Some("Cancelled")
@@ -249,14 +250,14 @@ async fn e2e_cancel_permission_request() -> Result<()> {
     // Verify the scenario contains both a permission request and cancellation
     let has_permission_request = matcher.scenario().timeline.iter().any(|e| {
         matches!(
-            e,
+            e.event,
             ah_scenario_format::TimelineEvent::AgentPermissionRequest { .. }
         )
     });
 
     let has_cancel_event = matcher.scenario().timeline.iter().any(|e| {
         matches!(
-            e,
+            e.event,
             ah_scenario_format::TimelineEvent::UserCancelSession { .. }
         )
     });
@@ -275,7 +276,7 @@ async fn e2e_cancel_permission_request() -> Result<()> {
         if let ah_scenario_format::TimelineEvent::AgentPermissionRequest {
             agent_permission_request,
             ..
-        } = event
+        } = &event.event
         {
             let decision = agent_permission_request
                 .effective_decision()
@@ -290,7 +291,7 @@ async fn e2e_cancel_permission_request() -> Result<()> {
 
     // Verify the expectedResponse specifies StopReason::Cancelled
     let has_cancelled_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let Some(expected_response) = &input.expected_response {
                     expected_response.stop_reason.as_deref() == Some("Cancelled")

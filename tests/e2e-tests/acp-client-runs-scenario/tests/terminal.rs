@@ -58,10 +58,12 @@ async fn e2e_terminal_create_and_release() -> Result<()> {
     tracing::info!("Timeline events: {}", scenario.timeline.len());
 
     // Verify scenario has expected structure
-    let has_tool_use = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_use = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     assert!(has_tool_use, "Expected agentToolUse in scenario");
 
@@ -93,7 +95,7 @@ async fn e2e_terminal_output_polling() -> Result<()> {
 
     // Verify scenario has toolExecution with multiple stdout events
     let has_execution = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.tool_execution.is_some()
         } else {
             false
@@ -132,7 +134,7 @@ async fn e2e_terminal_wait_for_exit() -> Result<()> {
 
     // Verify scenario has completion event with exit code
     let has_completion = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| event.kind == "completion")
             } else {
@@ -172,7 +174,7 @@ async fn e2e_terminal_output_truncation() -> Result<()> {
 
     // Verify scenario has long output
     let has_long_output = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 exec.events.iter().any(|event| {
                     event.kind == "stdout" && event.content.as_ref().is_some_and(|c| c.len() > 50)
@@ -214,10 +216,12 @@ async fn e2e_terminal_kill() -> Result<()> {
     tracing::info!("Scenario loaded: {}", scenario.name);
 
     // Verify scenario has tool use without completion
-    let has_tool_use = scenario
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_use = scenario.timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     assert!(has_tool_use, "Expected agentToolUse in scenario");
 
@@ -249,7 +253,8 @@ async fn e2e_tool_execution_events() -> Result<()> {
 
     // Extract and verify toolExecution structure
     for event in &scenario.timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(exec) = &agent_tool_use.tool_execution {
                 tracing::info!("Found toolExecution with {} events", exec.events.len());
 

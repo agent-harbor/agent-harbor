@@ -309,9 +309,19 @@ pub struct AgentSoftwareBuild {
 }
 
 /// Agent configuration for task execution
-#[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, validator::Validate,
-)]
+///
+/// Supports two JSON formats for deserialization:
+///
+/// **Native (Rust) format:**
+/// ```json
+/// { "agent": { "software": "Opencode", "version": "latest" }, "model": "sonnet", "count": 1 }
+/// ```
+///
+/// **TypeScript client format:**
+/// ```json
+/// { "type": "opencode", "version": "latest", "settings": { "model": "sonnet" } }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, validator::Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AgentChoice {
     /// The agent software and version
@@ -329,6 +339,95 @@ pub struct AgentChoice {
     /// Optional typed ACP stdio launch command when this entry represents an ACP server
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_stdio_launch_command: Option<AcpLaunchCommand>,
+}
+
+/// Helper enum for deserializing AgentChoice from multiple JSON formats.
+///
+/// Uses `#[serde(untagged)]` to try each variant in order.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AgentChoiceHelper {
+    /// Native Rust format: `{ "agent": { ... }, "model": "...", ... }`
+    Native {
+        agent: AgentSoftwareBuild,
+        model: String,
+        #[serde(default = "default_count")]
+        count: usize,
+        #[serde(default)]
+        settings: std::collections::HashMap<String, serde_json::Value>,
+        display_name: Option<String>,
+        #[serde(default)]
+        acp_stdio_launch_command: Option<AcpLaunchCommand>,
+    },
+    /// TypeScript client format: `{ "type": "opencode", "version": "latest", "settings": { "model": "sonnet" } }`
+    TypeScript {
+        #[serde(rename = "type")]
+        agent_type: String,
+        #[serde(default = "default_version")]
+        version: String,
+        #[serde(default)]
+        settings: std::collections::HashMap<String, serde_json::Value>,
+        #[serde(default = "default_count")]
+        count: usize,
+        display_name: Option<String>,
+        #[serde(default, rename = "acpStdioLaunchCommand")]
+        acp_stdio_launch_command: Option<AcpLaunchCommand>,
+    },
+}
+
+impl<'de> Deserialize<'de> for AgentChoice {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let helper = AgentChoiceHelper::deserialize(deserializer)?;
+        match helper {
+            AgentChoiceHelper::Native {
+                agent,
+                model,
+                count,
+                settings,
+                display_name,
+                acp_stdio_launch_command,
+            } => Ok(AgentChoice {
+                agent,
+                model,
+                count,
+                settings,
+                display_name,
+                acp_stdio_launch_command,
+            }),
+            AgentChoiceHelper::TypeScript {
+                agent_type,
+                version,
+                settings,
+                count,
+                display_name,
+                acp_stdio_launch_command,
+            } => {
+                let software = AgentSoftware::from_str_flexible(&agent_type).ok_or_else(|| {
+                    serde::de::Error::custom(format!("unknown agent type: '{agent_type}'"))
+                })?;
+
+                // Extract "model" from settings if present
+                let model =
+                    settings.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+                // Pass through remaining settings (excluding "model" which was promoted)
+                let remaining_settings: std::collections::HashMap<String, serde_json::Value> =
+                    settings.into_iter().filter(|(k, _)| k != "model").collect();
+
+                Ok(AgentChoice {
+                    agent: AgentSoftwareBuild { software, version },
+                    model,
+                    count,
+                    settings: remaining_settings,
+                    display_name,
+                    acp_stdio_launch_command,
+                })
+            }
+        }
+    }
 }
 
 fn default_version() -> String {
@@ -724,5 +823,143 @@ impl AgentCatalog {
             last_updated: self.last_updated,
             source: self.source.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserialize_agent_choice_native_format() {
+        let json = r#"{
+            "agent": { "software": "Opencode", "version": "latest" },
+            "model": "sonnet",
+            "count": 2
+        }"#;
+
+        let choice: AgentChoice = serde_json::from_str(json).unwrap();
+        assert_eq!(choice.agent.software, AgentSoftware::Opencode);
+        assert_eq!(choice.agent.version, "latest");
+        assert_eq!(choice.model, "sonnet");
+        assert_eq!(choice.count, 2);
+    }
+
+    #[test]
+    fn deserialize_agent_choice_native_format_defaults() {
+        let json = r#"{
+            "agent": { "software": "Claude" },
+            "model": "opus"
+        }"#;
+
+        let choice: AgentChoice = serde_json::from_str(json).unwrap();
+        assert_eq!(choice.agent.software, AgentSoftware::Claude);
+        assert_eq!(choice.agent.version, "latest");
+        assert_eq!(choice.model, "opus");
+        assert_eq!(choice.count, 1);
+    }
+
+    #[test]
+    fn deserialize_agent_choice_typescript_format() {
+        let json = r#"{
+            "type": "opencode",
+            "version": "latest",
+            "settings": { "model": "sonnet" }
+        }"#;
+
+        let choice: AgentChoice = serde_json::from_str(json).unwrap();
+        assert_eq!(choice.agent.software, AgentSoftware::Opencode);
+        assert_eq!(choice.agent.version, "latest");
+        assert_eq!(choice.model, "sonnet");
+        assert_eq!(choice.count, 1);
+        // "model" should be extracted from settings, not left in
+        assert!(!choice.settings.contains_key("model"));
+    }
+
+    #[test]
+    fn deserialize_agent_choice_typescript_format_with_extra_settings() {
+        let json = r#"{
+            "type": "claude",
+            "version": "1.0.0",
+            "settings": { "model": "opus", "temperature": 0.5 }
+        }"#;
+
+        let choice: AgentChoice = serde_json::from_str(json).unwrap();
+        assert_eq!(choice.agent.software, AgentSoftware::Claude);
+        assert_eq!(choice.agent.version, "1.0.0");
+        assert_eq!(choice.model, "opus");
+        assert!(choice.settings.contains_key("temperature"));
+        assert!(!choice.settings.contains_key("model"));
+    }
+
+    #[test]
+    fn deserialize_agent_choice_typescript_format_case_insensitive() {
+        // TS client might send "OpenCode" or "OPENCODE" or "opencode"
+        for type_val in &["opencode", "OpenCode", "OPENCODE"] {
+            let json = format!(
+                r#"{{ "type": "{}", "settings": {{ "model": "sonnet" }} }}"#,
+                type_val
+            );
+            let choice: AgentChoice = serde_json::from_str(&json).unwrap();
+            assert_eq!(choice.agent.software, AgentSoftware::Opencode);
+        }
+    }
+
+    #[test]
+    fn deserialize_agent_choice_typescript_format_no_settings() {
+        let json = r#"{ "type": "codex" }"#;
+
+        let choice: AgentChoice = serde_json::from_str(json).unwrap();
+        assert_eq!(choice.agent.software, AgentSoftware::Codex);
+        assert_eq!(choice.agent.version, "latest");
+        assert_eq!(choice.model, "");
+        assert_eq!(choice.count, 1);
+    }
+
+    #[test]
+    fn deserialize_agent_choice_typescript_unknown_type_fails() {
+        let json = r#"{ "type": "nonexistent-agent", "settings": { "model": "x" } }"#;
+        let result: Result<AgentChoice, _> = serde_json::from_str(json);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn serialize_agent_choice_uses_native_format() {
+        let choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Opencode,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+
+        let json = serde_json::to_value(&choice).unwrap();
+        // Serialization should always use the native format
+        assert!(json.get("agent").is_some());
+        assert!(json.get("type").is_none());
+        assert_eq!(json["model"], "sonnet");
+    }
+
+    #[test]
+    fn roundtrip_agent_choice_native_format() {
+        let original = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Goose,
+                version: "2.0".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 3,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("My Goose".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        let json = serde_json::to_string(&original).unwrap();
+        let deserialized: AgentChoice = serde_json::from_str(&json).unwrap();
+        assert_eq!(original, deserialized);
     }
 }

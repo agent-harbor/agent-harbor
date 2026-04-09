@@ -29,6 +29,7 @@
 
 pub mod provision;
 
+use crate::agent;
 use clap::{Args, Subcommand};
 
 /// Executor management commands.
@@ -46,6 +47,11 @@ pub struct ExecutorArgs {
 pub enum ExecutorCommands {
     /// Provision a remote machine with Agent Harbor
     Provision(provision::ProvisionArgs),
+    /// Enroll this machine as an executor with an Agent Harbor server
+    ///
+    /// Establishes a persistent QUIC connection to the server and
+    /// maintains it to receive and execute RPC commands.
+    Enroll(Box<agent::enroll::EnrollArgs>),
 }
 
 impl ExecutorArgs {
@@ -55,6 +61,7 @@ impl ExecutorArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         match self.command {
             ExecutorCommands::Provision(args) => args.run().await,
+            ExecutorCommands::Enroll(args) => args.run().await,
         }
     }
 }

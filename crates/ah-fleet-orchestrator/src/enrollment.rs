@@ -97,6 +97,7 @@ pub fn vm_to_fleet_host(vm: &VmConfig) -> FleetHost {
         os: vm.os,
         tags,
         transports: TransportMethod::preference_order(),
+        workspace_dir: None,
     }
 }
 

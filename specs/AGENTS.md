@@ -20,21 +20,21 @@ Some of the markdown files have standardized Obsidian headers indicating their c
 
 Implementation efforts have now started on the agent-harbor MVP. Implementation plans break down the work into granular tasks and milestones, each with well-defined success criteria that can be tested with fully automated tests.
 
-### Status Files
+### Milestone and Plan Files
 
-Status files track implementation progress and coordinate work between agents and humans. **All new status files MUST use Emacs Org-mode format** (`.status.org`) for stricter structure and machine-parseability.
+Milestone and plan files track implementation progress and coordinate work between agents and humans. **All new tracking files MUST use Emacs Org-mode format** (`.milestones.org` or `.plan.org`) for stricter structure and machine-parseability.
 
-When starting a new initiative or milestone tracking effort, create a `.status.org` file following the template and structure defined in [Status-Files.md](Public/Status-Files.md).
+When starting a new initiative or milestone tracking effort, create a `.plan.org` file following the template and structure defined in [Milestone-Files.md](Public/Milestone-Files.md). Use `.milestones.org` for documents following the milestone-file spec format.
 
-**Full specification:** See [Status-Files.md](Public/Status-Files.md) for the complete status file specification, including:
+**Full specification:** See [Milestone-Files.md](Public/Milestone-Files.md) for the complete milestone file specification, including:
 
 - Document structure and mandatory properties
-- Session update patterns (agents MUST update status files at session end)
+- Session update patterns (agents MUST update milestone/plan files at session end)
 - Test name requirements (greppable, unique, prefixed)
 - Linting rules and validation
-- Example complete status file
+- Example complete milestone file
 
-**Legacy files:** Existing `.status.md` files (our earlier practice) should be migrated to `.status.org` format using the `scripts/migrate-status-file.sh` script. During the transition period, both formats may exist, but prefer `.status.org` for all new work.
+**Legacy files:** Existing `.status.md` files (our earlier practice) should be migrated to `.plan.org` format. During the transition period, both formats may exist, but prefer `.plan.org` for all new work.
 
 ### Key Principles
 

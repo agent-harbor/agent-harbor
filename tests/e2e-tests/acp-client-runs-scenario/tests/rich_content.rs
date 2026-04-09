@@ -83,7 +83,7 @@ async fn e2e_prompt_with_image() -> Result<()> {
 
     // Verify the scenario contains a userInputs event with image content
     let has_image_input = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -154,7 +154,7 @@ async fn e2e_prompt_with_audio() -> Result<()> {
 
     // Verify the scenario contains a userInputs event with audio content
     let has_audio_input = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -219,7 +219,7 @@ async fn e2e_embedded_resource() -> Result<()> {
 
     // Verify the scenario contains a userInputs event with resource content
     let has_resource_input = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -275,7 +275,7 @@ async fn e2e_resource_link() -> Result<()> {
 
     // Verify the scenario contains a userInputs event with resource link
     let has_link_input = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -331,7 +331,7 @@ async fn e2e_content_annotations() -> Result<()> {
 
     // Verify the scenario contains content with annotations
     let has_annotations = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -448,7 +448,7 @@ fn test_image_content_in_scenario() {
 
     // Verify image content structure
     let has_image = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -491,7 +491,7 @@ fn test_audio_content_in_scenario() {
 
     // Verify audio content structure
     let has_audio = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -534,7 +534,7 @@ fn test_resource_content_in_scenario() {
 
     // Verify resource content structure
     let has_resource = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -573,7 +573,7 @@ fn test_resource_link_in_scenario() {
 
     // Verify resource link structure
     let has_link = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {
@@ -612,7 +612,7 @@ fn test_annotations_in_scenario() {
 
     // Verify annotations structure
     let has_annotations = scenario.timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+        if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
             user_inputs.iter().any(|input| {
                 if let ah_scenario_format::InputContent::Rich(rich_input) = &input.input {
                     rich_input.iter().any(|content| {

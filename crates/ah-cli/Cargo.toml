@@ -22,6 +22,7 @@ path = "src/main.rs"
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
 default = ["git", "agentfs", "zfs", "btrfs"]
+local-whisper = ["ah-voice/local-whisper"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 git = ["ah-fs-snapshots/git"]
@@ -43,7 +44,6 @@ ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
-ah-ipc = { workspace = true }
 ah-credentials = { workspace = true }
 ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
@@ -52,11 +52,13 @@ ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 ah-identity-provider = { workspace = true, features = ["spiffe"] }
+ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
 ah-vm = { workspace = true }
+ah-voice = { workspace = true, default-features = false }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }
@@ -66,6 +68,7 @@ ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
+ah-semantic-index = { workspace = true }
 
 # Mock REST client for testing
 ah-rest-mock-client = { workspace = true }

@@ -40,6 +40,17 @@ pub struct FollowerConfig {
     /// Preferred transports in priority order.
     #[serde(default = "TransportMethod::preference_order")]
     pub transports: Vec<TransportMethod>,
+    /// Local workspace directory for this follower.
+    ///
+    /// In local execution mode, commands run in this directory. In production,
+    /// the workspace is on the remote host (synced via Mutagen). For E2E tests,
+    /// each follower gets its own workspace copy to simulate multi-host isolation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "workspace-dir"
+    )]
+    pub workspace_dir: Option<std::path::PathBuf>,
 }
 
 /// Optional collection of followers grouped under a fleet.

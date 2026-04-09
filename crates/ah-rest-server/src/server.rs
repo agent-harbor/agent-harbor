@@ -208,6 +208,13 @@ impl Server {
                 "/tasks/:id/feedback/:fid/content/*path",
                 get(handlers::feedback::serve_feedback_content),
             )
+            // Task diff (accumulated workspace changes)
+            .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
+            // Milestone progress (M13)
+            .route(
+                "/tasks/:id/milestones",
+                get(handlers::milestones::get_task_milestones),
+            )
             // Session management
             // POST /sessions - create a new session within a task
             .route("/sessions", post(handlers::sessions::create_session))
@@ -260,6 +267,11 @@ impl Server {
                 "/executors/fleet-availability/check",
                 post(handlers::executors::check_fleet_availability),
             )
+            // Executor summary (M12: Dashboard Badge API)
+            .route(
+                "/executors/summary",
+                get(handlers::executors::get_executor_summary),
+            )
             // Projects and repositories
             .route("/projects", get(handlers::projects::list_projects))
             .route("/repos", get(handlers::projects::list_repositories))
@@ -284,6 +296,12 @@ impl Server {
             .route("/drafts/:id", get(handlers::drafts::get_draft))
             .route("/drafts/:id", put(handlers::drafts::update_draft))
             .route("/drafts/:id", delete(handlers::drafts::delete_draft))
+            // Semantic search (workspace-local documentation index)
+            .route("/semantic-search", post(handlers::semantic_search::search))
+            .route(
+                "/semantic-search/status",
+                get(handlers::semantic_search::status),
+            )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)

@@ -36,6 +36,7 @@ impl SessionService {
         let session_ids = self.store.create_session(request).await?;
 
         Ok(CreateTaskResponse {
+            task_id: uuid::Uuid::new_v4().to_string(),
             session_ids: session_ids.clone(),
             status: SessionStatus::Queued,
             links: TaskLinks {

@@ -1264,4 +1264,4 @@ Update protocol:
 
 - Append new scenario IDs at the end of the relevant section.
 - Do not delete prior scenarios; mark superseded entries in-place.
-- Keep this file aligned with `specs/Public/TUI-Dashboard-UX.status.org` verification items.
+- Keep this file aligned with `specs/Public/TUI-Dashboard-UX.plan.org` verification items.

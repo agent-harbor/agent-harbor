@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build a Dash/Zeal-compatible docset from Linux man pages.
+#
+# Converts priority man pages (syscalls, library functions, conventions)
+# to HTML using pandoc, then creates a docset using dashing.
+# Uses man-pages from the Nix store — no internet required.
+#
+# Usage: scripts/local-docs/build-linux-manpages-docset
+
+set -euo pipefail
+
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+DOCSET_NAME="Linux-Syscalls"
+
+# Locate man pages from the nix store
+# Try multiple approaches to find man-pages
+MAN_PAGES_PATH=""
+for dir in /run/current-system/sw/share/man /usr/share/man; do
+    if [[ -d "$dir/man2" ]]; then
+        MAN_PAGES_PATH="$dir"
+        break
+    fi
+done
+
+# Fallback: find man-pages package in nix store via MANPATH or nix-build
+if [[ -z "$MAN_PAGES_PATH" ]]; then
+    if command -v nix-build &>/dev/null; then
+        MAN_PAGES_PATH="$(nix-build '<nixpkgs>' -A man-pages --no-out-link 2>/dev/null)/share/man" || true
+    fi
+fi
+
+if [[ -z "$MAN_PAGES_PATH" || ! -d "$MAN_PAGES_PATH/man2" ]]; then
+    echo "Error: Could not locate Linux man pages." >&2
+    echo "Ensure man-pages is available (nix develop or install man-pages)." >&2
+    exit 1
+fi
+
+echo "Building Linux man pages docset from: $MAN_PAGES_PATH"
+
+# Priority man pages for Agent Harbor development
+SECTION2_PAGES=(
+    unshare clone clone3 fork execve mount umount2
+    seccomp socket pivot_root chroot prctl
+    open read write stat fstat ioctl
+    mmap mprotect munmap
+    setuid setgid setresuid setresgid getuid getgid
+    sendmsg recvmsg
+    signal sigaction
+    kill wait4 waitpid
+)
+
+SECTION3_PAGES=(
+    dlopen dlsym
+)
+
+SECTION7_PAGES=(
+    namespaces unix capabilities cgroups pid_namespaces
+    user_namespaces mount_namespaces network_namespaces
+)
+
+# Create working directory
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/html"
+
+convert_manpage() {
+    local section="$1"
+    local page="$2"
+    local src="$MAN_PAGES_PATH/man${section}/${page}.${section}.gz"
+
+    if [[ ! -f "$src" ]]; then
+        # Try without .gz
+        src="$MAN_PAGES_PATH/man${section}/${page}.${section}"
+    fi
+
+    if [[ ! -f "$src" ]]; then
+        echo "  Warning: ${page}(${section}) not found, skipping" >&2
+        return 0
+    fi
+
+    local out="$WORK_DIR/html/${page}.${section}.html"
+    if [[ "$src" == *.gz ]]; then
+        zcat "$src" | pandoc -f man -t html -s --metadata "title=${page}(${section})" -o "$out" 2>/dev/null
+    else
+        pandoc -f man -t html -s --metadata "title=${page}(${section})" -i "$src" -o "$out" 2>/dev/null
+    fi
+    echo "  Converted: ${page}(${section})"
+}
+
+# Convert priority pages
+echo "Converting section 2 (syscalls)..."
+for page in "${SECTION2_PAGES[@]}"; do
+    convert_manpage 2 "$page"
+done
+
+echo "Converting section 3 (library functions)..."
+for page in "${SECTION3_PAGES[@]}"; do
+    convert_manpage 3 "$page"
+done
+
+echo "Converting section 7 (conventions)..."
+for page in "${SECTION7_PAGES[@]}"; do
+    convert_manpage 7 "$page"
+done
+
+# Count converted pages
+PAGE_COUNT=$(find "$WORK_DIR/html" -name "*.html" | wc -l)
+echo "Converted $PAGE_COUNT man pages to HTML"
+
+if [[ "$PAGE_COUNT" -eq 0 ]]; then
+    echo "Error: No man pages converted. Check man-pages installation." >&2
+    exit 1
+fi
+
+# Generate index page with links to all converted pages
+cat > "$WORK_DIR/html/index.html" << 'INDEXEOF'
+<!DOCTYPE html>
+<html>
+<head><title>Linux System Call Documentation</title></head>
+<body>
+<h1>Linux System Call Documentation</h1>
+<p>Man pages for syscalls, library functions, and conventions used in Agent Harbor.</p>
+<h2>Syscalls (Section 2)</h2>
+<ul>
+INDEXEOF
+
+for f in "$WORK_DIR"/html/*.2.html; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f" .2.html)
+    echo "  <li><a href=\"$(basename "$f")\">${name}(2)</a></li>" >> "$WORK_DIR/html/index.html"
+done
+
+cat >> "$WORK_DIR/html/index.html" << 'INDEXEOF'
+</ul>
+<h2>Library Functions (Section 3)</h2>
+<ul>
+INDEXEOF
+
+for f in "$WORK_DIR"/html/*.3.html; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f" .3.html)
+    echo "  <li><a href=\"$(basename "$f")\">${name}(3)</a></li>" >> "$WORK_DIR/html/index.html"
+done
+
+cat >> "$WORK_DIR/html/index.html" << 'INDEXEOF'
+</ul>
+<h2>Conventions (Section 7)</h2>
+<ul>
+INDEXEOF
+
+for f in "$WORK_DIR"/html/*.7.html; do
+    [[ -f "$f" ]] || continue
+    name=$(basename "$f" .7.html)
+    echo "  <li><a href=\"$(basename "$f")\">${name}(7)</a></li>" >> "$WORK_DIR/html/index.html"
+done
+
+cat >> "$WORK_DIR/html/index.html" << 'INDEXEOF'
+</ul>
+</body>
+</html>
+INDEXEOF
+
+# Create dashing.json for man page structure
+cat > "$WORK_DIR/html/dashing.json" << 'DASHEOF'
+{
+  "name": "Linux-Syscalls",
+  "package": "linux-syscalls",
+  "index": "index.html",
+  "selectors": {
+    "h1": "Section",
+    "h2": "Function",
+    "dt > b": "Command"
+  },
+  "ignore": []
+}
+DASHEOF
+
+# Build docset
+cd "$WORK_DIR/html"
+dashing build "$DOCSET_NAME"
+
+# Install
+mkdir -p "$DOCSET_DIR"
+rm -rf "${DOCSET_DIR:?}/${DOCSET_NAME}.docset"
+mv "${DOCSET_NAME}.docset" "$DOCSET_DIR/"
+
+# Report
+ENTRY_COUNT=$(sqlite3 "$DOCSET_DIR/$DOCSET_NAME.docset/Contents/Resources/docSet.dsidx" \
+    "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+
+echo ""
+echo "Docset installed to: $DOCSET_DIR/$DOCSET_NAME.docset"
+echo "Indexed entries: $ENTRY_COUNT"
+echo "Man pages converted: $PAGE_COUNT"

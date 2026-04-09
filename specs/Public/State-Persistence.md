@@ -35,10 +35,10 @@ Earlier drafts described PID‑like JSON session records and a local daemon. The
 
 ## SQL Schema (SQLite dialect)
 
-This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and access point executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience.
+This schema models repositories, workspaces, tasks, sessions, runtimes, agents, events, and server executor state. Filesystem snapshots are provider‑authoritative (ZFS/Btrfs/Git/AgentFS) and are not duplicated in SQLite; the CLI may record minimal references in session events for convenience.
 
 ````sql
--- Schema versioning (incremented to 2 for access point executor tables)
+-- Schema versioning (incremented to 2 for server executor tables)
 PRAGMA user_version = 2;
 
 -- Repositories known to the system (local path and/or remote URL)
@@ -169,9 +169,9 @@ Repository and branch selections are persisted per repository scope:
 - **Branch**: Last selected branch per repository stored with scope `repo-user` and key `tui.last_branch`
 - **Scope**: Uses `repo-user` scope to maintain separate preferences per repository
 
-## Access Point Executor State
+## Server Executor State
 
-The access point server (`ah agent access-point`) maintains executor state using a dual-layer architecture to optimize performance and reliability. This section defines what executor data is persisted and how it's managed.
+The server (`ah server`) maintains executor state using a dual-layer architecture to optimize performance and reliability. This section defines what executor data is persisted and how it's managed.
 
 ### Persistent State (Database)
 
@@ -255,7 +255,7 @@ Runtime state for active operations is maintained in memory only:
 
 ### State Synchronization
 
-The access point maintains consistency between persistent and ephemeral layers:
+The server maintains consistency between persistent and ephemeral layers:
 
 - **Startup**: Load executor identities/capabilities from DB into memory
 - **Enrollment**: New executors written to DB, loaded into memory

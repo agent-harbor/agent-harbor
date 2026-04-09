@@ -16,7 +16,7 @@ for validating AI coding agent integration. The tests cover multiple concerns:
 > - **ACP Protocol**: `crates/ah-agents/src/acp_session.rs`, `crates/ah-rest-server/src/acp_client.rs`
 > - **TTY Capture**: `crates/ah-recorder/src/passthrough_recorder.rs`
 > - **Command Tracing**: `crates/ah-command-trace-shim/src/lib.rs`
-> - **LLM API Proxy**: `crates/llm-api-proxy/src/scenario/mod.rs`
+> - **`LlmMockServer`**: `crates/llm-api-proxy/src/scenario/mod.rs`
 > - **Session Watchers**: `crates/ah-agents/src/session_watchers/`
 > - **Task Execution**: `crates/ah-core/src/task_executor.rs`
 > - **Sandbox/FS Isolation**: `crates/ah-sandbox/`, `crates/ah-fs-snapshots/`
@@ -62,8 +62,8 @@ that supports multiple delivery mechanisms and verification dimensions:
 │  ┌─────────────────────────────────────────────────────┴────────────────┐ │
 │  │                    Shared Test Infrastructure                         │ │
 │  │  • Scenario files (tests/scenarios/*.yaml)                           │ │
-│  │  • Mock-agent for deterministic responses                            │ │
-│  │  • LLM API Proxy for API translation testing                         │ │
+│  │  • AcpScenarioPlaybackAgent for deterministic responses               │ │
+│  │  • LlmMockServer for API translation testing                         │ │
 │  │  • TestEvent abstraction for unified assertions                      │ │
 │  └──────────────────────────────────────────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -87,8 +87,8 @@ This applies to both ACP protocol tests and Native TUI tests:
 │                    TEST EXECUTION FLOW (Two Paths)                          │
 │                                                                             │
 │                         ┌──────────────┐                                    │
-│                         │ LLM API      │                                    │
-│                         │ Proxy        │                                    │
+│                         │ LlmMock      │                                    │
+│                         │ Server       │                                    │
 │                         │ (MOCKED)     │                                    │
 │                         │              │                                    │
 │                         │ Returns      │                                    │
@@ -125,19 +125,19 @@ This applies to both ACP protocol tests and Native TUI tests:
 
 **What is mocked:**
 
-- LLM API responses (via scenario YAML files loaded by LLM API Proxy for real agents)
-- Mock-agent can also play scenario files directly without LLM API Proxy
+- LLM API responses (via scenario YAML files loaded by `LlmMockServer` for real agents)
+- `AcpScenarioPlaybackAgent` can also play scenario files directly without the mock server
 
 **Implementation:** Two scenario playback mechanisms:
 
-1. LLM API Proxy (`crates/llm-api-proxy/src/scenario/mod.rs`) - converts scenario
+1. `LlmMockServer` (`crates/llm-api-proxy/src/scenario/mod.rs`) - converts scenario
    events to OpenAI/Anthropic API responses for real agents
-2. Mock-agent (`crates/mock-agent/src/executor.rs`) - plays scenarios directly via
+2. `AcpScenarioPlaybackAgent` (`crates/mock-agent/src/executor.rs`) - plays scenarios directly via
    ACP protocol, used for infrastructure testing without real agents
 
 **What runs for real:**
 
-- Agent binary (OpenCode, Codex, Claude Code, Goose, mock-agent)
+- Agent binary (OpenCode, Codex, Claude Code, Goose, `mock-agent`)
 - Tool execution (file reads, writes, terminal commands)
 - Filesystem side-effects
 - Protocol layer (ACP JSON-RPC for ACP path, native agent protocols for TUI path)
@@ -163,7 +163,7 @@ causes confusion. The roles are:
 │  ┌─────────────────────────────────────────────────────────────────────┐   │
 │  │ AGENT (ACP Server Role)                                              │   │
 │  │                                                                       │   │
-│  │ • The AI coding agent (OpenCode, Codex, Claude Code, mock-agent)     │   │
+│  │ • The AI coding agent (OpenCode, Codex, Claude Code, playback agent) │   │
 │  │ • DECIDES what tools to invoke based on LLM responses                │   │
 │  │ • REQUESTS tool execution by calling ACP Client methods:             │   │
 │  │   - terminal/create, terminal/output, terminal/waitForExit           │   │
@@ -185,7 +185,7 @@ causes confusion. The roles are:
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Key insight:** When mock-agent requests `terminal/create` with a command, the **ACP Client**
+**Key insight:** When the playback agent requests `terminal/create` with a command, the **ACP Client**
 (not the agent) actually executes that command. The agent just decides WHAT to run; the
 client decides HOW to run it and provides the results back.
 
@@ -194,18 +194,18 @@ client decides HOW to run it and provides the results back.
 | Context          | Agent (ACP Server)           | ACP Client (executes tools)                 |
 | ---------------- | ---------------------------- | ------------------------------------------- |
 | AcpClientHarness | Real agent (OpenCode, Codex) | TestAcpClient in test code                  |
-| LocalTaskHarness | mock-agent                   | `ah agent start --agent acp` infrastructure |
-| RestTaskHarness  | mock-agent (ideally)         | REST Server's ACP client                    |
+| LocalTaskHarness | playback agent               | `ah agent start --agent acp` infrastructure |
+| RestTaskHarness  | playback agent (ideally)     | REST Server's ACP client                    |
 | Production       | Real agent                   | `ah-tui` or REST Server                     |
 
 **Common confusion:** The REST server is simultaneously:
 
 - An **HTTP server** for RestTaskManager (serves REST API)
-- An **ACP Client** for mock-agent (executes tools the agent requests)
+- An **ACP Client** for the playback agent (executes tools the agent requests)
 
 **Implementation:** `AcpAgentSession` in `crates/ah-agents/src/acp_session.rs` manages the
 agent subprocess and translates ACP messages to `SessionEvent`. The REST Server's ACP client
-is in `crates/ah-rest-server/src/acp_client.rs`. Mock-agent's scenario executor is
+is in `crates/ah-rest-server/src/acp_client.rs`. The playback agent's scenario executor is
 `ScenarioAgent` in `crates/mock-agent/src/executor.rs`.
 
 ## Test Harness Abstraction
@@ -238,7 +238,7 @@ real execution - there is no method to inject fake tool results:
 
 - **ACP mode**: The ACP Client (`TestAcpClient`) implements tool handlers that actually
   execute file operations, terminal commands, etc.
-- **Mock-agent**: Scenario files specify what tool calls the agent makes; the ACP Client
+- **Playback agent**: Scenario files specify what tool calls the agent makes; the ACP Client
   executes them for real.
 - **Native TUI**: Agents execute tools directly.
 
@@ -315,8 +315,8 @@ compliance, it doesn't exercise the Agent Harbor stack.
 
 ```
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-│ Test Runner  │────▶│ LLM API      │◀────│ Real Agent   │
-│              │     │ Proxy        │     │ (OpenCode,   │
+│ Test Runner  │────▶│ LlmMockServer│◀────│ Real Agent   │
+│              │     │              │     │ (OpenCode,   │
 │ ACP Client   │────▶│ (mock LLM)   │     │  Codex, etc) │
 │ (JSON-RPC)   │     └──────────────┘     └──────────────┘
 └──────────────┘
@@ -327,7 +327,7 @@ compliance, it doesn't exercise the Agent Harbor stack.
 **Known Limitations**:
 
 - **Bypasses Agent Harbor**: Connects directly to agent, doesn't test `ah acp` bridge
-- **Cannot use MockAgent**: Requires real agents that connect to LLM API Proxy
+- **Cannot use MockAgent**: Requires real agents that connect to `LlmMockServer`
 - **LocalSet constraints**: Builder has issues with `block_in_place` inside LocalSet
 
 **Future Direction**: A more useful test would exercise `ah acp` - Agent Harbor's ACP
@@ -335,8 +335,8 @@ bridge mode (see `specs/Public/CLI.md`). In this configuration:
 
 ```
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
-│ Test Runner  │────▶│ ah acp       │────▶│ Real Agent   │────▶│ LLM API      │
-│              │     │ (ACP bridge) │     │ (upstream)   │     │ Proxy        │
+│ Test Runner  │────▶│ ah acp       │────▶│ Real Agent   │────▶│ LlmMock      │
+│              │     │ (ACP bridge) │     │ (upstream)   │     │ Server       │
 │ ACP Client   │     │              │     │              │     │ (mock LLM)   │
 │ (downstream) │     │ AH executes  │     │              │     │              │
 │              │     │ tools, etc.  │     │              │     │              │
@@ -403,7 +403,7 @@ task manager event forwarding infrastructure.
 **Event Flow**:
 
 1. Test creates `LocalTaskManager` with mock multiplexer
-2. Launches task with `mock-agent` via `acp_stdio_launch_command`
+2. Launches task with the playback agent (`mock-agent`) via `acp_stdio_launch_command`
 3. Agent events flow through task manager socket to LocalTaskManager
 4. Test subscribes via `task_events_receiver()`
 5. Converts `TaskEvent` to `TestEvent`
@@ -416,8 +416,8 @@ task manager event forwarding infrastructure.
 
 **Implementation Notes**:
 
-- Uses `mock-agent` for deterministic behavior
-- Does not require LLM API Proxy (mock-agent reads scenarios directly)
+- Uses the playback agent (`mock-agent`) for deterministic behavior
+- Does not require the mock server (the playback agent reads scenarios directly)
 - Tests the event recording and forwarding infrastructure
 
 **Known Limitations**:
@@ -539,7 +539,7 @@ interaction and session file watching for event capture.
 │  │   • opencode-local (OpenCode)                                 │          │
 │  │   • goose (Goose)                                            │          │
 │  │                                                               │          │
-│  │   Uses LLM API Proxy as backend                              │          │
+│  │   Uses LlmMockServer as backend                               │          │
 │  │   Writes session files to ~/.agent/...                       │          │
 │  └───────────────────────────┬──────────────────────────────────┘          │
 │                              │ Session file writes                          │
@@ -568,7 +568,7 @@ Unlike the other harnesses that use ACP protocol, NativeTuiHarness:
 - Runs agents in their native TUI mode (as end users would)
 - Captures events by watching session files the agents create
 - Uses PTY to simulate terminal interaction
-- Connects agents directly to LLM API Proxy (no ACP wrapper)
+- Connects agents directly to `LlmMockServer` (no ACP wrapper)
 
 **Session File Locations:**
 
@@ -592,7 +592,7 @@ Claude Code encodes project paths by replacing `/` with `-`, keeping the leading
 
 **Event Flow:**
 
-1. Test spawns LLM API Proxy with scenario file
+1. Test spawns `LlmMockServer` with scenario file
 2. Test creates PTY and spawns agent pointing to proxy
 3. Test sends prompt text via PTY
 4. Agent creates/updates session files
@@ -604,7 +604,7 @@ Claude Code encodes project paths by replacing `/` with `-`, keeping the leading
 The Scenario-Format spec defines `sessionStart` as a boundary marker: events before
 it are "historical" (replayed during ACP `session/load`), events after are "live".
 
-For ACP agents, the mock-agent streams historical events via ACP protocol during
+For ACP agents, the playback agent streams historical events via ACP protocol during
 session loading. But native TUI agents don't speak ACP - they load sessions from
 their own session file formats.
 
@@ -629,7 +629,7 @@ The solution is to **seed session files** before launching native agents:
 │                                                                              │
 │  4. Agent loads session file, includes history in initial LLM request        │
 │                                                                              │
-│  5. LLM API Proxy returns responses for events AFTER sessionStart            │
+│  5. LlmMockServer returns responses for events AFTER sessionStart            │
 │                                                                              │
 │  6. Test verifies agent included historical context in LLM request           │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -646,7 +646,7 @@ This approach enables unified testing across both delivery mechanisms:
 | LLM request       | Should include history      | Should include history          |
 | Verification      | Check first LLM request     | Check first LLM request         |
 
-The LLM API Proxy can verify that both ACP agents and native TUI agents correctly
+The `LlmMockServer` can verify that both ACP agents and native TUI agents correctly
 include the loaded session's historical messages in their initial request to the
 LLM server. This proves session loading works correctly regardless of protocol.
 
@@ -845,10 +845,10 @@ The runner supports three execution modes that control how scenarios are execute
 └──────────────┘                       └──────────────┘
 ```
 
-- Test spawns mock-agent directly as a child process
+- Test spawns `mock-agent` directly as a child process
 - Communication via ACP JSON-RPC over stdin/stdout
-- mock-agent reads scenario file directly (no LLM API Proxy needed)
-- **Only supports MockAgent** - real agents need LLM API Proxy for mock responses
+- The playback agent reads scenario file directly (no mock server needed)
+- **Only supports MockAgent** - real agents need `LlmMockServer` for mock responses
 
 **2. RestApi Mode**
 
@@ -865,8 +865,8 @@ RestApi mode supports two agent driving modes:
 └──────────────┘              └──────────────┘                 │
                                      │                         ▼ (real agents only)
                                      │                  ┌──────────────┐
-                                     ▼                  │ LLM API      │
-                              ┌──────────────┐          │ Proxy        │
+                                     ▼                  │ LlmMock      │
+                              ┌──────────────┐          │ Server       │
                               │ Real         │          │ (mock LLM)   │
                               │ Filesystem   │          └──────────────┘
                               │ Operations   │
@@ -875,8 +875,8 @@ RestApi mode supports two agent driving modes:
 
 ACP agents implement the ACP protocol as servers. The REST Server acts as ACP client:
 
-- **mock-agent**: Reads scenario files directly (no LLM API Proxy needed)
-- **codex-acp, claude-code-acp**: Real agents implementing ACP protocol, driven via LLM API Proxy
+- **`mock-agent`**: Reads scenario files directly (no mock server needed)
+- **codex-acp, claude-code-acp**: Real agents implementing ACP protocol, driven via `LlmMockServer`
 - REST Server's ACP Client executes file/terminal operations requested by the agent
 - **This tests the production ACP client code path**
 
@@ -891,8 +891,8 @@ ACP agents implement the ACP protocol as servers. The REST Server acts as ACP cl
 └──────────────┘              │   record     │                 │
                               └──────┬───────┘                 ▼
                                      │                  ┌──────────────┐
-                                     │                  │ LLM API      │
-               ┌─────────────────────┼─────────────────▶│ Proxy        │
+                                     │                  │ LlmMock      │
+               ┌─────────────────────┼─────────────────▶│ Server       │
                │                     │                  │ (mock LLM)   │
                │ Proxy notifications │                  └──────────────┘
                │ (tool calls, etc.)  │
@@ -917,7 +917,7 @@ Native TUI agents run in their natural terminal mode (not ACP). Multiple monitor
    agent messages) for correct snapshot marker positioning (see ah-agent-record.md)
 2. **Command Trace Shim**: `ah-command-trace-shim` injected via `LD_PRELOAD` intercepts
    `exec`/`posix_spawn` and streams process lifecycle + stdout/stderr
-3. **LLM API Proxy Notifications**: Proxy notifies monitor about tool calls, completions, etc.
+3. **`LlmMockServer` Notifications**: Mock server notifies monitor about tool calls, completions, etc.
    (enables correlation even when parsing TTY output alone is ambiguous)
 4. **Session Files**: Agent-specific JSONL files (backup/verification channel)
 
@@ -945,8 +945,8 @@ Key architecture points:
 
 ```
 ┌──────────────┐   PTY input   ┌──────────────┐   HTTP   ┌──────────────┐
-│ Test Runner  │──────────────▶│ Agent        │◀────────▶│ LLM API      │
-│              │               │ (native TUI) │          │ Proxy        │
+│ Test Runner  │──────────────▶│ Agent        │◀────────▶│ LlmMock      │
+│              │               │ (native TUI) │          │ Server       │
 │ NativeTui    │               │              │          │ (mock LLM)   │
 │ Harness      │               │              │          │              │
 └──────────────┘               └──────┬───────┘          └──────────────┘
@@ -959,24 +959,24 @@ Key architecture points:
 ```
 
 - Test spawns agent in its native terminal mode (as end users would)
-- Agent connects to LLM API Proxy for mock responses
+- Agent connects to `LlmMockServer` for mock responses
 - Events captured by watching agent's session files
 - Tests agent behavior WITHOUT ACP protocol
 - **Only supports real agents** - MockAgent has no native TUI mode
 
 #### Agent × Execution Mode Compatibility
 
-| Agent      | DirectAcp | RestApi | NativeTui | Notes                                   |
-| ---------- | --------- | ------- | --------- | --------------------------------------- |
-| MockAgent  | ✓         | ✓       | ✗         | No native TUI - reads scenarios via ACP |
-| OpenCode   | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
-| Codex      | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
-| ClaudeCode | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
-| Goose      | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
+| Agent      | DirectAcp | RestApi | NativeTui | Notes                                    |
+| ---------- | --------- | ------- | --------- | ---------------------------------------- |
+| MockAgent  | ✓         | ✓       | ✗         | No native TUI - reads scenarios via ACP  |
+| OpenCode   | ✗         | ✓       | ✓         | Needs `LlmMockServer` for mock responses |
+| Codex      | ✗         | ✓       | ✓         | Needs `LlmMockServer` for mock responses |
+| ClaudeCode | ✗         | ✓       | ✓         | Needs `LlmMockServer` for mock responses |
+| Goose      | ✗         | ✓       | ✓         | Needs `LlmMockServer` for mock responses |
 
 **Why DirectAcp doesn't support real agents:**
 
-DirectAcp mode spawns the agent directly without setting up LLM API Proxy.
+DirectAcp mode spawns the agent directly without setting up the mock server.
 Real agents would make actual LLM API calls, which is non-deterministic and
 expensive. The test infrastructure could be extended to spawn the proxy for
 DirectAcp mode, but currently the simpler RestApi mode provides equivalent
@@ -1057,13 +1057,13 @@ Real agent tests (in `matrix_native_tui.rs` and `live_*.rs`) verify:
 
 The following combinations MUST be tested to ensure production code paths work:
 
-| Code Path                 | Test Configuration     | What It Verifies                            |
-| ------------------------- | ---------------------- | ------------------------------------------- |
-| ACP Protocol (mock-agent) | RestApi + MockAgent    | ACP client, file ops, terminal ops          |
-| TTY Capture               | RestApi + Real Agent   | PTY spawn, output capture, SSE events       |
-| Command Trace Shim        | RestApi + Real Agent   | Shim injection, process tracing, SSE        |
-| Session File Capture      | NativeTui + Real Agent | Session watchers, file format parsing       |
-| Sandbox + FS Isolation    | RestApi + MockAgent    | ah-sandbox, worktrees, overlays (any agent) |
+| Code Path                     | Test Configuration     | What It Verifies                            |
+| ----------------------------- | ---------------------- | ------------------------------------------- |
+| ACP Protocol (playback agent) | RestApi + MockAgent    | ACP client, file ops, terminal ops          |
+| TTY Capture                   | RestApi + Real Agent   | PTY spawn, output capture, SSE events       |
+| Command Trace Shim            | RestApi + Real Agent   | Shim injection, process tracing, SSE        |
+| Session File Capture          | NativeTui + Real Agent | Session watchers, file format parsing       |
+| Sandbox + FS Isolation        | RestApi + MockAgent    | ah-sandbox, worktrees, overlays (any agent) |
 
 #### Future Expansion
 
@@ -1093,8 +1093,8 @@ named after its configuration:
 ```
 {log_dir}/
 ├── MockAgent_in_place_Disabled_RestApi/
-│   ├── mock-agent.log                  # Mock agent debug logs
-│   └── llm-api-proxy-requests.jsonl    # LLM API Proxy request/response logs
+│   ├── mock-agent.log                  # Playback agent debug logs
+│   └── llm-api-proxy-requests.jsonl    # LlmMockServer request/response logs
 ├── MockAgent_git_worktree_Disabled_RestApi/
 │   ├── mock-agent.log
 │   └── llm-api-proxy-requests.jsonl
@@ -1103,11 +1103,11 @@ named after its configuration:
 
 ### Log Files by Component
 
-| Component     | File                           | Contents                              |
-| ------------- | ------------------------------ | ------------------------------------- |
-| mock-agent    | `mock-agent.log`               | Debug-level agent logs (--log-level)  |
-| LLM API Proxy | `llm-api-proxy-requests.jsonl` | Request/response logs (--request-log) |
-| REST Server   | `rest-server.log`              | Server logs (captured stderr)         |
+| Component       | File                           | Contents                              |
+| --------------- | ------------------------------ | ------------------------------------- |
+| Playback agent  | `mock-agent.log`               | Debug-level agent logs (--log-level)  |
+| `LlmMockServer` | `llm-api-proxy-requests.jsonl` | Request/response logs (--request-log) |
+| REST Server     | `rest-server.log`              | Server logs (captured stderr)         |
 
 ### Configuration
 
@@ -1124,8 +1124,8 @@ let config = SandboxedMatrixConfig {
 ```
 
 **Implementation:** `SandboxedMatrixConfig.log_dir` field and `with_log_dir()` builder
-in `src/sandboxed_matrix_runner.rs`. Mock-agent logging via `--log-level debug --log-file`
-in `RestTaskHarness.build_launch_command()`. LLM API Proxy logging via
+in `src/sandboxed_matrix_runner.rs`. Playback agent logging via `--log-level debug --log-file`
+in `RestTaskHarness.build_launch_command()`. `LlmMockServer` logging via
 `TestOrchestrator.spawn_proxy_for_agent_with_options()` with `--request-log` parameter.
 
 ### Failure Reporting
@@ -1172,7 +1172,7 @@ impl AgentType {
     /// Arguments for ACP mode
     pub fn acp_args(&self) -> Vec<&'static str>;
 
-    /// Whether this agent needs LLM API Proxy
+    /// Whether this agent needs LlmMockServer
     pub fn requires_proxy(&self) -> bool;
 
     /// Whether this agent reads scenario files directly
@@ -1293,7 +1293,7 @@ Manages full test lifecycle for AcpClientHarness:
 
 ```rust
 impl TestOrchestrator {
-    /// Spawn LLM API Proxy with scenario file
+    /// Spawn LlmMockServer with scenario file
     pub async fn spawn_proxy_for_agent(&mut self, ...) -> Result<ProxyHandle>;
 
     /// Spawn agent pointing to proxy
@@ -1465,7 +1465,7 @@ src/
 │
 ├── # Infrastructure
 ├── orchestrator.rs            # Test lifecycle orchestration
-├── proxy_handle.rs            # LLM API Proxy process handle
+├── proxy_handle.rs            # LlmMockServer process handle
 ├── config_gen.rs              # Configuration generation
 ├── port_allocator.rs          # Dynamic port allocation
 ├── mock_multiplexer.rs        # Mock terminal multiplexer

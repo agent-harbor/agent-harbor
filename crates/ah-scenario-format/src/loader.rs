@@ -230,8 +230,8 @@ fn validate_modern_timeline_shape(doc: &Value, path: &Path) -> Result<()> {
 
 fn validate_timeline(scenario: &Scenario, path: &Path) -> Result<()> {
     let mut timeline_ms: u64 = 0;
-    for event in &scenario.timeline {
-        match event {
+    for tagged in &scenario.timeline {
+        match &tagged.event {
             crate::model::TimelineEvent::LlmResponse { llm_response, .. } => {
                 for element in llm_response {
                     match element {

@@ -26,6 +26,7 @@ import { ApiClient, type CreateTaskRequest } from '@agent-harbor/rest-client';
 import { collectSessionEvents } from '@agent-harbor/sse-client';
 import type { LoopConfig, StartupDecision } from '../types.js';
 import { StartupDecisionSchema } from '../types.js';
+import { parseAcpCmd } from '../strategies/utils.js';
 import type { DumpRecorder } from '../dump/recorder.js';
 import {
   buildStartupPrompt,
@@ -315,13 +316,18 @@ export class StartupAgent {
       runtime: {
         type: 'local',
       },
-      agent: {
-        type: this.config.agentType,
-        version: 'latest',
-        settings: {
-          model: this.config.model,
+      agents: [
+        {
+          type: this.config.agentType,
+          version: 'latest',
+          settings: {
+            model: this.config.model,
+          },
+          ...(this.config.acpAgentCmd
+            ? { acpStdioLaunchCommand: parseAcpCmd(this.config.acpAgentCmd) }
+            : {}),
         },
-      },
+      ],
       workspace_path: this.config.workspace,
       working_copy_mode: this.config.workingCopyMode,
       output: {
@@ -329,6 +335,16 @@ export class StartupAgent {
         flavor: 'ah',
         nonInteractive: true,
       },
+      ...(this.config.llmProvider
+        ? {
+            llmProvider: {
+              ...this.config.llmProvider,
+              apiKey: this.config.llmProvider.apiKey.startsWith('test-key-')
+                ? 'test-key-manager_agent'
+                : this.config.llmProvider.apiKey,
+            },
+          }
+        : {}),
       labels: {
         'loop-driver': 'true',
         role: 'startup',

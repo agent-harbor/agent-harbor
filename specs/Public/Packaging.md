@@ -5,7 +5,7 @@
 This document describes the design rationale and constraints that govern how Agent Harbor is
 packaged for distribution. It captures _why_ packaging decisions were made, not _what_ has been
 implemented — for implementation status and milestone tracking, see
-[Packaging.status.org](Packaging.status.org).
+[Packaging.milestones.org](Packaging.milestones.org).
 
 Agent Harbor ships on three platforms:
 
@@ -597,7 +597,7 @@ Agent Harbor provides onboarding wizards for initial configuration (selecting te
 
 ### Milestones
 
-See Packaging.status.org:
+See Packaging.milestones.org:
 
 - **M27**: Install Script macOS Daemon Integration
 - **M28**: Centralize Onboarding Logic in ah-core
@@ -1200,7 +1200,7 @@ The host app entitlements include Electron-specific exceptions for the V8 JavaSc
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
 The `fskit.fsmodule` entitlement may also require approval (FSKit is new as of
-macOS 15.4). See M9 in [Packaging.status.org](Packaging.status.org) for the approval
+macOS 15.4). See M9 in [Packaging.milestones.org](Packaging.milestones.org) for the approval
 process.
 
 **Electron build signing architecture (inside-out, per Apple TN2206):**

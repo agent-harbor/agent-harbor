@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build a Dash/Zeal-compatible docset from the Go standard library.
+#
+# Uses `go doc -all` to extract documentation for key stdlib packages,
+# pandoc to convert to HTML, and dashing to create the docset.
+# Go sources are in the Nix-provided toolchain — no internet required.
+#
+# Usage: scripts/local-docs/build-go-stdlib-docset
+
+set -euo pipefail
+
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+GO_VERSION="$(go version | awk '{print $3}' | sed 's/go//')"
+DOCSET_NAME="Go-Stdlib-${GO_VERSION}"
+
+echo "Building Go stdlib docset (Go $GO_VERSION)..."
+echo "GOROOT: $(go env GOROOT)"
+
+# Key stdlib packages for Agent Harbor development
+PACKAGES=(
+    fmt os io
+    net/http net
+    context
+    encoding/json
+    strings bytes bufio
+    path/filepath
+    errors
+    sync
+    time
+    log
+    regexp
+    sort
+    strconv
+    testing
+)
+
+# Create working directory
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+mkdir -p "$WORK_DIR/html"
+
+# Generate documentation for each package
+echo "Generating docs for ${#PACKAGES[@]} packages..."
+for pkg in "${PACKAGES[@]}"; do
+    safe_name="${pkg//\//_}"
+    echo "  $pkg"
+
+    # Generate text docs
+    go doc -all "$pkg" > "$WORK_DIR/${safe_name}.txt" 2>/dev/null || {
+        echo "  Warning: Failed to generate docs for $pkg" >&2
+        continue
+    }
+
+    # Convert to HTML with pandoc
+    pandoc "$WORK_DIR/${safe_name}.txt" \
+        --metadata "title=$pkg" \
+        -s -o "$WORK_DIR/html/${safe_name}.html" 2>/dev/null || {
+        echo "  Warning: Failed to convert $pkg to HTML" >&2
+        continue
+    }
+done
+
+# Count generated pages
+PAGE_COUNT=$(find "$WORK_DIR/html" -name "*.html" | wc -l)
+echo "Generated HTML for $PAGE_COUNT packages"
+
+if [[ "$PAGE_COUNT" -eq 0 ]]; then
+    echo "Error: No Go docs generated." >&2
+    exit 1
+fi
+
+# Generate index page
+cat > "$WORK_DIR/html/index.html" << 'INDEXEOF'
+<!DOCTYPE html>
+<html>
+<head><title>Go Standard Library</title></head>
+<body>
+<h1>Go Standard Library</h1>
+<ul>
+INDEXEOF
+
+for f in "$WORK_DIR"/html/*.html; do
+    [[ "$(basename "$f")" == "index.html" ]] && continue
+    name=$(basename "$f" .html)
+    display_name="${name//_//}"
+    echo "  <li><a href=\"$(basename "$f")\">${display_name}</a></li>" >> "$WORK_DIR/html/index.html"
+done
+
+cat >> "$WORK_DIR/html/index.html" << 'INDEXEOF'
+</ul>
+</body>
+</html>
+INDEXEOF
+
+# Create dashing.json
+cat > "$WORK_DIR/html/dashing.json" << 'DASHEOF'
+{
+  "name": "Go-Stdlib",
+  "package": "go-stdlib",
+  "index": "index.html",
+  "selectors": {
+    "h1": "Package",
+    "h2": "Section",
+    "h3": "Function",
+    "pre > code": "Type"
+  },
+  "ignore": []
+}
+DASHEOF
+
+# Build docset
+(cd "$WORK_DIR/html" && dashing build "$DOCSET_NAME")
+
+# Install
+mkdir -p "$DOCSET_DIR"
+rm -rf "${DOCSET_DIR:?}/${DOCSET_NAME}.docset"
+mv "$WORK_DIR/html/${DOCSET_NAME}.docset" "$DOCSET_DIR/"
+
+# Report
+ENTRY_COUNT=$(sqlite3 "$DOCSET_DIR/$DOCSET_NAME.docset/Contents/Resources/docSet.dsidx" \
+    "SELECT COUNT(*) FROM searchIndex;" 2>/dev/null || echo "0")
+
+echo ""
+echo "Docset installed to: $DOCSET_DIR/$DOCSET_NAME.docset"
+echo "Indexed entries: $ENTRY_COUNT"
+echo "Packages included: $PAGE_COUNT"

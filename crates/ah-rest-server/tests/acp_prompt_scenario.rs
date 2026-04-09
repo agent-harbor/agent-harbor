@@ -5,7 +5,8 @@ use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
 use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
 use ah_rest_server::{
-    Server, ServerConfig, config::AcpConfig, models::InMemorySessionStore, state::AppState,
+    Server, ServerConfig, config::AcpConfig, fleet_assignment::DynamicHostRegistry,
+    models::InMemorySessionStore, state::AppState,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -163,6 +164,8 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
         mock_control_state: None,
         starting_point_provider: None,
+        host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        server_port: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

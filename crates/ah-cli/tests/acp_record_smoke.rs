@@ -28,8 +28,8 @@ fn load_expectations(
     let mut assistant_texts = Vec::new();
     let mut terminal_snippets = Vec::new();
 
-    for event in &scenario.timeline {
-        match event {
+    for tagged in &scenario.timeline {
+        match &tagged.event {
             TimelineEvent::UserInputs {
                 user_inputs: inputs,
                 ..

@@ -349,6 +349,11 @@ impl SessionSeeder {
                 | TimelineEvent::Complete { .. } => {
                     debug!("Skipping event type in session seeding: {:?}", event);
                 }
+
+                // Catch-all for new variants
+                _ => {
+                    debug!("Skipping unhandled event type in session seeding");
+                }
             }
         }
 

@@ -207,16 +207,19 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                 info!("Authentication successful");
             }
 
-            // 8. Create session
+            // 8. Create session (with timeout to avoid hanging on unresponsive agents)
             info!("Creating session...");
-            let session_response = connection
-                .new_session(acp::NewSessionRequest {
+            let session_response = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                connection.new_session(acp::NewSessionRequest {
                     cwd: temp_dir.path().to_path_buf(),
                     mcp_servers: vec![],
                     meta: None,
-                })
-                .await
-                .context("Failed to create session")?;
+                }),
+            )
+            .await
+            .context("Session creation timed out after 30s")?
+            .context("Failed to create session")?;
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 

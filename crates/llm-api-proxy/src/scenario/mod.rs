@@ -264,11 +264,24 @@ impl ScenarioPlayer {
         let scenario = self.find_scenario_for_request(request).await?;
         let scenario = scenario.clone();
 
+        // Determine role for multi-role scenarios using three mechanisms:
+        // 1. Explicit X-AH-E2E-Role header (test infrastructure)
+        // 2. API key pattern: "test-key-<role>" (agent wrapper scripts)
+        // 3. Initial prompt content matching against server.roles config
+        let role = self.identify_role(request, &scenario);
+
         // Get or create session for this API key
         let tool_profiles = self.tool_profiles.clone();
         let session = self.active_sessions.entry(session_id.clone()).or_insert_with(|| {
-            ScenarioSession::new(session_id.clone(), tool_profiles, agent_type, backend_style)
+            let mut s =
+                ScenarioSession::new(session_id.clone(), tool_profiles, agent_type, backend_style);
+            s.role = role.clone();
+            s
         });
+        // Update role if session was created without one (first request didn't have enough info)
+        if session.role.is_none() {
+            session.role = role;
+        }
 
         // Process the request using the full algorithm
         let response = session.process_request(request, &scenario).await?;
@@ -802,8 +815,8 @@ impl ScenarioPlayer {
 
     /// Validate scenario structure and constraints
     fn validate_scenario(scenario: &Scenario) -> Result<()> {
-        for event in &scenario.timeline {
-            if let TimelineEvent::LlmResponse { llm_response, .. } = event {
+        for tagged in &scenario.timeline {
+            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
                 let mut has_thinking = false;
                 let mut has_assistant = false;
 
@@ -830,6 +843,60 @@ impl ScenarioPlayer {
         }
 
         Ok(())
+    }
+
+    /// Identify the role for a request in a multi-role scenario.
+    ///
+    /// Three identification mechanisms, in priority order:
+    /// 1. Explicit `X-AH-E2E-Role` header (set by test infrastructure)
+    /// 2. API key pattern: keys like "test-key-implementation" → role "implementation"
+    /// 3. Initial prompt content: match "You are an Implementation Agent" etc.
+    fn identify_role(&self, request: &ProxyRequest, scenario: &Scenario) -> Option<String> {
+        // 1. Explicit header (highest priority — test infrastructure)
+        if let Some(role) = request.headers.get("x-ah-e2e-role") {
+            return Some(role.clone());
+        }
+
+        // 2. API key pattern: "test-key-<role>"
+        if let Some(api_key) = request
+            .headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .or_else(|| request.headers.get("x-api-key").map(|s| s.as_str()))
+        {
+            if let Some(role) = api_key.strip_prefix("test-key-") {
+                // Verify the role exists in the scenario's server.roles config
+                if let Some(ref server) = scenario.server {
+                    if let Some(ref roles) = server.roles {
+                        if roles.contains_key(role) {
+                            return Some(role.to_string());
+                        }
+                    }
+                }
+                // Even without server.roles config, accept the role from API key
+                return Some(role.to_string());
+            }
+        }
+
+        // 3. Initial prompt content matching against known role prompt prefixes
+        if let Some(prompt) = extract_prompt_from_request(request) {
+            let role_prefixes = [
+                ("startup", "You are the Start-Up Agent"),
+                ("manager_agent", "You are the Start-Up Agent"),
+                ("implementation", "You are an Implementation Agent"),
+                ("coordinator", "You are a Coordinator Agent"),
+                ("reviewer", "You are a Review Agent"),
+                ("supervisor", "You are the Supervisor Agent"),
+            ];
+
+            for (role, prefix) in &role_prefixes {
+                if prompt.contains(prefix) {
+                    return Some(role.to_string());
+                }
+            }
+        }
+
+        None
     }
 
     /// Find the appropriate scenario for a request
@@ -916,6 +983,9 @@ pub struct ScenarioSession {
     /// Backend API style for cross-style translation testing
     /// When specified, the mock will respond in this format instead of client_format
     pub backend_style: Option<crate::converters::ApiFormat>,
+    /// Role identifier for multi-role scenarios (from X-AH-E2E-Role header).
+    /// When set, timeline events tagged for other roles are skipped.
+    pub role: Option<String>,
 }
 
 impl ScenarioSession {
@@ -935,6 +1005,18 @@ impl ScenarioSession {
             scenario_started: false,
             session_loaded: false,
             backend_style,
+            role: None,
+        }
+    }
+
+    /// Check if a tagged timeline event is visible to this session.
+    /// Events without a role tag are visible to all sessions.
+    /// Events with a role tag are only visible to sessions with matching role.
+    fn event_visible(&self, tagged: &ah_scenario_format::TaggedTimelineEvent) -> bool {
+        match (&tagged.role, &self.role) {
+            (None, _) => true,
+            (Some(event_role), Some(session_role)) => event_role == session_role,
+            (Some(_), None) => false,
         }
     }
 
@@ -960,7 +1042,7 @@ impl ScenarioSession {
             let has_session_boundary = scenario
                 .timeline
                 .iter()
-                .any(|event| matches!(event, TimelineEvent::SessionStart { .. }));
+                .any(|tagged| matches!(&tagged.event, TimelineEvent::SessionStart { .. }));
 
             if has_session_boundary {
                 // For session load scenarios, mark the session as loaded and return success
@@ -1055,7 +1137,7 @@ impl ScenarioSession {
             scenario
                 .timeline
                 .iter()
-                .position(|event| matches!(event, TimelineEvent::SessionStart { .. }))
+                .position(|tagged| matches!(&tagged.event, TimelineEvent::SessionStart { .. }))
                 .map(|idx| idx + 1) // Start after the sessionStart event
                 .unwrap_or(0)
         } else {
@@ -1063,8 +1145,11 @@ impl ScenarioSession {
         };
 
         // Scan timeline from the appropriate starting point to find matching userInput
-        for (idx, event) in scenario.timeline.iter().enumerate().skip(start_index) {
-            if let TimelineEvent::UserInputs { user_inputs } = event {
+        for (idx, tagged) in scenario.timeline.iter().enumerate().skip(start_index) {
+            if !self.event_visible(tagged) {
+                continue;
+            }
+            if let TimelineEvent::UserInputs { user_inputs } = &tagged.event {
                 if self.user_input_entries_match(user_inputs, &user_content) {
                     return self.llm_response_after_index(scenario, idx, client_format, streaming);
                 }
@@ -1084,7 +1169,11 @@ impl ScenarioSession {
         streaming: bool,
     ) -> Result<ProxyResponse> {
         for next_idx in (idx + 1)..scenario.timeline.len() {
-            if let TimelineEvent::LlmResponse { llm_response, .. } = &scenario.timeline[next_idx] {
+            let tagged = &scenario.timeline[next_idx];
+            if !self.event_visible(tagged) {
+                continue;
+            }
+            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
                 let mut response_parts = Vec::new();
                 for element in llm_response {
                     match element {
@@ -1104,7 +1193,12 @@ impl ScenarioSession {
                 // included in the LLM response when tool events follow immediately.
                 let mut look_ahead_idx = next_idx + 1;
                 while look_ahead_idx < scenario.timeline.len() {
-                    match &scenario.timeline[look_ahead_idx] {
+                    let look_tagged = &scenario.timeline[look_ahead_idx];
+                    if !self.event_visible(look_tagged) {
+                        look_ahead_idx += 1;
+                        continue;
+                    }
+                    match &look_tagged.event {
                         TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
                             response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
                             look_ahead_idx += 1;
@@ -1143,8 +1237,11 @@ impl ScenarioSession {
         let tool_content = self.extract_last_tool_content(request)?;
 
         // Scan timeline to find matching agentToolUse and its following llmResponse
-        for (idx, event) in scenario.timeline.iter().enumerate() {
-            if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        for (idx, tagged) in scenario.timeline.iter().enumerate() {
+            if !self.event_visible(tagged) {
+                continue;
+            }
+            if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event {
                 let agent_yaml = serde_yaml::to_value(agent_tool_use)?;
                 if self.tool_execution_matches(&agent_yaml, &tool_content)? {
                     return self.llm_response_after_index(scenario, idx, client_format, streaming);
@@ -1356,8 +1453,12 @@ impl ScenarioSession {
         streaming: bool,
     ) -> Result<ProxyResponse> {
         while self.current_event_index < scenario.timeline.len() {
-            let event = &scenario.timeline[self.current_event_index];
-            match event {
+            let tagged = &scenario.timeline[self.current_event_index];
+            if !self.event_visible(tagged) {
+                self.current_event_index += 1;
+                continue;
+            }
+            match &tagged.event {
                 TimelineEvent::LlmResponse { llm_response, .. } => {
                     let mut response_parts = Vec::new();
                     for element in llm_response {
@@ -2496,4 +2597,263 @@ fn env_flag(name: &str, default: bool) -> bool {
             _ => default,
         })
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_scenario_format::{Scenario, TaggedTimelineEvent, TimelineEvent};
+
+    const MULTI_ROLE_SCENARIO: &str = r#"
+name: multi_role_test
+timeline:
+  - role: implementation
+    userInputs:
+      - relativeTime: 0
+        input: "implement the feature"
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I will implement the feature now."
+  - role: manager
+    userInputs:
+      - relativeTime: 0
+        input: "review the code"
+  - role: manager
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "The code looks good, approving."
+  - userInputs:
+      - relativeTime: 0
+        input: "shared prompt"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "Shared response visible to all."
+"#;
+
+    fn make_session(role: Option<&str>) -> ScenarioSession {
+        let tp = Arc::new(tool_profiles::ToolProfiles::new());
+        let mut s = ScenarioSession::new(
+            "test-session".to_string(),
+            tp,
+            tool_profiles::AgentSoftware::Claude,
+            None,
+        );
+        s.role = role.map(|r| r.to_string());
+        s.scenario_started = true;
+        s
+    }
+
+    fn parse_scenario(yaml: &str) -> Scenario {
+        serde_yaml::from_str(yaml).expect("parse scenario YAML")
+    }
+
+    #[test]
+    fn event_visible_no_role_tag_visible_to_all() {
+        let session = make_session(Some("implementation"));
+        let tagged = TaggedTimelineEvent::from(TimelineEvent::Complete { complete: true });
+        assert!(session.event_visible(&tagged));
+    }
+
+    #[test]
+    fn event_visible_matching_role() {
+        let session = make_session(Some("manager"));
+        let tagged = TaggedTimelineEvent {
+            role: Some("manager".to_string()),
+            event: TimelineEvent::Complete { complete: true },
+        };
+        assert!(session.event_visible(&tagged));
+    }
+
+    #[test]
+    fn event_visible_mismatched_role() {
+        let session = make_session(Some("implementation"));
+        let tagged = TaggedTimelineEvent {
+            role: Some("manager".to_string()),
+            event: TimelineEvent::Complete { complete: true },
+        };
+        assert!(!session.event_visible(&tagged));
+    }
+
+    #[test]
+    fn event_visible_session_without_role_skips_tagged() {
+        let session = make_session(None);
+        let tagged = TaggedTimelineEvent {
+            role: Some("manager".to_string()),
+            event: TimelineEvent::Complete { complete: true },
+        };
+        assert!(!session.event_visible(&tagged));
+    }
+
+    #[test]
+    fn multi_role_sequential_response_implementation() {
+        let scenario = parse_scenario(MULTI_ROLE_SCENARIO);
+        let mut session = make_session(Some("implementation"));
+
+        // Sequential advance should find only the implementation llmResponse
+        let response = session
+            .find_next_sequential_response(
+                &scenario,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("should find implementation response");
+
+        // Verify we got a response (status 200)
+        assert_eq!(response.status, 200);
+
+        // The response payload should contain the implementation text
+        let payload_str = serde_json::to_string(&response.payload).unwrap();
+        assert!(
+            payload_str.contains("I will implement the feature now"),
+            "Expected implementation response text, got: {}",
+            payload_str
+        );
+    }
+
+    #[test]
+    fn multi_role_sequential_response_manager() {
+        let scenario = parse_scenario(MULTI_ROLE_SCENARIO);
+        let mut session = make_session(Some("manager"));
+
+        // Sequential advance should find only the manager llmResponse
+        let response = session
+            .find_next_sequential_response(
+                &scenario,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("should find manager response");
+
+        assert_eq!(response.status, 200);
+
+        let payload_str = serde_json::to_string(&response.payload).unwrap();
+        assert!(
+            payload_str.contains("The code looks good"),
+            "Expected manager response text, got: {}",
+            payload_str
+        );
+    }
+
+    #[test]
+    fn multi_role_independent_cursor_advancement() {
+        let scenario = parse_scenario(MULTI_ROLE_SCENARIO);
+        let mut impl_session = make_session(Some("implementation"));
+        let mut mgr_session = make_session(Some("manager"));
+
+        // Advance implementation session
+        let _impl_resp = impl_session
+            .find_next_sequential_response(
+                &scenario,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("implementation response");
+
+        // Implementation cursor advanced past its events
+        let impl_cursor = impl_session.current_event_index;
+        assert!(
+            impl_cursor > 0,
+            "implementation cursor should have advanced"
+        );
+
+        // Manager cursor is still at 0 — independent session
+        assert_eq!(mgr_session.current_event_index, 0);
+
+        // Now advance manager session
+        let mgr_resp = mgr_session
+            .find_next_sequential_response(
+                &scenario,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("manager response");
+
+        let mgr_payload = serde_json::to_string(&mgr_resp.payload).unwrap();
+        assert!(
+            mgr_payload.contains("The code looks good"),
+            "Manager should get its own response, got: {}",
+            mgr_payload
+        );
+    }
+
+    #[test]
+    fn multi_role_content_based_matching() {
+        let scenario = parse_scenario(MULTI_ROLE_SCENARIO);
+        let mut impl_session = make_session(Some("implementation"));
+
+        // Build a request with user content that matches the implementation userInput
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "implement the feature"}
+                ]
+            }),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("x-ah-e2e-role".to_string(), "implementation".to_string());
+                h
+            },
+            request_id: "test-req-1".to_string(),
+            streaming: false,
+        };
+
+        let response = impl_session
+            .find_response_for_user_input(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::Anthropic,
+                false,
+            )
+            .expect("should find implementation response by content match");
+
+        assert_eq!(response.status, 200);
+        let payload_str = serde_json::to_string(&response.payload).unwrap();
+        assert!(
+            payload_str.contains("I will implement the feature now"),
+            "Expected implementation response, got: {}",
+            payload_str
+        );
+    }
+
+    #[test]
+    fn role_header_not_matching_other_roles_content() {
+        let scenario = parse_scenario(MULTI_ROLE_SCENARIO);
+        let mut impl_session = make_session(Some("implementation"));
+
+        // Build a request with content that matches manager's userInput
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "review the code"}
+                ]
+            }),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("x-ah-e2e-role".to_string(), "implementation".to_string());
+                h
+            },
+            request_id: "test-req-2".to_string(),
+            streaming: false,
+        };
+
+        // Implementation session should NOT find the manager's userInput
+        let result = impl_session.find_response_for_user_input(
+            &scenario,
+            &request,
+            crate::converters::ApiFormat::Anthropic,
+            false,
+        );
+        assert!(
+            result.is_err(),
+            "Implementation session should not match manager's userInput"
+        );
+    }
 }

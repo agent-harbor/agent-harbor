@@ -1,7 +1,7 @@
 ---
 title: Long-Horizon Task Execution
 status: Draft
-last_updated: 2026-01-20
+last_updated: 2026-04-05
 ---
 
 # Long-Horizon Task Execution
@@ -12,10 +12,10 @@ Long-Horizon Task Execution enables Agent Harbor to autonomously drive multi-mil
 
 This specification defines the architecture and behaviors for:
 
-1. **Start-Up Agent**: A meta-agent that analyzes incoming tasks and selects the appropriate execution strategy (one-off, planning, research, or custom loop).
+1. **Manager Agent** (evolved from Start-Up Agent): A meta-agent that analyzes incoming tasks, queries the Semantic Index and Agent Memory, and selects the appropriate execution strategy (one-off, planning, research, or custom loop). See [Manager-Agent.md](Manager-Agent.md) for the full specification.
 2. **Task/Session Model**: Tasks are the primary user-facing entity; each task may spawn multiple agent sessions across loop iterations.
-3. **Anti-Halting Detection and Mitigation**: Automatically detect stuck or hanging commands, provide diagnostic feedback, and enable agents to interact with backgrounded processes waiting for input.
-4. **Supervisor Agent Orchestration**: Drive milestone completion by coordinating implementation agents, reviewers, and researchers.
+3. **Anti-Halting Detection and Mitigation**: Automatically detect stuck or hanging commands, provide diagnostic feedback, and enable agents to interact with backgrounded processes waiting for input. See [Agent-Anti-Halting.md](Agent-Anti-Halting.md).
+4. **Manager Agent Orchestration**: Drive milestone completion by coordinating implementation agents, reviewers, and researchers.
 5. **Automated Code Review**: Deploy specialized review agents at milestone boundaries to validate quality, security, and correctness.
 6. **Research Integration**: Leverage external AI agents and web search to overcome blocking difficulties.
 7. **Session Forking for Research Injection**: Use [Agent Time-Travel](Agent-Time-Travel.md) to inject research findings at optimal points.
@@ -23,7 +23,7 @@ This specification defines the architecture and behaviors for:
 
 ## Goals
 
-- Enable agents to work autonomously on multi-day development tasks defined in [`.status.org`](Status-Files.md) files.
+- Enable agents to work autonomously on multi-day development tasks defined in [`.milestones.org`](Milestone-Files.md) files.
 - Detect and recover from execution halts (deadlocks, interactive prompts, infinite loops, network timeouts).
 - Ensure code quality through multi-perspective automated review before milestone completion.
 - Integrate external research capabilities when implementation agents face difficulties.
@@ -121,7 +121,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 | Role             | Description                                                  |
 | ---------------- | ------------------------------------------------------------ |
 | `startup_agent`  | Meta-agent that analyzes task and selects execution strategy |
-| `planning`       | Creates status.org file for planning strategy                |
+| `planning`       | Creates plan.org file for planning strategy                  |
 | `research`       | Conducts web research for novel tasks                        |
 | `implementation` | Primary coding agent executing milestone work                |
 | `coordinator`    | Detects abandonment and selects reviewers                    |
@@ -150,7 +150,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 ┌─────────────────────────────────────────────────────────────────┐
 │  Task Complete (status: completed | failed | cancelled)         │
 │  └─> All sessions archived                                      │
-│  └─> Final status file reflects completion                      │
+│  └─> Final milestone file reflects completion                        │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -176,7 +176,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
                                 |                    |
                     +-----------v--------------------v--------+
                     |              Development Plan           |
-                    |              (.status.org)              |
+                    |              (.milestones.org)              |
                     +-------------------+---------------------+
                                         |
                     +-------------------v---------------------+
@@ -201,7 +201,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 ### Component Relationships
 
 - **Start-Up Agent**: A meta-agent launched first when a task is created. It analyzes the user's prompt and selects the appropriate execution strategy. It can also modify the loop driver implementation for task-specific iteration patterns.
-- **Supervisor Agent**: A stateless orchestrator that wakes up to evaluate the state of the workspace (original changes + review improvements). It decides whether to merge changes and trigger the next phase (continue milestone, next milestone, or new reviews), then terminates.
+- **Manager Agent**: A stateless orchestrator that wakes up to evaluate the state of the workspace (original changes + review improvements). It decides whether to merge changes and trigger the next phase (continue milestone, next milestone, or new reviews), then terminates.
 - **Implementation Agent**: The primary coding agent (e.g., Claude Code, Codex) executing milestone tasks.
 - **Code Review Agents**: Specialized agents launched in isolated workspaces via the REST API (or `ah acp` for local execution). They validate quality and **proactively fix** confirmed issues (e.g., by reproducing bugs in tests and fixing them) before reporting back.
 - **Research Agent**: Activated if the implementation agent is detected to have abandoned goals due to technical difficulties. It uses web search to find solutions and forks the session from the point of divergence.
@@ -217,7 +217,7 @@ For simple tasks that can be completed in a single session without iteration. Th
 
 **Characteristics:**
 
-- No status.org file created
+- No plan.org file created
 - Single session
 - Direct completion or failure
 - No review loop (optional single review pass for coding tasks)
@@ -248,10 +248,10 @@ For complex tasks requiring structured development with milestones and iterative
 
 **Characteristics:**
 
-- Creates a status.org file with milestones, deliverables, and verification criteria
+- Creates a plan.org file with milestones, deliverables, and verification criteria
 - Full loop execution (implementation → coordinator → reviews → supervisor)
 - Multiple iterations until all milestones complete
-- Progress tracked via status file updates
+- Progress tracked via milestone file updates
 
 **Example tasks:**
 
@@ -365,7 +365,7 @@ For new products or complex features that require comprehensive specification be
 │  5. Finalization                                                         │
 │     - Update document statuses to [status:draft]                         │
 │     - Generate Spec-Index.md with document map                           │
-│     - Create initial .status.org for implementation                      │
+│     - Create initial .milestones.org for implementation                      │
 │     - Transition to PLANNING strategy                                    │
 │                                                                          │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -411,7 +411,7 @@ The long-horizon execution loop is driven by a simple state machine that launche
 │                                                                         │
 │  → Start-Up Agent analyzes task complexity and characteristics          │
 │  → Outputs strategy selection with reasoning                            │
-│  → For PLANNING/RESEARCH: Creates or instructs on status.org creation   │
+│  → For PLANNING/RESEARCH: Creates or instructs on plan.org creation     │
 │  → For CUSTOM: Outputs modified loop implementation                     │
 │  → For ONE-OFF: Proceeds directly to implementation                     │
 │  → For SPEC_WRITING: Invokes spec writing sub-loop, then PLANNING       │
@@ -425,7 +425,7 @@ The long-horizon execution loop is driven by a simple state machine that launche
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  STEP 1: Launch Implementation Agent (via REST API or `ah acp`)         │
 │                                                                         │
-│  Prompt: "Read the status file at <path> and implement the next         │
+│  Prompt: "Read the milestone file at <path> and implement the next           │
 │           milestone. Update deliverable checkboxes as you complete      │
 │           them. Signal completion by updating the milestone status."    │
 │                                                                         │
@@ -466,12 +466,12 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 4: Launch Supervisor Agent (via REST API or `ah acp`)             │
+│  STEP 4: Launch Manager Agent (via REST API or `ah acp`)                │
 │                                                                         │
 │  The supervisor:                                                        │
 │    1. Merges fixes from review agents (resolving conflicts)             │
 │    2. Runs the project test suite to verify integrity                   │
-│    3. Updates the status file to reflect progress                       │
+│    3. Updates the milestone file to reflect progress                         │
 │    4. Checks for pending feedback responses                             │
 │    5. Decides next action:                                              │
 │       - CONTINUE_DEVELOPMENT → loop back to Step 1 (same milestone)     │
@@ -807,9 +807,9 @@ const response = await feedback.ask({
 
 Feedback events are recorded in two places to maintain a complete audit trail:
 
-#### 1. Status File Recording
+#### 1. Milestone File Recording
 
-Feedback requests and responses are appended to the task's status file under a dedicated section:
+Feedback requests and responses are appended to the task's milestone file under a dedicated section:
 
 ```org
 * Feedback Log
@@ -876,7 +876,7 @@ The loop driver determines which sessions receive the feedback:
 When a user responds to a feedback request:
 
 1. Response is persisted to the task's feedback queue
-2. **Status file is updated** with the response (see Recording section above)
+2. **Milestone file is updated** with the response (see Recording section above)
 3. SSE event is broadcast (`feedback_responded`)
 4. Loop driver detects response
 5. **System message is delivered** to relevant active sessions via ACP
@@ -902,7 +902,7 @@ See [REST-Service/API.md](REST-Service/API.md) for the full API specification. K
 
 ## Agent Anti-Halting
 
-Anti-halting is a set of localized measures that allow the task implementation agent (and others) to reach completion without halting. The loop driver (not the supervisor agent) applies these measures transparently to all agent sessions. See [Agent Anti-Halting](Agent-Anti-Halting.md).
+Anti-halting is a set of localized measures that allow the task implementation agent (and others) to reach completion without halting. The loop driver (not the Manager Agent) applies these measures transparently to all agent sessions. See [Agent Anti-Halting](Agent-Anti-Halting.md).
 
 ## Start-Up Agent (Step 0)
 
@@ -913,7 +913,7 @@ The Start-Up Agent is the first agent launched when a task is created. It analyz
 1. **Task Analysis**: Evaluate task complexity, scope, and characteristics
 2. **Strategy Selection**: Choose ONE-OFF, PLANNING, RESEARCH, or CUSTOM LOOP
 3. **Loop Customization**: For CUSTOM strategy, modify the loop driver implementation
-4. **Initial Setup**: For PLANNING/RESEARCH, initiate status file creation or research session
+4. **Initial Setup**: For PLANNING/RESEARCH, initiate milestone file creation or research session
 
 ### Start-Up Agent Prompt
 
@@ -953,7 +953,7 @@ Example conversations:
 
 ### 2. PLANNING
 Complex tasks requiring structured development with milestones.
-- Creates a status.org file with milestones, deliverables, verification criteria
+- Creates a plan.org file with milestones, deliverables, verification criteria
 - Full loop execution (implementation → coordinator → reviews → supervisor)
 - Multiple iterations until all milestones complete
 
@@ -1068,7 +1068,7 @@ This means for multiple tasks in the same repository, only the final task prompt
 | Estimated time     | < 1 hour                    | Hours to days          | Needs research first    | Variable              | Days to weeks                 |
 | Clear requirements | Yes                         | Yes                    | No                      | Partially             | No (to be defined)            |
 | Iteration pattern  | None                        | Standard loop          | Standard after research | Custom logic          | Spec review loop → PLANNING   |
-| Status file        | No                          | Yes                    | Yes (after research)    | Optional              | Generated after spec complete |
+| Milestone file     | No                          | Yes                    | Yes (after research)    | Optional              | Generated after spec complete |
 | Existing specs     | Cover the task              | Cover the task         | Partial coverage        | Partial coverage      | No coverage                   |
 | Output             | Code changes or answers     | Code + status updates  | Research report → code  | Variable              | Spec suite → code             |
 
@@ -1080,7 +1080,7 @@ The implementation agent is the primary coding agent that executes milestone wor
 
 The implementation agent is launched with a prompt instructing it to:
 
-1. Read the status file and understand the current milestone goals
+1. Read the milestone file and understand the current milestone goals
 2. Implement the required deliverables
 3. Update deliverable checkboxes as work is completed
 4. Run verification criteria to confirm correctness
@@ -1090,28 +1090,28 @@ The implementation agent is launched with a prompt instructing it to:
 
 The loop driver monitors the ACP session for completion signals:
 
-1. **Explicit Signal**: Agent updates milestone status to "completed" in the status file
+1. **Explicit Signal**: Agent updates milestone status to "completed" in the milestone file
 2. **Session End**: Agent terminates normally (exit code 0)
 3. **Implicit Idle**: Agent produces no tool calls for a configured duration (with anti-halting measures having been attempted)
 
 Upon detecting completion, the loop driver proceeds to Step 2 (Coordinator).
 
-## Supervisor Agent (Step 4)
+## Manager Agent (Step 4)
 
-The Supervisor Agent is invoked after all review agents complete. It is **stateless**—each invocation is a fresh session that analyzes the current state and makes a decision.
+The Manager Agent is invoked after all review agents complete. It is **stateless**—each invocation is a fresh session that analyzes the current state and makes a decision.
 
 ### Role and Responsibilities
 
-The Supervisor Agent's lifecycle is:
+The Manager Agent's lifecycle is:
 
 1. **Analyze Context**: It examines:
    - Original changeset from the implementation agent
    - Diffs and JSON reports from Code Review Agents
    - Patches generated by reviewers (files to merge)
-   - Current `.status.org` file
+   - Current `.milestones.org` file
 2. **Merge Fixes**: Apply reviewer patches, resolving conflicts if multiple reviewers modified the same files
 3. **Verify Integrity**: Run the project's full test suite to ensure merged changes don't break the build
-4. **Update Status**: Reflect progress in the `.status.org` file
+4. **Update Status**: Reflect progress in the `.milestones.org` file
 5. **Decide Next Step**:
    - **Continue Current Milestone**: If work is incomplete or needs more iteration
    - **Next Milestone**: If all verification criteria are met
@@ -1188,7 +1188,7 @@ or
 
 **Variables:**
 
-- `${baseline_status_file_content}`: Full content of the long-horizon task `.status.org`, as it existed at the beginning of the coding session of the implementation agent (before the code changes).
+- `${baseline_status_file_content}`: Full content of the long-horizon task `.milestones.org`, as it existed at the beginning of the coding session of the implementation agent (before the code changes).
 - `${agent_logs}`: Full session transcript from the implementation agent session, interleaved with branching point IDs.
 - `${diff_summary}`: A compressed summary of file changes made in the current session.
 - `${code_review_agent_names_and_descriptions}`: A list of code review agents and their descriptions. The list combines the standard code review agents shipped with Agent Harbor with any custom code review agents specified in the repository configuration. This list includes only code review agents that don't use the `always` trigger and the description provides the conditions under which the code review agent should be selected.
@@ -1230,7 +1230,7 @@ flowchart TD
     pass -->|No| fix[Fix or Revert]
     fix --> test
 
-    pass -->|Yes| update[Update Status File]
+    pass -->|Yes| update[Update Milestone File]
     update --> decision{Decision?}
 
     decision -->|Continue Milestone| continue[CONTINUE_DEVELOPMENT]
@@ -1248,13 +1248,13 @@ flowchart TD
     stop --> done_sup
 ```
 
-### Status File Integration
+### Milestone File Integration
 
-The loop driver orchestrates work through **status files** (`.status.org`) that track implementation progress. See [Status-Files.md](Status-Files.md) for the complete specification.
+The loop driver orchestrates work through **milestone files** (`.milestones.org`) that track implementation progress. See [Milestone-Files.md](Milestone-Files.md) for the complete specification.
 
 #### Implementation Agent Responsibility
 
-Implementation agents are responsible for keeping status files up to date. The loop driver monitors these updates to detect completion and progress.
+Implementation agents are responsible for keeping milestone files up to date. The loop driver monitors these updates to detect completion and progress.
 
 ### Supervisor Prompts
 
@@ -1320,7 +1320,7 @@ ${management_feedback}
   - Proceed to next milestone or continue current one.
 
 - **DEVELOPMENT_COMPLETE**:
-  - All goals in `.status.org` are marked as completed.
+  - All goals in `.milestones.org` are marked as completed.
   - No blocking issues remain.
 
 - **NOTIFY_MANAGEMENT**:
@@ -1347,9 +1347,9 @@ Produce a JSON object in `/tmp/supervisor_decision.json`.
 
 **Variables:**
 
-- `${status_file_path}`: The absolute path to the status file (usually ending in `.status.org`).
-- `${current_status_file_content}`: Current content of the status file (includes recent agent edits).
-- `${baseline_status_file_content}`: Content of `.status.org` before the current run.
+- `${status_file_path}`: The absolute path to the milestone file (usually ending in `.milestones.org`).
+- `${current_status_file_content}`: Current content of the milestone file (includes recent agent edits).
+- `${baseline_status_file_content}`: Content of `.milestones.org` before the current run.
 - `${diff_summary}`: Concise summary of code changes this session.
 - `${reviewer_outputs}`: Consolidated list of reviewer name, json output, and path to the generated patch file (if any).
 - `${management_feedback}`: A list of messages/interventions from the user.
@@ -1606,7 +1606,7 @@ OPTIONS
 # ah.toml - Long-horizon task execution configuration
 
 [supervisor]
-# Enable supervisor agent orchestration
+# Enable Manager Agent orchestration
 enabled = true
 
 # Model to use for supervisor decisions
@@ -1756,16 +1756,16 @@ External research uses [Browser Automation](Browser-Automation/README.md):
 - Playwright automation navigates research platforms.
 - Response extraction handles dynamic content.
 
-## Example: Executing a Status.org Plan
+## Example: Executing a Plan.org Plan
 
 The following example demonstrates end-to-end long-horizon execution:
 
 ```bash
 # Start the long-horizon execution loop on a development plan
-ah long-horizon run specs/Public/MVP.status.org
+ah long-horizon run specs/Public/MVP.milestones.org
 
 # Or with explicit configuration
-ah long-horizon run specs/Public/MVP.status.org \
+ah long-horizon run specs/Public/MVP.milestones.org \
   --impl-agent claude-code \
   --review-mode parallel \
   --max-retries 3
@@ -1773,7 +1773,7 @@ ah long-horizon run specs/Public/MVP.status.org \
 
 The `ah long-horizon run` command:
 
-1. Parses the status file to determine the current milestone
+1. Parses the milestone file to determine the current milestone
 2. Starts the execution loop (Steps 1-4 as described above)
 3. Launches agents via `ah acp` sessions
 4. Continues until all milestones complete, human intervention is requested, or a fatal error occurs
@@ -1806,7 +1806,7 @@ The next iteration addresses these limitations with a TypeScript-based loop driv
 - **Loop State in Files**: Strategy-specific state (iteration count, phase, custom config) stored in `.ah/loop-state/` directory as JSON files—not in the database.
 - **Loop Customization**: Start-Up Agent can modify loop implementation for task-specific patterns. The JSON/filesystem approach offers full flexibility for arbitrary customizations.
 
-See [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) for the detailed implementation plan.
+See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestones.org) for the detailed implementation plan.
 
 ## Security Considerations
 
@@ -1835,12 +1835,12 @@ See [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) f
 
 ## References
 
-- [Status-Files.md](Status-Files.md) - Status file format specification for tracking implementation progress
+- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification for tracking implementation progress
 - [Spec-Writing.md](Spec-Writing.md) - Automated specification writing process for SPEC_WRITING strategy
 - [Implementation-Agent.md](Implementation-Agent.md) - Implementation agent prompt specification
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied by infrastructure
 - [Code-Review-Agents/](Code-Review-Agents/) - Code review agent specifications
 - [Agent-Browsers/Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) - Browser profile convention for authenticated research
 - [Browser-Automation/](Browser-Automation/) - Playwright automation for external AI services
-- [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) - Implementation status tracking
+- [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestones.org) - Implementation status tracking
 - [REST-Service/API.md](REST-Service/API.md) - REST API specification for session management

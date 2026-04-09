@@ -76,7 +76,12 @@ async fn e2e_sequential_tool_calls() -> Result<()> {
         .scenario()
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     assert_eq!(
@@ -132,7 +137,12 @@ async fn e2e_parallel_tool_calls() -> Result<()> {
         .scenario()
         .timeline
         .iter()
-        .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }))
+        .filter(|e| {
+            matches!(
+                e.event,
+                ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+            )
+        })
         .count();
 
     assert!(
@@ -181,7 +191,8 @@ async fn e2e_tool_call_id_uniqueness() -> Result<()> {
     // Collect all tool_call_ids from the scenario
     let mut tool_call_ids = Vec::new();
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(id) = &agent_tool_use.tool_call_id {
                 tool_call_ids.push(id.clone());
             }
@@ -249,7 +260,7 @@ async fn e2e_interleaved_tool_updates() -> Result<()> {
 
     // Verify that we have tool calls with progress updates
     let has_interleaved = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = e {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
             agent_tool_use.progress.is_some()
         } else {
             false
@@ -350,7 +361,8 @@ fn test_multi_tool_state_tracking() {
     // Collect all unique tool call IDs from scenario
     let mut tool_call_ids = Vec::new();
     for event in &matcher.scenario().timeline {
-        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = event {
+        if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &event.event
+        {
             if let Some(id) = &agent_tool_use.tool_call_id {
                 if !tool_call_ids.contains(id) {
                     tool_call_ids.push(id.clone());
@@ -393,7 +405,7 @@ fn test_tool_call_order_in_sequential() {
         let current_pos = matcher.position();
         if current_pos < matcher.scenario().timeline.len() {
             if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } =
-                &matcher.scenario().timeline[current_pos]
+                &matcher.scenario().timeline[current_pos].event
             {
                 tool_names.push(agent_tool_use.tool_name.clone());
             }

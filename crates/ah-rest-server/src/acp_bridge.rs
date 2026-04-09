@@ -1301,18 +1301,57 @@ impl SessionNotificationHandler for SessionStoreNotificationHandler {
                         ts,
                     )
                 }
-                acp::SessionUpdate::ToolCall(tool_call) => SessionEvent::log(
-                    SessionLogLevel::Info,
-                    format!("tool_call: {:?}", tool_call.kind),
-                    Some(tool_call.id.0.to_string()),
-                    ts,
-                ),
-                acp::SessionUpdate::ToolCallUpdate(update) => SessionEvent::log(
-                    SessionLogLevel::Info,
-                    format!("tool_call_update: {:?}", update.fields.status),
-                    Some(update.id.0.to_string()),
-                    ts,
-                ),
+                acp::SessionUpdate::ToolCall(tool_call) => {
+                    let tool_name = tool_call.title.clone();
+                    let tool_args =
+                        tool_call.raw_input.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                    let status = match tool_call.status {
+                        acp::ToolCallStatus::Completed => SessionToolStatus::Completed,
+                        acp::ToolCallStatus::Failed => SessionToolStatus::Failed,
+                        _ => SessionToolStatus::Started,
+                    };
+                    SessionEvent::tool_use(
+                        tool_name,
+                        tool_args,
+                        tool_call.id.0.to_string(),
+                        status,
+                        ts,
+                    )
+                }
+                acp::SessionUpdate::ToolCallUpdate(update) => {
+                    let status = match update.fields.status {
+                        Some(acp::ToolCallStatus::Completed) => SessionToolStatus::Completed,
+                        Some(acp::ToolCallStatus::Failed) => SessionToolStatus::Failed,
+                        _ => SessionToolStatus::Started,
+                    };
+                    let output = update
+                        .fields
+                        .raw_output
+                        .as_ref()
+                        .map(|v| v.to_string())
+                        .or_else(|| {
+                            update.fields.content.as_ref().map(|contents| {
+                                contents
+                                    .iter()
+                                    .filter_map(|c| match c {
+                                        acp::ToolCallContent::Content {
+                                            content: acp::ContentBlock::Text(t),
+                                        } => Some(t.text.clone()),
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        })
+                        .unwrap_or_default();
+                    SessionEvent::tool_result(
+                        String::new(),
+                        output,
+                        update.id.0.to_string(),
+                        status,
+                        ts,
+                    )
+                }
                 _ => SessionEvent::log(
                     SessionLogLevel::Debug,
                     format!("session_update: {:?}", update),

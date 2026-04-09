@@ -69,6 +69,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use ah_domain_types::{AgentSoftware, NodejsInterpreter, TaskExecutorEngine};
+use ah_rest_api_contract::types::LlmProviderConfig;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::process::Command;
@@ -166,6 +167,26 @@ pub struct ExecutorConfig {
     /// Optional MCP config file path.
     pub mcp_config_path: Option<PathBuf>,
 
+    /// Optional LLM provider configuration (forwarded to the loop driver).
+    pub llm_provider: Option<LlmProviderConfig>,
+
+    /// Optional ACP agent command for the loop driver's `--acp-agent-cmd`.
+    ///
+    /// When set, the loop driver will use this command to spawn ACP agents
+    /// instead of the default `ah agent record --passthrough`. Used in E2E
+    /// tests to inject the mock-agent.
+    pub acp_agent_cmd: Option<String>,
+
+    /// Skip the startup phase in the loop driver. When true, the loop driver
+    /// will not run the Start-Up Agent and will use a pre-computed decision
+    /// or the forced strategy instead.
+    pub skip_startup: bool,
+
+    /// Pre-computed startup decision as a JSON string. When `skip_startup` is
+    /// true and this is set, the JSON is written to a temp file and passed to
+    /// the loop driver via `--startup-decision <path>`.
+    pub startup_decision_json: Option<String>,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -189,6 +210,10 @@ pub struct ExecutorConfigBuilder {
     server_port: Option<u16>,
     config_file: Option<PathBuf>,
     mcp_config_path: Option<PathBuf>,
+    llm_provider: Option<LlmProviderConfig>,
+    acp_agent_cmd: Option<String>,
+    skip_startup: bool,
+    startup_decision_json: Option<String>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -252,6 +277,30 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set the LLM provider configuration.
+    pub fn llm_provider(mut self, llm_provider: LlmProviderConfig) -> Self {
+        self.llm_provider = Some(llm_provider);
+        self
+    }
+
+    /// Set the ACP agent command for `--acp-agent-cmd`.
+    pub fn acp_agent_cmd(mut self, cmd: String) -> Self {
+        self.acp_agent_cmd = Some(cmd);
+        self
+    }
+
+    /// Skip the startup phase in the loop driver.
+    pub fn skip_startup(mut self, skip: bool) -> Self {
+        self.skip_startup = skip;
+        self
+    }
+
+    /// Set pre-computed startup decision JSON.
+    pub fn startup_decision_json(mut self, json: String) -> Self {
+        self.startup_decision_json = Some(json);
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -290,6 +339,10 @@ impl ExecutorConfigBuilder {
             server_port: self.server_port,
             config_file: self.config_file,
             mcp_config_path: self.mcp_config_path,
+            llm_provider: self.llm_provider,
+            acp_agent_cmd: self.acp_agent_cmd,
+            skip_startup: self.skip_startup,
+            startup_decision_json: self.startup_decision_json,
             env_vars: self.env_vars,
         })
     }
@@ -608,27 +661,25 @@ impl AgentHarborExecutor {
         self.server_port
     }
 
-    /// Resolve the loop driver script path.
+    /// Resolve the path to the loop driver JavaScript entry point.
     ///
-    /// TODO: Implement proper path resolution based on installation type.
-    /// For now, this returns the constant path relative to the current
-    /// working directory.
+    /// Resolution order:
+    /// 1. `AH_LOOP_DRIVER_SCRIPT` environment variable (for dev/test overrides)
+    /// 2. Default path `lib/loop-driver/index.js` (production installations)
     fn resolve_loop_driver_path(&self) -> ExecutorResult<PathBuf> {
-        // TODO: Implement proper script path resolution:
-        // 1. Check if we're in a development environment (monorepo)
-        // 2. Check if we're in a GUI installation (bundled app)
-        // 3. Check if we're in a CLI installation (installed binary)
-        //
-        // For now, use the constant path relative to the working directory.
+        if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                tracing::debug!(path = %path.display(), "Using loop driver from AH_LOOP_DRIVER_SCRIPT");
+                return Ok(path);
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "AH_LOOP_DRIVER_SCRIPT set but file not found, falling back to default"
+            );
+        }
+
         let path = PathBuf::from(LOOP_DRIVER_SCRIPT);
-
-        // In production, we would validate that the script exists:
-        // if !path.exists() {
-        //     return Err(TaskExecutorError::ConfigError(
-        //         format!("Loop driver script not found at: {}", path.display())
-        //     ));
-        // }
-
         Ok(path)
     }
 }
@@ -643,7 +694,18 @@ impl TaskExecutor for AgentHarborExecutor {
         );
 
         // Step 1: Ensure the REST server is running
-        let server_port = if let Some(port) = config.server_port.or(self.server_port) {
+        // When AH_SERVER_PORT is set, use that port directly without launching a subprocess.
+        // This supports E2E tests that start an in-process server.
+        let server_port = if let Ok(port_str) = std::env::var("AH_SERVER_PORT") {
+            let port: u16 = port_str.parse().map_err(|e| {
+                TaskExecutorError::ConfigError(format!("Invalid AH_SERVER_PORT: {e}"))
+            })?;
+            info!(
+                port,
+                "Using server port from AH_SERVER_PORT (skipping ensure_server_running)"
+            );
+            port
+        } else if let Some(port) = config.server_port.or(self.server_port) {
             let lifecycle = ServerLifecycle::with_port(port);
             ensure_server_running(Some(&lifecycle))
                 .await
@@ -673,9 +735,12 @@ impl TaskExecutor for AgentHarborExecutor {
         // Add Node.js interpreter arguments (for ESM support)
         cmd.arg(&loop_driver_path);
 
-        // Add task configuration as command-line arguments
-        // The loop driver expects these in a specific format
-        cmd.arg("--working-dir");
+        // The loop driver requires the `run` subcommand.
+        cmd.arg("run");
+
+        // Add task configuration as command-line arguments.
+        // The loop driver expects `--workspace`, `--prompt`, `--api-url`, etc.
+        cmd.arg("--workspace");
         cmd.arg(&config.working_dir);
 
         cmd.arg("--prompt");
@@ -684,8 +749,9 @@ impl TaskExecutor for AgentHarborExecutor {
         cmd.arg("--agent");
         cmd.arg(config.agent.cli_arg());
 
-        cmd.arg("--server-port");
-        cmd.arg(server_port.to_string());
+        // Tell the loop driver where the REST API is.
+        cmd.arg("--api-url");
+        cmd.arg(format!("http://127.0.0.1:{}/api/v1", server_port));
 
         // Add model if specified
         if let Some(model) = &config.model {
@@ -693,15 +759,46 @@ impl TaskExecutor for AgentHarborExecutor {
             cmd.arg(model);
         }
 
-        // Add session ID if specified
-        if let Some(session_id) = &config.session_id {
-            cmd.arg("--session-id");
-            cmd.arg(session_id);
+        // Add LLM provider configuration if specified
+        if let Some(ref llm) = config.llm_provider {
+            cmd.arg("--llm-base-url").arg(llm.base_url.as_str());
+            cmd.arg("--llm-api-key").arg(&llm.api_key);
+            cmd.arg("--llm-api-style").arg(llm.api_style.as_str());
+            if let Some(ref model) = llm.model {
+                cmd.arg("--llm-model").arg(model);
+            }
         }
 
-        // Add non-interactive flag if set
-        if config.non_interactive {
-            cmd.arg("--non-interactive");
+        // Add ACP agent command if specified
+        if let Some(ref acp_cmd) = config.acp_agent_cmd {
+            cmd.arg("--acp-agent-cmd").arg(acp_cmd);
+        }
+
+        // Add --skip-startup flag and startup decision file if specified
+        if config.skip_startup {
+            cmd.arg("--skip-startup");
+
+            if let Some(ref decision_json) = config.startup_decision_json {
+                // Write the decision JSON to a temp file and pass its path
+                let temp_dir = std::env::temp_dir();
+                let decision_path =
+                    temp_dir.join(format!("ah-startup-decision-{}.json", std::process::id()));
+                std::fs::write(&decision_path, decision_json).map_err(|e| {
+                    TaskExecutorError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "Failed to write startup decision to {}: {}",
+                            decision_path.display(),
+                            e
+                        ),
+                    ))
+                })?;
+                cmd.arg("--startup-decision").arg(&decision_path);
+                debug!(
+                    "AgentHarborExecutor: wrote startup decision to {}",
+                    decision_path.display()
+                );
+            }
         }
 
         // Set working directory

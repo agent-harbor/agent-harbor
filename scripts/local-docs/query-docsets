@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Query all local Dash/Zeal docsets using dasht.
+#
+# Usage:
+#   query-docsets <pattern>                     # Search all docsets
+#   query-docsets <pattern> <docset-name>       # Search specific docset
+#   query-docsets --list                        # List available docsets
+#   query-docsets --html <pattern>              # HTML formatted output (pipe to w3m)
+#
+# Examples:
+#   query-docsets Vec                           # Search all docsets for "Vec"
+#   query-docsets Runtime Agent-Harbor          # Search workspace docset only
+#   query-docsets Option Rust-Stdlib            # Search stdlib only
+#   query-docsets --html HashMap | w3m -T text/html
+
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: query-docsets <pattern> [docset-name]" >&2
+    echo "       query-docsets --list" >&2
+    echo "       query-docsets --html <pattern> [docset-name]" >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    --list)
+        echo "Available docsets:"
+        dasht-docsets 2>/dev/null || echo "  (none found — run build scripts first)"
+        ;;
+    --html)
+        shift
+        dasht-query-html "$@"
+        ;;
+    *)
+        dasht-query-line "$@" | column -t -s $'\t'
+        ;;
+esac

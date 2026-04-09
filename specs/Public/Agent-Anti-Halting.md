@@ -1647,20 +1647,20 @@ The command-level loop detector catches agents retrying the same operations. But
 
 - Long sequences of "thinking" messages with no tool calls
 - Reading files without making edits
-- Gathering information without updating the status file
+- Gathering information without updating the milestone file
 - Verbose reasoning that circles back to the same conclusions
 
 This requires a **supervisor-level watchdog** that monitors for absence of meaningful state changes.
 
 **Stall Detection Signals:**
 
-| Signal                | Source                   | Stall Indicator                               |
-| --------------------- | ------------------------ | --------------------------------------------- |
-| File edit activity    | Workspace diff           | No file modifications for N minutes           |
-| Status file updates   | `.status.org` mtime      | No milestone/deliverable progress             |
-| Evidence accumulation | Session recording        | No new test results or diagnostic findings    |
-| Tool call rate        | Agent message stream     | Low or zero tool usage despite active session |
-| Reasoning pattern     | Message content analysis | Circular reasoning, repeated phrases          |
+| Signal                 | Source                   | Stall Indicator                               |
+| ---------------------- | ------------------------ | --------------------------------------------- |
+| File edit activity     | Workspace diff           | No file modifications for N minutes           |
+| Milestone file updates | `.milestones.org` mtime  | No milestone/deliverable progress             |
+| Evidence accumulation  | Session recording        | No new test results or diagnostic findings    |
+| Tool call rate         | Agent message stream     | Low or zero tool usage despite active session |
+| Reasoning pattern      | Message content analysis | Circular reasoning, repeated phrases          |
 
 **Stall Detection Algorithm:**
 
@@ -1677,9 +1677,9 @@ struct ThinkingStallDetector {
 struct WorkspaceState {
     /// Hash of all tracked file contents
     file_content_hash: u64,
-    /// Status file deliverable checkbox count
+    /// Milestone file deliverable checkbox count
     completed_deliverables: usize,
-    /// Status file verification passing count
+    /// Milestone file verification passing count
     passing_tests: usize,
     /// Accumulated evidence artifacts
     evidence_count: usize,
@@ -1768,7 +1768,7 @@ impl ThinkingStallDetector {
 
 When a stall is detected, the supervisor injects a structured "re-anchor" message that:
 
-1. Restates the current goal from the status file
+1. Restates the current goal from the milestone file
 2. Lists open deliverables and outstanding tasks
 3. Summarizes what has been tried
 4. Forces a bounded diagnostic action
@@ -1778,13 +1778,13 @@ When a stall is detected, the supervisor injects a structured "re-anchor" messag
 
 You have been working for 12 minutes without:
   - Modifying any files
-  - Updating the status file
+  - Updating the milestone file
   - Producing new test results or evidence
 
 STALL TYPE: analysis_paralysis
   You appear to be gathering information without taking action.
 
-CURRENT GOAL (from .status.org):
+CURRENT GOAL (from .milestones.org):
   Milestone M3: Implement OAuth token refresh
   Deliverable: Token rotation persistence (not started)
 
@@ -1822,7 +1822,7 @@ For each stall type, suggest a bounded action that will produce concrete feedbac
 | `circular_reasoning`     | Write a bulleted summary of the problem to a scratch file | Externalizing forces clarity        |
 | `analysis_paralysis`     | Make smallest possible edit and run tests                 | Break the analysis loop with action |
 | `excessive_deliberation` | Run a diagnostic command with bounded output              | Get concrete data to reason about   |
-| `unknown`                | Update status file with current understanding             | Force articulation of state         |
+| `unknown`                | Update milestone file with current understanding          | Force articulation of state         |
 
 **Configuration:**
 
@@ -2642,7 +2642,7 @@ The "Implicit Idle" completion state (agent produces no tool calls after anti-ha
 | Priority      | Signal                 | Validation                                            | Action                   |
 | ------------- | ---------------------- | ----------------------------------------------------- | ------------------------ |
 | 1 (Strongest) | Explicit `DONE` marker | Agent writes "TASK_COMPLETE" or structured completion | Accept completion        |
-| 2             | Status file update     | `.status.org` shows milestone completed               | Accept completion        |
+| 2             | Milestone file update  | `.milestones.org` shows milestone completed           | Accept completion        |
 | 3             | Test passing           | Verification tests transitioned to `passing`          | Accept completion        |
 | 4             | File modification      | Meaningful edits in tracked paths                     | Continue monitoring      |
 | 5 (Weakest)   | Implicit idle          | No activity after anti-halting                        | **Request confirmation** |
@@ -2693,7 +2693,7 @@ When `CompletionValidation::RequiresConfirmation` is returned:
    completion signal was detected. Before marking this task complete:
 
    1. Run the verification tests: cargo test -p <package> <test_pattern>
-   2. Update the status file with your progress
+   2. Update the milestone file with your progress
    3. Explicitly confirm completion or describe remaining work
    ```
 

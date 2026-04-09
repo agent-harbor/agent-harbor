@@ -2155,6 +2155,21 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         }
     }
 
+    // Grace period: drain late-arriving events from background terminal monitoring tasks.
+    // Terminal execution tasks (spawned during terminal/create interception) may emit
+    // ToolResult events after the session loop exits but before the session is stopped.
+    {
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        while let Some(event) = session.poll_event() {
+            if let Some(tx) = socket_forwarder.as_ref() {
+                let _ = tx.send(event.clone());
+            }
+            if let Some(row) = task_event_to_activity_row(&event, &mut tool_registry) {
+                let _ = activity_tx.send(row);
+            }
+        }
+    }
+
     // Flush basic-text writer
     if matches!(output_format, ah_domain_types::OutputFormat::BasicText) {
         basic_text_writer.flush();

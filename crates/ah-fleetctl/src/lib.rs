@@ -320,14 +320,16 @@ fn execute_real_on_host(
         host = %host.name,
         shell = shell,
         command = %joined,
+        workspace_dir = ?host.workspace_dir,
         "executing real command"
     );
 
-    let result = Command::new(shell)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    let mut cmd = Command::new(shell);
+    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(ref dir) = host.workspace_dir {
+        cmd.current_dir(dir);
+    }
+    let result = cmd.output();
 
     let elapsed = start.elapsed();
 
@@ -457,6 +459,7 @@ pub fn perform_exec(
                 os: OperatingSystem::Linux,
                 tags: Vec::new(),
                 transports: TransportMethod::preference_order(),
+                workspace_dir: None,
             });
         }
     }
@@ -549,6 +552,7 @@ pub fn enrollment(cfg: &EffectiveConfig, enroll_args: &EnrollArgs) -> Enrollment
             os: enroll_args.os,
             tags: enroll_args.tags.clone(),
             transports: TransportMethod::preference_order(),
+            workspace_dir: None,
         });
 
     if let Some(name) = &enroll_args.name {

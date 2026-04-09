@@ -68,7 +68,7 @@ async fn e2e_thinking_block_simple() -> Result<()> {
 
     // Verify that thinking content was captured
     let has_thinking = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             llm_response
                 .iter()
                 .any(|elem| matches!(elem, ah_scenario_format::ResponseElement::Think { .. }))
@@ -119,7 +119,7 @@ async fn e2e_thinking_then_response() -> Result<()> {
 
     // Verify that the scenario has both thinking and assistant response
     let has_both = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             let has_think = llm_response
                 .iter()
                 .any(|elem| matches!(elem, ah_scenario_format::ResponseElement::Think { .. }));
@@ -179,7 +179,7 @@ async fn e2e_thinking_multiple_steps() -> Result<()> {
         .timeline
         .iter()
         .filter_map(|e| {
-            if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+            if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
                 Some(
                     llm_response
                         .iter()
@@ -244,7 +244,7 @@ async fn e2e_thinking_interleaved() -> Result<()> {
 
     // Verify that the scenario has interleaved thinking and assistant blocks
     let has_interleaved = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = e {
+        if let ah_scenario_format::TimelineEvent::LlmResponse { llm_response, .. } = &e.event {
             // Check if we have multiple response elements (think, assistant, think, assistant)
             llm_response.len() > 2
         } else {

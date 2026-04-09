@@ -7,6 +7,7 @@ use std::net::TcpListener;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_server::config::AcpConfig;
+use ah_rest_server::fleet_assignment::DynamicHostRegistry;
 use ah_rest_server::models::InMemorySessionStore;
 use ah_rest_server::state::AppState;
 use ah_rest_server::{Server, ServerConfig};
@@ -56,6 +57,8 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, String, J
         agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
         mock_control_state: None,
         starting_point_provider: None,
+        host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
+        server_port: None,
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");

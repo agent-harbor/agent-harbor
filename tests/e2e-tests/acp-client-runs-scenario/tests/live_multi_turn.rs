@@ -745,7 +745,12 @@ mod unit_tests {
         let user_input_count = scenario
             .timeline
             .iter()
-            .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::UserInputs { .. }))
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    ah_scenario_format::TimelineEvent::UserInputs { .. }
+                )
+            })
             .count();
         assert_eq!(
             user_input_count, 2,
@@ -762,7 +767,12 @@ mod unit_tests {
         let user_input_count_context = scenario_context
             .timeline
             .iter()
-            .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::UserInputs { .. }))
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    ah_scenario_format::TimelineEvent::UserInputs { .. }
+                )
+            })
             .count();
         assert_eq!(
             user_input_count_context, 3,
@@ -778,7 +788,12 @@ mod unit_tests {
         let user_input_count_persist = scenario_persist
             .timeline
             .iter()
-            .filter(|e| matches!(e, ah_scenario_format::TimelineEvent::UserInputs { .. }))
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    ah_scenario_format::TimelineEvent::UserInputs { .. }
+                )
+            })
             .count();
         assert_eq!(
             user_input_count_persist, 3,

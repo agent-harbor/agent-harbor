@@ -103,7 +103,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FleetAvailabilityQuery,
             FleetAvailabilityResponse,
             FleetAvailabilityCheckRequest,
-            FleetAvailabilityCheckResponse
+            FleetAvailabilityCheckResponse,
+            // Executor summary types (M12)
+            ExecutorSummaryResponse,
+            OsExecutorCount,
+            // Milestone progress types (M13)
+            MilestoneProgressResponse,
+            MilestoneFileProgress,
+            MilestoneProgress,
+            DeliverableCounts,
+            VerificationCounts,
+            MilestoneProgressSummary,
+            PendingFeedbackSummary
         ))
     )]
     struct ApiDoc;

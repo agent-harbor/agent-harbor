@@ -1409,4 +1409,4 @@ Same backend logic, different presentation:
 - [CLI.md](CLI.md) - `ah onboard` command specification
 - [Credentials-Management.md](Credentials-Management.md) - Credential import details
 - [Packaging.md](Packaging.md) - Installation methods and packaging
-- [Packaging.status.org](Packaging.status.org) - Implementation milestones (M27-M30)
+- [Packaging.plan.org](Packaging.plan.org) - Implementation milestones (M27-M30)

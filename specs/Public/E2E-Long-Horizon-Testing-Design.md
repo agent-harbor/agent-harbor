@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes the design for comprehensive end-to-end testing of the Long-Horizon Task Execution mode. The key challenge is testing a multi-agent orchestration system where agent behavior is inherently non-deterministic. Our solution uses **agent wrapper scripts** that intercept third-party agent invocations and redirect them to the LLM API Proxy configured with coordinated scenario files.
+This document describes the design for comprehensive end-to-end testing of the Long-Horizon Task Execution mode. The key challenge is testing a multi-agent orchestration system where agent behavior is inherently non-deterministic. Our solution uses **agent wrapper scripts** that intercept third-party agent invocations and redirect them to the `LlmMockServer` configured with coordinated scenario files.
 
 ## Design Goals
 
@@ -27,7 +27,7 @@ This document describes the design for comprehensive end-to-end testing of the L
 │  │                         Test Orchestrator                                 │    │
 │  │  • Sets up test workspace in /AH_test_zfs/test_dataset/                  │    │
 │  │  • Configures PATH with agent wrappers                                   │    │
-│  │  • Launches LLM API Proxy with coordinated scenarios                     │    │
+│  │  • Launches LlmMockServer with coordinated scenarios                     │    │
 │  │  • Starts REST API server                                                │    │
 │  │  • Invokes ah agent start --task-executor agent-harbor                   │    │
 │  │  • Collects events and verifies outcomes                                 │    │
@@ -45,15 +45,16 @@ This document describes the design for comprehensive end-to-end testing of the L
 │            │                                                        │            │
 │            ▼                                                        ▼            │
 │  ┌──────────────────────┐                              ┌──────────────────────┐ │
-│  │  Agent Wrapper        │                              │  LLM API Proxy       │ │
+│  │  Agent Wrapper        │                              │  LlmMockServer       │ │
 │  │  (claude-code-acp)    │ ──────────────────────────▶ │  (multi-role mode)   │ │
 │  │                       │         LLM API calls        │                      │ │
 │  │  • Intercepts agent   │ ◀────────────────────────── │  • Loads coordinated │ │
 │  │    invocation         │         Scripted responses   │    scenario file     │ │
 │  │  • Sets LLM API URL   │                              │  • Routes by role    │ │
-│  │    to point to proxy  │                              │  • Returns scripted  │ │
-│  │  • Launches real      │                              │    LLM responses     │ │
-│  │    agent binary       │                              └──────────────────────┘ │
+│  │    to point to mock   │                              │  • Returns scripted  │ │
+│  │    server             │                              │    LLM responses     │ │
+│  │  • Launches real      │                              └──────────────────────┘ │
+│  │    agent binary       │                                                        │
 │  └──────────────────────┘                                                        │
 │                                                                                  │
 │            ┌─────────────────────────────────────────────────────────────────┐  │
@@ -77,14 +78,14 @@ Each wrapper script:
 
 1. **Receives the original invocation arguments**
 2. **Determines the agent role** from environment variables set by the test orchestrator
-3. **Configures the agent** to use the LLM API Proxy instead of the real API
+3. **Configures the agent** to use the `LlmMockServer` instead of the real API
 4. **Launches the real agent binary** with modified configuration
 
 ```bash
 #!/bin/bash
 # agent-wrappers/claude-code-acp
 #
-# Wrapper that redirects Claude Code to use the LLM API Proxy
+# Wrapper that redirects Claude Code to use the LlmMockServer
 # for deterministic E2E testing
 
 set -euo pipefail
@@ -113,12 +114,12 @@ exec "${REAL_AGENT}" "$@"
 
 ### Supported Agent Wrappers
 
-| Wrapper Script    | Real Binary       | Purpose                               |
-| ----------------- | ----------------- | ------------------------------------- |
-| `claude-code-acp` | `claude-code-acp` | Claude Code in ACP mode               |
-| `codex-acp`       | `codex-acp`       | Codex in ACP mode                     |
-| `opencode-local`  | `opencode-local`  | OpenCode local agent                  |
-| `mock-agent`      | `mock-agent`      | Mock agent (reads scenarios directly) |
+| Wrapper Script    | Real Binary       | Purpose                                                                     |
+| ----------------- | ----------------- | --------------------------------------------------------------------------- |
+| `claude-code-acp` | `claude-code-acp` | Claude Code in ACP mode                                                     |
+| `codex-acp`       | `codex-acp`       | Codex in ACP mode                                                           |
+| `opencode-local`  | `opencode-local`  | OpenCode local agent                                                        |
+| `mock-agent`      | `mock-agent`      | `AcpScenarioPlaybackAgent` / `TuiScenarioPlayer` (reads scenarios directly) |
 
 ## Coordinated Scenario Files
 
@@ -244,9 +245,9 @@ expected_events:
     value: DEVELOPMENT_COMPLETE
 ```
 
-### LLM API Proxy Multi-Role Mode
+### LlmMockServer Multi-Role Mode
 
-The LLM API Proxy is extended with a **multi-role mode** that:
+The `LlmMockServer` is extended with a **multi-role mode** that:
 
 1. **Loads the coordinated scenario file** at startup
 2. **Determines the current role** from the request context (via custom header or API key pattern)
@@ -254,7 +255,7 @@ The LLM API Proxy is extended with a **multi-role mode** that:
 4. **Maintains turn state** per role independently
 
 ```
-# LLM API Proxy startup for multi-role testing
+# LlmMockServer startup for multi-role testing
 ah llm-proxy start \
     --mode coordinated \
     --scenario scenarios/full-loop-test.yaml \
@@ -263,11 +264,11 @@ ah llm-proxy start \
 
 ### Role Identification
 
-The proxy identifies the role via one of these mechanisms:
+The mock server identifies the role via one of these mechanisms:
 
 1. **Custom HTTP Header**: `X-AH-E2E-Role: implementation`
 2. **API Key Pattern**: API keys like `test-key-startup` or `test-key-implementation`
-3. **Session ID Mapping**: Proxy maintains a map of session IDs to roles
+3. **Session ID Mapping**: Mock server maintains a map of session IDs to roles
 
 ## Test Orchestrator
 
@@ -297,7 +298,7 @@ impl LongHorizonTestOrchestrator {
         // 3. Install agent wrappers to PATH
         install_agent_wrappers(&workspace_dir)?;
 
-        // 4. Start LLM API Proxy in coordinated mode
+        // 4. Start LlmMockServer in coordinated mode
         let proxy_handle = start_proxy_coordinated(&scenario).await?;
 
         // 5. Start REST API server
@@ -469,7 +470,7 @@ All test runs capture comprehensive evidence for debugging:
 dumps/<timestamp>_<test_name>/
 ├── test-config.json              # Test configuration
 ├── scenario.yaml                 # Coordinated scenario used
-├── proxy-logs.jsonl              # LLM API Proxy request/response log
+├── proxy-logs.jsonl              # LlmMockServer request/response log
 ├── server-logs.jsonl             # REST server logs
 ├── loop-driver-logs.jsonl        # TypeScript loop driver logs
 ├── sessions/
@@ -493,7 +494,7 @@ Given the complexity of this testing infrastructure, we recommend iterative deve
 ### Phase 1: Basic Infrastructure
 
 1. Create agent wrapper script template
-2. Implement LLM API Proxy multi-role mode
+2. Implement `LlmMockServer` multi-role mode
 3. Create test orchestrator skeleton
 4. Implement single strategy selection test
 
@@ -520,6 +521,6 @@ Given the complexity of this testing infrastructure, we recommend iterative deve
 ## Related Documentation
 
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Main specification
-- [Long-Horizon-Loop-Driver.status.org](Long-Horizon-Loop-Driver.status.org) - Implementation status
+- [Long-Horizon-Loop-Driver.plan.org](Long-Horizon-Loop-Driver.plan.org) - Implementation status
 - [acp-client-runs-scenario/E2E-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md) - E2E test infrastructure design
-- [Task-Executor-Integration.status.org](Task-Executor-Integration.status.org) - Integration milestones
+- [Task-Executor-Integration.plan.org](Task-Executor-Integration.plan.org) - Integration milestones

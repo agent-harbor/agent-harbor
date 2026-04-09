@@ -151,6 +151,10 @@ impl DefaultServerDependencies {
             agent_catalog,
             mock_control_state: None,
             starting_point_provider: None,
+            host_registry: Arc::new(
+                crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
+            ),
+            server_port: None,
         };
 
         Ok(Self {

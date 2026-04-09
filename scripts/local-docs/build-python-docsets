@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build Dash/Zeal-compatible docsets for Python stdlib and key packages.
+#
+# Supports three modes:
+#   --stdlib         Build Python standard library docset
+#   --sphinx <pkg>   Build docset for a Sphinx-based package using doc2dash
+#   --mkdocs <pkg>   Build docset for a MkDocs-based package using dashing
+#   --all            Build all configured docsets
+#
+# Examples:
+#   build-python-docsets --stdlib
+#   build-python-docsets --sphinx pytest
+#   build-python-docsets --mkdocs pydantic
+#   build-python-docsets --all
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DOCSET_DIR="${DASHT_DOCSETS_DIR:-$HOME/.local/share/Zeal/Zeal/docsets}"
+DASHING_CONFIGS="$REPO_ROOT/local-docs/dashing-configs"
+
+mkdir -p "$DOCSET_DIR"
+
+build_stdlib() {
+    echo "Building Python stdlib docset..."
+
+    # Try to locate pre-built Python docs from Nix
+    local python_docs=""
+
+    # Method 1: Check if python-docs package is available
+    if command -v nix-build &>/dev/null; then
+        python_docs="$(nix-build '<nixpkgs>' -A python3Packages.python-docs --no-out-link 2>/dev/null)/share/doc/python" || true
+    fi
+
+    # Method 2: Check adjacent to python binary
+    if [[ -z "$python_docs" || ! -d "$python_docs" ]]; then
+        local python_bin
+        python_bin="$(which python3 2>/dev/null || which python 2>/dev/null || true)"
+        if [[ -n "$python_bin" ]]; then
+            python_docs="$(dirname "$python_bin")/../share/doc/python*/html"
+            # Resolve glob
+            python_docs=$(echo $python_docs)
+        fi
+    fi
+
+    if [[ -z "$python_docs" || ! -d "$python_docs" ]]; then
+        echo "Error: Could not locate Python documentation." >&2
+        echo "Ensure python-docs package is available." >&2
+        return 1
+    fi
+
+    echo "  Found Python docs at: $python_docs"
+    doc2dash \
+        --name "Python-3" \
+        --index-page index.html \
+        --force \
+        --destination "$DOCSET_DIR" \
+        "$python_docs"
+
+    echo "  Installed: $DOCSET_DIR/Python-3.docset"
+}
+
+build_sphinx_package() {
+    local pkg="$1"
+    echo "Building Sphinx-based docset for: $pkg"
+
+    # Locate package's built HTML docs
+    # Sphinx packages typically have docs in a _build/html directory
+    local doc_path=""
+
+    # Try to find pre-built docs in the nix store
+    local pkg_src
+    pkg_src="$(nix eval --raw "nixpkgs#python3Packages.${pkg}.src" 2>/dev/null || true)"
+
+    if [[ -z "$pkg_src" ]]; then
+        echo "  Error: Could not locate source for $pkg in nixpkgs." >&2
+        return 1
+    fi
+
+    echo "  Package source: $pkg_src"
+
+    # Create a temporary build environment
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+
+    cp -r "$pkg_src" "$work_dir/src"
+    chmod -R u+w "$work_dir/src"
+
+    # Try to build Sphinx docs
+    if [[ -f "$work_dir/src/docs/conf.py" || -f "$work_dir/src/doc/conf.py" ]]; then
+        local doc_src_dir
+        if [[ -f "$work_dir/src/docs/conf.py" ]]; then
+            doc_src_dir="$work_dir/src/docs"
+        else
+            doc_src_dir="$work_dir/src/doc"
+        fi
+
+        echo "  Building Sphinx docs from: $doc_src_dir"
+        (cd "$doc_src_dir" && sphinx-build -b html . "$work_dir/html" 2>/dev/null) || {
+            echo "  Warning: Sphinx build failed for $pkg (may need extra dependencies)." >&2
+            return 1
+        }
+        doc_path="$work_dir/html"
+    else
+        echo "  Warning: No Sphinx conf.py found for $pkg." >&2
+        return 1
+    fi
+
+    # Convert to docset
+    doc2dash \
+        --name "$pkg" \
+        --index-page index.html \
+        --force \
+        --destination "$DOCSET_DIR" \
+        "$doc_path"
+
+    echo "  Installed: $DOCSET_DIR/${pkg}.docset"
+}
+
+build_mkdocs_package() {
+    local pkg="$1"
+    echo "Building MkDocs-based docset for: $pkg"
+
+    local config_file="$DASHING_CONFIGS/${pkg}.json"
+    if [[ ! -f "$config_file" ]]; then
+        echo "  Error: No dashing config found at $config_file" >&2
+        echo "  Create a dashing.json config for $pkg first." >&2
+        return 1
+    fi
+
+    # Locate package source
+    local pkg_src
+    pkg_src="$(nix eval --raw "nixpkgs#python3Packages.${pkg}.src" 2>/dev/null || true)"
+
+    if [[ -z "$pkg_src" ]]; then
+        echo "  Error: Could not locate source for $pkg in nixpkgs." >&2
+        return 1
+    fi
+
+    echo "  Package source: $pkg_src"
+
+    local work_dir
+    work_dir=$(mktemp -d)
+    trap "rm -rf '$work_dir'" RETURN
+
+    cp -r "$pkg_src" "$work_dir/src"
+    chmod -R u+w "$work_dir/src"
+
+    # Try to build MkDocs site
+    if [[ -f "$work_dir/src/mkdocs.yml" ]]; then
+        echo "  Building MkDocs site..."
+        (cd "$work_dir/src" && mkdocs build -d "$work_dir/site" 2>/dev/null) || {
+            echo "  Warning: MkDocs build failed for $pkg (may need extra plugins)." >&2
+            return 1
+        }
+    elif [[ -d "$work_dir/src/docs" ]]; then
+        # Use docs directory directly if no mkdocs.yml
+        cp -r "$work_dir/src/docs" "$work_dir/site"
+    else
+        echo "  Warning: No mkdocs.yml or docs/ found for $pkg." >&2
+        return 1
+    fi
+
+    # Copy dashing config and build (subshell to avoid CWD side-effects)
+    cp "$config_file" "$work_dir/site/dashing.json"
+    (cd "$work_dir/site" && dashing build "$pkg")
+
+    rm -rf "${DOCSET_DIR:?}/${pkg}.docset"
+    mv "$work_dir/site/${pkg}.docset" "$DOCSET_DIR/"
+    echo "  Installed: $DOCSET_DIR/${pkg}.docset"
+}
+
+# Main
+case "${1:-}" in
+    --stdlib)
+        build_stdlib
+        ;;
+    --sphinx)
+        [[ $# -ge 2 ]] || { echo "Usage: build-python-docsets --sphinx <package>" >&2; exit 1; }
+        build_sphinx_package "$2"
+        ;;
+    --mkdocs)
+        [[ $# -ge 2 ]] || { echo "Usage: build-python-docsets --mkdocs <package>" >&2; exit 1; }
+        build_mkdocs_package "$2"
+        ;;
+    --all)
+        echo "Building all Python docsets..."
+        echo ""
+        build_stdlib || echo "  (stdlib failed, continuing)" >&2
+        echo ""
+        for pkg in pytest attrs; do
+            build_sphinx_package "$pkg" || echo "  ($pkg failed, continuing)" >&2
+            echo ""
+        done
+        for pkg in pydantic typer; do
+            build_mkdocs_package "$pkg" || echo "  ($pkg failed, continuing)" >&2
+            echo ""
+        done
+        echo "Done."
+        ;;
+    *)
+        echo "Usage: build-python-docsets {--stdlib|--sphinx <pkg>|--mkdocs <pkg>|--all}" >&2
+        exit 1
+        ;;
+esac

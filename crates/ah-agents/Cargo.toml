@@ -93,11 +93,11 @@ tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
 
-[dependencies.ah-ipc]
-workspace = true
-
 [dependencies.ah-core]
 path = "../ah-core"
+
+[dependencies.ah-ipc]
+workspace = true
 
 [dependencies.ah-logging]
 path = "../ah-logging"

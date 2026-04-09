@@ -81,7 +81,7 @@ async fn e2e_stop_reason_end_turn() -> Result<()> {
 
     // Verify the expectedPromptResponse specifies StopReason::EndTurn
     let has_end_turn_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = e {
+        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = &e.event {
             if let Some(expected_response) = &session_start.expected_prompt_response {
                 expected_response.stop_reason.as_deref() == Some("end_turn")
             } else {
@@ -144,7 +144,7 @@ async fn e2e_stop_reason_max_tokens() -> Result<()> {
 
     // Verify the expectedPromptResponse specifies StopReason::MaxTokens
     let has_max_tokens_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = e {
+        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = &e.event {
             if let Some(expected_response) = &session_start.expected_prompt_response {
                 expected_response.stop_reason.as_deref() == Some("max_tokens")
             } else {
@@ -161,11 +161,12 @@ async fn e2e_stop_reason_max_tokens() -> Result<()> {
     );
 
     // Verify the scenario contains a partial response (truncated)
-    let has_response = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::LlmResponse { .. }));
+    let has_response = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::LlmResponse { .. }
+        )
+    });
 
     assert!(has_response, "Expected llmResponse event in scenario");
 
@@ -218,7 +219,7 @@ async fn e2e_stop_reason_max_turn_requests() -> Result<()> {
 
     // Verify the expectedPromptResponse specifies StopReason::MaxTurnRequests
     let has_max_turn_requests_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = e {
+        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = &e.event {
             if let Some(expected_response) = &session_start.expected_prompt_response {
                 expected_response.stop_reason.as_deref() == Some("max_turn_requests")
             } else {
@@ -235,11 +236,12 @@ async fn e2e_stop_reason_max_turn_requests() -> Result<()> {
     );
 
     // Verify the scenario contains tool calls (requests)
-    let has_tool_calls = matcher
-        .scenario()
-        .timeline
-        .iter()
-        .any(|e| matches!(e, ah_scenario_format::TimelineEvent::AgentToolUse { .. }));
+    let has_tool_calls = matcher.scenario().timeline.iter().any(|e| {
+        matches!(
+            e.event,
+            ah_scenario_format::TimelineEvent::AgentToolUse { .. }
+        )
+    });
 
     assert!(has_tool_calls, "Expected agentToolUse events in scenario");
 
@@ -289,7 +291,7 @@ async fn e2e_stop_reason_refusal() -> Result<()> {
 
     // Verify the expectedPromptResponse specifies StopReason::Refusal
     let has_refusal_stop_reason = matcher.scenario().timeline.iter().any(|e| {
-        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = e {
+        if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = &e.event {
             if let Some(expected_response) = &session_start.expected_prompt_response {
                 expected_response.stop_reason.as_deref() == Some("refusal")
             } else {
@@ -399,7 +401,8 @@ fn test_stop_reason_validation() {
 
         // Find the sessionStart event with expectedPromptResponse
         let found_stop_reason = scenario.timeline.iter().find_map(|e| {
-            if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = e {
+            if let ah_scenario_format::TimelineEvent::SessionStart { session_start, .. } = &e.event
+            {
                 session_start
                     .expected_prompt_response
                     .as_ref()
@@ -447,7 +450,7 @@ fn test_cancelled_stop_reason_in_cancellation_scenarios() {
 
         // Check if any userInputs have expectedResponse with Cancelled
         let has_cancelled = scenario.timeline.iter().any(|e| {
-            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = e {
+            if let ah_scenario_format::TimelineEvent::UserInputs { user_inputs, .. } = &e.event {
                 user_inputs.iter().any(|input| {
                     if let Some(expected_response) = &input.expected_response {
                         expected_response.stop_reason.as_deref() == Some("Cancelled")

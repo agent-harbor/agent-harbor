@@ -11,8 +11,9 @@
 # What this script does:
 #   1. Derives a worktree-specific TMUX_TEST_SOCKET to prevent cross-fire
 #      between parallel test runs in different git worktrees.
-#   2. Wraps execution in a systemd cgroup scope (Linux) to cap memory and
-#      prevent the test suite from OOM-killing the host.
+#   2. Optionally wraps execution in a systemd cgroup scope (Linux) to cap
+#      memory and prevent the test suite from OOM-killing the host.
+#      When enabled, compilation runs outside the cgroup to avoid throttling.
 #
 # Usage:
 #   ./scripts/run-test-suite.sh <command> [args...]
@@ -20,7 +21,9 @@
 #   ./scripts/run-test-suite.sh ./scripts/wayland-run-test.sh just test-live-all
 #
 # Environment variables:
-#   AH_TEST_MEMORY_LIMIT    Cgroup memory cap (default: 16G, requires systemd)
+#   AH_TEST_MEMORY_LIMIT    Cgroup memory cap (default: none).
+#                           Set to a value like "16G" to enable cgroup limits.
+#                           Set to "none" (or leave unset) to disable cgroup limits.
 #   TMUX_TEST_SOCKET        Override worktree-specific tmux test socket name
 
 set -euo pipefail
@@ -58,8 +61,41 @@ export AH_TEST_RESOURCE_GUARD=1
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully
 # falls back to running without limits when systemd-run is not available
 # (macOS, containers without systemd, etc.).
-if command -v systemd-run &>/dev/null && [[ -d /sys/fs/cgroup/user.slice ]]; then
-  mem_limit="${AH_TEST_MEMORY_LIMIT:-48G}"
+#
+# To avoid throttling cargo compilation, we first run a build-only step
+# *outside* the cgroup, then run the actual test command inside the cgroup
+# where binaries are already cached.
+mem_limit="${AH_TEST_MEMORY_LIMIT:-none}"
+
+if [[ "$mem_limit" != "none" ]] &&
+  command -v systemd-run &>/dev/null &&
+  [[ -d /sys/fs/cgroup/user.slice ]]; then
+
+  # ── Pre-build outside the cgroup ──────────────────────────────────
+  # Build all test binaries so the cgroup-wrapped run only executes tests.
+  # We look through the arguments for `cargo nextest run` (possibly inside
+  # a `bash -c '...'` wrapper) and run the same command with --no-run.
+  _prebuild_cmd=""
+  _prev_arg=""
+  _in_bash_c=false
+  for _arg in "$@"; do
+    if [[ "$_in_bash_c" == true ]]; then
+      # Inside bash -c '...': extract the cargo nextest portion
+      # Strip trailing commands after the semicolon (status collection, etc.)
+      _cargo_cmd="${_arg%%;*}"
+      _prebuild_cmd="$_cargo_cmd --no-run"
+      break
+    elif [[ "$_arg" == "-c" && "$_prev_arg" == "bash" ]]; then
+      _in_bash_c=true
+    fi
+    _prev_arg="$_arg"
+  done
+
+  if [[ -n "$_prebuild_cmd" ]]; then
+    echo "Pre-building test binaries outside cgroup..."
+    eval "$_prebuild_cmd" || true
+  fi
+
   mem_limit_num="${mem_limit%[gGmM]}"
   mem_limit_unit="${mem_limit##*[0-9]}"
   mem_high=$((mem_limit_num * 3 / 4))${mem_limit_unit}
@@ -69,5 +105,8 @@ if command -v systemd-run &>/dev/null && [[ -d /sys/fs/cgroup/user.slice ]]; the
     -p MemoryHigh="$mem_high" \
     -- "$@"
 else
+  if [[ "$mem_limit" == "none" ]]; then
+    echo "Cgroup memory limits disabled (AH_TEST_MEMORY_LIMIT=none)"
+  fi
   exec "$@"
 fi
