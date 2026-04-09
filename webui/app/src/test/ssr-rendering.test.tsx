@@ -161,6 +161,8 @@ describe('M6: SSR Content Validation', () => {
       statusFilter: () => '',
       setStatusFilter: vi.fn(),
       statusOptions: [],
+      repoFilter: () => '',
+      setRepoFilter: vi.fn(),
       requestSessionsRefresh,
       setInitialSessions: vi.fn(),
     };

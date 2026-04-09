@@ -253,7 +253,7 @@ describe('M7: Session Card Component Tests', () => {
       expect(activeCard).toBeTruthy();
 
       // Check active card has core dark theme layout classes
-      expect(activeCard.classList.contains('rounded-lg')).toBe(true);
+      expect(activeCard.classList.contains('rounded-xl')).toBe(true);
       expect(activeCard.classList.contains('border')).toBe(true);
       expect(activeCard.classList.contains('bg-[#0d1117]')).toBe(true);
       expect(activeCard.classList.contains('p-4')).toBe(true);
@@ -267,11 +267,12 @@ describe('M7: Session Card Component Tests', () => {
       const completedCard = screen.getByTestId('task-card');
       expect(completedCard).toBeTruthy();
 
-      // Both should have the same core layout classes (rounded-lg, border, p-4, etc.)
-      expect(completedCard.classList.contains('rounded-lg')).toBe(true);
+      // Both should have the same core layout classes (rounded-xl, border, bg)
+      // Note: completed cards use p-3 (compact) vs active cards' p-4
+      expect(completedCard.classList.contains('rounded-xl')).toBe(true);
       expect(completedCard.classList.contains('border')).toBe(true);
       expect(completedCard.classList.contains('bg-[#0d1117]')).toBe(true);
-      expect(completedCard.classList.contains('p-4')).toBe(true);
+      expect(completedCard.classList.contains('p-3')).toBe(true);
 
       // Both cards use consistent padding and structure even though active shows activity rows
       // This ensures predictable layout and prevents content jumping
