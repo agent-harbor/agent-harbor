@@ -3,27 +3,239 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { createSignal, For, Show, type JSX } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 
+const TABS = [
+  { id: 'general', label: 'General' },
+  { id: 'keyboard', label: 'Keyboard Shortcuts' },
+  { id: 'agents', label: 'Agent Settings' },
+  { id: 'active', label: 'Active Agents' },
+] as const;
+
+type TabId = (typeof TABS)[number]['id'];
+
 export default function Settings() {
+  const [activeTab, setActiveTab] = createSignal<TabId>('general');
+
   return (
     <>
       <Title>Agent Harbor — Settings</Title>
       <Meta
         name="description"
-        content="Configure Agent Harbor settings including tenant configuration, RBAC, API keys, and IDE integration"
+        content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
       />
-      <div class="flex-1 p-6">
-        <div class="mx-auto max-w-4xl">
-          <h1 class="mb-6 text-2xl font-bold text-white">Settings</h1>
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-6 shadow-lg">
-            <p class="text-gray-400">Settings panel will be implemented here.</p>
-            <p class="mt-2 text-sm text-gray-500">
-              This will include tenant configuration, RBAC, API keys, and IDE integration settings.
-            </p>
-          </div>
+      <div class="flex h-full flex-col">
+        <div class="border-b border-gray-800 px-6">
+          <nav class="flex gap-0" aria-label="Settings tabs">
+            <For each={TABS}>
+              {tab => (
+                <button
+                  onClick={() => setActiveTab(tab.id)}
+                  class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
+                    activeTab() === tab.id
+                      ? 'border-brand text-brand'
+                      : 'border-transparent text-gray-400 hover:text-gray-200 hover:border-gray-600'
+                  }`}
+                  aria-selected={activeTab() === tab.id}
+                  role="tab"
+                >
+                  {tab.label}
+                </button>
+              )}
+            </For>
+          </nav>
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-6">
+          <Show when={activeTab() === 'general'}>
+            <GeneralSettings />
+          </Show>
+          <Show when={activeTab() === 'keyboard'}>
+            <KeyboardSettings />
+          </Show>
+          <Show when={activeTab() === 'agents'}>
+            <AgentSettings />
+          </Show>
+          <Show when={activeTab() === 'active'}>
+            <ActiveAgentsSettings />
+          </Show>
         </div>
       </div>
     </>
+  );
+}
+
+function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
+  return (
+    <div class="flex items-center justify-between rounded-xl border border-gray-800 bg-gray-900 p-4">
+      <div>
+        <p class="text-sm font-medium text-white">{props.label}</p>
+        <p class="text-xs text-gray-400">{props.description}</p>
+      </div>
+      <div>{props.children}</div>
+    </div>
+  );
+}
+
+function GeneralSettings() {
+  return (
+    <div class="max-w-2xl space-y-6">
+      <div>
+        <h2 class="text-lg font-bold text-white">General Settings</h2>
+        <p class="mt-1 text-sm text-gray-400">Configure your Agent Harbor preferences.</p>
+      </div>
+      <div class="space-y-4">
+        <SettingRow label="Theme" description="Choose your preferred color theme">
+          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+            <option>Dark (Default)</option>
+            <option>Light</option>
+          </select>
+        </SettingRow>
+        <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
+          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+            <option>VS Code</option>
+            <option>Cursor</option>
+            <option>Windsurf</option>
+          </select>
+        </SettingRow>
+        <SettingRow
+          label="Activity Lines"
+          description="Number of activity lines shown on task cards"
+        >
+          <input
+            type="number"
+            value="3"
+            min="1"
+            max="10"
+            class="w-20 rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+          />
+        </SettingRow>
+      </div>
+    </div>
+  );
+}
+
+function KeyboardSettings() {
+  const shortcuts = [
+    { action: 'New Draft Task', keys: 'Ctrl+N' },
+    { action: 'Navigate Up', keys: '↑' },
+    { action: 'Navigate Down', keys: '↓' },
+    { action: 'Launch Task', keys: 'Enter' },
+    { action: 'New Line', keys: 'Shift+Enter' },
+    { action: 'Next Field', keys: 'Tab' },
+    { action: 'Previous Field', keys: 'Shift+Tab' },
+    { action: 'Open Settings', keys: '⌘+,' },
+    { action: 'Search', keys: 'Ctrl+F' },
+    { action: 'Close/Cancel', keys: 'Esc' },
+  ];
+
+  return (
+    <div class="max-w-2xl space-y-6">
+      <div>
+        <h2 class="text-lg font-bold text-white">Keyboard Shortcuts</h2>
+        <p class="mt-1 text-sm text-gray-400">View and customize keyboard shortcuts.</p>
+      </div>
+      <div class="overflow-hidden rounded-xl border border-gray-800 bg-gray-900">
+        <table class="w-full text-sm">
+          <thead>
+            <tr class="border-b border-gray-800">
+              <th class="px-4 py-3 text-left text-xs font-medium uppercase text-gray-400">
+                Action
+              </th>
+              <th class="px-4 py-3 text-right text-xs font-medium uppercase text-gray-400">
+                Shortcut
+              </th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-800/60">
+            <For each={shortcuts}>
+              {s => (
+                <tr class="transition-colors hover:bg-gray-800/50">
+                  <td class="px-4 py-3 text-gray-300">{s.action}</td>
+                  <td class="px-4 py-3 text-right">
+                    <kbd class="rounded border border-gray-700 bg-gray-800 px-2 py-1 font-mono text-xs text-gray-300">
+                      {s.keys}
+                    </kbd>
+                  </td>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function AgentSettings() {
+  return (
+    <div class="max-w-2xl space-y-6">
+      <div>
+        <h2 class="text-lg font-bold text-white">Agent Settings</h2>
+        <p class="mt-1 text-sm text-gray-400">Configure default agent behavior and preferences.</p>
+      </div>
+      <div class="space-y-4">
+        <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
+          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+            <option>Claude Code</option>
+            <option>Codex</option>
+            <option>Copilot</option>
+          </select>
+        </SettingRow>
+        <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
+          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+            <option>Docker (Recommended)</option>
+            <option>Copy-on-Write</option>
+            <option>None</option>
+          </select>
+        </SettingRow>
+        <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
+          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+            <option>Isolated Copy</option>
+            <option>In-Place</option>
+          </select>
+        </SettingRow>
+      </div>
+    </div>
+  );
+}
+
+function ActiveAgentsSettings() {
+  const agents = [
+    { name: 'Claude Code', model: 'Claude Opus 4.6', active: true },
+    { name: 'Codex', model: 'GPT-5.2', active: true },
+    { name: 'Copilot', model: 'GPT-4 Turbo', active: false },
+    { name: 'Gemini', model: 'Gemini 3', active: false },
+  ];
+
+  return (
+    <div class="max-w-2xl space-y-6">
+      <div>
+        <h2 class="text-lg font-bold text-white">Active Agents</h2>
+        <p class="mt-1 text-sm text-gray-400">
+          Manage which agents are available for task creation.
+        </p>
+      </div>
+      <div class="space-y-3">
+        <For each={agents}>
+          {agent => (
+            <div class="flex items-center justify-between rounded-xl border border-gray-800 bg-gray-900 p-4 transition-all duration-200 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)]">
+              <div>
+                <p class="text-sm font-medium text-white">{agent.name}</p>
+                <p class="text-xs text-gray-400">{agent.model}</p>
+              </div>
+              <div
+                class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${agent.active ? 'bg-brand/60' : 'bg-gray-700'}`}
+              >
+                <div
+                  class={`h-4 w-4 rounded-full transition-transform ${agent.active ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-gray-400'}`}
+                />
+              </div>
+            </div>
+          )}
+        </For>
+      </div>
+    </div>
   );
 }

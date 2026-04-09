@@ -19,8 +19,8 @@ export default function PortalApiKeysPage() {
       <Title>API Keys - Agent Harbor Portal</Title>
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-bold text-gray-900">API Keys</h1>
-          <p class="mt-1 text-sm text-gray-500">
+          <h1 class="text-2xl font-bold text-white">API Keys</h1>
+          <p class="mt-1 text-sm text-gray-400">
             Manage your API keys for programmatic access to Agent Harbor.
           </p>
         </div>

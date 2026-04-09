@@ -32,13 +32,13 @@ function DocSection(props: {
 }) {
   const content = (
     <div class="flex items-start space-x-4">
-      <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-teal-100 text-teal-600">
+      <div class="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg bg-brand/20 text-brand">
         <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
         </svg>
       </div>
       <div class="flex-1">
-        <h3 class="text-sm font-medium text-gray-900">{props.title}</h3>
+        <h3 class="text-sm font-medium text-white">{props.title}</h3>
         <p class="mt-1 text-sm text-gray-500">{props.description}</p>
         {props.children}
       </div>
@@ -52,10 +52,10 @@ function DocSection(props: {
           href={props.href}
           target="_blank"
           rel="noopener noreferrer"
-          class="block rounded-lg border border-gray-200 bg-white p-6 shadow-sm transition-shadow hover:border-teal-500 hover:shadow-md"
+          class="block rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
         >
           {content}
-          <div class="mt-3 flex items-center text-sm text-teal-600">
+          <div class="mt-3 flex items-center text-sm text-brand">
             <span>Open documentation</span>
             <svg class="ml-1 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
@@ -72,14 +72,18 @@ function DocSection(props: {
     return (
       <A
         href={props.href}
-        class="block rounded-lg border border-gray-200 bg-white p-6 shadow-sm transition-shadow hover:border-teal-500 hover:shadow-md"
+        class="block rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
       >
         {content}
       </A>
     );
   }
 
-  return <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">{content}</div>;
+  return (
+    <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
+      {content}
+    </div>
+  );
 }
 
 /**
@@ -87,10 +91,10 @@ function DocSection(props: {
  */
 function CodeExample(props: { title: string; language: string; code: string }) {
   return (
-    <div class="rounded-lg border border-gray-200 bg-white shadow-sm">
-      <div class="flex items-center justify-between border-b border-gray-200 px-4 py-2">
-        <span class="text-sm font-medium text-gray-700">{props.title}</span>
-        <span class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{props.language}</span>
+    <div class="rounded-xl border border-gray-700 bg-gray-900 shadow-sm">
+      <div class="flex items-center justify-between border-b border-gray-700 px-4 py-2">
+        <span class="text-sm font-medium text-gray-300">{props.title}</span>
+        <span class="rounded bg-gray-700 px-2 py-0.5 text-xs text-gray-400">{props.language}</span>
       </div>
       <pre class="overflow-x-auto bg-gray-900 p-4 text-sm text-gray-100">
         <code>{props.code}</code>
@@ -107,7 +111,7 @@ export function PortalDocs(props: PortalDocsProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-2xl font-bold text-gray-900">API Documentation</h1>
+        <h1 class="text-2xl font-bold text-white">API Documentation</h1>
         <p class="mt-1 text-sm text-gray-500">
           Learn how to integrate with Agent Harbor using our APIs.
         </p>
@@ -138,8 +142,8 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* Quick Start Guide */}
-      <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-        <h2 class="text-lg font-medium text-gray-900">Quick Start Guide</h2>
+      <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
+        <h2 class="text-lg font-medium text-white">Quick Start Guide</h2>
         <p class="mt-2 text-sm text-gray-500">
           Get started with the Agent Harbor API in just a few steps.
         </p>
@@ -147,14 +151,14 @@ export function PortalDocs(props: PortalDocsProps) {
         <div class="mt-6 space-y-6">
           {/* Step 1 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-teal-100 text-sm font-semibold text-teal-600">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               1
             </div>
             <div class="flex-1">
-              <h3 class="text-sm font-medium text-gray-900">Create an API Key</h3>
+              <h3 class="text-sm font-medium text-white">Create an API Key</h3>
               <p class="mt-1 text-sm text-gray-500">
                 Go to the{' '}
-                <A href="/portal/api-keys" class="text-teal-600 hover:underline">
+                <A href="/portal/api-keys" class="text-brand hover:underline">
                   API Keys page
                 </A>{' '}
                 and create a new API key. Store it securely.
@@ -164,11 +168,11 @@ export function PortalDocs(props: PortalDocsProps) {
 
           {/* Step 2 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-teal-100 text-sm font-semibold text-teal-600">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               2
             </div>
             <div class="flex-1">
-              <h3 class="text-sm font-medium text-gray-900">Authenticate Your Requests</h3>
+              <h3 class="text-sm font-medium text-white">Authenticate Your Requests</h3>
               <p class="mt-1 text-sm text-gray-500">
                 Include your API key in the Authorization header of all requests.
               </p>
@@ -184,11 +188,11 @@ export function PortalDocs(props: PortalDocsProps) {
 
           {/* Step 3 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-teal-100 text-sm font-semibold text-teal-600">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               3
             </div>
             <div class="flex-1">
-              <h3 class="text-sm font-medium text-gray-900">Make Your First Request</h3>
+              <h3 class="text-sm font-medium text-white">Make Your First Request</h3>
               <p class="mt-1 text-sm text-gray-500">
                 Create a new agent session to start working with agents.
               </p>
@@ -207,11 +211,11 @@ export function PortalDocs(props: PortalDocsProps) {
 
           {/* Step 4 */}
           <div class="flex items-start space-x-4">
-            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-teal-100 text-sm font-semibold text-teal-600">
+            <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-xl bg-brand/20 text-sm font-semibold text-brand">
               4
             </div>
             <div class="flex-1">
-              <h3 class="text-sm font-medium text-gray-900">Send Commands to the Agent</h3>
+              <h3 class="text-sm font-medium text-white">Send Commands to the Agent</h3>
               <p class="mt-1 text-sm text-gray-500">
                 Use the session to send commands and receive responses.
               </p>
@@ -231,13 +235,13 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* API Endpoints Overview */}
-      <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-        <h2 class="text-lg font-medium text-gray-900">API Endpoints Overview</h2>
+      <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
+        <h2 class="text-lg font-medium text-white">API Endpoints Overview</h2>
         <p class="mt-2 text-sm text-gray-500">Key endpoints available for your integration.</p>
 
-        <div class="mt-4 overflow-hidden rounded-lg border border-gray-200">
-          <table class="min-w-full divide-y divide-gray-200">
-            <thead class="bg-gray-50">
+        <div class="mt-4 overflow-hidden rounded-xl border border-gray-800">
+          <table class="min-w-full divide-y divide-gray-800">
+            <thead class="bg-gray-800">
               <tr>
                 <th class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500">
                   Method
@@ -250,50 +254,50 @@ export function PortalDocs(props: PortalDocsProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-200 bg-white">
+            <tbody class="divide-y divide-gray-800 bg-gray-900">
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-green-100 px-2 py-1 text-xs font-medium text-green-800">
+                  <span class="rounded bg-green-900/30 px-2 py-1 text-xs font-medium text-green-400">
                     GET
                   </span>
                 </td>
-                <td class="px-4 py-3 font-mono text-sm text-gray-900">/v1/sessions</td>
+                <td class="px-4 py-3 font-mono text-sm text-white">/v1/sessions</td>
                 <td class="px-4 py-3 text-sm text-gray-500">List all sessions</td>
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-blue-100 px-2 py-1 text-xs font-medium text-blue-800">
+                  <span class="rounded bg-cyan-900/30 px-2 py-1 text-xs font-medium text-cyan-400">
                     POST
                   </span>
                 </td>
-                <td class="px-4 py-3 font-mono text-sm text-gray-900">/v1/sessions</td>
+                <td class="px-4 py-3 font-mono text-sm text-white">/v1/sessions</td>
                 <td class="px-4 py-3 text-sm text-gray-500">Create a new session</td>
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-green-100 px-2 py-1 text-xs font-medium text-green-800">
+                  <span class="rounded bg-green-900/30 px-2 py-1 text-xs font-medium text-green-400">
                     GET
                   </span>
                 </td>
-                <td class="px-4 py-3 font-mono text-sm text-gray-900">/v1/sessions/:id</td>
+                <td class="px-4 py-3 font-mono text-sm text-white">/v1/sessions/:id</td>
                 <td class="px-4 py-3 text-sm text-gray-500">Get session details</td>
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-blue-100 px-2 py-1 text-xs font-medium text-blue-800">
+                  <span class="rounded bg-cyan-900/30 px-2 py-1 text-xs font-medium text-cyan-400">
                     POST
                   </span>
                 </td>
-                <td class="px-4 py-3 font-mono text-sm text-gray-900">/v1/sessions/:id/commands</td>
+                <td class="px-4 py-3 font-mono text-sm text-white">/v1/sessions/:id/commands</td>
                 <td class="px-4 py-3 text-sm text-gray-500">Send command to agent</td>
               </tr>
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
-                  <span class="rounded bg-red-100 px-2 py-1 text-xs font-medium text-red-800">
+                  <span class="rounded bg-red-900/30 px-2 py-1 text-xs font-medium text-red-400">
                     DELETE
                   </span>
                 </td>
-                <td class="px-4 py-3 font-mono text-sm text-gray-900">/v1/sessions/:id</td>
+                <td class="px-4 py-3 font-mono text-sm text-white">/v1/sessions/:id</td>
                 <td class="px-4 py-3 text-sm text-gray-500">Terminate session</td>
               </tr>
             </tbody>
@@ -302,42 +306,42 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* SDKs and Libraries */}
-      <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-        <h2 class="text-lg font-medium text-gray-900">SDKs and Libraries</h2>
+      <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
+        <h2 class="text-lg font-medium text-white">SDKs and Libraries</h2>
         <p class="mt-2 text-sm text-gray-500">Client libraries to make integration easier.</p>
 
         <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <div class="rounded-lg border border-gray-200 p-4">
+          <div class="rounded-xl border border-gray-800 p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
-              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-yellow-100">
-                <span class="text-lg font-bold text-yellow-600">JS</span>
+              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-yellow-900/30">
+                <span class="text-lg font-bold text-yellow-400">JS</span>
               </div>
               <div>
-                <h3 class="text-sm font-medium text-gray-900">JavaScript/TypeScript</h3>
+                <h3 class="text-sm font-medium text-white">JavaScript/TypeScript</h3>
                 <p class="text-xs text-gray-500">npm install @agentharbor/sdk</p>
               </div>
             </div>
           </div>
 
-          <div class="rounded-lg border border-gray-200 p-4">
+          <div class="rounded-xl border border-gray-800 p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
-              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-blue-100">
-                <span class="text-lg font-bold text-blue-600">Py</span>
+              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-900/30">
+                <span class="text-lg font-bold text-cyan-400">Py</span>
               </div>
               <div>
-                <h3 class="text-sm font-medium text-gray-900">Python</h3>
+                <h3 class="text-sm font-medium text-white">Python</h3>
                 <p class="text-xs text-gray-500">pip install agentharbor</p>
               </div>
             </div>
           </div>
 
-          <div class="rounded-lg border border-gray-200 p-4">
+          <div class="rounded-xl border border-gray-800 p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
-              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-orange-100">
-                <span class="text-lg font-bold text-orange-600">Rs</span>
+              <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-orange-900/30">
+                <span class="text-lg font-bold text-orange-400">Rs</span>
               </div>
               <div>
-                <h3 class="text-sm font-medium text-gray-900">Rust</h3>
+                <h3 class="text-sm font-medium text-white">Rust</h3>
                 <p class="text-xs text-gray-500">cargo add agentharbor</p>
               </div>
             </div>

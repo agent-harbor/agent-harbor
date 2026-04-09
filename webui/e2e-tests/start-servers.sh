@@ -27,8 +27,11 @@ echo "Killing any existing server processes..."
 if command -v pkill >/dev/null 2>&1; then
   pkill -f "yarn.*dev" || true
   pkill -f "mock_server.*3001" || true
-else
-  echo "pkill not found; skipping pre-test process cleanup"
+fi
+# Also kill by port to handle processes that don't match the pattern
+if command -v lsof >/dev/null 2>&1; then
+  lsof -ti :3001 | xargs kill 2>/dev/null || true
+  lsof -ti :3002 | xargs kill 2>/dev/null || true
 fi
 sleep 2
 
@@ -130,10 +133,31 @@ if [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] && [ -n "${PLAYWRIGHT_LAUNCH_OPT
   echo "ℹ️  Set PLAYWRIGHT_CHROMIUM_EXECUTABLE from PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH"
 fi
 
-# Dynamically detect the chromium executable if not already set correctly
-# The Nix devshell should set PLAYWRIGHT_CHROMIUM_EXECUTABLE, but if it points to
-# a stale revision or wrong directory structure, auto-detect from PLAYWRIGHT_BROWSERS_PATH
-if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ] || [ ! -x "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; }; then
+# Dynamically detect the chromium executable if not already set correctly.
+# On macOS, we do NOT set PLAYWRIGHT_CHROMIUM_EXECUTABLE because the full
+# "Google Chrome for Testing" binary crashes with SIGBUS on Apple Silicon.
+# Instead, we let Playwright use chrome-headless-shell from PLAYWRIGHT_BROWSERS_PATH,
+# which is the default for headless mode since Playwright 1.49+.
+# See: https://github.com/microsoft/playwright/issues/33566
+if [ "$(uname)" = "Darwin" ]; then
+  # On macOS 26+ (Tahoe) ARM64, ALL Chromium binaries (full Chrome AND headless
+  # shell) crash with SIGBUS when rendering complex SolidJS pages. Firefox works
+  # correctly. Set PLAYWRIGHT_FIREFOX_EXECUTABLE so the config can use Firefox
+  # as the browser for all browser-based test projects on macOS.
+  FIREFOX_DIR=$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/firefox-*/firefox 2>/dev/null | head -1)
+  if [ -n "$FIREFOX_DIR" ] && [ -d "$FIREFOX_DIR/Nightly.app" ]; then
+    export PLAYWRIGHT_FIREFOX_EXECUTABLE="$FIREFOX_DIR/Nightly.app/Contents/MacOS/firefox"
+    export PLAYWRIGHT_USE_FIREFOX=1
+    echo "ℹ️  macOS: using Firefox at $PLAYWRIGHT_FIREFOX_EXECUTABLE (Chromium crashes with SIGBUS)"
+  else
+    echo "⚠️  macOS: Firefox not found in PLAYWRIGHT_BROWSERS_PATH, Chromium tests may crash"
+  fi
+  unset PLAYWRIGHT_CHROMIUM_EXECUTABLE
+  unset PLAYWRIGHT_LAUNCH_OPTIONS_EXECUTABLE_PATH
+fi
+
+if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-}" ]; then
+  # On Linux, auto-detect the chromium executable
   CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
   if [ -z "$CHROMIUM_DIR" ]; then
     echo "ℹ️  No local Playwright Chromium found. Installing Chromium..."
@@ -141,7 +165,6 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && { [ -z "${PLAYWRIGHT_CHROMIUM_EXECU
     CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
   fi
   if [ -n "$CHROMIUM_DIR" ]; then
-    # Linux: chrome-linux64/chrome, macOS: chrome-mac*/Google Chrome for Testing
     if [ -x "$CHROMIUM_DIR/chrome-linux64/chrome" ]; then
       export PLAYWRIGHT_CHROMIUM_EXECUTABLE="$CHROMIUM_DIR/chrome-linux64/chrome"
       echo "ℹ️  Auto-detected PLAYWRIGHT_CHROMIUM_EXECUTABLE: $PLAYWRIGHT_CHROMIUM_EXECUTABLE"

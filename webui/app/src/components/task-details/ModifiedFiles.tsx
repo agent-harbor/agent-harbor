@@ -24,7 +24,7 @@ const filters = [
 ];
 
 export const ModifiedFiles = (props: ModifiedFilesProps) => (
-  <div class="h-2/5 border-b border-gray-800 p-4">
+  <div class="h-auto max-h-[40%] border-b border-gray-800 p-4">
     <h3 class="mb-3 text-sm font-semibold text-white">Modified Files</h3>
     <div class="mb-3 space-y-2">
       <input
@@ -32,7 +32,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
         placeholder="Search files..."
         class={`
           w-full rounded-md border border-gray-700 px-3 py-1 text-sm
-          focus:border-transparent focus:ring-2 focus:ring-blue-500
+          focus:ring-1 focus:ring-brand/30 focus:border-brand/50
           focus:outline-none
         `}
         value={props.searchQuery}
@@ -43,13 +43,13 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
           {filter => {
             const isActive = props.statusFilter === filter.value;
             const buttonClasses = isActive
-              ? 'border border-cyan-500/30 bg-cyan-500/20 text-cyan-400'
-              : 'bg-gray-800 text-gray-400 hover:bg-gray-700';
+              ? 'border border-brand/30 bg-brand/10 text-brand'
+              : 'bg-gray-800 text-gray-400 hover:bg-gray-700 transition-colors duration-150';
 
             return (
               <button
                 class={`
-                  rounded-md px-2 py-1 text-xs transition-colors
+                  rounded-lg px-2 py-1 text-xs transition-colors
                   ${buttonClasses}
                 `}
                 onClick={() => props.onStatusFilterChange(filter.value)}
@@ -69,7 +69,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
             <div
               class={`
                 flex cursor-pointer items-center justify-between rounded p-2
-                hover:bg-gray-800/50
+                hover:bg-gray-800/50 transition-colors duration-150
               `}
               onClick={() => props.onFileSelect(file)}
             >

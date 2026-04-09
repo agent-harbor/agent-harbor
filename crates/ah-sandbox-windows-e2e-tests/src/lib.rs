@@ -201,18 +201,28 @@ pub fn place_overlay_file(
 }
 
 // Re-export for use in tests
+#[cfg(windows)]
 pub use ah_sandbox_windows::appcontainer;
 pub use ah_sandbox_windows::cache_paths;
+#[cfg(windows)]
 pub use ah_sandbox_windows::conpty;
+#[cfg(windows)]
 pub use ah_sandbox_windows::drive_subst;
+#[cfg(windows)]
 pub use ah_sandbox_windows::job_object;
+#[cfg(windows)]
 pub use ah_sandbox_windows::launcher;
+#[cfg(windows)]
 pub use ah_sandbox_windows::orphan_cleanup;
 pub use ah_sandbox_windows::path_classifier;
 pub use ah_sandbox_windows::policy;
+#[cfg(windows)]
 pub use ah_sandbox_windows::process_security;
+#[cfg(windows)]
 pub use ah_sandbox_windows::session_registry;
+#[cfg(windows)]
 pub use ah_sandbox_windows::supervisor;
+#[cfg(windows)]
 pub use ah_sandbox_windows::token;
 pub use ah_sandbox_windows::virtualization;
 

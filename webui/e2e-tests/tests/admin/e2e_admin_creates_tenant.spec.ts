@@ -127,14 +127,21 @@ test.describe('Admin Creates Tenant', () => {
     await page.goto('/admin/tenants/new');
     await page.waitForLoadState('domcontentloaded');
 
-    // Fill name
-    await page.fill('input#name', 'Test Company');
+    // Use pressSequentially to trigger SolidJS event delegation (onInput)
+    // page.fill does not fire input events that SolidJS's delegated handlers pick up
+    const nameInput = page.locator('input#name');
+    await nameInput.click();
+    await page.waitForTimeout(500);
+    await nameInput.pressSequentially('Test Company', { delay: 20 });
 
     // Enter invalid slug (starts with number)
-    await page.fill('input#slug', '123-invalid');
+    const slugInput = page.locator('input#slug');
+    await slugInput.fill('');
+    await slugInput.pressSequentially('123-invalid', { delay: 20 });
+
     await page.click('button:has-text("Create Tenant")');
 
-    // Should show validation error
+    // Should show validation error (full message includes additional guidance)
     await expect(page.locator('text=Slug must start with a letter')).toBeVisible({ timeout: 5000 });
   });
 

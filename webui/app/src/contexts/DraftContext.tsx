@@ -68,7 +68,7 @@ interface DraftContextValue {
   onDraftChanged?: () => void; // Callback for components to refetch after changes
 }
 
-const DraftContext = createContext<DraftContextValue>();
+export const DraftContext = createContext<DraftContextValue>();
 
 interface DraftProviderProps {
   children: JSX.Element;
@@ -405,10 +405,12 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         runtime: {
           type: 'devcontainer' as const,
         },
-        agent: {
-          type: primaryAgent.type,
-          version: primaryAgent.version,
-        },
+        agents: [
+          {
+            type: primaryAgent.type,
+            version: primaryAgent.version,
+          },
+        ],
         output: {
           format: 'text',
           flavor: 'native',

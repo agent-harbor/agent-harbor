@@ -1,0 +1,114 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Storybook mock context providers.
+ *
+ * Provides static/noop mock values for all context providers so that
+ * Storybook stories can render components without a running backend
+ * or LiveStore initialization.
+ */
+
+import { type Component, type JSX, createSignal } from 'solid-js';
+
+import { BreadcrumbProvider } from '../contexts/BreadcrumbContext';
+import { TokenUsageProvider } from '../contexts/TokenUsageContext';
+import { ToastContext } from '../contexts/ToastContext';
+import { SessionContext } from '../contexts/SessionContext';
+import { FocusContext } from '../contexts/FocusContext';
+import { DraftContext } from '../contexts/DraftContext';
+
+const STATUS_OPTIONS = [
+  { value: '', label: 'All Sessions' },
+  { value: 'running', label: 'Running' },
+  { value: 'queued', label: 'Queued' },
+  { value: 'provisioning', label: 'Provisioning' },
+  { value: 'paused', label: 'Paused' },
+  { value: 'pausing', label: 'Pausing' },
+  { value: 'resuming', label: 'Resuming' },
+  { value: 'stopping', label: 'Stopping' },
+  { value: 'stopped', label: 'Stopped' },
+  { value: 'completed', label: 'Completed' },
+  { value: 'failed', label: 'Failed' },
+  { value: 'cancelled', label: 'Cancelled' },
+] as const;
+
+const mockToastValue = {
+  toasts: () => [] as never[],
+  addToast: () => {},
+  addToastWithActions: () => {},
+  removeToast: () => {},
+};
+
+const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>(undefined);
+const [statusFilter, setStatusFilter] = createSignal('');
+const [repoFilter, setRepoFilter] = createSignal('');
+const [keyboardSelectedIndex, setKeyboardSelectedIndex] = createSignal(-1);
+
+const mockSessionValue = {
+  selectedSessionId,
+  setSelectedSessionId,
+  sessionsData: () => ({ items: [] as never[], total: 0 }),
+  filteredSessions: () => [] as never[],
+  setInitialSessions: () => {},
+  statusFilter,
+  setStatusFilter,
+  statusOptions: STATUS_OPTIONS,
+  repoFilter,
+  setRepoFilter,
+  requestSessionsRefresh: () => {},
+  stopSession: async () => {},
+  cancelSession: () => {},
+};
+
+const mockDraftValue = {
+  error: () => null,
+  drafts: () => [] as never[],
+  setInitialDrafts: () => {},
+  requestDraftsRefresh: () => {},
+  handleDraftTaskCreated: async () => {},
+  registerDraftCallbacks: () => {},
+  createDraft: async () => null,
+  createTaskFromDraft: async () => null,
+  removeDraft: async () => false,
+  updateDraft: async () => false,
+};
+
+const mockFocusValue = {
+  focusState: () => ({ focusedElement: 'none' as const }),
+  setDraftFocus: () => {},
+  setSessionFocus: () => {},
+  updateDraftAgentCount: () => {},
+  clearFocus: () => {},
+  isDraftFocused: () => false,
+  isSessionFocused: () => false,
+  keyboardSelectedIndex,
+  setKeyboardSelectedIndex,
+  handleKeyboardNavigation: () => {},
+  getActiveDescendantId: () => undefined,
+  registerCollections: () => {},
+};
+
+/**
+ * Wraps all context providers needed by real components in a Storybook-safe way.
+ *
+ * Uses mock context values instead of real providers to avoid LiveStore
+ * initialization and backend dependencies.
+ */
+export const StorybookProviders: Component<{ children: JSX.Element }> = props => {
+  // Note: Router is NOT included here because Storybook's preview.tsx
+  // already wraps every story in a <Router> + <Route> decorator.
+  return (
+    <ToastContext.Provider value={mockToastValue}>
+      <SessionContext.Provider value={mockSessionValue}>
+        <DraftContext.Provider value={mockDraftValue}>
+          <FocusContext.Provider value={mockFocusValue}>
+            <BreadcrumbProvider>
+              <TokenUsageProvider>{props.children}</TokenUsageProvider>
+            </BreadcrumbProvider>
+          </FocusContext.Provider>
+        </DraftContext.Provider>
+      </SessionContext.Provider>
+    </ToastContext.Provider>
+  );
+};

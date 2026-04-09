@@ -298,6 +298,42 @@ const server = http.createServer((req, res) => {
       return;
     }
 
+    if (pathname === '/api/onboard/enable-fskit' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, newly_enabled: true, activated: true }));
+      return;
+    }
+
+    if (pathname === '/api/onboard/system-setup' && req.method === 'POST') {
+      let _body = '';
+      req.on('data', chunk => {
+        _body += chunk.toString();
+      });
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            daemon_installed: true,
+            cli_symlink_created: true,
+            errors: [],
+          }),
+        );
+      });
+      return;
+    }
+
+    if (pathname === '/api/onboard/import-credentials' && req.method === 'POST') {
+      let _body = '';
+      req.on('data', chunk => {
+        _body += chunk.toString();
+      });
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, imported_from: 'mock' }));
+      });
+      return;
+    }
+
     if (pathname === '/api/onboard/complete' && req.method === 'POST') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true }));

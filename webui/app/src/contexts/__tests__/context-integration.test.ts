@@ -787,7 +787,7 @@ describe('M3.4: Context Integration Tests', () => {
               prompt: 'Test task',
               repo: { mode: 'git', url: 'https://github.com/test/repo', branch: 'main' },
               runtime: { type: 'devcontainer' },
-              agent: { type: 'claude', version: 'sonnet-4.5' },
+              agents: [{ type: 'claude', version: 'sonnet-4.5' }],
               output: { format: 'text', flavor: 'native' },
             }),
           );

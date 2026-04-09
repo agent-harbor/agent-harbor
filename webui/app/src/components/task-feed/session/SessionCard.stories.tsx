@@ -197,6 +197,7 @@ export const CompletedSession: Story = {
     // Activity not shown for completed status
     showActivity: false,
     activityLines: ['', '', ''],
+    changeSummary: '3 files (+42 -18)',
   }),
 };
 
@@ -210,6 +211,7 @@ export const FailedSession: Story = {
     sessionStatus: 'failed',
     showActivity: false,
     activityLines: ['', '', ''],
+    changeSummary: '1 file (+5 -2)',
   }),
 };
 
@@ -351,5 +353,6 @@ export const CancelledSession: Story = {
     sessionStatus: 'cancelled',
     showActivity: false,
     activityLines: ['', '', ''],
+    changeSummary: '7 files (+120 -45)',
   }),
 };

@@ -16,15 +16,16 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 
 ### Implementation Crates
 
-| Crate | Purpose | Status |
-| --- | --- | --- |
-| `ah-sandbox-windows` | Launcher, Job Objects, drive substitution, session lifecycle | Implemented (M0) |
+| Crate                       | Purpose                                                                | Status           |
+| --------------------------- | ---------------------------------------------------------------------- | ---------------- |
+| `ah-sandbox-windows`        | Launcher, Job Objects, drive substitution, session lifecycle           | Implemented (M0) |
 | `ah-sandbox-interpose-shim` | Detours DLL with FS/net/process hooks, path rewriting, cohort tracking | Implemented (M0) |
-| `vendor/detours-rs` | Pre-built Microsoft Detours library for DLL injection | Vendored |
+| `vendor/detours-rs`         | Pre-built Microsoft Detours library for DLL injection                  | Vendored         |
 
 ### Current Hook Coverage (Interpose Shim)
 
 **Filesystem (16 hooks):**
+
 - `CreateFileW`, `CreateFile2` — file open/create with handle tracking
 - `NtCreateFile`, `NtOpenFile` — NT-layer open with OBJECT_ATTRIBUTES rewriting
 - `FindFirstFileW`, `FindFirstFileExW` — directory enumeration
@@ -37,12 +38,14 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - `SetFileInformationByHandle` — embedded rename path in FILE_RENAME_INFO
 
 **Network (6 hooks):**
+
 - `connect`, `WSAConnect` — outbound connection enforcement
 - `bind` — listen address enforcement (loopback/any/block)
 - `sendto` — UDP destination enforcement
 - `getaddrinfo`, `GetAddrInfoW` — DNS resolution gating
 
 **Process (6 hooks):**
+
 - `OpenProcess` — cross-session access denied
 - `TerminateProcess` — cross-session kill blocked
 - `Process32FirstW`, `Process32NextW` — enumeration filtered to cohort
@@ -52,9 +55,11 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ### Milestones
 
 #### M0: Interpose Shim and Launcher Foundation
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] `ah-sandbox-windows` crate with `SandboxProvider` trait implementation
 - [x] `JobObjectContainer` with `KILL_ON_JOB_CLOSE`, active-process limit, per-process memory limit
 - [x] `JobObjectBasicProcessIdList` query for PID enumeration
@@ -75,6 +80,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - [x] Vendored `detours-rs` with pre-built `detours.lib`
 
 ##### Key source files
+
 - `crates/ah-sandbox-windows/src/lib.rs` — provider and architecture
 - `crates/ah-sandbox-windows/src/job_object.rs` — Job Object container
 - `crates/ah-sandbox-windows/src/drive_subst.rs` — drive substitution
@@ -89,6 +95,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - `crates/ah-sandbox-interpose-shim/src/config.rs` — env-var config
 
 ##### Unit tests passing
+
 - `path_rewrite::tests` — 14 tests covering drive rewrite, prefix handling, reverse, bypass, roundtrip
 - `handle_map::tests` — 3 tests covering insert/lookup, remove, missing handle
 - `cohort::tests` — 1 integration test covering init, add, remove, list, self-PID
@@ -97,14 +104,17 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M1: End-to-End Smoke Tests and Hook Validation
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] `sandbox_test_helper` binary with 9 subcommands (`createfile`, `getfinalpath`, `ntcreatefile`, `enum-processes`, `openprocess`, `connect`, `sleep`, `echo`, `token-info`)
 - [x] `ah-sandbox-windows-e2e-tests` crate with test infrastructure (`find_shim_dll_path`, `find_helper_path`, `create_overlay_dir`, `place_overlay_file`, `inject::launch_with_dll`, `inject::launch_plain`)
 - [x] 10 smoke tests covering all hooks: FS rewriting, path reverse translation, NT paths, process enumeration, cross-boundary OpenProcess, network loopback/block-all, Job Object lifecycle, drive substitution teardown
 
 ##### Verification
+
 - test_name: smoke_windows_launch_and_job_assignment — **passing**
 - test_name: smoke_windows_createfile_rewrite — **passing**
 - test_name: smoke_windows_getfinalpathname_reverse — **passing**
@@ -117,6 +127,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - test_name: smoke_windows_teardown_removes_drive — **passing**
 
 ##### Design Decisions
+
 - Single binary with subcommands (not multiple binaries)
 - Stub overlay directory via `tempfile::TempDir` (no WinFsp mount needed for tests)
 - `serial_test::serial` annotations for tests using shared system resources (drive letters)
@@ -124,15 +135,18 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M2: Token Hardening and AppContainer Integration
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] `token.rs`: `CreateRestrictedToken` with `DISABLE_MAX_PRIVILEGE` removing 8 dangerous privileges, low-integrity label via `SetTokenInformation`, privilege querying, `OwnedHandle` RAII wrapper
 - [x] `appcontainer.rs`: Per-session AppContainer profile lifecycle (`CreateAppContainerProfile`/`DeleteAppContainerProfile`), SID derivation via `DeriveAppContainerSidFromAppContainerName`, idempotent cleanup
 - [x] `process_security.rs`: Restrictive process object DACLs via `SetSecurityInfo` (SYSTEM full, allowed SIDs get QUERY_LIMITED + SYNCHRONIZE + TERMINATE only)
 - [x] `launcher.rs`: Two new launch methods — `launch_process_hardened()` for restricted-token interpose mode, `launch_process_appcontainer()` for SECURITY_CAPABILITIES + UpdateProcThreadAttribute AppContainer launch with Detours DLL injection
 
 ##### Verification
+
 - test_name: test_windows_restricted_token_no_dangerous_privs — **passing**
 - test_name: test_windows_low_integrity_label — **passing**
 - test_name: smoke_windows_appcontainer_launch_smoke — **passing**
@@ -140,6 +154,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - test_name: test_windows_process_dacl_cross_session_denied — **passing**
 
 ##### Outstanding Tasks
+
 - [ ] Evaluate AppContainer compatibility with common dev tools (cargo, node, python, git, debuggers)
 - [ ] Decide whether restricted token is enabled by default in interpose mode or only when explicitly requested
 - [ ] Wire `--sandbox-mode interpose|appcontainer` CLI flag to launcher
@@ -147,9 +162,11 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M3: AgentFS Path Mediation and Dynamic Approvals
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] `ah-sandbox-supervisor-proto` crate: Shared IPC protocol types (`AccessRequest`, `AccessResponse`, `Decision`, `FsOperation`, `PolicyScope`) with newline-delimited JSON serialization
 - [x] `policy.rs`: Layered policy store with 4 priority layers (session > user > project > org), case-insensitive matching, directory-prefix matching (longest-prefix-wins), JSON persistence for user-scope policies
 - [x] `supervisor.rs`: Named pipe server with `run()` (production loop) and `run_for()` (bounded test mode with overlapped I/O timeouts)
@@ -160,6 +177,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - [x] Non-interactive default-deny behavior
 
 ##### Verification
+
 - test_name: e2e_windows_first_read_blocks_until_approved — **passing**
 - test_name: e2e_windows_first_read_deny_returns_access_denied — **passing**
 - test_name: e2e_windows_supervisor_round_trip — **passing**
@@ -170,6 +188,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - Plus 4 cross-platform unit tests (policy layered evaluation, case insensitivity, persistence roundtrip, protocol serialization)
 
 ##### Outstanding Tasks
+
 - [ ] Finalize the on-disk format for persisted approvals
 - [ ] Implement prompt coalescing at directory granularity
 - [ ] Wire AgentFS session branch creation into sandbox launch
@@ -178,9 +197,11 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M4: Network Isolation and Localhost Strategies
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] Port window config: `AH_SANDBOX_PORT_BASE` and `AH_SANDBOX_PORT_COUNT` env vars for session-local port ranges
 - [x] Port rewriting in bind/connect/WSAConnect hooks: ports outside the window rewritten via `base + (port % count)`, port 0 (wildcard) preserved
 - [x] Loopback connect destination port rewriting for client→server within sandbox
@@ -189,6 +210,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - [x] `bind-port` subcommand in `sandbox_test_helper` for e2e testing
 
 ##### Verification
+
 - test_name: e2e_windows_bind_inside_window_allowed — **passing**
 - test_name: e2e_windows_bind_outside_window_rewritten — **passing**
 - test_name: e2e_windows_bind_port_zero_wildcard — **passing**
@@ -196,6 +218,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - Plus 13 port window unit tests and 7 WFP unit tests — all **passing**
 
 ##### Outstanding Tasks
+
 - [ ] Implement WFP rule installation via privileged daemon for kernel-level filtering
 - [ ] Add `--allow-network` CLI flag to launcher
 - [ ] Implement loopback-alias strategy as alternative to port rewriting
@@ -204,9 +227,11 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M5: Resource Governance, Teardown Hardening, and Failure Recovery
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] `CpuRateLimit` enum (`HardCap(u32)`, `Weight(u32)`) in `JobObjectConfig` with `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` (class 15)
 - [x] `JobMetrics` struct with `query_metrics()` — active/total processes, user/kernel CPU time, read/write I/O ops and bytes, peak memory
 - [x] ConPTY module (`conpty.rs`): `ConPtySession` wrapping `CreatePseudoConsole`/`ResizePseudoConsole`/`ClosePseudoConsole` with RAII cleanup
@@ -216,6 +241,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - [x] Test helper subcommands: `cpu-spin`, `write-file`
 
 ##### Verification
+
 - test_name: e2e_windows_cpu_rate_limit_applied — **passing**
 - test_name: e2e_windows_cpu_rate_weight_applied — **passing**
 - test_name: e2e_windows_job_metrics_after_process — **passing**
@@ -225,6 +251,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - Plus 6 cross-platform unit tests and 6 module-level unit tests — all **passing**
 
 ##### Outstanding Tasks
+
 - [ ] Integrate ConPTY into launcher `launch_process*` methods via `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`
 - [ ] Add rapid launch/teardown stress tests
 - [ ] Test ConPTY stdin/stdout roundtrip with interactive processes
@@ -233,9 +260,11 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M6: Package Managers, Caches, Containers, and VMs
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] Cache path database (`cache_paths.rs`): 14 known Windows package manager cache locations with env var override support and `%VAR%` expansion
 - [x] Machine-scope installer blacklist: 5 paths (Chocolatey, winget/WindowsApps, MSI service, VS Package Cache)
 - [x] Path classifier (`path_classifier.rs`): `PathCategory` enum with case-insensitive prefix matching (blacklist > cache > persistent > unknown)
@@ -244,6 +273,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - [x] `check-access` test helper subcommand
 
 ##### Verification
+
 - test_name: e2e_windows_cache_path_pre_approved — **passing**
 - test_name: e2e_windows_machine_scope_denied — **passing**
 - test_name: e2e_windows_container_pipes_classification — **passing**
@@ -252,6 +282,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - Plus 31 unit tests (cache paths, path classifier, virtualization) — all **passing**
 
 ##### Outstanding Tasks
+
 - [ ] Implement brokered container runtime (WSL2 or Windows Containers) behind `--containers` toggle
 - [ ] Implement brokered VM support behind `--vm` toggle with user-mode networking
 - [ ] Add `--allow-hyperv` opt-in for Hyper-V acceleration
@@ -261,9 +292,11 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M7: Cross-Cutting Test Harness and CI Coverage
+
 **Status: complete**
 
 ##### Deliverables (all done)
+
 - [x] Three tiered `just` targets: `test-windows-sandbox-smoke` (fast), `test-windows-sandbox-integration` (comprehensive), `test-windows-sandbox-stress` (extended with `--include-ignored`)
 - [x] Test fixtures isolated with `tempfile` — no persistent state between runs
 - [x] Regression matrix: 13 path bypass unit tests (dot-dot, case variants, forward slashes, extended-length, NT native, UNC admin shares, device paths) + 6 e2e regression tests (traversal containment, write isolation, long paths, concurrent hooks)
@@ -271,6 +304,7 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - [x] Test helper subcommands: `traverse-dotdot`, `long-path`, `concurrent-io`
 
 ##### Verification
+
 - test_name: just test-windows-sandbox-smoke — **passing** (10 tests)
 - test_name: just test-windows-sandbox-integration — **passing** (208 tests)
 - test_name: verify_no_sandbox_drive_substitutions — **passing**
@@ -280,15 +314,17 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 - test_name: verify_no_sandbox_appcontainer_profiles — **passing**
 
 ##### Test Tier Documentation
-| Tier | Target | Tests | Time | Requirements |
-| --- | --- | --- | --- | --- |
-| Smoke | `test-windows-sandbox-smoke` | 10 | ~1s | Windows, no elevation |
-| Integration | `test-windows-sandbox-integration` | 208 | ~10s | Windows, no elevation |
-| Stress | `test-windows-sandbox-stress` | 208+ | ~30s | Windows, no elevation |
+
+| Tier        | Target                             | Tests | Time | Requirements          |
+| ----------- | ---------------------------------- | ----- | ---- | --------------------- |
+| Smoke       | `test-windows-sandbox-smoke`       | 10    | ~1s  | Windows, no elevation |
+| Integration | `test-windows-sandbox-integration` | 208   | ~10s | Windows, no elevation |
+| Stress      | `test-windows-sandbox-stress`      | 208+  | ~30s | Windows, no elevation |
 
 All tiers are safe for developer machines and CI. No elevation or admin privileges required.
 
 ##### Outstanding Tasks
+
 - [ ] Add Windows version matrix testing (Win10 vs Win11) in CI
 - [ ] Add documentation for manual testing procedures
 - [ ] Integrate sandbox tests into the CI sharding strategy

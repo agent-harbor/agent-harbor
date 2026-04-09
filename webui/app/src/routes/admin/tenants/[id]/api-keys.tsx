@@ -46,7 +46,7 @@ export default function TenantApiKeysPage() {
             <li class="inline-flex items-center">
               <A
                 href="/admin"
-                class="inline-flex items-center text-sm font-medium text-gray-500 hover:text-gray-700"
+                class="inline-flex items-center text-sm font-medium text-gray-400 hover:text-gray-300"
               >
                 Admin
               </A>
@@ -67,7 +67,7 @@ export default function TenantApiKeysPage() {
                 </svg>
                 <A
                   href="/admin/tenants"
-                  class="ml-1 text-sm font-medium text-gray-500 hover:text-gray-700 md:ml-2"
+                  class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
                 >
                   Tenants
                 </A>
@@ -89,7 +89,7 @@ export default function TenantApiKeysPage() {
                 </svg>
                 <A
                   href={`/admin/tenants/${params.id}`}
-                  class="ml-1 text-sm font-medium text-gray-500 hover:text-gray-700 md:ml-2"
+                  class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
                 >
                   {loading() ? 'Loading...' : (tenant()?.name ?? 'Tenant')}
                 </A>
@@ -109,36 +109,36 @@ export default function TenantApiKeysPage() {
                     clip-rule="evenodd"
                   />
                 </svg>
-                <span class="ml-1 text-sm font-medium text-gray-700 md:ml-2">API Keys</span>
+                <span class="ml-1 text-sm font-medium text-gray-300 md:ml-2">API Keys</span>
               </div>
             </li>
           </ol>
         </nav>
 
         {/* Navigation Tabs */}
-        <div class="border-b border-gray-200">
+        <div class="border-b border-gray-800">
           <nav class="-mb-px flex space-x-8" aria-label="Tabs">
             <A
               href={`/admin/tenants/${params.id}`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
             >
               Overview
             </A>
             <A
               href={`/admin/tenants/${params.id}/quotas`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
             >
               Quotas
             </A>
             <A
               href={`/admin/tenants/${params.id}/api-keys`}
-              class="whitespace-nowrap border-b-2 border-blue-500 px-1 py-4 text-sm font-medium text-blue-600"
+              class="whitespace-nowrap border-b-2 border-brand px-1 py-4 text-sm font-medium text-brand"
             >
               API Keys
             </A>
             <A
               href={`/admin/tenants/${params.id}/usage`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
             >
               Usage
             </A>

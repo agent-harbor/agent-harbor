@@ -204,13 +204,13 @@ Behavior:
 
 The Windows local sandbox tightens the generic AgentFS capabilities into four practical classes:
 
-| Category | Default semantics in Windows local sandbox |
-| --- | --- |
-| **Workspace** | Full overlay, writable, session-local upper, discarded at teardown |
-| **Overlay-backed cache** | Read existing host data at same path; writes copy-up into session upper; discarded at teardown |
-| **Read-only passthrough** | Read-only host access after policy approval; returns duplicated read handles, not direct path grants |
-| **Persistent carve-out (opt-in)** | Explicit direct host read/write for daemon-mediated or otherwise approved safe stores |
-| **Blacklisted** | Always denied |
+| Category                          | Default semantics in Windows local sandbox                                                           |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| **Workspace**                     | Full overlay, writable, session-local upper, discarded at teardown                                   |
+| **Overlay-backed cache**          | Read existing host data at same path; writes copy-up into session upper; discarded at teardown       |
+| **Read-only passthrough**         | Read-only host access after policy approval; returns duplicated read handles, not direct path grants |
+| **Persistent carve-out (opt-in)** | Explicit direct host read/write for daemon-mediated or otherwise approved safe stores                |
+| **Blacklisted**                   | Always denied                                                                                        |
 
 ### 5.3 Secrets & sensitive paths
 

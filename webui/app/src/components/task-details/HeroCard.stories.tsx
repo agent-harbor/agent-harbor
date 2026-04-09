@@ -17,21 +17,8 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { HeroCard } from './HeroCard';
-
-// =============================================================================
-// Mock Child Content
-// =============================================================================
-
-/**
- * Simple mock content to render inside the HeroCard.
- * In real usage, this would be an ActivityCard component.
- */
-const MockCardContent = (props: { title: string; description: string }) => (
-  <div class="bg-gray-900 rounded-lg p-4 border border-gray-800">
-    <h3 class="text-white font-medium mb-2">{props.title}</h3>
-    <p class="text-gray-400 text-sm">{props.description}</p>
-  </div>
-);
+import { RanCard } from './cards/RanCard';
+import { ThoughtCard } from './cards/ThoughtCard';
 
 // =============================================================================
 // Meta
@@ -74,10 +61,7 @@ export const Running: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Running: cargo build --release"
-        description="Building the project in release mode..."
-      />
+      <RanCard command="cargo build --release" exitCode={-1} timestamp="10:23:00" />
     </HeroCard>
   ),
 };
@@ -94,10 +78,7 @@ export const RunningLongDuration: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Running: npm run test:integration"
-        description="Executing integration test suite across all modules..."
-      />
+      <RanCard command="npm run test:integration" exitCode={-1} timestamp="10:20:00" />
     </HeroCard>
   ),
 };
@@ -113,10 +94,7 @@ export const Completed: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Completed: git push origin main"
-        description="Successfully pushed 3 commits to remote repository."
-      />
+      <RanCard command="git push origin main" exitCode={0} timestamp="10:15:00" />
     </HeroCard>
   ),
 };
@@ -135,10 +113,7 @@ export const DockedRunning: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Running: pnpm install"
-        description="Installing project dependencies..."
-      />
+      <RanCard command="pnpm install" exitCode={-1} timestamp="10:22:00" />
     </HeroCard>
   ),
   parameters: {
@@ -166,10 +141,7 @@ export const DockedCompleted: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Completed: docker build -t app:latest ."
-        description="Docker image built successfully."
-      />
+      <RanCard command="docker build -t app:latest ." exitCode={0} timestamp="10:18:00" />
     </HeroCard>
   ),
 };
@@ -186,10 +158,7 @@ export const JustStarted: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Running: eslint --fix ."
-        description="Starting lint and auto-fix process..."
-      />
+      <RanCard command="eslint --fix ." exitCode={-1} timestamp="10:24:00" />
     </HeroCard>
   ),
 };
@@ -206,10 +175,7 @@ export const LongElapsedTime: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Running: cargo test --all-features"
-        description="Running comprehensive test suite with all feature flags enabled..."
-      />
+      <RanCard command="cargo test --all-features" exitCode={-1} timestamp="10:10:00" />
     </HeroCard>
   ),
 };
@@ -226,9 +192,9 @@ export const WithoutStopButton: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Processing: Analyzing codebase"
-        description="This operation cannot be interrupted."
+      <ThoughtCard
+        thought="Analyzing codebase structure and dependencies..."
+        timestamp="10:25:00"
       />
     </HeroCard>
   ),
@@ -246,10 +212,7 @@ export const ZeroElapsedTime: Story = {
   },
   render: args => (
     <HeroCard {...args}>
-      <MockCardContent
-        title="Starting: Initialize project"
-        description="Preparing to initialize..."
-      />
+      <RanCard command="cargo init --name project" exitCode={-1} timestamp="10:30:00" />
     </HeroCard>
   ),
 };

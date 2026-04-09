@@ -56,6 +56,15 @@ The dashboard screen has the following elements:
       - **Sort Options**: Inline dropdown for sorting by date, status, repository, or agent
       - **Characteristics**: No overlay, expand in-place, arrow keys to navigate, Enter/Space to toggle
 
+**Filter Bar Implementation:**
+
+- Single horizontal line with integrated controls: `─ Existing tasks  Repo [all]  Status [all]  Creator [all] ────`
+- Three inline filter controls: Repository, Status, Creator
+- Each filter shows current value in square brackets
+- Clicking a filter opens an inline dropdown (no overlay)
+- Remaining horizontal space filled with `─` separator characters
+- Focused filter highlighted with `primary` color + bold
+
 - **Footer**: Displays context-specific keyboard shortcuts.
 
 #### Task States and Card Layouts
@@ -126,6 +135,22 @@ Repository • Branch • Agent • Timestamp • Pause Button • Delete Button
 
 **Pause/Delete Buttons Placement**: In the right-most position of the task metadata line. Reachable by pressing the right arrow key when an active task is focused.
 
+**Active Card Row Details:**
+
+- **Row 0**: Repository • Branch (format: `{repo_name} • {branch_name}`, muted color)
+- **Row 1**: Status icon + label + timestamp (color-coded by state)
+  - State icons: `◌` queued, `●` running, `■` stopped, `✓` completed, `✗` failed, `⏸` paused (animated)
+  - State colors: running=accent, completed/merged=success+bold, failed=error+bold, queued/idle=muted
+- **Rows 2+**: Toggle between Metrics mode and Activity Log mode:
+  - **Metrics mode** (default): Agent name (bold) + elapsed time + token count (`⏱ 2m 34s  ↓12.3K`)
+  - **Activity Log mode** (toggled via `Logs` button): Reverse-sorted events with icons (💭 thought, 📝 edit, 📖 read, 🗑 deleted, 👤 user, 🔧 tool, 📋 plan)
+
+**Bottom Action Line** (shown when card is selected):
+
+- Format: `Info  Logs  Open  {Action}`
+- Action varies by state: "Interrupt" (running), "Kill" (paused), "Clear" (completed/failed)
+- Logs button toggles between metrics and activity log display
+
 ##### Draft Cards (Variable height)
 
 Draft cards follow the shared **Task Entry TUI** specification.
@@ -135,6 +160,16 @@ Draft cards follow the shared **Task Entry TUI** specification.
 - **Context**: In the Dashboard, draft cards appear at the top of the task list.
 - **Multiple Drafts**: Users can create multiple draft cards (`keys:draft-new-task`).
 - **Navigation**: Arrow keys navigate between draft cards and other dashboard elements.
+
+#### Task Title Generation
+
+When tasks don't have an explicit title, the system generates one from the first meaningful activity:
+
+- **Algorithm**: Extracts first sentence from task prompt or agent activity
+- **Processing**: Strips markdown prefixes (##, -, \*, 1.), removes request phrases ("please", "can you")
+- **Scoring**: Prefers actionable terms (fix, implement, add, update, refactor, create)
+- **Max length**: 60 characters with word-boundary truncation and `…` ellipsis
+- **Fallback**: Uses agent name if no meaningful content found
 
 #### Agent Multi-Selector Modal
 
@@ -413,6 +448,13 @@ After new "thought" event (scrolls up, oldest row disappears):
 - Smooth scroll-up animation when new events arrive (except last_line)
 - Text truncation with ellipsis if content exceeds row width
 - Visual distinction between different event types (icons, indentation)
+
+**Command Syntax Highlighting** (in activity cards and tool execution display):
+
+- First word after operators: `primary` color + bold (command name)
+- Flags starting with `-`: `accent` color
+- Operators (`|`, `&&`, `;`, `>`, `>>`, `||`, `2>`, `2>>`, `&`): `warning` color + bold
+- String literals: Default text color
 
 **Symbol selection logic:**
 

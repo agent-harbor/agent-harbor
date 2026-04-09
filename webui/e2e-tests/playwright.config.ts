@@ -3,17 +3,69 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+// Early validation of the Nix-provided Chromium browser.
+// On NixOS, the Nix Chromium is the ONLY working option (Playwright's bundled
+// binaries won't work due to dynamic linker differences). On macOS, the Nix
+// Chromium may crash with SIGBUS if the revision is mismatched.
+// We validate early and fail with a clear message rather than letting every
+// test fail with cryptic "Page crashed" errors.
+(function validateBrowserSetup() {
+  const exe = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+  if (!exe) return; // No Nix Chromium configured, Playwright will use its own
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { execSync } = require('child_process');
+    execSync(
+      `"${exe}" --headless --disable-gpu --no-sandbox --screenshot=/dev/null "data:text/html,<h1>ok</h1>"`,
+      { timeout: 15000, stdio: 'pipe' },
+    );
+  } catch (e: any) {
+    const signal = e.signal || '';
+    const isSigbus =
+      signal === 'SIGBUS' || (e.stderr && e.stderr.toString().includes('BUS_ADRALN'));
+    if (isSigbus) {
+      console.error(`
+╔══════════════════════════════════════════════════════════════════════╗
+║  ❌ Nix Chromium SIGBUS crash detected                             ║
+╠══════════════════════════════════════════════════════════════════════╣
+║                                                                      ║
+║  The Nix-provided Chromium at:                                       ║
+║  ${exe.slice(0, 66)}
+║                                                                      ║
+║  crashes with SIGBUS (Bus Error) on this platform.                   ║
+║  This is typically caused by a Chromium revision mismatch.           ║
+║                                                                      ║
+║  To fix:                                                             ║
+║  1. Run: nix flake update                                           ║
+║  2. Run: just sync-playwright-install                                ║
+║  3. Ensure @playwright/test version matches nix playwright-driver    ║
+║                                                                      ║
+║  Current Nix Playwright version: ${process.env.PLAYWRIGHT_NIX_VERSION || 'unknown'}
+║  Browser revision: chromium-${process.env.PLAYWRIGHT_CHROMIUM_REVISION || 'unknown'}
+║                                                                      ║
+║  For details: specs/Research/Using-Playwright-with-Nix.md            ║
+╚══════════════════════════════════════════════════════════════════════╝
+`);
+      process.exit(1);
+    }
+    // Non-SIGBUS failure — might be a transient issue, let Playwright try
+    console.warn(`⚠️  Nix Chromium smoke test failed (${signal || 'unknown'}), proceeding anyway`);
+  }
+})();
+
 import { defineConfig, devices } from '@playwright/test';
 
 /**
  * @see https://playwright.dev/docs/test-configuration
- *
- * NOTE: Nix browsers currently have version mismatch issues (chromium-1181 vs chromium-1200).
- * Playwright will use locally installed browsers until Nix flake is updated.
  */
 
 // Shared Chromium args for CI and Wayland environments
 const chromiumArgs = [
+  // macOS 26 Tahoe: Chromium crashes with EXC_BAD_ACCESS in ImageIO when
+  // processing Google Fonts loaded via CSS @import. Disabling remote fonts
+  // prevents the crash. E2E tests don't need custom fonts for correctness.
+  ...(process.platform === 'darwin' ? ['--disable-remote-fonts'] : []),
   // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
   ...(process.env.CI
     ? [
@@ -30,56 +82,51 @@ const chromiumArgs = [
   ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
 ];
 
-// Shared Nix browser launch options - used by all projects that need the Nix-provided Chromium
-const nixBrowserLaunchOptions = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+// On macOS 26+ (Tahoe), Chromium crashes with SIGBUS on complex pages.
+// start-servers.sh sets PLAYWRIGHT_USE_FIREFOX=1 when this is detected.
+const useFirefox = process.env.PLAYWRIGHT_USE_FIREFOX === '1';
+if (useFirefox) {
+  console.log('ℹ️  Config: using Firefox (Chromium crashes on this platform)');
+}
+
+// Device configuration: Desktop Chrome by default, Desktop Firefox on macOS
+const desktopDevice = useFirefox ? devices['Desktop Firefox'] : devices['Desktop Chrome'];
+const desktopBrowserName = useFirefox ? ('firefox' as const) : ('chromium' as const);
+
+// Browser launch options
+const nixBrowserLaunchOptions = useFirefox
   ? {
       launchOptions: {
-        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-        args: chromiumArgs,
+        executablePath: process.env.PLAYWRIGHT_FIREFOX_EXECUTABLE,
       },
     }
-  : {};
+  : process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+    ? {
+        launchOptions: {
+          executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+          args: chromiumArgs,
+        },
+      }
+    : {};
 
 export default defineConfig({
   testDir: './tests',
-  /* Run tests in files in parallel */
   fullyParallel: true,
-  /* Fail the build on CI if you accidentally left test.only in the source code. */
   forbidOnly: !!process.env.CI,
-  /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Limit parallelism to avoid mock server contention */
   workers: process.env.CI ? 1 : 2,
-  /* Reporter to use. See https://playwright.dev/docs/test-reporters */
-  reporter: [
-    ['./reporters/minimal-reporter'], // Custom minimal reporter following AGENTS.md guidelines
-    ['junit', { outputFile: 'results.xml' }], // Keep JUnit for CI/CD integration
-  ],
-  /* Shared settings for all the projects below. See https://playwright.dev/docs/api/class-testoptions. */
+  reporter: [['./reporters/minimal-reporter'], ['junit', { outputFile: 'results.xml' }]],
   use: {
-    /* Base URL to use in actions like `await page.goto('/')`. */
     baseURL: process.env.BASE_URL || 'http://localhost:3002',
-
-    /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
     trace: 'on',
-
-    /* Run tests in headless mode to prevent browser windows from opening
-     * Can be overridden via PLAYWRIGHT_HEADLESS=false for debugging */
     headless: process.env.PLAYWRIGHT_HEADLESS !== 'false',
-
-    /* Capture all browser activity to log files per AGENTS.md guidelines */
     screenshot: 'only-on-failure',
     video: 'off',
-
-    /* Wayland support: Enable Ozone platform for Chromium when running under Wayland
-     * The WAYLAND_DISPLAY environment variable is automatically set by wayland-run-test.sh
-     * This configuration is ignored when running under X11 (DISPLAY) */
     launchOptions: {
       args: chromiumArgs,
     },
   },
 
-  /* Configure projects for different test types */
   projects: [
     {
       name: 'api-tests',
@@ -104,11 +151,10 @@ export default defineConfig({
     },
     {
       name: 'browser-tests',
-      // Reduce parallelism for browser tests that use mock server to avoid contention
       fullyParallel: false,
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },
@@ -117,79 +163,42 @@ export default defineConfig({
         '**/accessibility.spec.ts',
         '**/localstorage-persistence.spec.ts',
         '**/draft-debug.spec.ts',
-        '**/session-interactions.spec.ts',
-        '**/session-management.spec.ts',
-        '**/task-creation.spec.ts',
-        '**/task-creation-flow.spec.ts',
-        '**/tom-select-customization.spec.ts',
-        '**/critical-bugs.spec.ts',
-        '**/sse-debug.spec.ts',
-        '**/tom-select-direction.spec.ts',
+        '**/simple-test.spec.ts',
         '**/tomselect-debug.spec.ts',
         '**/fixed-height-cards.spec.ts',
-        '**/draft-keyboard-navigation.spec.ts',
-        '**/focus-management.spec.ts',
-        '**/focus-blur-scrolling.spec.ts',
-        '**/reporter-validation.spec.ts',
-        '**/simple-test.spec.ts',
-        '**/tom-select-upward-positioning.spec.ts',
         '**/mock-api-example.spec.ts',
       ],
     },
     {
       name: 'admin-tests',
-      // Admin tests run serially to avoid state conflicts
       fullyParallel: false,
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
       },
-      testMatch: [
-        '**/admin/e2e_admin_creates_tenant.spec.ts',
-        '**/admin/e2e_quota_update_reflects_immediately.spec.ts',
-        '**/admin/e2e_api_key_rotation.spec.ts',
-      ],
+      testMatch: ['**/admin/**/*.spec.ts'],
     },
     {
       name: 'visual-regression-tests',
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
-        // Visual regression specific settings
-        screenshot: 'on', // Capture screenshots for all tests
-        video: 'off', // No video for snapshot tests
       },
       testMatch: '**/visual-regression.spec.ts',
-      // Visual regression tests with mock data run sequentially to reduce
-      // mock server contention from parallel browser workers.
-      fullyParallel: false,
-      // Snapshot tolerance for minor rendering differences across platforms
-      expect: {
-        toMatchSnapshot: {
-          maxDiffPixels: 500, // Allow minor rendering differences from CSS animation timing, cursor blink, font hinting
-        },
-      },
     },
     {
       name: 'performance-tests',
       use: {
-        browserName: 'chromium',
-        ...devices['Desktop Chrome'],
+        browserName: desktopBrowserName,
+        ...desktopDevice,
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
         ...nixBrowserLaunchOptions,
-        // Performance testing specific settings
-        screenshot: 'only-on-failure',
-        video: 'off',
       },
       testMatch: '**/performance-tests.spec.ts',
-      // Performance tests should run in isolation for accurate measurements
-      fullyParallel: false,
     },
   ],
-
-  /* Note: Servers are started via start-servers.sh script for reliable orchestration */
 });

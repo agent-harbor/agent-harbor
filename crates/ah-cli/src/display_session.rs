@@ -69,12 +69,20 @@
 //! On all platforms, **CDP Screencast is the primary intervention mechanism**
 //! since it operates at the browser level and requires no OS-specific setup.
 
-use anyhow::{Context, Result};
-use std::process::{Child, Command, Stdio};
+use anyhow::Result;
+use std::process::Command;
+
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+#[cfg(target_os = "linux")]
+use std::process::{Child, Stdio};
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
 use tracing::debug;
 
 /// Counter for generating unique compositor socket names.
+#[cfg(target_os = "linux")]
 static COMPOSITOR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A managed display session that provides a Wayland display for GUI apps.
@@ -120,12 +128,12 @@ impl DisplaySession {
     /// If this session launched a nested compositor, this sets
     /// `WAYLAND_DISPLAY` and `XDG_SESSION_TYPE=wayland` on the command,
     /// and removes `DISPLAY` to ensure Wayland is used.
-    pub(crate) fn apply_env(&self, cmd: &mut Command) {
+    pub(crate) fn apply_env(&self, _cmd: &mut Command) {
         #[cfg(target_os = "linux")]
         if let Some(ref socket) = self.wayland_display {
-            cmd.env("WAYLAND_DISPLAY", socket);
-            cmd.env("XDG_SESSION_TYPE", "wayland");
-            cmd.env_remove("DISPLAY");
+            _cmd.env("WAYLAND_DISPLAY", socket);
+            _cmd.env("XDG_SESSION_TYPE", "wayland");
+            _cmd.env_remove("DISPLAY");
         }
     }
 

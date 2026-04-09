@@ -31,6 +31,9 @@ export const SessionCardView = (props: SessionCardViewProps) => {
   const isRunning = () =>
     props.sessionStatus === 'running' || props.sessionStatus === 'provisioning';
 
+  // Determine if the task is paused and waiting for user input
+  const isPaused = () => props.sessionStatus === 'paused';
+
   return (
     <article
       data-testid="task-card"
@@ -39,14 +42,17 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       aria-labelledby={`session-heading-${props.sessionId}`}
       aria-selected={props.isSelected}
       class={`
-        relative rounded-lg border bg-[#0d1117] p-4 pt-5
+        relative rounded-xl border bg-[#0d1117]
+        ${props.showActivity ? 'p-4 pt-5' : 'p-3 pt-4'}
         font-mono text-[11px] leading-relaxed
-        transition-all duration-200
-        hover:border-gray-700
+        shadow-lg transition-all duration-200
+        hover:border-gray-700 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)]
       `}
       classList={{
-        'ring-2 ring-cyan-400/50 border-cyan-400/50 bg-cyan-500/5': props.isSelected,
-        'border-gray-800': !props.isSelected,
+        'ring-2 ring-cyan-400/50 border-cyan-400/50 bg-cyan-500/5 shadow-[0_0_20px_rgba(0,255,247,0.15)]':
+          props.isSelected,
+        'border-brand/40 shadow-[0_0_15px_rgba(0,255,247,0.1)]': !props.isSelected && isPaused(),
+        'border-gray-800/60': !props.isSelected && !isPaused(),
       }}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
@@ -58,6 +64,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           bg-[#0d1117] px-1.5
           text-[11px] font-bold
           border-x border-gray-950
+          transition-colors
         `}
         classList={{
           'bg-cyan-500/5': props.isSelected,
@@ -120,6 +127,24 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           <time datetime={props.createdAtIso} class="text-gray-500">
             {props.createdAtFormatted}
           </time>
+
+          {/* Delivery indicator for completed sessions */}
+          <Show when={props.sessionStatus === 'completed'}>
+            <span class="text-gray-600">•</span>
+            <span class="text-green-400 text-[10px]">✓ merged</span>
+          </Show>
+
+          {/* Change summary for completed/terminal sessions */}
+          <Show when={props.changeSummary && !isRunning()}>
+            <span class="text-gray-600">&bull;</span>
+            <span class="text-gray-300">{props.changeSummary}</span>
+          </Show>
+
+          {/* Needs follow-up indicator for paused sessions */}
+          <Show when={isPaused()}>
+            <span class="text-gray-600">•</span>
+            <span class="text-brand text-[10px] font-bold animate-pulse">● Needs input</span>
+          </Show>
         </div>
 
         {/* Action buttons */}
@@ -131,9 +156,9 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 props.onStop();
               }}
               class={`
-                px-2 py-0.5 rounded text-[9px]
+                px-2.5 py-1 rounded text-[9px]
                 bg-red-900/20 text-red-400 border border-red-900/30
-                hover:bg-red-900/30
+                hover:bg-red-900/30 transition-colors
                 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
                 cursor-pointer
               `}
@@ -149,9 +174,9 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 props.onCancel();
               }}
               class={`
-                px-2 py-0.5 rounded text-[9px]
+                px-2.5 py-1 rounded text-[9px]
                 bg-gray-800 text-gray-400 border border-gray-700
-                hover:bg-gray-700 hover:text-gray-300
+                hover:bg-gray-700 hover:text-gray-300 transition-colors
                 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
                 cursor-pointer
               `}
@@ -172,7 +197,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 <div
                   class="flex items-center gap-2 text-[10px]"
                   classList={{
-                    'text-cyan-400': index() === 0,
+                    'text-brand': index() === 0,
                     'text-gray-400': index() !== 0,
                   }}
                   title={activity || ''}

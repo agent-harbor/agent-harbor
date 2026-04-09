@@ -166,14 +166,23 @@ test.describe('Onboarding Wizard', () => {
 
       // Check if FSKit activation screen appears
       const hasFskit = await page
-        .locator('text=Filesystem Extension Required')
+        .locator('text=Filesystem Extension')
         .isVisible({ timeout: 1000 })
         .catch(() => false);
 
       if (hasFskit) {
-        console.log('[TEST] On FSKit screen, clicking Skip for Now...');
-        await page.click('button:has-text("Skip for Now")');
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        console.log('[TEST] On FSKit screen, advancing...');
+        // The FSKit screen may auto-enable and auto-advance, or show Skip/Continue buttons.
+        // Try "Skip for Now" first, then "Continue", then just wait for auto-advance.
+        const skipBtn = page.locator('button:has-text("Skip for Now")');
+        const continueBtn = page.locator('button:has-text("Continue")');
+        if (await skipBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+          await skipBtn.click();
+        } else if (await continueBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+          await continueBtn.click();
+        }
+        // Otherwise, the screen will auto-advance after enabling FSKit
+        await new Promise(resolve => setTimeout(resolve, 2000));
       }
 
       // Wait for agent setup screen - just check if Step 4 header exists
@@ -182,7 +191,7 @@ test.describe('Onboarding Wizard', () => {
           const content = document.querySelector('#root')?.innerHTML || '';
           return content.includes('Set up your coding agents');
         },
-        { timeout: 10000 },
+        { timeout: 15000 },
       );
 
       console.log('[TEST] Agent setup screen loaded');
@@ -239,12 +248,19 @@ test.describe('Onboarding Wizard', () => {
       }
 
       const hasFskit = await page
-        .locator('text=Filesystem Extension Required')
+        .locator('text=Filesystem Extension')
         .isVisible({ timeout: 1000 })
         .catch(() => false);
       if (hasFskit) {
-        await page.click('button:has-text("Skip for Now")');
-        await new Promise(resolve => setTimeout(resolve, 500));
+        // Try "Skip for Now" or "Continue", or let auto-advance happen
+        const skipBtn = page.locator('button:has-text("Skip for Now")');
+        const continueBtn = page.locator('button:has-text("Continue")');
+        if (await skipBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+          await skipBtn.click();
+        } else if (await continueBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+          await continueBtn.click();
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
       }
 
       // Wait for agent setup screen
@@ -253,7 +269,7 @@ test.describe('Onboarding Wizard', () => {
           const content = document.querySelector('#root')?.innerHTML || '';
           return content.includes('Set up your coding agents');
         },
-        { timeout: 10000 },
+        { timeout: 15000 },
       );
 
       // Close app without completing
@@ -418,7 +434,7 @@ version = "0.1.0"
           .isVisible()
           .catch(() => false);
         const hasFskitSetup = await page
-          .locator('text=Filesystem Extension Required')
+          .locator('text=Filesystem Extension')
           .isVisible()
           .catch(() => false);
 
@@ -456,12 +472,19 @@ version = "0.1.0"
 
       // Handle FSKit if present
       const hasFskit = await page
-        .locator('text=Filesystem Extension Required')
+        .locator('text=Filesystem Extension')
         .isVisible({ timeout: 1000 })
         .catch(() => false);
       if (hasFskit) {
-        await page.click('button:has-text("Skip for Now")');
-        await new Promise(resolve => setTimeout(resolve, 500));
+        // Try "Skip for Now" or "Continue", or let auto-advance happen
+        const skipBtn = page.locator('button:has-text("Skip for Now")');
+        const continueBtn = page.locator('button:has-text("Continue")');
+        if (await skipBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+          await skipBtn.click();
+        } else if (await continueBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+          await continueBtn.click();
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
       }
 
       // Wait for agent setup screen
@@ -470,7 +493,7 @@ version = "0.1.0"
           const content = document.querySelector('#root')?.innerHTML || '';
           return content.includes('Set up your coding agents');
         },
-        { timeout: 10000 },
+        { timeout: 15000 },
       );
 
       // Check that Continue button is disabled when no agents selected

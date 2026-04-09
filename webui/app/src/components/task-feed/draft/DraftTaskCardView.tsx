@@ -12,7 +12,7 @@
  * - Styled "Go" button
  */
 
-import { Show } from 'solid-js';
+import { Show, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm';
 import { SaveStatus } from './SaveStatus';
@@ -25,26 +25,33 @@ import {
   DEFAULT_BRANCH_OPTIONS,
   DEFAULT_MODEL_OPTIONS,
 } from './DraftExecutionControls';
+import { LaunchOptionsModal } from './LaunchOptionsModal';
 
 /**
  * Pure presentational view for a draft task card.
  * Matches the visual style of the NewTaskForm demo on agent-harbor.com.
  */
 export const DraftTaskCardView = (props: DraftCardViewProps) => {
+  const [arenaMode, setArenaMode] = createSignal(false);
+  const [showOptions, setShowOptions] = createSignal(false);
+
   return (
     <article
       id={`draft-task-${props.draftId}`}
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
       class={`
-        relative rounded-lg p-3 pt-4
+        relative rounded-xl p-3 pt-4
         bg-[#0d1117] font-mono text-[10px] leading-relaxed
+        shadow-lg
         transition-all duration-200
         group
       `}
       classList={{
-        'border-2 border-brand/50 ring-2 ring-cyan-400/20': props.isSelected,
-        'border border-brand/50 hover:border-brand/70': !props.isSelected,
+        'border-2 border-brand/50 ring-2 ring-cyan-400/20 shadow-[0_0_25px_rgba(0,255,247,0.15)]':
+          props.isSelected,
+        'border border-brand/30 hover:border-brand/50 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]':
+          !props.isSelected,
       }}
     >
       {/* Floating label title - positioned on border like fieldset legend */}
@@ -104,11 +111,32 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       </div>
 
       {/* Execution controls - badge-style layout */}
-      <div class="flex flex-wrap items-center gap-2 text-[10px]">
+      <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+        {/* Arena mode toggle */}
+        <button
+          class={`
+            self-center flex items-center gap-1
+            rounded-md border px-1.5 py-1 h-7
+            text-[9px] font-bold
+            transition-colors duration-150 cursor-pointer
+            focus-visible:ring-2 focus-visible:ring-cyan-400
+            focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+          `}
+          classList={{
+            'text-brand border-brand/50 bg-brand/10': arenaMode(),
+            'text-gray-600 border-gray-800 hover:text-gray-400 hover:border-gray-700': !arenaMode(),
+          }}
+          aria-label="Toggle arena mode"
+          title="Arena mode: run two agents side-by-side"
+          onClick={() => setArenaMode(!arenaMode())}
+        >
+          ⚔ ARENA
+        </button>
+
         {/* Repository badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
-            <span class="px-2 py-1 flex items-center gap-1 text-gray-500 border-r border-gray-700">
+          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-gray-500 border-r border-gray-700">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -123,7 +151,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-36 border-0 bg-transparent text-[10px]"
+              class="w-28 border-0 bg-transparent text-[10px]"
               testId="repo-selector"
             />
           </div>
@@ -131,8 +159,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Branch badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
-            <span class="px-2 py-1 flex items-center gap-1 text-brand border-r border-gray-700">
+          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-gray-700">
               <Icon variant="book" size="xs" />
             </span>
             <TomSelectComponent
@@ -152,9 +180,17 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Model badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded border border-gray-700 flex items-center">
-            <span class="px-2 py-1 flex items-center gap-1 text-purple-400 border-r border-gray-700">
-              <Icon variant="cpu" size="xs" />
+          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+            <span
+              class="px-1.5 py-1 flex items-center gap-1 border-r border-gray-700"
+              classList={{
+                'text-brand': arenaMode(),
+                'text-purple-400': !arenaMode(),
+              }}
+            >
+              <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
+                <span class="text-[9px] font-bold">1ST</span>
+              </Show>
             </span>
             <ModelMultiSelect
               availableModels={DEFAULT_MODEL_OPTIONS}
@@ -167,34 +203,73 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           </div>
         </div>
 
-        {/* Go button - styled like website */}
-        <button
-          onClick={() => {
-            props.onSubmit();
-          }}
-          disabled={Boolean(!props.canSubmit || props.isSubmitting)}
-          class={`
-            ml-auto text-[9px] flex items-center gap-1
-            border rounded px-2 py-1
-            transition-colors duration-150 cursor-pointer
-            focus-visible:ring-2 focus-visible:ring-cyan-400
-            focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
-          `}
-          classList={{
-            'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
-              props.canSubmit && !props.isSubmitting,
-            ),
-            'text-gray-600 border-gray-800 bg-transparent cursor-not-allowed': Boolean(
-              !props.canSubmit || props.isSubmitting,
-            ),
-          }}
-          aria-label="Create task"
-        >
-          <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
-            <span class="animate-pulse">...</span>
-          </Show>
-        </button>
+        {/* Arena mode: VS separator and opponent placeholder */}
+        <Show when={arenaMode()}>
+          <span class="text-gray-600 text-[9px] font-bold self-center">VS</span>
+          <div class="flex items-center">
+            <div class="bg-gray-800/80 rounded-md border border-red-900/30 flex items-center h-7">
+              <span class="px-1.5 py-1 flex items-center gap-1 text-red-400 border-r border-red-900/30 text-[9px] font-bold">
+                🆚
+              </span>
+              <span class="px-2 py-1 text-[10px] text-gray-400">Select opponent...</span>
+            </div>
+          </div>
+        </Show>
+
+        {/* Right side: Options + Go */}
+        <div class="ml-auto flex items-center gap-1.5 self-center">
+          {/* Options button */}
+          <button
+            class={`
+              text-[9px] flex items-center gap-0.5
+              border rounded-md px-1.5 py-1
+              text-gray-500 border-gray-800
+              hover:text-gray-300 hover:border-gray-700
+              transition-colors duration-150 cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+            `}
+            aria-label="Launch options"
+            title="Advanced launch options"
+            onClick={() => setShowOptions(true)}
+          >
+            ≡
+          </button>
+
+          {/* Go button - styled like website */}
+          <button
+            onClick={() => {
+              props.onSubmit();
+            }}
+            disabled={Boolean(!props.canSubmit || props.isSubmitting)}
+            class={`
+              text-[9px] flex items-center gap-1
+              border rounded px-2 py-1
+              transition-colors duration-150 cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+              focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+            `}
+            classList={{
+              'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
+                props.canSubmit && !props.isSubmitting,
+              ),
+              'text-gray-600 border-gray-800 bg-transparent cursor-not-allowed': Boolean(
+                !props.canSubmit || props.isSubmitting,
+              ),
+            }}
+            aria-label="Create task"
+          >
+            <Show when={props.isSubmitting} fallback={<>⏎ Go</>}>
+              <span class="animate-pulse">...</span>
+            </Show>
+          </button>
+        </div>
       </div>
+      <LaunchOptionsModal
+        isOpen={showOptions()}
+        onClose={() => setShowOptions(false)}
+        onApply={options => console.log('Launch options:', options)}
+      />
     </article>
   );
 };

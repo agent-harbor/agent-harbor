@@ -64,77 +64,80 @@ async function waitForPageReady(page: Page) {
 }
 
 /**
- * Helper: Inject Web Vitals library and capture metrics
- * Based on: https://github.com/GoogleChrome/web-vitals
+ * Helper: Capture Web Vitals metrics using the Performance API directly.
+ *
+ * Previous approach used page.addScriptTag to load web-vitals from CDN,
+ * but this crashes under certain Chromium configurations (e.g., Nix-provided
+ * Chromium with revision mismatches). Instead, we use PerformanceObserver
+ * which is natively available in all modern browsers.
  */
 async function captureWebVitals(page: Page) {
-  // Inject web-vitals library from CDN with retry logic
-  // The script injection can fail if the page navigates during hydration
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await page.addScriptTag({
-        url: 'https://unpkg.com/web-vitals@3/dist/web-vitals.iife.js',
-      });
-      break;
-    } catch (error) {
-      if (attempt === 2) throw error;
-      // Wait for page to stabilize before retrying
-      await page.waitForTimeout(500);
-    }
-  }
-
-  // Capture metrics using web-vitals library
+  // Use PerformanceObserver to capture paint timing and layout shift metrics
+  // without injecting external scripts
   const metrics = await page.evaluate(() => {
-    return new Promise(resolve => {
+    return new Promise<Record<string, number>>(resolve => {
       const results: Record<string, number> = {};
 
-      // @ts-expect-error - webVitals is loaded from CDN
-      const { onFCP, onLCP, onTTFB, onCLS } = window.webVitals;
+      // Capture FCP from paint timing entries (already recorded)
+      const paintEntries = performance.getEntriesByType('paint');
+      for (const entry of paintEntries) {
+        if (entry.name === 'first-contentful-paint') {
+          results.fcp = entry.startTime;
+        }
+      }
 
-      let metricsReceived = 0;
-      const totalMetrics = 4; // FCP, LCP, TTFB, CLS
+      // Capture TTFB from navigation timing
+      const navEntries = performance.getEntriesByType(
+        'navigation',
+      ) as PerformanceNavigationTiming[];
+      if (navEntries.length > 0) {
+        results.ttfb = navEntries[0].responseStart;
+      }
 
-      const checkComplete = () => {
-        metricsReceived++;
-        if (metricsReceived >= totalMetrics) {
+      // Use PerformanceObserver for LCP and CLS
+      let lcoResolved = false;
+      const tryResolve = () => {
+        if (!lcoResolved && results.fcp !== undefined) {
+          lcoResolved = true;
           resolve(results);
         }
       };
 
-      // Set timeout to resolve after 5 seconds even if not all metrics captured
+      // LCP observer
+      try {
+        const lcpObserver = new PerformanceObserver(entryList => {
+          const entries = entryList.getEntries();
+          if (entries.length > 0) {
+            results.lcp = entries[entries.length - 1].startTime;
+          }
+        });
+        lcpObserver.observe({ type: 'largest-contentful-paint', buffered: true });
+      } catch {
+        // LCP observer not supported
+      }
+
+      // CLS observer
+      try {
+        let clsValue = 0;
+        const clsObserver = new PerformanceObserver(entryList => {
+          for (const entry of entryList.getEntries()) {
+            // @ts-expect-error - hadRecentInput is part of layout-shift entries
+            if (!entry.hadRecentInput) {
+              // @ts-expect-error - value is part of layout-shift entries
+              clsValue += entry.value;
+            }
+          }
+          results.cls = clsValue;
+        });
+        clsObserver.observe({ type: 'layout-shift', buffered: true });
+      } catch {
+        results.cls = 0; // CLS observer not supported, assume good
+      }
+
+      // Resolve after a short delay to allow observers to fire
+      setTimeout(tryResolve, 2000);
+      // Fallback timeout
       setTimeout(() => resolve(results), 5000);
-
-      onFCP(
-        (metric: { value: number }) => {
-          results.fcp = metric.value;
-          checkComplete();
-        },
-        { reportAllChanges: true },
-      );
-
-      onLCP(
-        (metric: { value: number }) => {
-          results.lcp = metric.value;
-          checkComplete();
-        },
-        { reportAllChanges: true },
-      );
-
-      onTTFB(
-        (metric: { value: number }) => {
-          results.ttfb = metric.value;
-          checkComplete();
-        },
-        { reportAllChanges: true },
-      );
-
-      onCLS(
-        (metric: { value: number }) => {
-          results.cls = metric.value;
-          checkComplete();
-        },
-        { reportAllChanges: true },
-      );
     });
   });
 

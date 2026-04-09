@@ -32,7 +32,7 @@ describe('ApiClient Service', () => {
         return yield* client.createTask({
           prompt: 'Fix the bug',
           repo: { mode: 'git', url: 'https://github.com/example/repo', branch: 'main' },
-          agent: { type: 'claude-code', version: 'latest' },
+          agents: [{ type: 'claude-code', version: 'latest' }],
           runtime: { type: 'local' },
           delivery: { mode: 'pr' },
           output: { format: 'stream-json', flavor: 'ah' },
@@ -46,7 +46,7 @@ describe('ApiClient Service', () => {
       expect(mockClient.createTask).toHaveBeenCalledWith({
         prompt: 'Fix the bug',
         repo: { mode: 'git', url: 'https://github.com/example/repo', branch: 'main' },
-        agent: { type: 'claude-code', version: 'latest' },
+        agents: [{ type: 'claude-code', version: 'latest' }],
         runtime: { type: 'local' },
         delivery: { mode: 'pr' },
         output: { format: 'stream-json', flavor: 'ah' },

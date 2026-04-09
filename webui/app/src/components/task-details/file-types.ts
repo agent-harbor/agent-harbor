@@ -67,41 +67,41 @@ export function getStatusBadge(status: string): StatusBadge {
   switch (status) {
     case 'added':
       return {
-        bg: 'bg-green-100',
-        text: 'text-green-800',
-        border: 'border-green-200',
+        bg: 'bg-green-900/30',
+        text: 'text-green-400',
+        border: 'border-green-500/30',
         icon: '\u25CF',
         label: 'Added',
       };
     case 'modified':
       return {
-        bg: 'bg-blue-100',
-        text: 'text-blue-800',
-        border: 'border-blue-200',
+        bg: 'bg-cyan-900/30',
+        text: 'text-cyan-400',
+        border: 'border-cyan-500/30',
         icon: '\u25CB',
         label: 'Modified',
       };
     case 'deleted':
       return {
-        bg: 'bg-red-100',
-        text: 'text-red-800',
-        border: 'border-red-200',
+        bg: 'bg-red-900/30',
+        text: 'text-red-400',
+        border: 'border-red-500/30',
         icon: '\u2715',
         label: 'Deleted',
       };
     case 'renamed':
       return {
-        bg: 'bg-yellow-100',
-        text: 'text-yellow-800',
-        border: 'border-yellow-200',
+        bg: 'bg-yellow-900/30',
+        text: 'text-yellow-400',
+        border: 'border-yellow-500/30',
         icon: '\u2192',
         label: 'Renamed',
       };
     default:
       return {
-        bg: 'bg-gray-100',
-        text: 'text-gray-800',
-        border: 'border-gray-200',
+        bg: 'bg-gray-800',
+        text: 'text-gray-400',
+        border: 'border-gray-700',
         icon: '?',
         label: 'Unknown',
       };

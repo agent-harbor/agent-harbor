@@ -286,7 +286,7 @@ describe('M8: Draft Card Component Tests', () => {
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
       // DraftExecutionControls uses flex layout
-      const controlsRow = container.querySelector('.flex.flex-wrap.items-center.gap-2');
+      const controlsRow = container.querySelector('.flex.flex-wrap.items-center');
       expect(controlsRow).toBeTruthy();
 
       // Verify all controls present
@@ -306,12 +306,13 @@ describe('M8: Draft Card Component Tests', () => {
 
       const { container } = render(() => <DraftTaskCard draft={draft} />);
 
-      const controlsRow = container.querySelector('.flex.flex-wrap.items-center.gap-2');
+      const controlsRow = container.querySelector('.flex.flex-wrap.items-center');
       expect(controlsRow).toBeTruthy();
 
-      // In flex layout with gap-2, Go button comes after selectors
+      // Go button is inside a ml-auto wrapper div that right-aligns it
       const goButton = screen.getByRole('button', { name: 'Create task' });
-      expect(goButton.classList.contains('ml-auto')).toBe(true);
+      const wrapper = goButton.closest('.ml-auto');
+      expect(wrapper).toBeTruthy();
     });
   });
 

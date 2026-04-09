@@ -130,7 +130,7 @@ export default function CreateTenantPage() {
             <li class="inline-flex items-center">
               <A
                 href="/admin"
-                class="inline-flex items-center text-sm font-medium text-gray-500 hover:text-gray-700"
+                class="inline-flex items-center text-sm font-medium text-gray-400 hover:text-gray-300"
               >
                 Admin
               </A>
@@ -151,7 +151,7 @@ export default function CreateTenantPage() {
                 </svg>
                 <A
                   href="/admin/tenants"
-                  class="ml-1 text-sm font-medium text-gray-500 hover:text-gray-700 md:ml-2"
+                  class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
                 >
                   Tenants
                 </A>
@@ -171,7 +171,7 @@ export default function CreateTenantPage() {
                     clip-rule="evenodd"
                   />
                 </svg>
-                <span class="ml-1 text-sm font-medium text-gray-700 md:ml-2">New Tenant</span>
+                <span class="ml-1 text-sm font-medium text-gray-300 md:ml-2">New Tenant</span>
               </div>
             </li>
           </ol>
@@ -179,8 +179,8 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-gray-900">Create New Tenant</h1>
-          <p class="mt-1 text-sm text-gray-500">
+          <h1 class="text-2xl font-bold text-white">Create New Tenant</h1>
+          <p class="mt-1 text-sm text-gray-400">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
         </div>
@@ -188,7 +188,7 @@ export default function CreateTenantPage() {
         {/* Error Message */}
         <Show when={error()}>
           <div
-            class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+            class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
             role="alert"
           >
             {error()}
@@ -196,11 +196,11 @@ export default function CreateTenantPage() {
         </Show>
 
         {/* Create Form */}
-        <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+        <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
           <form onSubmit={handleSubmit} class="space-y-6">
             {/* Name Field */}
             <div>
-              <label for="name" class="block text-sm font-medium text-gray-700">
+              <label for="name" class="block text-sm font-medium text-gray-300">
                 Organization Name <span class="text-red-500">*</span>
               </label>
               <input
@@ -211,16 +211,16 @@ export default function CreateTenantPage() {
                 placeholder="e.g., Acme Corporation"
                 maxLength={255}
                 required
-                class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               />
-              <p class="mt-1 text-xs text-gray-500">
+              <p class="mt-1 text-xs text-gray-400">
                 The display name for this tenant organization.
               </p>
             </div>
 
             {/* Slug Field */}
             <div>
-              <label for="slug" class="block text-sm font-medium text-gray-700">
+              <label for="slug" class="block text-sm font-medium text-gray-300">
                 URL Slug <span class="text-red-500">*</span>
               </label>
               <input
@@ -232,25 +232,25 @@ export default function CreateTenantPage() {
                 maxLength={64}
                 pattern="^[a-z]([a-z0-9-]*[a-z0-9])?$"
                 required
-                class="mt-1 block w-full rounded-md border border-gray-300 px-3 py-2 font-mono shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               />
-              <p class="mt-1 text-xs text-gray-500">
+              <p class="mt-1 text-xs text-gray-400">
                 A unique, URL-safe identifier. Use lowercase letters, numbers, and hyphens only.
               </p>
             </div>
 
             {/* Form Actions */}
-            <div class="flex justify-end space-x-3 border-t border-gray-200 pt-6">
+            <div class="flex justify-end space-x-3 border-t border-gray-800 pt-6">
               <A
                 href="/admin/tenants"
-                class="rounded-md border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50"
+                class="rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
               >
                 Cancel
               </A>
               <button
                 type="submit"
                 disabled={submitting()}
-                class="inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:opacity-50"
+                class="inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2 disabled:opacity-50"
               >
                 <Show when={submitting()}>
                   <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />

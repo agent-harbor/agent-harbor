@@ -16,6 +16,10 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { BranchInsertionPoint } from './BranchInsertionPoint';
+import { UserCard } from './cards/UserCard';
+import { ThoughtCard } from './cards/ThoughtCard';
+import { EditedCard } from './cards/EditedCard';
+import { RanCard } from './cards/RanCard';
 
 // =============================================================================
 // Meta
@@ -43,21 +47,6 @@ export default {
 type Story = StoryObj<typeof BranchInsertionPoint>;
 
 // =============================================================================
-// Helper Components
-// =============================================================================
-
-function MockCard(props: { title: string }) {
-  return (
-    <div class="p-4 bg-gray-900 border border-gray-800 rounded-lg">
-      <div class="text-sm font-medium text-gray-300">{props.title}</div>
-      <div class="mt-2 text-xs text-gray-500">
-        This is a mock activity card for demonstration purposes.
-      </div>
-    </div>
-  );
-}
-
-// =============================================================================
 // Stories
 // =============================================================================
 
@@ -67,11 +56,22 @@ function MockCard(props: { title: string }) {
 export const Default: Story = {
   render: () => (
     <div class="space-y-0">
-      <MockCard title="Activity 1: User input" />
+      <UserCard
+        content="Implement OAuth2 authentication"
+        inputType="text"
+        isConfirmed={true}
+        timestamp="10:23:00"
+      />
       <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
-      <MockCard title="Activity 2: Agent response" />
+      <ThoughtCard
+        thought="I'll implement OAuth2 with refresh token rotation..."
+        timestamp="10:23:15"
+      />
       <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
-      <MockCard title="Activity 3: File edited" />
+      <EditedCard
+        files={[{ path: 'src/auth/oauth2.ts', linesAdded: 25, linesRemoved: 3 }]}
+        timestamp="10:24:00"
+      />
     </div>
   ),
 };
@@ -82,13 +82,21 @@ export const Default: Story = {
 export const AlwaysVisible: Story = {
   render: () => (
     <div class="space-y-0">
-      <MockCard title="Activity 1: User input" />
+      <UserCard
+        content="Implement OAuth2 authentication"
+        inputType="text"
+        isConfirmed={true}
+        timestamp="10:23:00"
+      />
       <BranchInsertionPoint
         position={0}
         onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
       />
-      <MockCard title="Activity 2: Agent response" />
+      <ThoughtCard
+        thought="I'll implement OAuth2 with refresh token rotation..."
+        timestamp="10:23:15"
+      />
     </div>
   ),
 };
@@ -99,14 +107,22 @@ export const AlwaysVisible: Story = {
 export const Disabled: Story = {
   render: () => (
     <div class="space-y-0">
-      <MockCard title="Activity 1: User input" />
+      <UserCard
+        content="Implement OAuth2 authentication"
+        inputType="text"
+        isConfirmed={true}
+        timestamp="10:23:00"
+      />
       <BranchInsertionPoint
         position={0}
         onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
         disabled
       />
-      <MockCard title="Activity 2: Agent response" />
+      <ThoughtCard
+        thought="I'll implement OAuth2 with refresh token rotation..."
+        timestamp="10:23:15"
+      />
     </div>
   ),
 };
@@ -117,15 +133,26 @@ export const Disabled: Story = {
 export const Timeline: Story = {
   render: () => (
     <div class="space-y-0">
-      <MockCard title="1. YOU WROTE" />
+      <UserCard
+        content="Fix the database connection pooling issue"
+        inputType="text"
+        isConfirmed={true}
+        timestamp="10:24:00"
+      />
       <BranchInsertionPoint position={0} onBranch={pos => alert(`Branch from position ${pos}`)} />
-      <MockCard title="2. AGENT THOUGHT" />
+      <ThoughtCard thought="Analyzing the connection pool configuration..." timestamp="10:25:00" />
       <BranchInsertionPoint position={1} onBranch={pos => alert(`Branch from position ${pos}`)} />
-      <MockCard title="3. EDITED config.json" />
+      <EditedCard
+        files={[{ path: 'config.json', linesAdded: 5, linesRemoved: 1 }]}
+        timestamp="10:25:30"
+      />
       <BranchInsertionPoint position={2} onBranch={pos => alert(`Branch from position ${pos}`)} />
-      <MockCard title="4. RAN npm install" />
+      <RanCard command="npm install" exitCode={0} timestamp="10:26:00" />
       <BranchInsertionPoint position={3} onBranch={pos => alert(`Branch from position ${pos}`)} />
-      <MockCard title="5. AGENT RESPONDED" />
+      <ThoughtCard
+        thought="The connection pooling has been configured correctly."
+        timestamp="10:26:30"
+      />
     </div>
   ),
 };
@@ -154,13 +181,21 @@ export const WithClickHandler: Story = {
       <div class="space-y-4">
         <p class="text-sm text-gray-400">Click the branch indicator to see an alert.</p>
         <div class="space-y-0">
-          <MockCard title="Activity 1" />
+          <UserCard
+            content="Add error handling to the API endpoint"
+            inputType="text"
+            isConfirmed={true}
+            timestamp="10:29:00"
+          />
           <BranchInsertionPoint
             position={0}
             onBranch={pos => alert(`You clicked to branch at position ${pos}!`)}
             alwaysVisible
           />
-          <MockCard title="Activity 2" />
+          <ThoughtCard
+            thought="I'll add try-catch blocks with proper error responses..."
+            timestamp="10:30:00"
+          />
         </div>
       </div>
     );
@@ -173,27 +208,32 @@ export const WithClickHandler: Story = {
 export const MixedStates: Story = {
   render: () => (
     <div class="space-y-0">
-      <MockCard title="1. Confirmed action" />
+      <UserCard
+        content="Deploy to staging"
+        inputType="text"
+        isConfirmed={true}
+        timestamp="10:30:00"
+      />
       <BranchInsertionPoint
         position={0}
         onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
       />
-      <MockCard title="2. Confirmed action" />
+      <RanCard command="docker compose up -d" exitCode={0} timestamp="10:31:00" />
       <BranchInsertionPoint
         position={1}
         onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
         disabled
       />
-      <MockCard title="3. Processing..." />
+      <ThoughtCard thought="Verifying deployment health checks..." timestamp="10:31:30" />
       <BranchInsertionPoint
         position={2}
         onBranch={pos => console.log('Branch at', pos)}
         alwaysVisible
         disabled
       />
-      <MockCard title="4. Not yet executed" />
+      <RanCard command="curl -s http://localhost:8080/health" exitCode={0} timestamp="10:32:00" />
     </div>
   ),
 };

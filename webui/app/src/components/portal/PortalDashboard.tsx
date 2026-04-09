@@ -52,7 +52,7 @@ function calculatePercentage(used: number, limit: number | undefined): number {
 function getProgressColor(percentage: number): string {
   if (percentage >= 90) return 'bg-red-500';
   if (percentage >= 70) return 'bg-yellow-500';
-  return 'bg-teal-500';
+  return 'bg-brand';
 }
 
 /**
@@ -66,7 +66,7 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-white px-4 py-5 shadow-sm sm:p-6">
+    <div class="overflow-hidden rounded-xl bg-gray-900 px-4 py-5 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200 sm:p-6">
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
           <svg class="h-6 w-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -77,7 +77,7 @@ function StatCard(props: {
           <dl>
             <dt class="truncate text-sm font-medium text-gray-500">{props.title}</dt>
             <dd class="flex items-baseline">
-              <div class="text-2xl font-semibold text-gray-900">{props.value}</div>
+              <div class="text-2xl font-semibold text-white">{props.value}</div>
             </dd>
             <Show when={props.subtitle}>
               <dd class="text-xs text-gray-500">{props.subtitle}</dd>
@@ -96,10 +96,10 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-gray-300 bg-white px-6 py-5 shadow-sm hover:border-teal-500"
+      class="group relative flex items-center space-x-3 rounded-xl border border-gray-700 bg-gray-900 px-6 py-5 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)] transition-all duration-200"
     >
       <div class="flex-shrink-0">
-        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-teal-500 text-white group-hover:bg-teal-600">
+        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/80 text-black group-hover:bg-brand">
           <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
@@ -107,7 +107,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
       </div>
       <div class="min-w-0 flex-1">
         <span class="absolute inset-0" aria-hidden="true" />
-        <p class="text-sm font-medium text-gray-900">{props.title}</p>
+        <p class="text-sm font-medium text-white">{props.title}</p>
         <p class="truncate text-sm text-gray-500">{props.description}</p>
       </div>
     </A>
@@ -125,14 +125,14 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
   return (
     <div class="space-y-1">
       <div class="flex items-center justify-between text-sm">
-        <span class="font-medium text-gray-700">{props.label}</span>
+        <span class="font-medium text-gray-300">{props.label}</span>
         <span class="text-gray-500">
           {formatNumber(props.used)}
           {isUnlimited() ? '' : ` / ${formatNumber(props.limit!)}`}
           {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
         </span>
       </div>
-      <div class="h-2 w-full overflow-hidden rounded-full bg-gray-200">
+      <div class="h-2 w-full overflow-hidden rounded-full bg-gray-800">
         <Show when={!isUnlimited()}>
           <div
             class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
@@ -140,7 +140,7 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
           />
         </Show>
         <Show when={isUnlimited()}>
-          <div class="h-full w-full bg-gray-300" />
+          <div class="h-full w-full bg-gray-700" />
         </Show>
       </div>
     </div>
@@ -172,15 +172,15 @@ export function PortalDashboard(props: PortalDashboardProps) {
     <div class="space-y-6">
       {/* Page Header */}
       <div>
-        <h1 class="text-2xl font-bold text-gray-900">Dashboard</h1>
+        <h1 class="text-2xl font-bold text-white">Dashboard</h1>
         <p class="mt-1 text-sm text-gray-500">Welcome to your Agent Harbor tenant portal.</p>
       </div>
 
       <Suspense
         fallback={
           <div class="flex items-center justify-center py-12">
-            <div class="h-8 w-8 animate-spin rounded-full border-4 border-teal-600 border-t-transparent" />
-            <span class="ml-2 text-gray-600">Loading dashboard...</span>
+            <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
+            <span class="ml-2 text-gray-400">Loading dashboard...</span>
           </div>
         }
       >
@@ -188,7 +188,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
           when={!data.error}
           fallback={
             <div
-              class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700"
+              class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
               role="alert"
             >
               Failed to load dashboard data. Please try again later.
@@ -199,15 +199,15 @@ export function PortalDashboard(props: PortalDashboardProps) {
             {summary => (
               <>
                 {/* Tenant Info Banner */}
-                <div class="rounded-lg border border-teal-200 bg-teal-50 p-4">
+                <div class="rounded-xl border border-brand/30 bg-brand/5 p-4">
                   <div class="flex items-center">
-                    <div class="flex h-12 w-12 items-center justify-center rounded-full bg-teal-100 text-xl font-bold text-teal-600">
+                    <div class="flex h-12 w-12 items-center justify-center rounded-full bg-brand/20 text-xl font-bold text-brand">
                       {summary().tenant.name.charAt(0).toUpperCase()}
                     </div>
                     <div class="ml-4">
-                      <h2 class="text-lg font-semibold text-teal-900">{summary().tenant.name}</h2>
-                      <p class="text-sm text-teal-700">
-                        <code class="rounded bg-teal-100 px-1 py-0.5">{summary().tenant.slug}</code>
+                      <h2 class="text-lg font-semibold text-brand">{summary().tenant.name}</h2>
+                      <p class="text-sm text-brand">
+                        <code class="rounded bg-brand/10 px-1 py-0.5">{summary().tenant.slug}</code>
                       </p>
                     </div>
                   </div>
@@ -220,7 +220,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                     value={formatNumber(summary().usage.requests_today)}
                     subtitle="API calls (UTC day)"
                     icon="M13 10V3L4 14h7v7l9-11h-7z"
-                    color="bg-teal-500"
+                    color="bg-brand"
                   />
                   <StatCard
                     title="Storage Used"
@@ -246,8 +246,8 @@ export function PortalDashboard(props: PortalDashboardProps) {
                 </div>
 
                 {/* Quota Usage Summary */}
-                <div class="rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
-                  <h3 class="mb-4 text-sm font-medium text-gray-900">Quota Usage</h3>
+                <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
+                  <h3 class="mb-4 text-sm font-medium text-white">Quota Usage</h3>
                   <div class="space-y-4">
                     <QuotaProgressBar
                       label="Daily Requests"
@@ -269,7 +269,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
 
                 {/* Quick Actions */}
                 <div>
-                  <h2 class="text-lg font-medium text-gray-900">Quick Actions</h2>
+                  <h2 class="text-lg font-medium text-white">Quick Actions</h2>
                   <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                     <QuickAction
                       title="Manage API Keys"

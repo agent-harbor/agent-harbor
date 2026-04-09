@@ -62,8 +62,8 @@ pub fn init() {
     if let Ok(workdir) = std::env::var("AGENTFS_INTERPOSE_WORKDIR") {
         // Canonicalize to resolve short names (8.3) to long names, then
         // normalize to lowercase with forward slashes for consistent matching.
-        let canonical = std::fs::canonicalize(&workdir)
-            .unwrap_or_else(|_| std::path::PathBuf::from(&workdir));
+        let canonical =
+            std::fs::canonicalize(&workdir).unwrap_or_else(|_| std::path::PathBuf::from(&workdir));
         let canonical_str = canonical.to_string_lossy().to_string();
         // Strip \\?\ prefix added by canonicalize on Windows
         let stripped = canonical_str.strip_prefix(r"\\?\").unwrap_or(&canonical_str);
@@ -124,10 +124,7 @@ fn get_long_path_name(path: &str) -> Option<String> {
         ) -> u32;
     }
 
-    let wide: Vec<u16> = OsStr::new(path)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
 
     // First call to get required buffer size
     let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
@@ -170,9 +167,7 @@ pub fn ensure_connected() -> bool {
         None => return false,
     };
 
-    let log_enabled = std::env::var("AGENTFS_INTERPOSE_LOG")
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let log_enabled = std::env::var("AGENTFS_INTERPOSE_LOG").map(|v| v == "1").unwrap_or(false);
 
     if log_enabled {
         eprintln!("[agentfs-interpose-shim] connecting to {}", pipe_name);
@@ -187,9 +182,8 @@ pub fn ensure_connected() -> bool {
             true
         }
         Err(e) => {
-            let fail_fast = std::env::var("AGENTFS_INTERPOSE_FAIL_FAST")
-                .map(|v| v == "1")
-                .unwrap_or(false);
+            let fail_fast =
+                std::env::var("AGENTFS_INTERPOSE_FAIL_FAST").map(|v| v == "1").unwrap_or(false);
 
             if fail_fast {
                 eprintln!(

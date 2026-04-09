@@ -63,7 +63,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     <>
       <Show when={filteredSessions().length > 0}>
         <div class={draftsCount() > 0 ? 'mt-6' : ''}>
-          <ul role="listbox" class="space-y-3">
+          <ul role="listbox" class="grid grid-cols-1 lg:grid-cols-2 gap-3">
             <For each={filteredSessions()}>
               {session => (
                 <li role="option">

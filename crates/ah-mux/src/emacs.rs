@@ -254,8 +254,13 @@ mod tests {
         let mux = EmacsMultiplexer::new().unwrap();
         let version = mux.version();
 
-        // If emacs is installed, we should get a version
-        if std::process::Command::new("emacs").arg("--version").output().is_ok() {
+        // If emacs is installed and working, we should get a version
+        let emacs_works = std::process::Command::new("emacs")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if emacs_works {
             assert!(
                 version.is_some(),
                 "version() should return Some when emacs is available"

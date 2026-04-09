@@ -46,12 +46,14 @@ interface SessionContextValue {
   statusFilter: () => string;
   setStatusFilter: (value: string) => void;
   statusOptions: typeof STATUS_OPTIONS;
+  repoFilter: () => string;
+  setRepoFilter: (value: string) => void;
   requestSessionsRefresh: () => void;
   stopSession: (sessionId: string) => Promise<void>;
   cancelSession: (sessionId: string) => void;
 }
 
-const SessionContext = createContext<SessionContextValue>();
+export const SessionContext = createContext<SessionContextValue>();
 
 interface SessionProviderProps {
   children: JSX.Element;
@@ -61,6 +63,7 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   const { addToast, addToastWithActions } = useToast();
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>();
   const [statusFilter, setStatusFilter] = createSignal('');
+  const [repoFilter, setRepoFilter] = createSignal('');
   const [refreshTrigger, setRefreshTrigger] = createSignal(0);
 
   // Initialize LiveStore (client-only).
@@ -123,12 +126,19 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
   });
 
   const filteredSessions = createMemo<Session[]>(() => {
-    const filter = statusFilter();
-    const items = sessionsData().items ?? [];
-    if (!filter) {
-      return items;
+    const status = statusFilter();
+    const repo = repoFilter();
+    let items = sessionsData().items ?? [];
+    if (status) {
+      items = items.filter(session => session.status === status);
     }
-    return items.filter(session => session.status === filter);
+    if (repo) {
+      items = items.filter(session => {
+        const vcs = session.vcs as Record<string, unknown> | undefined;
+        return vcs?.['repo_url'] === repo;
+      });
+    }
+    return items;
   });
 
   const setInitialSessions = (data: SessionsResponse | undefined) => {
@@ -240,6 +250,8 @@ export const SessionProvider: Component<SessionProviderProps> = props => {
     statusFilter,
     setStatusFilter,
     statusOptions: STATUS_OPTIONS,
+    repoFilter,
+    setRepoFilter,
     requestSessionsRefresh,
     stopSession,
     cancelSession,

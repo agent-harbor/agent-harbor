@@ -10,7 +10,7 @@ exist on a stock developer machine:
 - **CoW snapshot backends** (ZFS, Btrfs, APFS) need dedicated pools, images, or
   subvolumes created ahead of time.
 - **Overlay mode** (AgentFS) requires the test source directory to reside
-  *inside* an AgentFS mount point. The AgentFS snapshot provider discovers its
+  _inside_ an AgentFS mount point. The AgentFS snapshot provider discovers its
   control endpoint by probing upward from the source path looking for
   `.agentfs/control`. Without a mount, overlay mode is unavailable.
 
@@ -22,11 +22,11 @@ on each platform.
 
 ## Platform Matrix
 
-| Platform | Snapshot Backends | Overlay Provider | Mount Mechanism | Daemon / Host | Discovery |
-|----------|-------------------|------------------|-----------------|---------------|-----------|
-| Linux | ZFS pool, Btrfs subvolume | AgentFS FUSE | `agentfs-fuse-host` via daemon | `ah-fs-snapshots-daemon` (sudo) | Unix socket at `DaemonPaths::socket_path()` |
-| macOS | APFS image, FSKit volume | AgentFS Interpose / FUSE | interpose or FUSE via daemon | `ah-fs-snapshots-daemon` (sudo) | Unix socket at `DaemonPaths::socket_path()` |
-| Windows | -- | AgentFS WinFsp | `agentfs-winfsp-host.exe` | `agentfs-winfsp-host` (no sudo) | PID file + mount point at `DaemonPaths::mount_point()` |
+| Platform | Snapshot Backends         | Overlay Provider         | Mount Mechanism                | Daemon / Host                   | Discovery                                              |
+| -------- | ------------------------- | ------------------------ | ------------------------------ | ------------------------------- | ------------------------------------------------------ |
+| Linux    | ZFS pool, Btrfs subvolume | AgentFS FUSE             | `agentfs-fuse-host` via daemon | `ah-fs-snapshots-daemon` (sudo) | Unix socket at `DaemonPaths::socket_path()`            |
+| macOS    | APFS image, FSKit volume  | AgentFS Interpose / FUSE | interpose or FUSE via daemon   | `ah-fs-snapshots-daemon` (sudo) | Unix socket at `DaemonPaths::socket_path()`            |
+| Windows  | --                        | AgentFS WinFsp           | `agentfs-winfsp-host.exe`      | `agentfs-winfsp-host` (no sudo) | PID file + mount point at `DaemonPaths::mount_point()` |
 
 ## Concepts
 
@@ -35,14 +35,14 @@ on each platform.
 These are two distinct layers that must not be conflated:
 
 - **Backing store** -- The storage layer where AgentFS persists its internal
-  data (file contents, metadata, snapshot manifests). This is *not* visible to
+  data (file contents, metadata, snapshot manifests). This is _not_ visible to
   tests; it is an implementation detail of the AgentFS host process. Options:
 
-  | Mode | Description | Persistence | Use Case |
-  |------|-------------|-------------|----------|
-  | `in-memory` | All data in RAM | Lost on process exit | Default; fastest for CI |
-  | `hostfs` | Data in a regular directory on the host filesystem | Persists across restarts | Dev workflow; current default for Windows test setup |
-  | `ramdisk` | Data on a RAM disk of configurable size | Lost on unmount | Fast with configurable size cap |
+  | Mode        | Description                                        | Persistence              | Use Case                                             |
+  | ----------- | -------------------------------------------------- | ------------------------ | ---------------------------------------------------- |
+  | `in-memory` | All data in RAM                                    | Lost on process exit     | Default; fastest for CI                              |
+  | `hostfs`    | Data in a regular directory on the host filesystem | Persists across restarts | Dev workflow; current default for Windows test setup |
+  | `ramdisk`   | Data on a RAM disk of configurable size            | Lost on unmount          | Fast with configurable size cap                      |
 
   For test setup, `hostfs` with a worktree-local root is recommended so data
   persists across test runs but stays isolated per worktree. The Windows test
@@ -152,12 +152,12 @@ just start-ah-fs-snapshots-daemon   # start privileged daemon, mount FUSE/interp
 
 ### What `create-test-filesystems` provisions
 
-| Filesystem | Backing Store | Size | Mount Point |
-|------------|---------------|------|-------------|
-| ZFS pool `AH_test_zfs` | `~/.cache/agent-harbor/zfs_backing.img` | 2 GB | `/<pool>/test_dataset` (Linux) or `/Volumes/<pool>/test_dataset` (macOS) |
-| Btrfs subvolume (Linux only) | `~/.cache/agent-harbor/btrfs_backing.img` on `/dev/loop99` | 2 GB | `~/.cache/agent-harbor/btrfs_mount/test_subvol` |
-| APFS sparse image (macOS only) | `~/.cache/agent-harbor/apfs_backing.sparseimage` | 2 GB | `/Volumes/AH_test_apfs` |
-| FSKit/AgentFS (macOS only) | `~/.cache/agent-harbor/fskit_backing.dmg` | 100 MB | `~/.cache/agent-harbor/fskit_mount` |
+| Filesystem                     | Backing Store                                              | Size   | Mount Point                                                              |
+| ------------------------------ | ---------------------------------------------------------- | ------ | ------------------------------------------------------------------------ |
+| ZFS pool `AH_test_zfs`         | `~/.cache/agent-harbor/zfs_backing.img`                    | 2 GB   | `/<pool>/test_dataset` (Linux) or `/Volumes/<pool>/test_dataset` (macOS) |
+| Btrfs subvolume (Linux only)   | `~/.cache/agent-harbor/btrfs_backing.img` on `/dev/loop99` | 2 GB   | `~/.cache/agent-harbor/btrfs_mount/test_subvol`                          |
+| APFS sparse image (macOS only) | `~/.cache/agent-harbor/apfs_backing.sparseimage`           | 2 GB   | `/Volumes/AH_test_apfs`                                                  |
+| FSKit/AgentFS (macOS only)     | `~/.cache/agent-harbor/fskit_backing.dmg`                  | 100 MB | `~/.cache/agent-harbor/fskit_mount`                                      |
 
 ### Daemon startup
 
@@ -197,7 +197,7 @@ just create-test-filesystems
 3. **Build** -- always rebuilds `agentfs-winfsp-host.exe` to pick up the
    latest code.
 4. **Backing directory** -- creates `<worktree>/tmp/agentfs-hostfs` as the
-   `hostfs` backing store root. This is the *backing store* directory, not the
+   `hostfs` backing store root. This is the _backing store_ directory, not the
    overlay; see [Backing store vs. overlay](#backing-store-vs-overlay).
 5. **Copy binary** -- copies the built exe to the backing directory so the
    running host process never locks the cargo output path, allowing future
@@ -246,16 +246,16 @@ workspace at snapshot time.
 
 ## Environment Variables
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `AGENTFS_FUSE_MOUNT_POINT` | Platform-specific via `DaemonPaths` | Override mount point for AgentFS |
-| `AH_ENABLE_AGENTFS_PROVIDER` | `0` | Set to `1` to enable the AgentFS snapshot provider |
-| `AH_TEST_FILESYSTEM_ROOT` | ZFS mount point if available | Override test filesystem root (for ZFS/Btrfs tests) |
-| `AH_FS_SNAPSHOTS_DAEMON_SOCKET` | Computed via `DaemonPaths` | Override daemon socket path |
-| `AH_WIN_TEST_DRIVE` | `T:` | Drive letter for WinFsp mount on Windows |
-| `AH_DEV_MODE` | `0` (set by nix dev shell) | Enable worktree-specific path isolation |
-| `AH_BTRFS_TEST_PATH` | `~/.cache/agent-harbor/btrfs_mount/test_subvol` | Override the Btrfs test subvolume path |
-| `E2E_SKIP_REAL_AGENTS` | unset | Set to `1` to restrict E2E matrix to MockAgent only |
+| Variable                        | Default                                         | Description                                         |
+| ------------------------------- | ----------------------------------------------- | --------------------------------------------------- |
+| `AGENTFS_FUSE_MOUNT_POINT`      | Platform-specific via `DaemonPaths`             | Override mount point for AgentFS                    |
+| `AH_ENABLE_AGENTFS_PROVIDER`    | `0`                                             | Set to `1` to enable the AgentFS snapshot provider  |
+| `AH_TEST_FILESYSTEM_ROOT`       | ZFS mount point if available                    | Override test filesystem root (for ZFS/Btrfs tests) |
+| `AH_FS_SNAPSHOTS_DAEMON_SOCKET` | Computed via `DaemonPaths`                      | Override daemon socket path                         |
+| `AH_WIN_TEST_DRIVE`             | `T:`                                            | Drive letter for WinFsp mount on Windows            |
+| `AH_DEV_MODE`                   | `0` (set by nix dev shell)                      | Enable worktree-specific path isolation             |
+| `AH_BTRFS_TEST_PATH`            | `~/.cache/agent-harbor/btrfs_mount/test_subvol` | Override the Btrfs test subvolume path              |
+| `E2E_SKIP_REAL_AGENTS`          | unset                                           | Set to `1` to restrict E2E matrix to MockAgent only |
 
 ## Cleanup
 
