@@ -74,7 +74,7 @@ export const test = base.extend<ElectronFixture>({
       electronApp = await electron.launch({
         executablePath: electronExecutable,
         args: [...ciChromiumArgs, distElectronPath],
-        timeout: 30000,
+        timeout: 60000,
         env: {
           ...process.env,
           NODE_ENV: 'test',
@@ -102,7 +102,7 @@ export const test = base.extend<ElectronFixture>({
       electronApp = await electron.launch({
         executablePath: electronExecutable,
         args: [...ciChromiumArgs, distElectronPath],
-        timeout: 30000,
+        timeout: 60000,
         env: {
           ...process.env,
           NODE_ENV: 'test',

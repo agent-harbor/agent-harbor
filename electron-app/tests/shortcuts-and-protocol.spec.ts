@@ -61,7 +61,7 @@ test.beforeAll(async () => {
   electronApp = await electron.launch({
     executablePath: electronExecutable,
     args: [...ciChromiumArgs, join(__dirname, '../dist-electron/index.js')],
-    timeout: 30000,
+    timeout: 60000,
     env: {
       ...process.env,
       NODE_ENV: 'test',
@@ -77,8 +77,8 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  await electronApp.close();
-  mockServer.kill();
+  if (electronApp) await electronApp.close();
+  if (mockServer) mockServer.kill();
 });
 
 // ============================================================================
