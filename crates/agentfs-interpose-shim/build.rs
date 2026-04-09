@@ -9,6 +9,15 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreServices");
     }
 
+    // On Linux, allow multiple definitions of stackable-hooks dispatch symbols.
+    // The hook! macro generates #[no_mangle] symbols (__STACKABLE_SHARED_close, etc.)
+    // and stackable-hooks' stub_dispatchers module defines stubs for the same functions.
+    // Both create identical dispatch infrastructure symbols. The release profile uses
+    // thin LTO which avoids this, but debug builds need the linker flag.
+    if std::env::var("TARGET").unwrap().contains("linux") {
+        println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
+    }
+
     // Enable the stackable_hooks_internal_export cfg so the hook! macro generates
     // complete hook implementations (shared state, attach, dispatch) rather than
     // just extern declarations. This is needed for any crate that defines hooks.
