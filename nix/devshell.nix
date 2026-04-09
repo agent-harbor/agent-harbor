@@ -44,6 +44,8 @@
         pythonEnv
         pythonUv
         pythonCompressionLibs
+        # From computer-use.nix
+        computerUseRuntimes
         # From tools.nix
         aiCodingAgents
         terminalTestTools
@@ -71,7 +73,8 @@
 
       # Common packages for all systems
       commonPackages =
-        aiCodingAgents
+        computerUseRuntimes
+        ++ aiCodingAgents
         ++ versionControlSystems
         ++ markdownTools
         ++ formattingTools

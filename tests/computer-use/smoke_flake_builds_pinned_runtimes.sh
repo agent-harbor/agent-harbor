@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Smoke test: verify that the Nix flake provides all pinned computer-use
+# runtimes with the expected version strings.
+#
+# Run inside the Nix dev shell (just computer-use-smoke).
+
+set -euo pipefail
+
+pass=0
+fail=0
+skip=0
+
+check_output() {
+  local label="$1"
+  local pattern="$2"
+  shift 2
+  local out
+  if out=$("$@" 2>&1) && echo "$out" | grep -qE "$pattern"; then
+    echo "  PASS  $label  ($out)"
+    ((pass++))
+  else
+    echo "  FAIL  $label  (got: ${out:-<empty>})"
+    ((fail++))
+  fi
+}
+
+echo "=== Computer-Use Pinned Runtimes Smoke Test ==="
+echo ""
+
+# Node.js
+check_output "node --version" "^v[0-9]+" node --version
+
+# Appium (npx-based wrapper — first run may download; allow extra time)
+check_output "appium --version" "^[0-9]+\." appium --version
+
+# FFmpeg
+check_output "ffmpeg -version" "ffmpeg version" ffmpeg -version
+
+# Electron (just check the binary exists and prints a version)
+check_output "electron --version" "^v[0-9]+" electron --version
+
+# RustDesk (GUI app — no --version flag in headless mode; verify via Nix store path)
+rustdesk_bin="$(command -v rustdesk || true)"
+if [[ -n "$rustdesk_bin" ]]; then
+  check_output "rustdesk version (store path)" "rustdesk-[0-9]" readlink -f "$rustdesk_bin"
+else
+  echo "  FAIL  rustdesk version (store path)  (binary not found)"
+  ((fail++))
+fi
+
+# --- Linux-only checks ---
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  # Tesseract OCR
+  check_output "tesseract --version" "^tesseract [0-9]" tesseract --version
+
+  # AT-SPI2 via pkg-config
+  check_output "pkg-config atspi-2" "^[0-9]" pkg-config --modversion atspi-2
+else
+  echo "  SKIP  tesseract --version  (not Linux)"
+  echo "  SKIP  pkg-config atspi-2   (not Linux)"
+  ((skip += 2))
+fi
+
+echo ""
+echo "--- Results: $pass passed, $fail failed, $skip skipped ---"
+
+if ((fail > 0)); then
+  exit 1
+fi

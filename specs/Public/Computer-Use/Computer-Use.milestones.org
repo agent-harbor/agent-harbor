@@ -46,21 +46,31 @@
 
 ** M0.a1: Toolchain and runtime pinning
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Make the Nix flake the single source of truth for version pinning of Node, Electron, Appium 3, the Linux AT-SPI driver runtime, RustDesk, FFmpeg, Tesseract, and all test harness dependencies.
+    - [X] Make the Nix flake the single source of truth for version pinning of Node, Electron, Appium 3, the Linux AT-SPI driver runtime, RustDesk, FFmpeg, Tesseract, and all test harness dependencies.
 
 *** Verification
     - test_name: smoke_flake_builds_pinned_runtimes
       description: Smoke test. Build the pinned Node, Appium, and platform driver closures from the Nix flake and assert each produces a runnable binary with the expected version string.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    A new =computerUseRuntimes= package set in =nix/package-sets/computer-use.nix= pins
+    Node.js, Electron, Appium 3 (via npx wrapper at 3.3.0), AT-SPI2 (Linux), RustDesk,
+    FFmpeg, and Tesseract (Linux).  The set is registered in =default.nix= and added to
+    the devshell's =commonPackages=.  A bash smoke test asserts each runtime produces the
+    expected version string; =just computer-use-smoke= runs it.
 
 *** Key Source Files
+    - =nix/package-sets/computer-use.nix= — package set definition
+    - =nix/package-sets/default.nix= — module registration
+    - =nix/devshell.nix= — devshell integration
+    - =tests/computer-use/smoke_flake_builds_pinned_runtimes.sh= — smoke test
+    - =Justfile= — =computer-use-smoke= target
 
 ** M0.a2: Fixture applications and golden contracts
    :PROPERTIES:

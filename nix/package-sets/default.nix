@@ -18,5 +18,6 @@
     ./rust-toolchain.nix
     ./python-env.nix
     ./tools.nix
+    ./computer-use.nix
   ];
 }

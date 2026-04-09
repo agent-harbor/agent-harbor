@@ -5443,6 +5443,10 @@ update-local-docs *args:
 query-docs pattern:
     scripts/local-docs/query-docsets "{{pattern}}"
 
+# Smoke test: verify Nix-pinned computer-use runtimes (Node, Appium, FFmpeg, etc.)
+computer-use-smoke:
+    tests/computer-use/smoke_flake_builds_pinned_runtimes.sh
+
 # Run the unified E2E test
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}

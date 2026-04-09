@@ -1,0 +1,50 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Computer-use runtime package set.
+#
+# This module pins all runtime dependencies needed by the Computer Use
+# automation feature.  The Nix flake is the single source of truth for
+# version pinning — downstream code reads versions from these packages
+# rather than maintaining its own version constants.
+#
+# Package sets defined here:
+# - computerUseRuntimes: Node, Electron, Appium 3, AT-SPI, RustDesk, FFmpeg, Tesseract
+
+{ ... }:
+{
+  perSystem =
+    {
+      pkgs,
+      ...
+    }:
+    let
+      inherit (pkgs.stdenv.hostPlatform) isLinux;
+
+      # Appium 3 — cross-platform desktop/mobile automation server.
+      # Not available in nixpkgs.  We pin the npm version and use npx
+      # to fetch and cache the package on first invocation, consistent
+      # with the jscpd pattern in tools.nix.
+      appium = pkgs.writeShellScriptBin "appium" ''
+        exec ${pkgs.nodejs}/bin/npx --yes appium@3.3.0 "$@"
+      '';
+    in
+    {
+      legacyPackages = {
+        # Computer-use pinned runtimes
+        # All version pins live here so the Nix flake is the single source of truth.
+        computerUseRuntimes = [
+          pkgs.nodejs # Node.js runtime (pinned by nixpkgs)
+          pkgs.electron # Electron shell (pinned by nixpkgs)
+          appium # Appium 3 automation server (3.3.0, via npx)
+          pkgs.ffmpeg-full # Video recording / streaming
+          pkgs.rustdesk # Remote desktop (pinned by nixpkgs)
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.at-spi2-core # AT-SPI2 accessibility bus (Linux)
+          pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
+          pkgs.tesseract # OCR engine (Linux)
+        ];
+      };
+    };
+}
