@@ -523,6 +523,37 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
 }
 
 // =============================================================================
+// HunkExpander Component
+// =============================================================================
+
+/**
+ * Expandable context separator between hunks.
+ * Shows a visual expand target indicating hidden context lines.
+ */
+function HunkExpander(_props: { hunkHeader: string }): JSX.Element {
+  return (
+    <div
+      class="flex items-center gap-2 px-3 py-1 text-[10px] text-gray-500 hover:text-cyan-400 hover:bg-cyan-400/5 cursor-pointer transition-colors group"
+      title="Expand to show more context lines"
+    >
+      <div class="flex-1 border-t border-dashed border-gray-700 group-hover:border-cyan-400/30" />
+      <span class="flex items-center gap-1 font-mono">
+        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M19 9l-7 7-7-7"
+          />
+        </svg>
+        Show more context
+      </span>
+      <div class="flex-1 border-t border-dashed border-gray-700 group-hover:border-cyan-400/30" />
+    </div>
+  );
+}
+
+// =============================================================================
 // DiffPlaceholder Component
 // =============================================================================
 
@@ -658,7 +689,16 @@ export const DiffViewer = (props: DiffViewerProps) => {
       aria-label="Diff content"
       aria-rowcount={totalLineCount()}
     >
-      <For each={linesToRender()}>{line => <DiffLine line={line} />}</For>
+      <For each={linesToRender()}>
+        {(line, index) => (
+          <>
+            <Show when={line.type === 'hunk' && index() > 0}>
+              <HunkExpander hunkHeader={line.content} />
+            </Show>
+            <DiffLine line={line} />
+          </>
+        )}
+      </For>
 
       {/* Sentinel and load more section for lazy loading */}
       <Show when={shouldLazyLoad() && hasMore()}>

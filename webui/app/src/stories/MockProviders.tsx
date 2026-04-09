@@ -42,6 +42,7 @@ const mockToastValue = {
 
 const [selectedSessionId, setSelectedSessionId] = createSignal<string | undefined>(undefined);
 const [statusFilter, setStatusFilter] = createSignal('');
+const [repoFilter, setRepoFilter] = createSignal('');
 const [keyboardSelectedIndex, setKeyboardSelectedIndex] = createSignal(-1);
 
 const mockSessionValue = {
@@ -53,6 +54,8 @@ const mockSessionValue = {
   statusFilter,
   setStatusFilter,
   statusOptions: STATUS_OPTIONS,
+  repoFilter,
+  setRepoFilter,
   requestSessionsRefresh: () => {},
   stopSession: async () => {},
   cancelSession: () => {},

@@ -3,13 +3,30 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createSignal, For } from 'solid-js';
+import { For } from 'solid-js';
 
 import { useSession } from '../../contexts/SessionContext';
 
 export const TaskFeedHeader = () => {
-  const { statusFilter, setStatusFilter, statusOptions } = useSession();
-  const [repoFilter, setRepoFilter] = createSignal('');
+  const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
+    useSession();
+
+  /** Extract unique repository names from all sessions for the filter dropdown. */
+  const repoOptions = () => {
+    const sessions = sessionsData().items ?? [];
+    const seen = new Set<string>();
+    const repos: { url: string; name: string }[] = [];
+    for (const session of sessions) {
+      const vcs = session.vcs as Record<string, unknown> | undefined;
+      const url = typeof vcs?.['repo_url'] === 'string' ? vcs['repo_url'] : '';
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        const name = url.split('/').pop()?.replace('.git', '') || url;
+        repos.push({ url, name });
+      }
+    }
+    return repos;
+  };
 
   return (
     <div class="flex items-center gap-4 border-b border-gray-800/60 px-4 py-2 text-xs">
@@ -28,6 +45,7 @@ export const TaskFeedHeader = () => {
             }}
           >
             <option value="">All</option>
+            <For each={repoOptions()}>{repo => <option value={repo.url}>{repo.name}</option>}</For>
           </select>
         </label>
 
