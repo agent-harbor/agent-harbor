@@ -28,7 +28,7 @@
   - Deterministic fixtures and mock-style contract tests are kept permanently alongside real end-to-end managed-image tests. Mocks are not removed when live tests become stable.
   - The milestone file is the single source of truth for milestone state. Narrative status documents must derive from this file, not duplicate state manually.
   - Session-creation probes (M0.c, M0.e) are a hard gate: do not proceed to dependent milestones until each probe has a clear pass/fail result and the spec is updated to reflect what actually works.
-  - Although the dependency graph allows Linux feature work to start before macOS/Windows probes complete, implementers should consider the cross-platform viability signal from M0.c/M0.e before investing deeply in platform-specific features that may need to change if session models prove unviable.
+  - Although the dependency graph allows Linux feature work (M2.*) to start before macOS/Windows probes complete, do not proceed past M2.d (Linux CLI/MCP parity) until M0.c and M0.e have clear pass/fail results and the spec is updated to reflect what actually works. Investing in cross-platform CLI/MCP surfaces before session models are proven risks rework.
 
 * Milestones
 
@@ -137,6 +137,7 @@
 
 *** Outstanding Tasks
     - [ ] If the private SkyLight API probe succeeds, wrap it in a version-gated helper binary and add CI jobs for every supported macOS version. Document the ABI risk and keep the public-API fallbacks.
+    - [ ] If the private SkyLight API probe fails, evaluate whether ARD virtual-display login is viable as the primary automated path. If ARD also proves unviable (e.g., requires MDM that cannot be scripted), evaluate Screen Sharing localhost as the next candidate.
     - [ ] If all automated approaches prove unviable, update the spec to require one-time manual Fast User Switching login and adjust all downstream milestones.
 
 ** M0.d: macOS managed-image viability and doctor
@@ -210,6 +211,9 @@
 *** Implementation Details
 
 *** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Freeze the `doctor --json` schema before implementing feature-specific CLI or MCP behavior. Feature milestones (M2+) must not ship public CLI/MCP surfaces until this schema is frozen.
 
 ** M1.a1: DesktopSession schema and unit validation
    :PROPERTIES:
@@ -660,12 +664,17 @@
    :END:
 
 *** Deliverables
-    - [ ] Route the macOS feature set through the long-lived `agent-harbor` Aqua session proven in M0.c/M0.d.
+    - [ ] Prove macOS isolated execution using the long-lived `agent-harbor` Aqua session on the managed executor image with `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>`.
+    - [ ] Route the macOS feature set through the proven isolated session.
     - [ ] Expose macOS isolated-session automation through the CLI and MCP server.
 
 *** Verification
     - test_name: e2e_macos_isolated_session_cli_and_mcp_contract_match
       description: Integration test. Launch the AppKit fixture in the macOS isolated executor session, fetch its tree through both the CLI and the MCP server, normalize both results, and assert they are identical. Construct by targeting the isolated session explicitly in both public entry points and comparing only the production payloads.
+      status: pending
+
+    - test_name: e2e_macos_managed_agent_session_rustdesk_click_roundtrip
+      description: Integration test. On the managed macOS executor image, launch the AppKit fixture into the long-lived `agent-harbor` Aqua session, connect through the RustDesk web client, click a known button, and assert the state change is visible through the isolated-session automation endpoint while the host control session remains unchanged. Construct by querying both the control session and the agent session after the remote click and asserting only the agent session changed.
       status: pending
 
     - test_name: e2e_macos_primary_control_session_is_not_perturbed
@@ -794,12 +803,17 @@
    :END:
 
 *** Deliverables
-    - [ ] Route Windows isolated mode through the persistent `agent-harbor` interactive session on the managed Pro/Enterprise/Server executor images.
+    - [ ] Prove Windows isolated execution using the managed interactive `agent-harbor` session and launching into `winsta0\default`.
+    - [ ] Route Windows isolated mode through the proven session on the managed Pro/Enterprise/Server executor images.
     - [ ] Expose isolated Windows automation through the CLI and MCP server.
 
 *** Verification
     - test_name: e2e_windows_isolated_session_cli_and_mcp_contract_match
       description: Integration test. Launch the WPF fixture in the Windows isolated executor session, fetch its tree through the CLI and the MCP server, normalize both responses, and assert equality. Construct by targeting the isolated session explicitly in both public entry points.
+      status: pending
+
+    - test_name: e2e_windows_managed_agent_session_rustdesk_click_roundtrip
+      description: Integration test. On the managed Windows executor image, launch the WPF fixture in the persistent `agent-harbor` interactive desktop, connect through the RustDesk web client, click a known button, and assert the resulting status text changes through the public desktop API. Construct by driving the real browser client against the self-hosted RustDesk server and validating the result with a follow-up accessibility read.
       status: pending
 
     - test_name: e2e_windows_current_user_desktop_is_unchanged_while_isolated_runs
