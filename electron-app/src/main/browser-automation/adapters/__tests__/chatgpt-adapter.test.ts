@@ -357,48 +357,88 @@ function generateAgentToggleScript(): string {
 }
 
 /**
- * Generate the Research Mode toggle button HTML.
- * The button uses aria-pressed to indicate whether Deep Research is enabled.
- * This is a Plus/Pro feature toggle.
+ * Generate the Deep Research composer-plus menu HTML.
+ *
+ * The real ChatGPT exposes deep research through a composer plus button
+ * (`[data-testid="composer-plus-btn"]`) which opens a popup containing
+ * `[role="menuitemradio"]` items. The "Deep research" item uses
+ * `aria-checked` to indicate its enabled state.
  *
  * @param enabled - Initial state of the toggle (true = enabled)
- * @returns HTML string for the research mode toggle button
+ * @returns HTML string for the composer-plus button and deep research menu
  */
 function generateResearchToggle(enabled: boolean): string {
   return `
-    <button
-      class="research-toggle${enabled ? ' active' : ''}"
-      aria-pressed="${enabled}"
-      aria-label="Toggle deep research"
-    >
-      Research
-    </button>
+    <div class="composer-tools" style="display:inline-block;position:relative;">
+      <button
+        data-testid="composer-plus-btn"
+        aria-haspopup="menu"
+        aria-expanded="false"
+        aria-label="Add files and more"
+        class="composer-btn"
+        style="padding:8px 16px;border:1px solid #ccc;border-radius:4px;cursor:pointer;"
+      >+</button>
+      <div class="composer-menu" role="menu" style="display:none;position:absolute;top:100%;left:0;background:white;border:1px solid #ccc;border-radius:4px;min-width:200px;z-index:1000;">
+        <div
+          role="menuitemradio"
+          aria-checked="${enabled}"
+          class="menu-item${enabled ? ' active' : ''}"
+          style="padding:8px 12px;cursor:pointer;"
+        >Deep research</div>
+      </div>
+    </div>
   `;
 }
 
 /**
- * Generate JavaScript for the Research Mode toggle interaction.
- * Handles clicking the toggle to enable/disable Deep Research.
+ * Generate JavaScript for the composer-plus menu and Deep Research toggle.
+ * Handles opening the menu and toggling the deep research menu item.
  */
 function generateResearchToggleScript(): string {
   return `
-      // Research mode toggle functionality
-      var researchToggleBtn = document.querySelector('.research-toggle');
+      // Composer plus button and deep research menu functionality
+      var composerPlusBtn = document.querySelector('[data-testid="composer-plus-btn"]');
+      var composerMenu = document.querySelector('.composer-menu');
+      var deepResearchItem = composerMenu ? composerMenu.querySelector('[role="menuitemradio"]') : null;
 
-      if (researchToggleBtn) {
-        researchToggleBtn.addEventListener('click', function(e) {
+      if (composerPlusBtn && composerMenu) {
+        composerPlusBtn.addEventListener('click', function(e) {
           e.preventDefault();
           e.stopPropagation();
 
-          // Toggle the aria-pressed state
-          var isPressed = researchToggleBtn.getAttribute('aria-pressed') === 'true';
-          researchToggleBtn.setAttribute('aria-pressed', isPressed ? 'false' : 'true');
+          var isExpanded = composerPlusBtn.getAttribute('aria-expanded') === 'true';
+          if (isExpanded) {
+            composerMenu.style.display = 'none';
+            composerPlusBtn.setAttribute('aria-expanded', 'false');
+          } else {
+            composerMenu.style.display = 'block';
+            composerPlusBtn.setAttribute('aria-expanded', 'true');
+          }
+        });
+      }
+
+      if (deepResearchItem) {
+        deepResearchItem.addEventListener('click', function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+
+          // Toggle the aria-checked state
+          var isChecked = deepResearchItem.getAttribute('aria-checked') === 'true';
+          deepResearchItem.setAttribute('aria-checked', isChecked ? 'false' : 'true');
 
           // Toggle the active class for visual feedback
-          if (isPressed) {
-            researchToggleBtn.classList.remove('active');
+          if (isChecked) {
+            deepResearchItem.classList.remove('active');
           } else {
-            researchToggleBtn.classList.add('active');
+            deepResearchItem.classList.add('active');
+          }
+
+          // Close the menu after selection
+          if (composerMenu) {
+            composerMenu.style.display = 'none';
+          }
+          if (composerPlusBtn) {
+            composerPlusBtn.setAttribute('aria-expanded', 'false');
           }
         });
       }
@@ -487,7 +527,7 @@ function chatGptPageHtml(config: ChatGptConfig): string {
   }
   <main>
     <div id="messages" data-testid="response-container"></div>
-    <textarea id="prompt-textarea" data-testid="prompt-textarea" placeholder="Message ChatGPT..."></textarea>
+    <div id="prompt-textarea" data-testid="prompt-textarea" role="textbox" aria-label="Chat with ChatGPT" contenteditable="true" style="min-height:24px;border:1px solid #ccc;padding:8px;border-radius:4px;"></div>
     <button id="send-button" data-testid="send-button" aria-label="Send">Send</button>
     <button id="stop-button" data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>
   </main>
@@ -514,7 +554,7 @@ function chatGptPageHtml(config: ChatGptConfig): string {
           var messagesContainer = document.getElementById('messages');
           if (messagesContainer) { messagesContainer.innerHTML = ''; }
           var promptTextarea = document.getElementById('prompt-textarea');
-          if (promptTextarea) { promptTextarea.value = ''; }
+          if (promptTextarea) { promptTextarea.textContent = ''; }
           window.history.pushState({}, '', '/chatgpt');
         });
       }
@@ -528,7 +568,7 @@ function chatGptPageHtml(config: ChatGptConfig): string {
       if (sendBtn && stopBtn && messagesContainer && promptTextarea) {
         sendBtn.addEventListener('click', function(e) {
           e.preventDefault();
-          var prompt = promptTextarea.value.trim();
+          var prompt = (promptTextarea.innerText || promptTextarea.textContent || '').trim();
           if (!prompt) return;
 
           stopRequested = false;
@@ -542,8 +582,8 @@ function chatGptPageHtml(config: ChatGptConfig): string {
           userMsg.textContent = prompt;
           messagesContainer.appendChild(userMsg);
 
-          // Clear input
-          promptTextarea.value = '';
+          // Clear input (contenteditable div)
+          promptTextarea.textContent = '';
 
           // Show stop button (streaming started)
           stopBtn.style.display = 'block';
@@ -705,7 +745,7 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
     <div id="messages" data-testid="response-container">
       ${messagesHtml}
     </div>
-    <textarea id="prompt-textarea" data-testid="prompt-textarea" placeholder="Message ChatGPT..."></textarea>
+    <div id="prompt-textarea" data-testid="prompt-textarea" role="textbox" aria-label="Chat with ChatGPT" contenteditable="true" style="min-height:24px;border:1px solid #ccc;padding:8px;border-radius:4px;"></div>
     <button id="send-button" data-testid="send-button" aria-label="Send">Send</button>
     <button id="stop-button" data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>
   </main>
@@ -732,7 +772,7 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
           var messagesContainer = document.getElementById('messages');
           if (messagesContainer) { messagesContainer.innerHTML = ''; }
           var promptTextarea = document.getElementById('prompt-textarea');
-          if (promptTextarea) { promptTextarea.value = ''; }
+          if (promptTextarea) { promptTextarea.textContent = ''; }
           var titleEl = document.querySelector('main h1');
           if (titleEl) { titleEl.textContent = 'New chat'; }
           window.history.pushState({}, '', '/chatgpt');
@@ -748,7 +788,7 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
       if (sendBtn && stopBtn && messagesContainer && promptTextarea) {
         sendBtn.addEventListener('click', function(e) {
           e.preventDefault();
-          var prompt = promptTextarea.value.trim();
+          var prompt = (promptTextarea.innerText || promptTextarea.textContent || '').trim();
           if (!prompt) return;
 
           stopRequested = false;
@@ -762,8 +802,8 @@ function chatGptChatPageHtml(config: ChatGptChatPageConfig): string {
           userMsg.textContent = prompt;
           messagesContainer.appendChild(userMsg);
 
-          // Clear input
-          promptTextarea.value = '';
+          // Clear input (contenteditable div)
+          promptTextarea.textContent = '';
 
           // Show stop button (streaming started)
           stopBtn.style.display = 'block';
@@ -1062,9 +1102,12 @@ test.describe('ChatGptAdapter - Properties', () => {
     expect(adapter.supports(ChatFeature.ChatExport)).toBe(true);
     expect(adapter.supports(ChatFeature.ChatSharing)).toBe(true);
 
-    // Features that should NOT be supported (Plus/Pro tier)
+    // DeepResearch is now a supported feature (available on Plus/Pro, but
+    // reported as supported since the adapter can drive it)
+    expect(adapter.supports(ChatFeature.DeepResearch)).toBe(true);
+
+    // Features that should NOT be supported (Plus/Pro tier, not yet implemented)
     expect(adapter.supports(ChatFeature.ExtendedThinking)).toBe(false);
-    expect(adapter.supports(ChatFeature.DeepResearch)).toBe(false);
     expect(adapter.supports(ChatFeature.AgentMode)).toBe(false);
     expect(adapter.supports(ChatFeature.CodeExecution)).toBe(false);
     expect(adapter.supports(ChatFeature.ImageGeneration)).toBe(false);
@@ -1077,7 +1120,8 @@ test.describe('ChatGptAdapter - Properties', () => {
     expect(features.has(ChatFeature.WebSearch)).toBe(true);
     expect(features.has(ChatFeature.FileUpload)).toBe(true);
     expect(features.has(ChatFeature.ModelSelection)).toBe(true);
-    expect(features.size).toBe(7);
+    expect(features.has(ChatFeature.DeepResearch)).toBe(true);
+    expect(features.size).toBe(8);
   });
 
   test('availableModels returns expected models', () => {
@@ -1119,8 +1163,11 @@ test.describe('ChatGptAdapter - Selectors', () => {
     const adapter = new ChatGptAdapter();
     const selector = adapter.inputSelector();
 
-    expect(selector.primary).toBe('[data-testid="prompt-textarea"]');
+    // Primary selector targets the ChatGPT contenteditable textbox
+    expect(selector.primary).toBe('[role="textbox"][aria-label*="Chat with ChatGPT"]');
     expect(selector.fallbacks.length).toBeGreaterThan(0);
+    // data-testid is available as a fallback
+    expect(selector.fallbacks).toContain('[data-testid="prompt-textarea"]');
   });
 
   test('submitSelector returns valid selector', () => {
@@ -1845,7 +1892,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     expect(inputAfter).not.toBeNull();
     if (inputAfter) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const value = await inputAfter.evaluate((el: any) => el.value);
+      const value = await inputAfter.evaluate((el: any) => el.textContent || el.value || '');
       expect(value).toBe('');
     }
   });
@@ -3374,78 +3421,103 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     );
   });
 
-  test('research toggle button has correct aria-pressed attribute when enabled', async () => {
+  test('deep research menu item has correct aria-checked attribute when enabled', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const researchToggle = await page.$('button:has-text("Research")');
-    expect(researchToggle).not.toBeNull();
+    // Open the composer plus menu to reveal the deep research item
+    const composerBtn = await page.$('[data-testid="composer-plus-btn"]');
+    expect(composerBtn).not.toBeNull();
+    await composerBtn!.click();
 
-    const ariaPressed = await researchToggle!.getAttribute('aria-pressed');
-    expect(ariaPressed).toBe('true');
+    const researchItem = await page.$('[role="menuitemradio"]:has-text("Deep research")');
+    expect(researchItem).not.toBeNull();
+
+    const ariaChecked = await researchItem!.getAttribute('aria-checked');
+    expect(ariaChecked).toBe('true');
   });
 
-  test('research toggle button has correct aria-pressed attribute when disabled', async () => {
+  test('deep research menu item has correct aria-checked attribute when disabled', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const researchToggle = await page.$('button:has-text("Research")');
-    expect(researchToggle).not.toBeNull();
+    // Open the composer plus menu
+    const composerBtn = await page.$('[data-testid="composer-plus-btn"]');
+    expect(composerBtn).not.toBeNull();
+    await composerBtn!.click();
 
-    const ariaPressed = await researchToggle!.getAttribute('aria-pressed');
-    expect(ariaPressed).toBe('false');
+    const researchItem = await page.$('[role="menuitemradio"]:has-text("Deep research")');
+    expect(researchItem).not.toBeNull();
+
+    const ariaChecked = await researchItem!.getAttribute('aria-checked');
+    expect(ariaChecked).toBe('false');
   });
 
-  test('clicking research toggle updates aria-pressed attribute', async () => {
+  test('clicking deep research menu item toggles aria-checked attribute', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const researchToggle = await page.$('button:has-text("Research")');
-    expect(researchToggle).not.toBeNull();
+    // Open the composer plus menu
+    const composerBtn = await page.$('[data-testid="composer-plus-btn"]');
+    expect(composerBtn).not.toBeNull();
+    await composerBtn!.click();
+
+    const researchItem = await page.$('[role="menuitemradio"]:has-text("Deep research")');
+    expect(researchItem).not.toBeNull();
 
     // Initial state
-    expect(await researchToggle!.getAttribute('aria-pressed')).toBe('false');
+    expect(await researchItem!.getAttribute('aria-checked')).toBe('false');
 
     // Click to enable
-    await researchToggle!.click();
-    expect(await researchToggle!.getAttribute('aria-pressed')).toBe('true');
+    await researchItem!.click();
+    expect(await researchItem!.getAttribute('aria-checked')).toBe('true');
 
-    // Click to disable
-    await researchToggle!.click();
-    expect(await researchToggle!.getAttribute('aria-pressed')).toBe('false');
+    // Re-open menu (it closes after selection) and click to disable
+    await composerBtn!.click();
+    const researchItemAgain = await page.$('[role="menuitemradio"]:has-text("Deep research")');
+    await researchItemAgain!.click();
+    expect(await researchItemAgain!.getAttribute('aria-checked')).toBe('false');
   });
 
-  test('research toggle has active class when enabled', async () => {
+  test('deep research menu item has active class when enabled', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const researchToggle = await page.$('button:has-text("Research")');
-    expect(researchToggle).not.toBeNull();
+    // Open the composer plus menu
+    const composerBtn = await page.$('[data-testid="composer-plus-btn"]');
+    await composerBtn!.click();
 
-    const classList = await researchToggle!.evaluate(el => Array.from(el.classList));
+    const researchItem = await page.$('[role="menuitemradio"]:has-text("Deep research")');
+    expect(researchItem).not.toBeNull();
+
+    const classList = await researchItem!.evaluate(el => Array.from(el.classList));
     expect(classList).toContain('active');
   });
 
-  test('research toggle does not have active class when disabled', async () => {
+  test('deep research menu item does not have active class when disabled', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const researchToggle = await page.$('button:has-text("Research")');
-    expect(researchToggle).not.toBeNull();
+    // Open the composer plus menu
+    const composerBtn = await page.$('[data-testid="composer-plus-btn"]');
+    await composerBtn!.click();
 
-    const classList = await researchToggle!.evaluate(el => Array.from(el.classList));
+    const researchItem = await page.$('[role="menuitemradio"]:has-text("Deep research")');
+    expect(researchItem).not.toBeNull();
+
+    const classList = await researchItem!.evaluate(el => Array.from(el.classList));
     expect(classList).not.toContain('active');
   });
 
-  test('research toggle button has correct aria-label', async () => {
+  test('composer plus button has correct aria-haspopup attribute', async () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const researchToggle = await page.$('button:has-text("Research")');
-    expect(researchToggle).not.toBeNull();
+    const composerBtn = await page.$('[data-testid="composer-plus-btn"]');
+    expect(composerBtn).not.toBeNull();
 
-    const ariaLabel = await researchToggle!.getAttribute('aria-label');
-    expect(ariaLabel).toBe('Toggle deep research');
+    const ariaHaspopup = await composerBtn!.getAttribute('aria-haspopup');
+    expect(ariaHaspopup).toBe('menu');
   });
 
   test('startDeepResearch yields research_plan_created event', async () => {

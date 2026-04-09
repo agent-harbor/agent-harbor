@@ -41,9 +41,13 @@ this design and complete all milestones with their associated automated tests.
 import { selector, Selector } from '../selector';
 
 export const chatGptSelectors = {
-  input: selector('[data-testid="prompt-textarea"]')
+  input: selector('[role="textbox"][aria-label*="Chat with ChatGPT"]')
+    .withFallback('[data-testid="prompt-textarea"]')
     .withFallback('#prompt-textarea')
+    .withFallback('[role="textbox"][aria-label*="Ask"]')
+    .withFallback('textarea[placeholder*="Ask anything"]')
     .withFallback('textarea[placeholder*="Message"]')
+    .withFallback('[contenteditable="true"][role="textbox"]')
     .withDescription('Main prompt input textarea'),
 
   submit: selector('[data-testid="send-button"]')
@@ -126,9 +130,13 @@ export const chatGptFeatureSelectors = {
   modelSelectorButton: '[data-testid="model-switcher-dropdown-button"]',
   modelOptionPrefix: '[data-testid="model-option-"]',
 
+  // Composer tools menu
+  composerPlusButton: '[data-testid="composer-plus-btn"]',
+
   // Mode toggles
   searchToggle: 'button:has-text("Search")',
-  researchToggle: 'button:has-text("Research")',
+  researchToggle: '[role="menuitemradio"]:has-text("Deep research")',
+  researchSidebarLink: 'a[href="/deep-research"]',
   agentToggle: 'button:has-text("Agent")',
   canvasButton: 'button:has-text("Canvas")',
 
@@ -178,19 +186,13 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
   private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
     ChatFeature.WebSearch,
+    ChatFeature.DeepResearch,
     ChatFeature.FileUpload,
     ChatFeature.VoiceInput,
     ChatFeature.ModelSelection,
     ChatFeature.ChatHistory,
     ChatFeature.ChatExport,
     ChatFeature.ChatSharing,
-    // Plus/Pro features - detected dynamically
-    // ChatFeature.ExtendedThinking,
-    // ChatFeature.DeepResearch,
-    // ChatFeature.AgentMode,
-    // ChatFeature.CodeExecution,
-    // ChatFeature.ImageGeneration,
-    // ChatFeature.Canvas,
   ]);
 
   supports(feature: ChatFeature): boolean {

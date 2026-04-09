@@ -59,9 +59,10 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   readonly primaryUrl = 'https://chatgpt.com';
 
   /**
-   * Features supported by ChatGPT on free tier.
-   * Additional features (ExtendedThinking, DeepResearch, AgentMode, etc.)
-   * are available on Plus/Pro tiers and detected dynamically.
+   * Features supported by the ChatGPT adapter.
+   * Includes DeepResearch which requires Plus/Pro but is fully implemented.
+   * Additional features (ExtendedThinking, AgentMode, etc.)
+   * are available on Plus/Pro tiers but not yet implemented.
    */
   private static readonly SUPPORTED_FEATURES = new Set<ChatFeature>([
     ChatFeature.WebSearch,
