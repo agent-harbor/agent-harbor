@@ -299,6 +299,12 @@ async fn main() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::RunScript(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Launch(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::ListApps(ref args) => {
+                        args.clone().run().await
+                    }
                 }
             }
         },

@@ -1,0 +1,597 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Shared request model for desktop automation.
+//!
+//! [`DesktopRequest`] is the single enum through which both the CLI
+//! (`ah use desktop <subcommand>`) and the MCP server dispatch desktop
+//! operations.  Having one canonical request type guarantees that the
+//! two entry points always accept the same parameters and produce the
+//! same results.
+
+use serde::{Deserialize, Serialize};
+
+/// A desktop automation request.
+///
+/// Both CLI subcommands and MCP tool calls are converted into this enum
+/// before being dispatched to the platform-specific substrate.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "command", rename_all = "camelCase")]
+pub enum DesktopRequest {
+    /// Return the accessibility tree (`desktop_get_tree`).
+    GetTree {
+        /// Target application name (optional, defaults to entire desktop).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        /// Maximum tree depth.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_depth: Option<u32>,
+    },
+
+    /// Find elements matching role, name, or state filters (`desktop_find_elements`).
+    FindElements {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
+
+    /// Get details about a specific element by path (`desktop_get_element`).
+    GetElement {
+        /// Element path (e.g., "/app/frame/button[0]").
+        path: String,
+    },
+
+    /// Get text content of an element (`desktop_get_text`).
+    GetText {
+        /// Element path.
+        path: String,
+    },
+
+    /// Invoke an accessibility action on an element (`desktop_do_action`).
+    DoAction {
+        /// Element path.
+        path: String,
+        /// Action to invoke (click, activate, set_value, etc.).
+        action: String,
+        /// Optional value for actions that need one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
+
+    /// Set keyboard focus to an element (`desktop_focus`).
+    Focus {
+        /// Element path.
+        path: String,
+    },
+
+    /// Type text at current focus (`desktop_type`).
+    Type {
+        /// Text to type.
+        text: String,
+    },
+
+    /// Press a key combination (`desktop_key`).
+    Key {
+        /// Key combination (e.g., "ctrl+s", "Return").
+        key: String,
+    },
+
+    /// Click at screen coordinates (`desktop_click`).
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        button: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        modifiers: Option<String>,
+    },
+
+    /// Scroll at screen coordinates (`desktop_scroll`).
+    Scroll {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+        /// Scroll direction: "up", "down", "left", "right".
+        direction: String,
+        /// Scroll amount in pixels.
+        amount: u32,
+    },
+
+    /// Drag from one coordinate to another (`desktop_drag`).
+    Drag {
+        /// Start coordinates `[x, y]`.
+        from: [f64; 2],
+        /// End coordinates `[x, y]`.
+        to: [f64; 2],
+    },
+
+    /// Execute a desktop automation script (`desktop_run_script`).
+    RunScript {
+        /// Script source code.
+        script: String,
+    },
+
+    /// Launch an app and wait for it in the tree (`desktop_launch`).
+    Launch {
+        /// Command to execute.
+        program: String,
+        /// Optional arguments.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        args: Option<Vec<String>>,
+    },
+
+    /// List running apps with accessibility status (`desktop_list_apps`).
+    ListApps,
+
+    /// Wait for a condition to be met (`desktop_wait`).
+    Wait {
+        /// Condition string (e.g., "role:button,name:Save").
+        condition: String,
+        /// Timeout in seconds.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout: Option<u64>,
+    },
+
+    /// Take a screenshot (placeholder for M2.e).
+    Screenshot {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<[f64; 4]>,
+    },
+
+    /// Run OCR on a region (placeholder for M2.f).
+    Ocr {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<[f64; 4]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
+}
+
+impl DesktopRequest {
+    /// Returns the MCP tool name for this request variant.
+    pub fn mcp_tool_name(&self) -> &'static str {
+        match self {
+            Self::GetTree { .. } => "desktop_get_tree",
+            Self::FindElements { .. } => "desktop_find_elements",
+            Self::GetElement { .. } => "desktop_get_element",
+            Self::GetText { .. } => "desktop_get_text",
+            Self::DoAction { .. } => "desktop_do_action",
+            Self::Focus { .. } => "desktop_focus",
+            Self::Type { .. } => "desktop_type",
+            Self::Key { .. } => "desktop_key",
+            Self::Click { .. } => "desktop_click",
+            Self::Scroll { .. } => "desktop_scroll",
+            Self::Drag { .. } => "desktop_drag",
+            Self::RunScript { .. } => "desktop_run_script",
+            Self::Launch { .. } => "desktop_launch",
+            Self::ListApps => "desktop_list_apps",
+            Self::Wait { .. } => "desktop_wait",
+            Self::Screenshot { .. } => "desktop_screenshot",
+            Self::Ocr { .. } => "desktop_ocr",
+        }
+    }
+
+    /// Returns the CLI subcommand equivalent for this request.
+    pub fn cli_equivalent(&self) -> String {
+        match self {
+            Self::GetTree { app, max_depth } => {
+                let mut cmd = "ah use desktop tree --json".to_string();
+                if let Some(a) = app {
+                    cmd.push_str(&format!(" --app {}", a));
+                }
+                if let Some(d) = max_depth {
+                    cmd.push_str(&format!(" --max-depth {}", d));
+                }
+                cmd
+            }
+            Self::FindElements {
+                role,
+                name,
+                state,
+                app,
+            } => {
+                let mut cmd = "ah use desktop find --json".to_string();
+                if let Some(r) = role {
+                    cmd.push_str(&format!(" --role {}", r));
+                }
+                if let Some(n) = name {
+                    cmd.push_str(&format!(" --name {}", n));
+                }
+                if let Some(s) = state {
+                    cmd.push_str(&format!(" --state {}", s));
+                }
+                if let Some(a) = app {
+                    cmd.push_str(&format!(" --app {}", a));
+                }
+                cmd
+            }
+            Self::GetElement { path } => format!("ah use desktop element {} --json", path),
+            Self::GetText { path } => format!("ah use desktop text {}", path),
+            Self::DoAction {
+                path,
+                action,
+                value,
+            } => {
+                let mut cmd = format!("ah use desktop action {} {} --json", path, action);
+                if let Some(v) = value {
+                    cmd.push_str(&format!(" --value {}", v));
+                }
+                cmd
+            }
+            Self::Focus { path } => format!("ah use desktop focus {} --json", path),
+            Self::Type { text } => format!("ah use desktop type {} --json", text),
+            Self::Key { key } => format!("ah use desktop key {} --json", key),
+            Self::Click { x, y, .. } => format!("ah use desktop click {} {} --json", x, y),
+            Self::Scroll {
+                direction, amount, ..
+            } => {
+                format!(
+                    "ah use desktop scroll --direction {} --amount {} --json",
+                    direction, amount
+                )
+            }
+            Self::Drag { from, to } => format!(
+                "ah use desktop drag --from {},{} --to {},{} --json",
+                from[0], from[1], to[0], to[1]
+            ),
+            Self::RunScript { .. } => "ah use desktop run-script --json".to_string(),
+            Self::Launch { program, args } => {
+                let mut cmd = format!("ah use desktop launch {}", program);
+                if let Some(a) = args {
+                    for arg in a {
+                        cmd.push(' ');
+                        cmd.push_str(arg);
+                    }
+                }
+                cmd
+            }
+            Self::ListApps => "ah use desktop list-apps --json".to_string(),
+            Self::Wait {
+                condition, timeout, ..
+            } => {
+                let mut cmd = format!("ah use desktop wait {} --json", condition);
+                if let Some(t) = timeout {
+                    cmd.push_str(&format!(" --timeout {}", t));
+                }
+                cmd
+            }
+            Self::Screenshot { .. } => "ah use desktop screenshot --json".to_string(),
+            Self::Ocr { .. } => "ah use desktop ocr --json".to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_desktop_request_serialization_roundtrip() {
+        let requests = vec![
+            DesktopRequest::GetTree {
+                app: Some("Firefox".into()),
+                max_depth: Some(5),
+            },
+            DesktopRequest::FindElements {
+                role: Some("push button".into()),
+                name: Some("Submit".into()),
+                state: None,
+                app: None,
+            },
+            DesktopRequest::GetElement {
+                path: "/app/frame[0]/button[0]".into(),
+            },
+            DesktopRequest::GetText {
+                path: "/app/frame[0]/text[0]".into(),
+            },
+            DesktopRequest::DoAction {
+                path: "/app/frame[0]/button[0]".into(),
+                action: "click".into(),
+                value: None,
+            },
+            DesktopRequest::Focus {
+                path: "/app/frame[0]/text[0]".into(),
+            },
+            DesktopRequest::Type {
+                text: "hello world".into(),
+            },
+            DesktopRequest::Key {
+                key: "ctrl+s".into(),
+            },
+            DesktopRequest::Click {
+                x: 100.0,
+                y: 200.0,
+                button: Some("left".into()),
+                modifiers: None,
+            },
+            DesktopRequest::Scroll {
+                x: Some(50.0),
+                y: Some(100.0),
+                direction: "down".into(),
+                amount: 120,
+            },
+            DesktopRequest::Drag {
+                from: [10.0, 20.0],
+                to: [300.0, 400.0],
+            },
+            DesktopRequest::RunScript {
+                script: "return await desktop.getTree();".into(),
+            },
+            DesktopRequest::Launch {
+                program: "firefox".into(),
+                args: Some(vec!["--new-window".into()]),
+            },
+            DesktopRequest::ListApps,
+            DesktopRequest::Wait {
+                condition: "role:button,name:OK".into(),
+                timeout: Some(30),
+            },
+            DesktopRequest::Screenshot {
+                app: None,
+                region: Some([0.0, 0.0, 1920.0, 1080.0]),
+            },
+            DesktopRequest::Ocr {
+                region: None,
+                app: Some("Firefox".into()),
+            },
+        ];
+
+        for req in &requests {
+            let json = serde_json::to_string(req).expect("serialization should succeed");
+            let deserialized: DesktopRequest =
+                serde_json::from_str(&json).expect("deserialization should succeed");
+            assert_eq!(
+                req,
+                &deserialized,
+                "round-trip failed for {:?}",
+                req.mcp_tool_name()
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_tool_names_are_unique() {
+        let requests = vec![
+            DesktopRequest::GetTree {
+                app: None,
+                max_depth: None,
+            },
+            DesktopRequest::FindElements {
+                role: None,
+                name: None,
+                state: None,
+                app: None,
+            },
+            DesktopRequest::GetElement {
+                path: String::new(),
+            },
+            DesktopRequest::GetText {
+                path: String::new(),
+            },
+            DesktopRequest::DoAction {
+                path: String::new(),
+                action: String::new(),
+                value: None,
+            },
+            DesktopRequest::Focus {
+                path: String::new(),
+            },
+            DesktopRequest::Type {
+                text: String::new(),
+            },
+            DesktopRequest::Key { key: String::new() },
+            DesktopRequest::Click {
+                x: 0.0,
+                y: 0.0,
+                button: None,
+                modifiers: None,
+            },
+            DesktopRequest::Scroll {
+                x: None,
+                y: None,
+                direction: String::new(),
+                amount: 0,
+            },
+            DesktopRequest::Drag {
+                from: [0.0, 0.0],
+                to: [0.0, 0.0],
+            },
+            DesktopRequest::RunScript {
+                script: String::new(),
+            },
+            DesktopRequest::Launch {
+                program: String::new(),
+                args: None,
+            },
+            DesktopRequest::ListApps,
+            DesktopRequest::Wait {
+                condition: String::new(),
+                timeout: None,
+            },
+            DesktopRequest::Screenshot {
+                app: None,
+                region: None,
+            },
+            DesktopRequest::Ocr {
+                region: None,
+                app: None,
+            },
+        ];
+
+        let names: Vec<&str> = requests.iter().map(|r| r.mcp_tool_name()).collect();
+        let mut unique = names.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            names.len(),
+            unique.len(),
+            "MCP tool names must be unique, got: {:?}",
+            names
+        );
+    }
+
+    #[test]
+    fn test_cli_equivalent_contains_subcommand() {
+        let req = DesktopRequest::GetTree {
+            app: Some("Firefox".into()),
+            max_depth: Some(5),
+        };
+        let cli = req.cli_equivalent();
+        assert!(cli.contains("tree"));
+        assert!(cli.contains("--json"));
+        assert!(cli.contains("--app Firefox"));
+        assert!(cli.contains("--max-depth 5"));
+    }
+
+    #[test]
+    fn test_camel_case_tag_in_json() {
+        let req = DesktopRequest::GetTree {
+            app: None,
+            max_depth: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(
+            json.contains("\"command\":\"getTree\""),
+            "expected camelCase tag, got: {}",
+            json
+        );
+    }
+
+    #[test]
+    fn test_deserialization_from_mcp_input() {
+        // Simulate what an MCP tool call would send.
+        let json = r#"{"command":"click","x":150.5,"y":200.0}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        match req {
+            DesktopRequest::Click {
+                x,
+                y,
+                button,
+                modifiers,
+            } => {
+                assert!((x - 150.5).abs() < f64::EPSILON);
+                assert!((y - 200.0).abs() < f64::EPSILON);
+                assert!(button.is_none());
+                assert!(modifiers.is_none());
+            }
+            _ => panic!("expected Click variant"),
+        }
+    }
+
+    #[test]
+    fn test_list_apps_no_fields() {
+        let json = r#"{"command":"listApps"}"#;
+        let req: DesktopRequest = serde_json::from_str(json).unwrap();
+        assert!(matches!(req, DesktopRequest::ListApps));
+    }
+
+    /// Verify all 17 spec tools are represented.
+    #[test]
+    fn test_all_spec_tools_present() {
+        let expected_tools = [
+            "desktop_get_tree",
+            "desktop_find_elements",
+            "desktop_get_element",
+            "desktop_do_action",
+            "desktop_get_text",
+            "desktop_focus",
+            "desktop_type",
+            "desktop_key",
+            "desktop_click",
+            "desktop_scroll",
+            "desktop_drag",
+            "desktop_run_script",
+            "desktop_screenshot",
+            "desktop_ocr",
+            "desktop_launch",
+            "desktop_list_apps",
+            "desktop_wait",
+        ];
+
+        // Build one request per variant and collect tool names.
+        let requests = vec![
+            DesktopRequest::GetTree {
+                app: None,
+                max_depth: None,
+            },
+            DesktopRequest::FindElements {
+                role: None,
+                name: None,
+                state: None,
+                app: None,
+            },
+            DesktopRequest::GetElement {
+                path: String::new(),
+            },
+            DesktopRequest::GetText {
+                path: String::new(),
+            },
+            DesktopRequest::DoAction {
+                path: String::new(),
+                action: String::new(),
+                value: None,
+            },
+            DesktopRequest::Focus {
+                path: String::new(),
+            },
+            DesktopRequest::Type {
+                text: String::new(),
+            },
+            DesktopRequest::Key { key: String::new() },
+            DesktopRequest::Click {
+                x: 0.0,
+                y: 0.0,
+                button: None,
+                modifiers: None,
+            },
+            DesktopRequest::Scroll {
+                x: None,
+                y: None,
+                direction: String::new(),
+                amount: 0,
+            },
+            DesktopRequest::Drag {
+                from: [0.0, 0.0],
+                to: [0.0, 0.0],
+            },
+            DesktopRequest::RunScript {
+                script: String::new(),
+            },
+            DesktopRequest::Launch {
+                program: String::new(),
+                args: None,
+            },
+            DesktopRequest::ListApps,
+            DesktopRequest::Wait {
+                condition: String::new(),
+                timeout: None,
+            },
+            DesktopRequest::Screenshot {
+                app: None,
+                region: None,
+            },
+            DesktopRequest::Ocr {
+                region: None,
+                app: None,
+            },
+        ];
+
+        let actual_names: Vec<&str> = requests.iter().map(|r| r.mcp_tool_name()).collect();
+
+        for tool in &expected_tools {
+            assert!(actual_names.contains(tool), "missing spec tool: {}", tool);
+        }
+    }
+}

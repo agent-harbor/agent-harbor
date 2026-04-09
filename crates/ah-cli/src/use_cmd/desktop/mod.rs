@@ -5,9 +5,11 @@
 
 pub mod actions;
 pub mod appium_manager;
+pub mod convenience;
 pub mod doctor;
 pub mod elements;
 pub mod linux_substrate;
+pub mod mcp_tools;
 pub mod pointer;
 pub mod rustdesk_provider;
 pub mod script_runner;
@@ -52,4 +54,8 @@ pub enum DesktopCommands {
     Drag(pointer::DragArgs),
     /// Execute a desktop automation script (JS/TS)
     RunScript(script_runner::RunScriptArgs),
+    /// Launch an application and wait for it to appear in the accessibility tree
+    Launch(convenience::LaunchArgs),
+    /// List running applications with their accessibility status
+    ListApps(convenience::ListAppsArgs),
 }

@@ -1,0 +1,618 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! MCP tool definitions for desktop automation.
+//!
+//! Each tool maps to a [`DesktopRequest`] variant.  The schema objects are
+//! suitable for inclusion in an MCP `tools/list` response.
+
+use ah_domain_types::desktop_requests::DesktopRequest;
+use serde::{Deserialize, Serialize};
+
+/// An MCP tool definition with JSON Schema input.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// Returns the full list of desktop MCP tool definitions.
+pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
+    vec![
+        McpToolDef {
+            name: "desktop_get_tree".into(),
+            description: "Return the accessibility tree for the desktop or a specific application."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target application name" },
+                    "max_depth": { "type": "integer", "description": "Maximum tree depth (default: 10)" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_find_elements".into(),
+            description: "Find accessibility elements matching role, name, or state filters."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "role": { "type": "string", "description": "Filter by accessibility role" },
+                    "name": { "type": "string", "description": "Filter by name (substring match)" },
+                    "state": { "type": "string", "description": "Filter by state (e.g. enabled, focused)" },
+                    "app": { "type": "string", "description": "Target application name" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_get_element".into(),
+            description: "Get details about a specific element by its path.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Element path (e.g., /app/frame/button[0])" }
+                },
+                "required": ["path"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_get_text".into(),
+            description: "Get the text content of an element.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Element path" }
+                },
+                "required": ["path"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_do_action".into(),
+            description:
+                "Invoke an accessibility action on an element (click, activate, set_value).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Element path" },
+                    "action": { "type": "string", "description": "Action name (click, activate, set_value)" },
+                    "value": { "type": "string", "description": "Optional value for set_value action" }
+                },
+                "required": ["path", "action"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_focus".into(),
+            description: "Set keyboard focus to an element.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Element path" }
+                },
+                "required": ["path"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_type".into(),
+            description: "Type text at the current keyboard focus.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Text to type" }
+                },
+                "required": ["text"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_key".into(),
+            description: "Press a key combination (e.g., ctrl+s, Return, alt+F4).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Key combination" }
+                },
+                "required": ["key"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_click".into(),
+            description: "Click at screen coordinates.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "X coordinate" },
+                    "y": { "type": "number", "description": "Y coordinate" },
+                    "button": { "type": "string", "description": "Mouse button (left, right, middle, double)" },
+                    "modifiers": { "type": "string", "description": "Modifier keys (e.g., ctrl+shift)" }
+                },
+                "required": ["x", "y"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_scroll".into(),
+            description: "Scroll at screen coordinates.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "X coordinate for scroll origin" },
+                    "y": { "type": "number", "description": "Y coordinate for scroll origin" },
+                    "direction": { "type": "string", "description": "Scroll direction (up, down, left, right)" },
+                    "amount": { "type": "integer", "description": "Scroll amount in pixels (default: 120)" }
+                },
+                "required": ["direction", "amount"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_drag".into(),
+            description: "Drag from one coordinate to another.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Start coordinates [x, y]"
+                    },
+                    "to": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "End coordinates [x, y]"
+                    }
+                },
+                "required": ["from", "to"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_run_script".into(),
+            description: "Execute a JS/TS desktop automation script with the desktop API.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "Script source code" }
+                },
+                "required": ["script"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_launch".into(),
+            description:
+                "Launch an application and wait for it to appear in the accessibility tree.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Command to execute" },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional command arguments"
+                    }
+                },
+                "required": ["command"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_list_apps".into(),
+            description: "List running applications with their accessibility status.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        McpToolDef {
+            name: "desktop_wait".into(),
+            description:
+                "Wait for a condition to be met in the accessibility tree (polls until match)."
+                    .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "condition": { "type": "string", "description": "Condition string (e.g., role:button,name:Save)" },
+                    "timeout": { "type": "integer", "description": "Timeout in seconds (default: 10)" }
+                },
+                "required": ["condition"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_screenshot".into(),
+            description:
+                "Take a screenshot of the desktop or a specific application (placeholder).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target application name" },
+                    "region": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Region [x, y, width, height]"
+                    }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_ocr".into(),
+            description: "Run OCR on the screen or a region (placeholder).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "region": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Region [x, y, width, height]"
+                    },
+                    "app": { "type": "string", "description": "Target application name" }
+                }
+            }),
+        },
+    ]
+}
+
+/// Convert MCP tool input JSON to a [`DesktopRequest`].
+///
+/// The `tool_name` is the MCP tool name (e.g., `"desktop_get_tree"`),
+/// and `input` is the JSON object passed by the MCP client.
+pub fn mcp_input_to_request(
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> Result<DesktopRequest, String> {
+    match tool_name {
+        "desktop_get_tree" => Ok(DesktopRequest::GetTree {
+            app: input["app"].as_str().map(|s| s.to_string()),
+            max_depth: input["max_depth"].as_u64().map(|n| n as u32),
+        }),
+        "desktop_find_elements" => Ok(DesktopRequest::FindElements {
+            role: input["role"].as_str().map(|s| s.to_string()),
+            name: input["name"].as_str().map(|s| s.to_string()),
+            state: input["state"].as_str().map(|s| s.to_string()),
+            app: input["app"].as_str().map(|s| s.to_string()),
+        }),
+        "desktop_get_element" => {
+            let path = input["path"].as_str().ok_or("missing required field: path")?;
+            Ok(DesktopRequest::GetElement {
+                path: path.to_string(),
+            })
+        }
+        "desktop_get_text" => {
+            let path = input["path"].as_str().ok_or("missing required field: path")?;
+            Ok(DesktopRequest::GetText {
+                path: path.to_string(),
+            })
+        }
+        "desktop_do_action" => {
+            let path = input["path"].as_str().ok_or("missing required field: path")?;
+            let action = input["action"].as_str().ok_or("missing required field: action")?;
+            Ok(DesktopRequest::DoAction {
+                path: path.to_string(),
+                action: action.to_string(),
+                value: input["value"].as_str().map(|s| s.to_string()),
+            })
+        }
+        "desktop_focus" => {
+            let path = input["path"].as_str().ok_or("missing required field: path")?;
+            Ok(DesktopRequest::Focus {
+                path: path.to_string(),
+            })
+        }
+        "desktop_type" => {
+            let text = input["text"].as_str().ok_or("missing required field: text")?;
+            Ok(DesktopRequest::Type {
+                text: text.to_string(),
+            })
+        }
+        "desktop_key" => {
+            let key = input["key"].as_str().ok_or("missing required field: key")?;
+            Ok(DesktopRequest::Key {
+                key: key.to_string(),
+            })
+        }
+        "desktop_click" => {
+            let x = input["x"].as_f64().ok_or("missing required field: x")?;
+            let y = input["y"].as_f64().ok_or("missing required field: y")?;
+            Ok(DesktopRequest::Click {
+                x,
+                y,
+                button: input["button"].as_str().map(|s| s.to_string()),
+                modifiers: input["modifiers"].as_str().map(|s| s.to_string()),
+            })
+        }
+        "desktop_scroll" => {
+            let direction =
+                input["direction"].as_str().ok_or("missing required field: direction")?;
+            let amount = input["amount"].as_u64().ok_or("missing required field: amount")? as u32;
+            Ok(DesktopRequest::Scroll {
+                x: input["x"].as_f64(),
+                y: input["y"].as_f64(),
+                direction: direction.to_string(),
+                amount,
+            })
+        }
+        "desktop_drag" => {
+            let from = input["from"].as_array().ok_or("missing required field: from")?;
+            let to = input["to"].as_array().ok_or("missing required field: to")?;
+            if from.len() != 2 || to.len() != 2 {
+                return Err("from and to must each have exactly 2 elements".into());
+            }
+            Ok(DesktopRequest::Drag {
+                from: [
+                    from[0].as_f64().ok_or("from[0] must be a number")?,
+                    from[1].as_f64().ok_or("from[1] must be a number")?,
+                ],
+                to: [
+                    to[0].as_f64().ok_or("to[0] must be a number")?,
+                    to[1].as_f64().ok_or("to[1] must be a number")?,
+                ],
+            })
+        }
+        "desktop_run_script" => {
+            let script = input["script"].as_str().ok_or("missing required field: script")?;
+            Ok(DesktopRequest::RunScript {
+                script: script.to_string(),
+            })
+        }
+        "desktop_launch" => {
+            let program = input["command"].as_str().ok_or("missing required field: command")?;
+            let args = input["args"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
+            Ok(DesktopRequest::Launch {
+                program: program.to_string(),
+                args,
+            })
+        }
+        "desktop_list_apps" => Ok(DesktopRequest::ListApps),
+        "desktop_wait" => {
+            let condition =
+                input["condition"].as_str().ok_or("missing required field: condition")?;
+            Ok(DesktopRequest::Wait {
+                condition: condition.to_string(),
+                timeout: input["timeout"].as_u64(),
+            })
+        }
+        "desktop_screenshot" => Ok(DesktopRequest::Screenshot {
+            app: input["app"].as_str().map(|s| s.to_string()),
+            region: input["region"].as_array().and_then(|arr| {
+                if arr.len() == 4 {
+                    Some([
+                        arr[0].as_f64()?,
+                        arr[1].as_f64()?,
+                        arr[2].as_f64()?,
+                        arr[3].as_f64()?,
+                    ])
+                } else {
+                    None
+                }
+            }),
+        }),
+        "desktop_ocr" => Ok(DesktopRequest::Ocr {
+            region: input["region"].as_array().and_then(|arr| {
+                if arr.len() == 4 {
+                    Some([
+                        arr[0].as_f64()?,
+                        arr[1].as_f64()?,
+                        arr[2].as_f64()?,
+                        arr[3].as_f64()?,
+                    ])
+                } else {
+                    None
+                }
+            }),
+            app: input["app"].as_str().map(|s| s.to_string()),
+        }),
+        _ => Err(format!("unknown desktop MCP tool: {}", tool_name)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_all_spec_tools_have_definitions() {
+        let tools = desktop_mcp_tools();
+        let expected = [
+            "desktop_get_tree",
+            "desktop_find_elements",
+            "desktop_get_element",
+            "desktop_do_action",
+            "desktop_get_text",
+            "desktop_focus",
+            "desktop_type",
+            "desktop_key",
+            "desktop_click",
+            "desktop_scroll",
+            "desktop_drag",
+            "desktop_run_script",
+            "desktop_screenshot",
+            "desktop_ocr",
+            "desktop_launch",
+            "desktop_list_apps",
+            "desktop_wait",
+        ];
+
+        let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+
+        for name in &expected {
+            assert!(
+                tool_names.contains(name),
+                "missing MCP tool definition: {}",
+                name
+            );
+        }
+
+        assert_eq!(
+            tools.len(),
+            expected.len(),
+            "tool count mismatch: expected {}, got {}",
+            expected.len(),
+            tools.len()
+        );
+    }
+
+    #[test]
+    fn test_tool_definitions_have_valid_schemas() {
+        let tools = desktop_mcp_tools();
+        for tool in &tools {
+            assert!(!tool.name.is_empty(), "tool name must not be empty");
+            assert!(
+                !tool.description.is_empty(),
+                "description must not be empty for {}",
+                tool.name
+            );
+            assert!(
+                tool.input_schema.is_object(),
+                "input_schema must be an object for {}",
+                tool.name
+            );
+            assert_eq!(
+                tool.input_schema["type"], "object",
+                "input_schema type must be 'object' for {}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_get_tree() {
+        let input = serde_json::json!({"app": "Firefox", "max_depth": 5});
+        let req = mcp_input_to_request("desktop_get_tree", &input).unwrap();
+        assert_eq!(
+            req,
+            DesktopRequest::GetTree {
+                app: Some("Firefox".into()),
+                max_depth: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_click() {
+        let input = serde_json::json!({"x": 100, "y": 200, "button": "right"});
+        let req = mcp_input_to_request("desktop_click", &input).unwrap();
+        assert_eq!(
+            req,
+            DesktopRequest::Click {
+                x: 100.0,
+                y: 200.0,
+                button: Some("right".into()),
+                modifiers: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_missing_required() {
+        let input = serde_json::json!({});
+        assert!(mcp_input_to_request("desktop_get_element", &input).is_err());
+        assert!(mcp_input_to_request("desktop_click", &input).is_err());
+        assert!(mcp_input_to_request("desktop_type", &input).is_err());
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_unknown_tool() {
+        let input = serde_json::json!({});
+        assert!(mcp_input_to_request("unknown_tool", &input).is_err());
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_list_apps() {
+        let input = serde_json::json!({});
+        let req = mcp_input_to_request("desktop_list_apps", &input).unwrap();
+        assert!(matches!(req, DesktopRequest::ListApps));
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_launch() {
+        let input = serde_json::json!({"command": "firefox", "args": ["--new-window"]});
+        let req = mcp_input_to_request("desktop_launch", &input).unwrap();
+        assert_eq!(
+            req,
+            DesktopRequest::Launch {
+                program: "firefox".into(),
+                args: Some(vec!["--new-window".into()]),
+            }
+        );
+    }
+
+    #[test]
+    fn test_mcp_input_to_request_drag() {
+        let input = serde_json::json!({"from": [10, 20], "to": [300, 400]});
+        let req = mcp_input_to_request("desktop_drag", &input).unwrap();
+        assert_eq!(
+            req,
+            DesktopRequest::Drag {
+                from: [10.0, 20.0],
+                to: [300.0, 400.0],
+            }
+        );
+    }
+
+    /// Roundtrip: for each tool definition, build a sample MCP input,
+    /// convert to DesktopRequest, and verify the tool name matches.
+    #[test]
+    fn test_mcp_roundtrip_tool_names() {
+        let tools = desktop_mcp_tools();
+        let sample_inputs: Vec<(&str, serde_json::Value)> = vec![
+            ("desktop_get_tree", serde_json::json!({})),
+            ("desktop_find_elements", serde_json::json!({})),
+            ("desktop_get_element", serde_json::json!({"path": "/app"})),
+            ("desktop_get_text", serde_json::json!({"path": "/app"})),
+            (
+                "desktop_do_action",
+                serde_json::json!({"path": "/app", "action": "click"}),
+            ),
+            ("desktop_focus", serde_json::json!({"path": "/app"})),
+            ("desktop_type", serde_json::json!({"text": "hi"})),
+            ("desktop_key", serde_json::json!({"key": "Return"})),
+            ("desktop_click", serde_json::json!({"x": 0, "y": 0})),
+            (
+                "desktop_scroll",
+                serde_json::json!({"direction": "down", "amount": 120}),
+            ),
+            (
+                "desktop_drag",
+                serde_json::json!({"from": [0, 0], "to": [1, 1]}),
+            ),
+            ("desktop_run_script", serde_json::json!({"script": "1+1"})),
+            ("desktop_launch", serde_json::json!({"command": "echo"})),
+            ("desktop_list_apps", serde_json::json!({})),
+            (
+                "desktop_wait",
+                serde_json::json!({"condition": "role:button"}),
+            ),
+            ("desktop_screenshot", serde_json::json!({})),
+            ("desktop_ocr", serde_json::json!({})),
+        ];
+
+        for (tool_name, input) in &sample_inputs {
+            // Verify tool definition exists.
+            assert!(
+                tools.iter().any(|t| t.name == *tool_name),
+                "no tool definition for {}",
+                tool_name
+            );
+
+            // Convert and verify tool name matches.
+            let req = mcp_input_to_request(tool_name, input)
+                .unwrap_or_else(|e| panic!("conversion failed for {}: {}", tool_name, e));
+            assert_eq!(
+                req.mcp_tool_name(),
+                *tool_name,
+                "tool name mismatch for {}",
+                tool_name
+            );
+        }
+    }
+}

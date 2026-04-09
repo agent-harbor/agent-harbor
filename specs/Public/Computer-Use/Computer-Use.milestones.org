@@ -525,13 +525,13 @@
 
 ** M2.d: Linux CLI/MCP parity
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.c M1.b
    :END:
 
 *** Deliverables
-    - [ ] Expose the Linux path through the CLI and MCP server with a single shared request model.
-    - [ ] Implement the convenience subcommands documented in the spec on top of the shared internal path.
+    - [x] Expose the Linux path through the CLI and MCP server with a single shared request model.
+    - [x] Implement the convenience subcommands documented in the spec on top of the shared internal path.
 
 *** Verification
     - test_name: e2e_linux_mcp_roundtrip_matches_cli_tree_output
@@ -541,6 +541,9 @@
 *** Implementation Details
 
 *** Key Source Files
+    - crates/ah-domain-types/src/desktop_requests.rs — shared DesktopRequest model (17 variants covering all spec tools)
+    - crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs — MCP tool definitions with JSON schemas and mcp_input_to_request conversion
+    - crates/ah-cli/src/use_cmd/desktop/convenience.rs — launch and list-apps convenience subcommands
 
 *** Outstanding Tasks
     - [ ] Keep error payloads machine-readable because later cross-platform orchestration depends on them.
