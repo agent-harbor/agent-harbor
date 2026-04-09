@@ -307,11 +307,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1773419424,
-        "narHash": "sha256-tguB3pPje5hu7JaDKdEVV0rZDmmPcxZXfZKOtm1y6Gg=",
+        "lastModified": 1775732116,
+        "narHash": "sha256-GyBG1kOjppd1FO8+T9ir30fEM07fCJZ1VRkSgmoyomE=",
         "owner": "blocksense-network",
         "repo": "codex",
-        "rev": "e19e374a3f5b068680065f095e11d85463bb25eb",
+        "rev": "992607fbbd11400617c7b5fc9d1e8762df7ec9be",
         "type": "github"
       },
       "original": {
