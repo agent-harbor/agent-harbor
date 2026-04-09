@@ -10,6 +10,7 @@ pub mod elements;
 pub mod linux_substrate;
 pub mod pointer;
 pub mod rustdesk_provider;
+pub mod script_runner;
 pub mod session_supervisor;
 pub mod tree;
 
@@ -49,4 +50,6 @@ pub enum DesktopCommands {
     Scroll(pointer::ScrollArgs),
     /// Drag from one coordinate to another
     Drag(pointer::DragArgs),
+    /// Execute a desktop automation script (JS/TS)
+    RunScript(script_runner::RunScriptArgs),
 }

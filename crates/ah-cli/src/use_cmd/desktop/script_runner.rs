@@ -1,0 +1,851 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah use desktop run-script` — execute TypeScript/JavaScript desktop automation
+//! scripts with a `desktop` API that talks to Appium.
+
+#![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
+
+use std::path::{Path, PathBuf};
+
+use ah_domain_types::desktop_artifacts::{ArtifactEntry, ArtifactManifest, ArtifactType};
+use anyhow::{Context, Result};
+use clap::Args;
+
+// ---------------------------------------------------------------------------
+// CLI args
+// ---------------------------------------------------------------------------
+
+#[derive(Args, Clone, Debug)]
+pub struct RunScriptArgs {
+    /// Path to script file (or read from stdin if omitted)
+    pub script_path: Option<String>,
+
+    /// Output directory for artifacts (screenshots, etc.)
+    #[arg(long, default_value = "/tmp/ah-desktop-artifacts")]
+    pub output_dir: String,
+
+    /// Appium endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+
+    /// Output results as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Script result
+// ---------------------------------------------------------------------------
+
+/// Result of a script execution, including stdout output and artifact manifest.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptResult {
+    /// Whether the script exited successfully (exit code 0)
+    pub success: bool,
+    /// Script stdout captured as the return value
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
+    /// Script stderr (if any)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Exit code of the Node.js process
+    pub exit_code: i32,
+    /// Artifact manifest for files written to the output directory
+    pub artifacts: ArtifactManifest,
+}
+
+// ---------------------------------------------------------------------------
+// Script language detection
+// ---------------------------------------------------------------------------
+
+/// Detected script language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptLang {
+    JavaScript,
+    TypeScript,
+}
+
+/// Detect the script language from the file extension.
+/// Defaults to JavaScript for stdin or unknown extensions.
+pub(crate) fn detect_lang(path: Option<&str>) -> ScriptLang {
+    match path {
+        Some(p) if p.ends_with(".ts") || p.ends_with(".mts") => ScriptLang::TypeScript,
+        _ => ScriptLang::JavaScript,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop API wrapper (injected into the script)
+// ---------------------------------------------------------------------------
+
+/// Generate the JavaScript wrapper that provides the `desktop` API object.
+///
+/// The wrapper exposes async functions that make HTTP calls to the Appium
+/// endpoint. The script's last expression (or explicit `JSON.stringify` to
+/// stdout) becomes the return value.
+fn generate_desktop_wrapper(endpoint: &str, output_dir: &str) -> String {
+    format!(
+        r#"
+// --- ah desktop API wrapper (injected) ---
+const __AH_ENDPOINT = {endpoint};
+const __AH_OUTPUT_DIR = {output_dir};
+
+const {{ execSync }} = require('child_process');
+const fs = require('fs');
+const path = require('path');
+
+// Ensure output directory exists
+fs.mkdirSync(__AH_OUTPUT_DIR, {{ recursive: true }});
+
+// Lightweight HTTP helper using Node built-ins
+async function __ah_fetch(urlPath, method = 'GET', body = undefined) {{
+  const url = new URL(urlPath, __AH_ENDPOINT);
+  const http = url.protocol === 'https:' ? require('https') : require('http');
+
+  return new Promise((resolve, reject) => {{
+    const opts = {{
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname + url.search,
+      method,
+      headers: {{ 'Content-Type': 'application/json' }},
+    }};
+    const req = http.request(opts, (res) => {{
+      let data = '';
+      res.on('data', (chunk) => {{ data += chunk; }});
+      res.on('end', () => {{
+        try {{
+          resolve({{ status: res.statusCode, body: JSON.parse(data) }});
+        }} catch (_) {{
+          resolve({{ status: res.statusCode, body: data }});
+        }}
+      }});
+    }});
+    req.on('error', reject);
+    if (body !== undefined) {{
+      req.write(typeof body === 'string' ? body : JSON.stringify(body));
+    }}
+    req.end();
+  }});
+}}
+
+// Session management
+let __ah_session_id = null;
+
+async function __ah_ensure_session(app) {{
+  if (__ah_session_id) return __ah_session_id;
+  const caps = {{
+    capabilities: {{
+      alwaysMatch: {{
+        platformName: 'linux',
+        'appium:automationName': 'linux',
+      }},
+    }},
+  }};
+  if (app) caps.capabilities.alwaysMatch['appium:app'] = app;
+  const resp = await __ah_fetch('/session', 'POST', caps);
+  __ah_session_id = resp.body.value.sessionId;
+  return __ah_session_id;
+}}
+
+async function __ah_cleanup_session() {{
+  if (__ah_session_id) {{
+    try {{ await __ah_fetch(`/session/${{__ah_session_id}}`, 'DELETE'); }} catch (_) {{}}
+    __ah_session_id = null;
+  }}
+}}
+
+// The desktop API object
+const desktop = {{
+  getTree: async function(opts) {{
+    const sid = await __ah_ensure_session(opts && opts.app);
+    const resp = await __ah_fetch(`/session/${{sid}}/source`);
+    return resp.body.value;
+  }},
+
+  findElements: async function(filter) {{
+    const sid = await __ah_ensure_session(filter && filter.app);
+    const using = filter.xpath ? 'xpath' : 'xpath';
+    const value = filter.xpath || `//*[@name="${{filter.name || ''}}"]`;
+    const resp = await __ah_fetch(`/session/${{sid}}/elements`, 'POST', {{ using, value }});
+    return resp.body.value || [];
+  }},
+
+  doAction: async function(elementPath, action, opts) {{
+    const sid = await __ah_ensure_session(opts && opts.app);
+    // Find element by xpath, then perform action
+    const xpath = elementPath;
+    const found = await __ah_fetch(`/session/${{sid}}/element`, 'POST', {{ using: 'xpath', value: xpath }});
+    const elemId = Object.values(found.body.value || {{}})[0];
+    if (action === 'click') {{
+      await __ah_fetch(`/session/${{sid}}/element/${{elemId}}/click`, 'POST', {{}});
+    }} else if (action === 'set_value') {{
+      await __ah_fetch(`/session/${{sid}}/element/${{elemId}}/value`, 'POST', {{ text: opts && opts.value || '' }});
+    }}
+    return {{ success: true, action }};
+  }},
+
+  type: async function(text) {{
+    const sid = await __ah_ensure_session();
+    // Use W3C Actions API for typing
+    const actions = [];
+    for (const c of text) {{
+      actions.push({{ type: 'keyDown', value: c }});
+      actions.push({{ type: 'keyUp', value: c }});
+    }}
+    await __ah_fetch(`/session/${{sid}}/actions`, 'POST', {{
+      actions: [{{ type: 'key', id: 'keyboard', actions }}],
+    }});
+    return {{ success: true, typed: text.length }};
+  }},
+
+  key: async function(combo) {{
+    const sid = await __ah_ensure_session();
+    // Parse key combo like "ctrl+s"
+    const parts = combo.split('+');
+    const actions = [];
+    // Press modifiers
+    for (const p of parts) {{
+      const k = p.trim().toLowerCase();
+      let val = k;
+      if (k === 'ctrl' || k === 'control') val = '\uE009';
+      else if (k === 'shift') val = '\uE008';
+      else if (k === 'alt') val = '\uE00A';
+      else if (k === 'meta' || k === 'command' || k === 'super') val = '\uE03D';
+      else if (k === 'return' || k === 'enter') val = '\uE006';
+      else if (k === 'tab') val = '\uE004';
+      else if (k === 'escape' || k === 'esc') val = '\uE00C';
+      else if (k === 'backspace') val = '\uE003';
+      else if (k === 'delete') val = '\uE017';
+      actions.push({{ type: 'keyDown', value: val }});
+    }}
+    // Release in reverse
+    for (const p of parts.reverse()) {{
+      const k = p.trim().toLowerCase();
+      let val = k;
+      if (k === 'ctrl' || k === 'control') val = '\uE009';
+      else if (k === 'shift') val = '\uE008';
+      else if (k === 'alt') val = '\uE00A';
+      else if (k === 'meta' || k === 'command' || k === 'super') val = '\uE03D';
+      else if (k === 'return' || k === 'enter') val = '\uE006';
+      else if (k === 'tab') val = '\uE004';
+      else if (k === 'escape' || k === 'esc') val = '\uE00C';
+      else if (k === 'backspace') val = '\uE003';
+      else if (k === 'delete') val = '\uE017';
+      actions.push({{ type: 'keyUp', value: val }});
+    }}
+    await __ah_fetch(`/session/${{sid}}/actions`, 'POST', {{
+      actions: [{{ type: 'key', id: 'keyboard', actions }}],
+    }});
+    return {{ success: true, combo }};
+  }},
+
+  click: async function(x, y, opts) {{
+    const sid = await __ah_ensure_session(opts && opts.app);
+    const actions = {{
+      actions: [{{
+        type: 'pointer',
+        id: 'mouse',
+        parameters: {{ pointerType: 'mouse' }},
+        actions: [
+          {{ type: 'pointerMove', duration: 0, x: Math.round(x), y: Math.round(y), origin: 'viewport' }},
+          {{ type: 'pointerDown', button: (opts && opts.button) || 0 }},
+          {{ type: 'pointerUp', button: (opts && opts.button) || 0 }},
+        ],
+      }}],
+    }};
+    await __ah_fetch(`/session/${{sid}}/actions`, 'POST', actions);
+    return {{ success: true, x, y }};
+  }},
+
+  screenshot: async function(filename) {{
+    const sid = await __ah_ensure_session();
+    const resp = await __ah_fetch(`/session/${{sid}}/screenshot`);
+    const base64Data = resp.body.value;
+    const outPath = path.join(__AH_OUTPUT_DIR, filename || `screenshot-${{Date.now()}}.png`);
+    fs.writeFileSync(outPath, Buffer.from(base64Data, 'base64'));
+    return {{ success: true, path: outPath }};
+  }},
+
+  sleep: function(ms) {{
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }},
+}};
+
+// --- end wrapper ---
+"#,
+        endpoint = serde_json::to_string(endpoint).unwrap_or_else(|_| format!("\"{}\"", endpoint)),
+        output_dir =
+            serde_json::to_string(output_dir).unwrap_or_else(|_| format!("\"{}\"", output_dir)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Script reading
+// ---------------------------------------------------------------------------
+
+/// Read the script source from either a file path or stdin.
+pub(crate) fn read_script(path: Option<&str>) -> Result<String> {
+    match path {
+        Some(p) => {
+            std::fs::read_to_string(p).with_context(|| format!("failed to read script file: {}", p))
+        }
+        None => {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read script from stdin")?;
+            Ok(buf)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Artifact manifest scanning
+// ---------------------------------------------------------------------------
+
+/// Get the system hostname, falling back to "unknown".
+fn gethostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// Scan the output directory for artifacts and build an `ArtifactManifest`.
+pub(crate) fn scan_artifacts(output_dir: &Path, session_id: &str) -> Result<ArtifactManifest> {
+    let host_id = gethostname();
+
+    let mut entries = Vec::new();
+
+    if output_dir.is_dir() {
+        let mut dir_entries: Vec<_> = std::fs::read_dir(output_dir)
+            .with_context(|| {
+                format!(
+                    "failed to read artifact directory: {}",
+                    output_dir.display()
+                )
+            })?
+            .filter_map(|e| e.ok())
+            .collect();
+
+        // Sort by filename for deterministic ordering
+        dir_entries.sort_by_key(|e| e.file_name());
+
+        for entry in dir_entries {
+            let file_path = entry.path();
+            if !file_path.is_file() {
+                continue;
+            }
+
+            let metadata = std::fs::metadata(&file_path)
+                .with_context(|| format!("failed to stat {}", file_path.display()))?;
+
+            let file_name =
+                file_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+
+            let (artifact_type, mime_type) = classify_artifact(&file_name);
+
+            // Relative path from the artifacts directory
+            let rel_path = file_path
+                .strip_prefix(output_dir)
+                .unwrap_or(&file_path)
+                .to_string_lossy()
+                .into_owned();
+
+            let created_at = metadata
+                .modified()
+                .ok()
+                .and_then(|t| {
+                    let duration = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    Some(
+                        chrono::DateTime::from_timestamp(
+                            duration.as_secs() as i64,
+                            duration.subsec_nanos(),
+                        )?
+                        .to_rfc3339(),
+                    )
+                })
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+            entries.push(ArtifactEntry {
+                artifact_type,
+                path: rel_path,
+                mime_type,
+                created_at,
+                dimensions: None, // Could be populated by reading image headers
+                duration_secs: None,
+                frame_count: None,
+                size_bytes: metadata.len(),
+            });
+        }
+    }
+
+    Ok(ArtifactManifest {
+        session_id: session_id.to_string(),
+        host_id,
+        artifacts_dir: output_dir.to_string_lossy().into_owned(),
+        artifacts: entries,
+    })
+}
+
+/// Classify an artifact file by its extension into type and MIME type.
+fn classify_artifact(filename: &str) -> (ArtifactType, String) {
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".png") {
+        (ArtifactType::Screenshot, "image/png".to_string())
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        (ArtifactType::Screenshot, "image/jpeg".to_string())
+    } else if lower.ends_with(".bmp") {
+        (ArtifactType::Screenshot, "image/bmp".to_string())
+    } else if lower.ends_with(".mp4") {
+        (ArtifactType::Video, "video/mp4".to_string())
+    } else if lower.ends_with(".webm") {
+        (ArtifactType::Video, "video/webm".to_string())
+    } else if lower.ends_with(".json") {
+        (ArtifactType::Ocr, "application/json".to_string())
+    } else {
+        (ArtifactType::Ocr, "application/octet-stream".to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Script assembly and execution
+// ---------------------------------------------------------------------------
+
+/// Assemble the full script by wrapping user code with the desktop API and epilogue.
+pub(crate) fn assemble_script(user_code: &str, endpoint: &str, output_dir: &str) -> String {
+    let wrapper = generate_desktop_wrapper(endpoint, output_dir);
+
+    // We wrap the user script inside an async IIFE that captures its result.
+    // The user code can use `await` directly and can return a value.
+    let assembled = format!(
+        r#"{wrapper}
+
+// --- user script ---
+(async () => {{
+  try {{
+    const __ah_user_result = await (async () => {{
+{user_code}
+    }})();
+    if (__ah_user_result !== undefined) {{
+      process.stdout.write(JSON.stringify(__ah_user_result));
+    }}
+  }} catch (err) {{
+    process.stderr.write(`Script error: ${{err.message || err}}\n`);
+    process.exitCode = 1;
+  }} finally {{
+    await __ah_cleanup_session();
+  }}
+}})();
+"#,
+        wrapper = wrapper,
+        user_code = indent_user_code(user_code),
+    )
+    .trim_start()
+    .to_string();
+
+    assembled
+}
+
+/// Indent user code by 6 spaces to fit inside the async wrapper.
+fn indent_user_code(code: &str) -> String {
+    code.lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("      {}", line)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Find the Node.js binary on the system.
+fn find_node() -> Result<PathBuf> {
+    which::which("node").context(
+        "Node.js (node) not found on PATH. \
+         Install Node.js 18+ to use desktop script execution.",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+impl RunScriptArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self;
+            anyhow::bail!("desktop run-script is only implemented for Linux in this milestone");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.run_linux().await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_linux(&self) -> Result<()> {
+        // 1. Read the script
+        let user_code = read_script(self.script_path.as_deref())?;
+
+        if user_code.trim().is_empty() {
+            anyhow::bail!("empty script provided");
+        }
+
+        // 2. Detect language
+        let lang = detect_lang(self.script_path.as_deref());
+
+        // 3. For TypeScript, we need to transpile first.
+        //    For now, we require .ts files to be pre-compiled or use a runtime that
+        //    supports TS natively (tsx, ts-node). We'll try tsx first, then ts-node,
+        //    then fall back to requiring JS.
+        let (node_bin, script_content) = if lang == ScriptLang::TypeScript {
+            // Try to find a TS runtime
+            if let Ok(tsx) = which::which("tsx") {
+                (tsx, user_code.clone())
+            } else if let Ok(ts_node) = which::which("ts-node") {
+                (ts_node, user_code.clone())
+            } else {
+                // Fall back: transpile using esbuild if available, else error
+                let esbuild = which::which("esbuild");
+                if let Ok(esbuild_bin) = esbuild {
+                    let transpiled = transpile_with_esbuild(&esbuild_bin, &user_code)?;
+                    (find_node()?, transpiled)
+                } else {
+                    anyhow::bail!(
+                        "TypeScript execution requires tsx, ts-node, or esbuild on PATH. \
+                         Install one of these, or pre-compile your script to JavaScript."
+                    );
+                }
+            }
+        } else {
+            (find_node()?, user_code.clone())
+        };
+
+        // 4. Ensure output directory exists
+        let output_dir = PathBuf::from(&self.output_dir);
+        std::fs::create_dir_all(&output_dir).with_context(|| {
+            format!(
+                "failed to create artifact output directory: {}",
+                output_dir.display()
+            )
+        })?;
+
+        // 5. Assemble the full script
+        let full_script = if lang == ScriptLang::TypeScript
+            && (node_bin.file_name().map(|n| n == "tsx").unwrap_or(false)
+                || node_bin.file_name().map(|n| n == "ts-node").unwrap_or(false))
+        {
+            // For tsx/ts-node, we write the wrapper + user code to a temp .ts file
+            assemble_script(&script_content, &self.endpoint, &self.output_dir)
+        } else {
+            assemble_script(&script_content, &self.endpoint, &self.output_dir)
+        };
+
+        // 6. Write the assembled script to a temp file and execute
+        let session_id = format!("script-{}", uuid::Uuid::new_v4());
+
+        let temp_dir = tempfile::tempdir().context("failed to create temp directory")?;
+        let script_ext = if lang == ScriptLang::TypeScript
+            && (node_bin.file_name().map(|n| n == "tsx").unwrap_or(false)
+                || node_bin.file_name().map(|n| n == "ts-node").unwrap_or(false))
+        {
+            "ts"
+        } else {
+            "js"
+        };
+        let script_file = temp_dir.path().join(format!("ah-script.{}", script_ext));
+        std::fs::write(&script_file, &full_script).context("failed to write temp script")?;
+
+        // 7. Execute the script
+        let output = tokio::process::Command::new(&node_bin)
+            .arg(&script_file)
+            .output()
+            .await
+            .with_context(|| format!("failed to execute script via {}", node_bin.display()))?;
+
+        let exit_code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        // 8. Scan artifacts
+        let artifacts = scan_artifacts(&output_dir, &session_id)?;
+
+        // 9. Parse stdout as JSON if possible
+        let output_value = if stdout.trim().is_empty() {
+            None
+        } else {
+            match serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+                Ok(v) => Some(v),
+                Err(_) => Some(serde_json::Value::String(stdout.clone())),
+            }
+        };
+
+        let result = ScriptResult {
+            success: exit_code == 0,
+            output: output_value,
+            stderr: if stderr.is_empty() {
+                None
+            } else {
+                Some(stderr.clone())
+            },
+            exit_code,
+            artifacts,
+        };
+
+        // 10. Output
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            if result.success {
+                if let Some(ref output) = result.output {
+                    match output {
+                        serde_json::Value::String(s) => print!("{}", s),
+                        other => println!("{}", serde_json::to_string_pretty(other)?),
+                    }
+                }
+            } else {
+                eprintln!("Script failed (exit code {})", exit_code);
+                if !stderr.is_empty() {
+                    eprintln!("{}", stderr);
+                }
+            }
+
+            if !result.artifacts.artifacts.is_empty() {
+                eprintln!(
+                    "\n{} artifact(s) in {}",
+                    result.artifacts.artifacts.len(),
+                    result.artifacts.artifacts_dir
+                );
+                for entry in &result.artifacts.artifacts {
+                    eprintln!(
+                        "  {} ({}, {} bytes)",
+                        entry.path, entry.mime_type, entry.size_bytes
+                    );
+                }
+            }
+        }
+
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript transpilation
+// ---------------------------------------------------------------------------
+
+/// Transpile TypeScript to JavaScript using esbuild.
+#[cfg(target_os = "linux")]
+fn transpile_with_esbuild(esbuild_bin: &Path, ts_code: &str) -> Result<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(esbuild_bin)
+        .args(["--loader=ts", "--format=cjs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn esbuild")?;
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(ts_code.as_bytes())
+        .context("failed to write to esbuild stdin")?;
+
+    let output = child.wait_with_output().context("esbuild failed")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("esbuild transpilation failed: {}", stderr);
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_lang_js_default() {
+        assert_eq!(detect_lang(None), ScriptLang::JavaScript);
+        assert_eq!(detect_lang(Some("script.js")), ScriptLang::JavaScript);
+        assert_eq!(detect_lang(Some("script.mjs")), ScriptLang::JavaScript);
+    }
+
+    #[test]
+    fn test_detect_lang_ts() {
+        assert_eq!(detect_lang(Some("script.ts")), ScriptLang::TypeScript);
+        assert_eq!(detect_lang(Some("script.mts")), ScriptLang::TypeScript);
+        assert_eq!(
+            detect_lang(Some("/path/to/my-script.ts")),
+            ScriptLang::TypeScript
+        );
+    }
+
+    #[test]
+    fn test_read_script_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("test.js");
+        std::fs::write(&script_path, "console.log('hello');").unwrap();
+
+        let result = read_script(Some(script_path.to_str().unwrap())).unwrap();
+        assert_eq!(result, "console.log('hello');");
+    }
+
+    #[test]
+    fn test_read_script_missing_file() {
+        let result = read_script(Some("/nonexistent/path/script.js"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_assemble_script_contains_wrapper() {
+        let script = assemble_script(
+            "return await desktop.getTree();",
+            "http://localhost:4723",
+            "/tmp/test-artifacts",
+        );
+
+        // Should contain the desktop API
+        assert!(script.contains("const desktop"));
+        assert!(script.contains("getTree"));
+        assert!(script.contains("__AH_ENDPOINT"));
+        assert!(script.contains("http://localhost:4723"));
+
+        // Should contain the user code
+        assert!(script.contains("desktop.getTree()"));
+
+        // Should contain session cleanup
+        assert!(script.contains("__ah_cleanup_session"));
+    }
+
+    #[test]
+    fn test_assemble_script_wraps_user_code_in_async() {
+        let script = assemble_script("const x = 42;", "http://localhost:4723", "/tmp/art");
+        // User code should be inside an async IIFE
+        assert!(script.contains("const x = 42;"));
+        assert!(script.contains("async"));
+    }
+
+    #[test]
+    fn test_scan_artifacts_empty_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = scan_artifacts(dir.path(), "test-session").unwrap();
+        assert_eq!(manifest.session_id, "test-session");
+        assert!(manifest.artifacts.is_empty());
+    }
+
+    #[test]
+    fn test_scan_artifacts_with_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Create some artifact files
+        std::fs::write(dir.path().join("screenshot.png"), b"fake png data").unwrap();
+        std::fs::write(dir.path().join("result.json"), b"{}").unwrap();
+
+        let manifest = scan_artifacts(dir.path(), "sess-001").unwrap();
+        assert_eq!(manifest.session_id, "sess-001");
+        assert_eq!(manifest.artifacts.len(), 2);
+
+        // Should be sorted by filename
+        assert_eq!(manifest.artifacts[0].path, "result.json");
+        assert_eq!(manifest.artifacts[0].mime_type, "application/json");
+
+        assert_eq!(manifest.artifacts[1].path, "screenshot.png");
+        assert_eq!(manifest.artifacts[1].mime_type, "image/png");
+    }
+
+    #[test]
+    fn test_scan_artifacts_nonexistent_dir() {
+        let manifest = scan_artifacts(Path::new("/nonexistent/dir"), "test").unwrap();
+        assert!(manifest.artifacts.is_empty());
+    }
+
+    #[test]
+    fn test_classify_artifact() {
+        assert_eq!(
+            classify_artifact("test.png"),
+            (ArtifactType::Screenshot, "image/png".to_string())
+        );
+        assert_eq!(
+            classify_artifact("test.jpg"),
+            (ArtifactType::Screenshot, "image/jpeg".to_string())
+        );
+        assert_eq!(
+            classify_artifact("test.mp4"),
+            (ArtifactType::Video, "video/mp4".to_string())
+        );
+        assert_eq!(
+            classify_artifact("test.json"),
+            (ArtifactType::Ocr, "application/json".to_string())
+        );
+        assert_eq!(
+            classify_artifact("test.txt"),
+            (ArtifactType::Ocr, "application/octet-stream".to_string())
+        );
+    }
+
+    #[test]
+    fn test_artifact_manifest_deterministic_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Create files in reverse alphabetical order
+        std::fs::write(dir.path().join("z-last.png"), b"data").unwrap();
+        std::fs::write(dir.path().join("a-first.png"), b"data").unwrap();
+        std::fs::write(dir.path().join("m-middle.json"), b"{}").unwrap();
+
+        let manifest = scan_artifacts(dir.path(), "test").unwrap();
+        let paths: Vec<&str> = manifest.artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(paths, vec!["a-first.png", "m-middle.json", "z-last.png"]);
+    }
+
+    #[test]
+    fn test_script_result_serialization() {
+        let result = ScriptResult {
+            success: true,
+            output: Some(serde_json::json!({"tree": "data"})),
+            stderr: None,
+            exit_code: 0,
+            artifacts: ArtifactManifest {
+                session_id: "test".into(),
+                host_id: "localhost".into(),
+                artifacts_dir: "/tmp/test".into(),
+                artifacts: vec![],
+            },
+        };
+
+        let json = serde_json::to_string(&result).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["exitCode"], 0);
+        assert!(parsed.get("stderr").is_none()); // skip_serializing_if
+    }
+
+    #[test]
+    fn test_indent_user_code() {
+        let code = "const x = 1;\nconst y = 2;";
+        let indented = indent_user_code(code);
+        assert!(indented.starts_with("      const x = 1;"));
+        assert!(indented.contains("\n      const y = 2;"));
+    }
+}
