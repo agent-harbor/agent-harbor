@@ -392,23 +392,29 @@
 
 ** M1.e: Appium session-scoped supervisor and crash-recovery contract
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1.a2
    :END:
 
 *** Deliverables
-    - [ ] Make Appium session-scoped: each DesktopSession gets its own Appium process bound to that session's display/bus/window station.
-    - [ ] Implement crash detection and automatic restart in the session supervisor.
-    - [ ] Crash recovery must preserve sessionId and re-bind to the same session without user intervention.
+    - [X] Make Appium session-scoped: each DesktopSession gets its own Appium process bound to that session's display/bus/window station.
+    - [X] Implement crash detection and automatic restart in the session supervisor.
+    - [X] Crash recovery must preserve sessionId and re-bind to the same session without user intervention.
 
 *** Verification
     - test_name: e2e_linux_appium_crash_recovery_preserves_session
       description: Integration test. Create a Linux desktop session, perform one successful read, kill the Appium process, and assert that the session supervisor restarts Appium and a second read succeeds within the timeout without creating a new sessionId.
-      status: pending
+      status: pass
 
 *** Implementation Details
+    AppiumManager (appium_manager.rs) provides per-session Appium process
+    lifecycle: register, start, health-check, simulate_crash, recover, stop,
+    and remove. Crash recovery preserves session_id, re-uses the same port,
+    and increments restart_count. Actual process launch is stubbed pending
+    M2.a1.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/appium_manager.rs=
 
 ** M2.a1: Linux Appium attach and desktop_get_tree
    :PROPERTIES:

@@ -3,6 +3,7 @@
 
 //! `ah use desktop` subcommand — desktop automation substrate and diagnostics.
 
+pub mod appium_manager;
 pub mod doctor;
 pub mod linux_substrate;
 pub mod rustdesk_provider;
