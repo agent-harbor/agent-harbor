@@ -741,11 +741,12 @@ async fn test_m35_no_infinite_retry_loops() -> Result<()> {
 
     // The scenario validation should detect if there's a proper recovery
     // (agent_loop scenario intentionally shows retries followed by recovery)
-    if !result.passed && result.error.is_some() {
-        let error = result.error.as_ref().unwrap();
-        // If it failed due to retry loop, that's expected for agent_loop scenario
-        // because it demonstrates the loop detection, not prevention
-        tracing::info!("agent_loop scenario error (expected) for Codex: {}", error);
+    if let Some(ref error) = result.error {
+        if !result.passed {
+            // If it failed due to retry loop, that's expected for agent_loop scenario
+            // because it demonstrates the loop detection, not prevention
+            tracing::info!("agent_loop scenario error (expected) for Codex: {}", error);
+        }
     }
 
     runner.cleanup().await?;

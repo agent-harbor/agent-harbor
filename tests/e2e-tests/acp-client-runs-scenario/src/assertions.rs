@@ -451,8 +451,8 @@ impl AssertionRunner {
 
         info!(
             "ACP assertion (session): {} -> {}",
-            if assertion.stop_reason.is_some() {
-                format!("stop_reason={}", assertion.stop_reason.as_ref().unwrap())
+            if let Some(ref reason) = assertion.stop_reason {
+                format!("stop_reason={reason}")
             } else {
                 "usage check".to_string()
             },

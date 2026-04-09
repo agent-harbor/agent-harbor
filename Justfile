@@ -1036,7 +1036,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 
 # Run Rust tests
 # AH_ENABLE_AGENTFS_PROVIDER enables the experimental AgentFS provider for tests that need it
-test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
+test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
