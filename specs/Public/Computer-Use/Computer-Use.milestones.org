@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M0.a (toolchain lock + fixtures) then M0.b (Linux substrate + doctor). Session-creation probes (M0.c-e) run in parallel. Shared runtime contracts (M1.a-e) must be green before any platform feature track begins.
+  :next_steps: Complete M0.a1 (toolchain pinning) then M0.a2 (fixtures). Session-creation probes (M0.c, M0.e) run in parallel with M0.b. Shared runtime contracts (M1.*) must be green before any platform feature track begins.
   :last_updated: 2026-04-09
-  :current_milestone: M0.a
+  :current_milestone: M0.a1
   :END:
 
 * Introduction
@@ -15,18 +15,22 @@
 
   This plan supersedes the earlier Linux-first-only sequencing by moving the major unknowns to the front of the schedule.
 
-  Phase 0 (M0.a-f) resolves substrate unknowns: toolchain, fixtures, session-creation feasibility probes, managed images, and cross-platform doctor.
-  Phase 1 (M1.a-e) establishes shared runtime contracts: session supervisor, DesktopSession schema, CLI/MCP request/response/error schemas, artifact manifest, remote-view contract, and Appium crash recovery.
-  Phase 2 runs platform feature tracks in parallel: Linux (M2.a-g), macOS (M3.a-d), and Windows (M4.a-d). Linux isolated and macOS/Windows current-user work proceed concurrently — current-user macOS and Windows do not wait for the full Linux track.
-  Phase 3 (M5.a-d) implements agent-owned browser profiles per platform.
-  Phase 4 (M6.a-c) implements cross-platform executor targeting.
-  Phase 5 (M7.a-c) freezes schemas and runs hardening/conformance.
+  Phase 0 (M0.*) resolves substrate unknowns: toolchain, fixtures, session-creation feasibility probes, managed images, and cross-platform doctor.
+  Phase 1 (M1.*) establishes shared runtime contracts: DesktopSession schema, session supervisor, CLI/MCP request/response/error schemas, canonical read-node JSON contract, artifact manifest, remote-view contract, and Appium crash recovery.
+  Phase 2 runs platform feature tracks in parallel: Linux (M2.*), macOS (M3.*), and Windows (M4.*). Linux isolated and macOS/Windows current-user work proceed concurrently — current-user macOS and Windows do not wait for the full Linux track.
+  Phase 3 (M5.*) implements agent-owned browser profiles per platform.
+  Phase 4 (M6.*) implements cross-platform executor targeting.
+  Phase 5 (M7.*) freezes schemas and runs hardening/conformance.
 
   Every milestone has at least one fully automated verification. Contract milestones may use unit tests plus one black-box smoke; platform milestones use integration tests.
 
+  Process rules:
+  - Deterministic fixtures and mock-style contract tests are kept permanently alongside real end-to-end managed-image tests. Mocks are not removed when live tests become stable.
+  - The milestone file is the single source of truth for milestone state. Narrative status documents must derive from this file, not duplicate state manually.
+
 * Milestones
 
-** M0.a: Toolchain lock and fixture applications
+** M0.a1: Toolchain and runtime pinning
    :PROPERTIES:
    :status: planned
    :depends_on:
@@ -34,11 +38,29 @@
 
 *** Deliverables
     - [ ] Make the Nix flake the single source of truth for version pinning of Node, Electron, Appium 3, the Linux AT-SPI driver runtime, RustDesk, FFmpeg, Tesseract, and all test harness dependencies.
-    - [ ] Add deterministic fixture applications: one shared Electron fixture, one GTK fixture for Linux, one AppKit fixture for macOS, and one WPF fixture for Windows.
 
 *** Verification
-    - test_name: smoke_flake_builds_all_fixture_apps
-      description: Smoke test. Build all fixture applications from the Nix flake and assert each produces a runnable binary or bundle with the expected name and non-zero size.
+    - test_name: smoke_flake_builds_pinned_runtimes
+      description: Smoke test. Build the pinned Node, Appium, and platform driver closures from the Nix flake and assert each produces a runnable binary with the expected version string.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M0.a2: Fixture applications and golden contracts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0.a1
+   :END:
+
+*** Deliverables
+    - [ ] Add deterministic fixture applications: one shared Electron fixture, one GTK fixture for Linux, one AppKit fixture for macOS, and one WPF fixture for Windows.
+    - [ ] Generate golden fixture contracts (expected tree shapes, role names, state sets) for each fixture.
+
+*** Verification
+    - test_name: smoke_all_fixture_apps_build_and_match_golden_contracts
+      description: Smoke test. Build all fixture applications from the Nix flake, assert each produces a runnable binary or bundle, and validate each fixture's golden contract file exists and is well-formed.
       status: pending
 
 *** Implementation Details
@@ -48,7 +70,7 @@
 ** M0.b: Linux substrate and Linux doctor --json
    :PROPERTIES:
    :status: planned
-   :depends_on: M0.a
+   :depends_on: M0.a2
    :END:
 
 *** Deliverables
@@ -72,7 +94,7 @@
 ** M0.c: macOS session-creation feasibility probes
    :PROPERTIES:
    :status: planned
-   :depends_on: M0.a
+   :depends_on: M0.a2
    :END:
 
 *** Deliverables
@@ -106,7 +128,7 @@
 ** M0.d: macOS managed-image viability and doctor
    :PROPERTIES:
    :status: planned
-   :depends_on: M0.a M0.c
+   :depends_on: M0.a2 M0.c
    :END:
 
 *** Deliverables
@@ -128,7 +150,7 @@
 ** M0.e: Windows session-creation viability, managed image, and doctor
    :PROPERTIES:
    :status: planned
-   :depends_on: M0.a
+   :depends_on: M0.a2
    :END:
 
 *** Deliverables
@@ -175,7 +197,7 @@
 
 *** Key Source Files
 
-** M1.a: Session supervisor and DesktopSession schema
+** M1.a1: DesktopSession schema and unit validation
    :PROPERTIES:
    :status: planned
    :depends_on: M0.b
@@ -183,7 +205,6 @@
 
 *** Deliverables
     - [ ] Define the normative `DesktopSession` contract with stable fields: `sessionId`, `hostId`, `executionMode`, `ownerAccount`, `displayHandle`, `accessibilityHandle`, `appiumEndpoint`, `remoteView`, `artifactsDir`, and `state`.
-    - [ ] Implement the session supervisor that manages the lifecycle of DesktopSession objects.
     - [ ] Remote-view attach/detach and Appium restarts must not change `sessionId`.
 
 *** Verification
@@ -191,6 +212,21 @@
       description: Unit test. Construct valid and invalid DesktopSession JSON payloads and assert the schema validator accepts/rejects them correctly.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M1.a2: Session supervisor lifecycle smoke
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1.a1
+   :END:
+
+*** Deliverables
+    - [ ] Implement the session supervisor that manages the lifecycle of DesktopSession objects on Linux.
+    - [ ] Verify session creation, state transitions, and identity preservation under Appium restart.
+
+*** Verification
     - test_name: e2e_linux_session_identity_survives_appium_restart
       description: Integration test. Create a Linux desktop session, record its sessionId, kill the Appium process, wait for the session supervisor to restart it, and assert the sessionId is unchanged and a subsequent tree query succeeds.
       status: pending
@@ -199,20 +235,25 @@
 
 *** Key Source Files
 
-** M1.b: Request/response/error schema for CLI and MCP
+** M1.b: Request/response/error schema and canonical read-node contract
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a
+   :depends_on: M1.a1
    :END:
 
 *** Deliverables
     - [ ] Define provisional JSON schemas for CLI result payloads, MCP tool result payloads, and machine-readable error payloads.
     - [ ] Error payloads must include `sessionId`, failure source, capability key, and recovery hint.
     - [ ] All public commands declare which capabilities they require.
+    - [ ] Define the canonical read-node JSON contract used by every OS (tree node shape, element properties, state encoding).
 
 *** Verification
     - test_name: test_error_payload_schema_validates
       description: Unit test. Construct error payloads for each known failure mode and assert they validate against the provisional error schema.
+      status: pending
+
+    - test_name: test_read_node_contract_validates
+      description: Unit test. Construct read-node JSON payloads for each platform's fixture and assert they validate against the canonical read-node schema.
       status: pending
 
 *** Implementation Details
@@ -222,7 +263,7 @@
 ** M1.c: Artifact manifest schema
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a
+   :depends_on: M1.a1
    :END:
 
 *** Deliverables
@@ -260,7 +301,7 @@
 ** M1.e: Appium session-scoped supervisor and crash-recovery contract
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a
+   :depends_on: M1.a2
    :END:
 
 *** Deliverables
@@ -277,23 +318,39 @@
 
 *** Key Source Files
 
-** M2.a: Linux read path
+** M2.a1: Linux Appium attach and desktop_get_tree
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a M1.b M1.e
+   :depends_on: M1.a2 M1.b M1.e
    :END:
 
 *** Deliverables
     - [ ] Start Appium 3 from the Electron-bundled Node runtime on Linux.
     - [ ] Vendor and pin the KDE AT-SPI runtime used by the Linux Appium path.
-    - [ ] Implement Linux Tier 1 read tools: `desktop_get_tree`, `desktop_find_elements`, `desktop_get_element`, `desktop_get_text`, and `desktop_wait`.
-    - [ ] Define the canonical read-node JSON contract used by every OS.
+    - [ ] Implement `desktop_get_tree` against the GTK fixture.
 
 *** Verification
     - test_name: e2e_linux_appium_backend_attaches_to_gtk_fixture
       description: Integration test. Create a Linux isolated session, launch the GTK fixture, start Appium 3 from the Electron Node runtime, and assert that the first tree fetch contains the fixture root and all expected top-level controls. Construct by using the real Appium client against the real Linux driver and comparing the normalized result to a golden fixture contract.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Keep Linux support explicitly limited to the Agent Harbor managed sway session in version 1.
+
+** M2.a2: Linux element querying and filtering
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.a1
+   :END:
+
+*** Deliverables
+    - [ ] Implement `desktop_find_elements`, `desktop_get_element`, `desktop_get_text`, and `desktop_wait`.
+
+*** Verification
     - test_name: e2e_linux_find_elements_filters_role_name_and_state
       description: Integration test. Launch the GTK fixture, query for one disabled button and one enabled entry through the public desktop API, and assert that each filter returns exactly one stable element path and the correct state set. Construct by invoking the public CLI or MCP route twice and validating the returned JSON only through public fields.
       status: pending
@@ -306,17 +363,14 @@
 
 *** Key Source Files
 
-*** Outstanding Tasks
-    - [ ] Keep Linux support explicitly limited to the Agent Harbor managed sway session in version 1.
-
-** M2.b: Linux write path
+** M2.b1: Linux semantic accessibility actions
    :PROPERTIES:
    :status: planned
-   :depends_on: M2.a
+   :depends_on: M2.a2
    :END:
 
 *** Deliverables
-    - [ ] Implement Linux `desktop_do_action`, `desktop_focus`, `desktop_type`, `desktop_key`, `desktop_click`, `desktop_scroll`, and minimum-viable `desktop_drag`.
+    - [ ] Implement `desktop_do_action`, `desktop_focus`, `desktop_type`, and `desktop_key`.
 
 *** Verification
     - test_name: e2e_linux_form_fill_submit_and_status_readback
@@ -327,10 +381,28 @@
 
 *** Key Source Files
 
+** M2.b2: Linux pointer, scroll, and drag primitives
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.b1
+   :END:
+
+*** Deliverables
+    - [ ] Implement `desktop_click`, `desktop_scroll`, and minimum-viable `desktop_drag`.
+
+*** Verification
+    - test_name: e2e_linux_click_scroll_drag_roundtrip
+      description: Integration test. In the GTK fixture, click a canvas element by coordinate, scroll a list widget, and drag a slider, asserting each action's effect through a follow-up accessibility or visual state read.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
 ** M2.c: Linux script runner
    :PROPERTIES:
    :status: planned
-   :depends_on: M2.b M1.c
+   :depends_on: M2.b2 M1.c
    :END:
 
 *** Deliverables
@@ -415,7 +487,7 @@
 *** Outstanding Tasks
     - [ ] Keep OCR strictly optional in the doctor matrix even though Linux version 1 ships it.
 
-** M2.g: Linux Orca capture and accessibility assertions
+** M2.g1: Linux speech-dispatcher output module
    :PROPERTIES:
    :status: planned
    :depends_on: M2.d
@@ -423,9 +495,28 @@
 
 *** Deliverables
     - [ ] Implement the production Linux speech tap as a real speech-dispatcher output module streaming NDJSON over a Unix socket.
-    - [ ] Implement the Linux `desktop_sr_*` tools.
     - [ ] Add Linux accessibility fixtures for labels, live regions, and reading order.
-    - [ ] Add the required concurrency path in which Appium automation and screen-reader capture run together.
+
+*** Verification
+    - test_name: e2e_linux_speech_dispatcher_module_emits_ndjson
+      description: Integration test. Start Orca with the Agent Harbor speech-dispatcher output module, trigger a known announcement through the accessibility fixture, and assert the NDJSON stream on the Unix socket contains the expected normalized text and kind fields.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - [ ] Keep the generic speech-dispatcher shell module available only as a debug fallback, not as the production path.
+
+** M2.g2: Linux desktop_sr_* public tools
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.g1
+   :END:
+
+*** Deliverables
+    - [ ] Implement the Linux `desktop_sr_*` tools: `desktop_sr_start`, `desktop_sr_stop`, `desktop_sr_get_speech`, `desktop_sr_last_utterance`, `desktop_sr_navigate`, `desktop_sr_speak_element`, and `desktop_sr_assert_speech`.
 
 *** Verification
     - test_name: e2e_linux_orca_form_labels_required_state_and_alerts
@@ -436,6 +527,20 @@
       description: Integration test. Start screen-reader capture on the reading-order fixture, call `desktop_sr_navigate read_all`, normalize whitespace only, and compare the utterance sequence to a stored golden transcript. Construct by using the production capture path and refusing fuzzy order matching.
       status: pending
 
+*** Implementation Details
+
+*** Key Source Files
+
+** M2.g3: Linux Appium and Orca concurrency contract
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2.g2
+   :END:
+
+*** Deliverables
+    - [ ] Add the required concurrency path in which Appium automation and screen-reader capture run together without missed actions or corrupted speech capture.
+
+*** Verification
     - test_name: e2e_linux_appium_and_orca_run_concurrently_without_loss
       description: Integration test. Start a Linux session that runs both Appium-driven interactions and Orca capture, perform a scripted sequence of ten actions with expected speech after each, and assert that every action completes and every expected utterance is observed in order. Construct by timestamping both the action log and speech-event stream and checking that neither stream contains gaps.
       status: pending
@@ -444,13 +549,10 @@
 
 *** Key Source Files
 
-*** Outstanding Tasks
-    - [ ] Keep the generic speech-dispatcher shell module available only as a debug fallback, not as the production path.
-
 ** M3.a: macOS current-user read/write
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a M1.b M1.e
+   :depends_on: M1.a2 M1.b M1.e
    :END:
 
 *** Deliverables
@@ -478,7 +580,7 @@
 *** Outstanding Tasks
     - [ ] Keep the current-user contract green before broadening macOS isolated-session features.
 
-** M3.b: macOS current-user VoiceOver capture
+** M3.b1: macOS custom speech synthesis provider
    :PROPERTIES:
    :status: planned
    :depends_on: M3.a
@@ -486,20 +588,47 @@
 
 *** Deliverables
     - [ ] Implement the production macOS path using a custom speech synthesis provider voice on macOS 14.5 and later.
-    - [ ] Implement the fallback macOS path using `NSAccessibilityAnnouncementRequestedNotification` on older managed test images where needed.
-    - [ ] Implement the macOS `desktop_sr_*` tools with the same normalized event schema as Linux.
 
 *** Verification
     - test_name: e2e_macos_voiceover_custom_voice_captures_text_and_kind
       description: Integration test. On a macOS 14.5 or later managed runner, start VoiceOver capture using the custom Agent Harbor speech provider, navigate through the accessibility fixture, and assert the returned event stream includes normalized `text`, `kind`, and `source` fields with the expected values. Construct by running the real speech synthesis provider bundle and reading the production IPC stream.
       status: pending
 
-    - test_name: e2e_macos_voiceover_alert_assertion_after_submit
-      description: Integration test. Submit the AppKit accessibility fixture form through the desktop automation API and assert `desktop_sr_assert_speech` succeeds for the expected alert announcement. Construct by running the real automation stack and real VoiceOver capture concurrently in either current-user or isolated mode depending on the runner image.
-      status: pending
+*** Implementation Details
 
+*** Key Source Files
+
+** M3.b2: macOS notification fallback path
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3.b1
+   :END:
+
+*** Deliverables
+    - [ ] Implement the fallback macOS path using `NSAccessibilityAnnouncementRequestedNotification` on older managed test images where needed.
+
+*** Verification
     - test_name: e2e_macos_voiceover_notification_fallback_on_older_image
       description: Integration test. On an older managed macOS runner designated for fallback coverage, disable the custom speech provider path, enable the notification-based capture path, trigger an announcement in the fixture, and assert the expected normalized utterance is still observed. Construct by selecting the fallback image explicitly in the test matrix and validating the same public event schema.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M3.b3: macOS desktop_sr_* tools and schema conformance
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3.b2
+   :END:
+
+*** Deliverables
+    - [ ] Implement the macOS `desktop_sr_*` tools with the same normalized event schema as Linux.
+    - [ ] Verify the macOS speech event output conforms to the unified schema.
+
+*** Verification
+    - test_name: e2e_macos_voiceover_alert_assertion_after_submit
+      description: Integration test. Submit the AppKit accessibility fixture form through the desktop automation API and assert `desktop_sr_assert_speech` succeeds for the expected alert announcement. Construct by running the real automation stack and real VoiceOver capture concurrently in either current-user or isolated mode depending on the runner image.
       status: pending
 
 *** Implementation Details
@@ -557,7 +686,7 @@
 ** M4.a: Windows current-user read/write
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a M1.b M1.e
+   :depends_on: M1.a2 M1.b M1.e
    :END:
 
 *** Deliverables
@@ -585,7 +714,7 @@
 *** Outstanding Tasks
     - [ ] Keep the public contract independent of which Appium Windows driver implementation is active.
 
-** M4.b: Windows current-user NVDA capture
+** M4.b1: Windows NVDA pre_speech capture
    :PROPERTIES:
    :status: planned
    :depends_on: M4.a
@@ -593,7 +722,6 @@
 
 *** Deliverables
     - [ ] Implement NVDA capture through `speech.extensions.pre_speech` and set the minimum supported NVDA version to 2025.3.
-    - [ ] Implement the Windows `desktop_sr_*` tools using the shared normalized event schema.
     - [ ] Add Windows accessibility fixtures for labels, alerts, and reading-order assertions.
 
 *** Verification
@@ -601,10 +729,20 @@
       description: Integration test. Start NVDA capture on the WPF accessibility fixture, navigate through the first form fields, assert the expected label and state announcements, submit the form, and assert the expected alert announcement arrives. Construct by running the real NVDA add-on or extension-point hook inside the managed Windows image and validating only the normalized public speech events.
       status: pending
 
-    - test_name: e2e_windows_nvda_and_appium_run_concurrently_without_event_loss
-      description: Integration test. Run a scripted sequence of ten desktop automation actions while NVDA capture is active, assert that every action completes and every expected utterance appears exactly once and in order. Construct by timestamping both the action log and the speech stream and checking for missing or duplicated events.
-      status: pending
+*** Implementation Details
 
+*** Key Source Files
+
+** M4.b2: Windows desktop_sr_* tools
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4.b1
+   :END:
+
+*** Deliverables
+    - [ ] Implement the Windows `desktop_sr_*` tools using the shared normalized event schema.
+
+*** Verification
     - test_name: e2e_windows_doctor_rejects_nvda_versions_below_minimum
       description: Integration test. Boot a managed Windows image with an intentionally older NVDA version, run `doctor --json`, and assert that `screenReader.nvda` is reported as unavailable with a reason that includes the detected version and the minimum supported version. Construct by using a dedicated negative-test image and the real CLI binary.
       status: pending
@@ -615,6 +753,24 @@
 
 *** Outstanding Tasks
     - [ ] Keep NVDA optional in the capability matrix even though it is required for the Windows accessibility-testing feature set.
+
+** M4.b3: Windows Appium and NVDA concurrency contract
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4.b2
+   :END:
+
+*** Deliverables
+    - [ ] Verify concurrent Appium automation and NVDA capture without missed actions or event loss.
+
+*** Verification
+    - test_name: e2e_windows_nvda_and_appium_run_concurrently_without_event_loss
+      description: Integration test. Run a scripted sequence of ten desktop automation actions while NVDA capture is active, assert that every action completes and every expected utterance appears exactly once and in order. Construct by timestamping both the action log and the speech stream and checking for missing or duplicated events.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
 
 ** M4.c: Windows isolated-session routing
    :PROPERTIES:
@@ -661,16 +817,15 @@
 
 *** Key Source Files
 
-** M5.a: Shared agent-owned profile contract and mock login fixture
+** M5.a1: Shared browser-profile and login-continuation schema
    :PROPERTIES:
    :status: planned
-   :depends_on: M1.a M1.d
+   :depends_on: M1.a1 M1.b M1.c M1.d
    :END:
 
 *** Deliverables
     - [ ] Define the agent-owned browser profile contract: per-session or per-agent-account profile materialization for Chromium/Electron within the desktop session owner account.
     - [ ] Define the login-continuation contract: user authenticates inside the agent-owned session through RustDesk, automation resumes without restart.
-    - [ ] Add a mock authenticated website or embedded login fixture testable without third-party services.
 
 *** Verification
     - test_name: test_agent_owned_profile_contract_schema_validates
@@ -681,10 +836,28 @@
 
 *** Key Source Files
 
+** M5.a2: Mock login fixture
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5.a1
+   :END:
+
+*** Deliverables
+    - [ ] Add a mock authenticated website or embedded login fixture testable without third-party services.
+
+*** Verification
+    - test_name: smoke_mock_login_fixture_serves_and_authenticates
+      description: Smoke test. Start the mock login fixture, verify it serves a login page, submit valid credentials, and assert the fixture transitions to an authenticated state detectable by automation.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
 ** M5.b: Linux login continuation
    :PROPERTIES:
    :status: planned
-   :depends_on: M5.a M2.d
+   :depends_on: M5.a2 M2.e
    :END:
 
 *** Deliverables
@@ -706,7 +879,7 @@
 ** M5.c: macOS login continuation
    :PROPERTIES:
    :status: planned
-   :depends_on: M5.a M3.c
+   :depends_on: M5.a2 M3.d
    :END:
 
 *** Deliverables
@@ -725,7 +898,7 @@
 ** M5.d: Windows login continuation
    :PROPERTIES:
    :status: planned
-   :depends_on: M5.a M4.c
+   :depends_on: M5.a2 M4.d
    :END:
 
 *** Deliverables
@@ -800,37 +973,72 @@
 *** Outstanding Tasks
     - [ ] Keep the cross-platform logical contract suite intentionally small so it stays stable and debuggable.
 
-** M7.a: Capability-loss and permission-loss regressions
+** M7.a1: Doctor capability-loss reporting
    :PROPERTIES:
    :status: planned
    :depends_on: M2.d M3.c M4.c
    :END:
 
 *** Deliverables
-    - [ ] Add regression packs for missing optional dependencies and lost permissions on each platform.
-    - [ ] Verify `doctor --json` and affected commands return machine-readable errors naming the missing capability.
+    - [ ] Add regression packs that remove optional dependencies on each platform and verify `doctor --json` reports the capability as unavailable with the correct `reasonCode`.
 
 *** Verification
-    - test_name: e2e_permission_or_dependency_loss_is_reported_precisely
-      description: Integration test. On one dedicated negative-test image per platform, remove exactly one permission or optional dependency, run the affected command, and assert both `doctor --json` and the command return a machine-readable error that names the missing capability and the affected feature. Construct by using real mutated images and real binaries rather than mocked failure injection.
+    - test_name: e2e_doctor_reports_capability_loss_on_dependency_removal
+      description: Integration test. On one dedicated negative-test image per platform, remove exactly one optional dependency, run `doctor --json`, and assert the affected capability is reported as `unavailable` with a machine-readable reason naming the missing dependency.
       status: pending
 
 *** Implementation Details
 
 *** Key Source Files
 
-** M7.b: Appium crash recovery and session-host/RustDesk outage recovery
+** M7.a2: Command-level permission-loss reporting
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7.a1
+   :END:
+
+*** Deliverables
+    - [ ] Add regression packs that revoke permissions on each platform and verify affected commands return machine-readable errors naming the missing capability and affected feature.
+
+*** Verification
+    - test_name: e2e_command_returns_precise_error_on_permission_loss
+      description: Integration test. On one dedicated negative-test image per platform, revoke exactly one permission, run the affected command, and assert it returns a stable machine-readable error payload naming the missing capability. Construct by using real mutated images and real binaries rather than mocked failure injection.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M7.b1: Session-host and Appium recovery regressions
    :PROPERTIES:
    :status: planned
    :depends_on: M2.e M3.d M4.d
    :END:
 
 *** Deliverables
-    - [ ] Add regression packs for Appium crash recovery, RustDesk outage, and session-host loss on each platform.
+    - [ ] Add regression packs for Appium crash recovery and session-host loss on each platform.
 
 *** Verification
-    - test_name: e2e_session_host_loss_and_rustdesk_outage_return_actionable_errors
-      description: Integration test. Start a live automation session, kill either the platform session host or the RustDesk host process unexpectedly, then issue one more desktop operation and assert the caller receives a deterministic error containing the session identifier, failure source, and recovery hint. Construct by crashing the real production processes and observing the public error path end to end.
+    - test_name: e2e_session_host_loss_returns_actionable_error
+      description: Integration test. Start a live automation session, kill the platform session host unexpectedly, then issue one more desktop operation and assert the caller receives a deterministic error containing the session identifier, failure source, and recovery hint. Construct by crashing the real production process and observing the public error path end to end.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+** M7.b2: Remote-view outage regressions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7.b1
+   :END:
+
+*** Deliverables
+    - [ ] Add regression packs for RustDesk outage on each platform.
+
+*** Verification
+    - test_name: e2e_rustdesk_outage_returns_actionable_error
+      description: Integration test. Start a live automation session with active remote view, kill the RustDesk host process unexpectedly, then query remote-view status and assert the caller receives a deterministic error containing the session identifier, failure source, and recovery hint.
       status: pending
 
 *** Implementation Details
@@ -840,7 +1048,7 @@
 ** M7.c: Schema freeze and conformance lock
    :PROPERTIES:
    :status: planned
-   :depends_on: M7.a M7.b M6.c M5.b M5.c M5.d
+   :depends_on: M7.a2 M7.b2 M6.c M5.b M5.c M5.d M2.g3 M3.b3 M4.b3
    :END:
 
 *** Deliverables
