@@ -50,10 +50,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html
-      lang="en"
-      className={`dark ${spaceGrotesk.variable} ${manrope.variable}`}
-    >
+    <html lang="en" className={`dark ${spaceGrotesk.variable} ${manrope.variable}`}>
       <head></head>
       <body className="selection:bg-primary selection:text-on-primary">{children}</body>
     </html>

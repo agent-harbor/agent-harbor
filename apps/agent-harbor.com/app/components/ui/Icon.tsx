@@ -30,22 +30,11 @@ const paths: Record<string, string> = {
   star: 'M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z',
 };
 
-export default function Icon({
-  name,
-  className = '',
-}: {
-  name: string;
-  className?: string;
-}) {
+export default function Icon({ name, className = '' }: { name: string; className?: string }) {
   const d = paths[name];
   if (!d) return null;
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className={className}
-      aria-hidden="true"
-    >
+    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
       <path d={d} />
     </svg>
   );

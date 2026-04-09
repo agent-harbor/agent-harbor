@@ -1515,9 +1515,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * This is a Plus/Pro feature. If the toggle is not available, this method will throw.
    *
    * @param frame - The Playwright Frame containing the ChatGPT UI
-  * @param enabled - True to enable Deep Research, false to disable
-  * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
-  */
+   * @param enabled - True to enable Deep Research, false to disable
+   * @throws ChatError with code 'ElementNotFound' if research toggle is not found (feature not available)
+   */
   async setDeepResearch(frame: Frame, enabled: boolean): Promise<void> {
     // Check current state - if already in desired state, no-op
     const currentState = await this.isDeepResearchEnabled(frame);
