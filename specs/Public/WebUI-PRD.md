@@ -41,6 +41,12 @@ The WebUI follows a simple, task-focused design with two main areas:
 
 - **Header**: Agent Harbor logo, title "Agent Harbor" (without sub-title) and navigation with Settings link.
 - **Tasks**: Chronological list of recent tasks (completed, active, merged) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
+  - **Responsive Grid Layout**: On wider viewports, tasks display in a multi-column grid:
+    - **Wide screens** (≥1200px): Up to 2 columns of task cards
+    - **Medium screens** (768-1199px): Single column
+    - **Mobile** (<768px): Single column, full width
+    - Cards stretch to fill available column width
+    - Draft cards always span full width (not gridded)
 
 #### Task States
 
@@ -81,7 +87,13 @@ Each task displays as a bordered card with status-appropriate styling:
 **Completed/Merged Card Layout (Compact - 2 lines):**
 
 Line 1: Status icon • Task title (clickable) • Action buttons
-Line 2: Repository • Branch • Agent • Timestamp (all on one compact line)
+Line 2: Repository • Branch • Agent • Timestamp • Change summary (N files +A -D)
+
+**Change Summary**: Completed/merged cards show the total impact:
+
+- Format: `{N} file(s) changed (+{added} -{removed})`
+- Example: `3 files changed (+42 -18)`
+- Matches the TUI card display format
 
 **Active Task Card Layout (Full - 5 lines):**
 
@@ -96,6 +108,12 @@ Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, nev
 - **Fixed height rows**: Each of the 3 rows has fixed height (prevents UI "dancing")
 - **SSE updates scroll existing rows**: New events scroll up, oldest disappears, newest appears at bottom
 - **Height never changes**: Card height remains constant as events scroll
+
+**"Needs Follow-up" Indicator**: Tasks awaiting user input display a distinctive visual cue:
+
+- **Visual**: Accent-colored border and/or bell icon on the task card
+- **Trigger**: Agent has requested feedback or is paused waiting for user input
+- **Behavior**: Draws attention to tasks requiring user action
 
 Active tasks show live streaming of agent activity (3 fixed-height lines):
 
@@ -118,7 +136,8 @@ An empty task card is always visible at the top of the task feed for immediate t
 - **Always-visible text area** for task description with markdown support
 - **Single line of compact controls** below the text area:
   - Left side: Repository Selector, Branch Selector, Model Selector (all compact, horizontally laid out)
-  - Right side: "Go" button (right-aligned)
+  - Right side: "Go" button (right-aligned) + "Options" button (⚙ icon)
+    - "Options" opens the Advanced Options Modal (execution strategy, delivery method, etc.)
   - All controls fit on one row for a clean, horizontal layout
 - **TOM Select Integration** ([TOM Select](https://tom-select.js.org/) library):
   - Repository Selector: Popup combo-box with text input for fuzzy matching
@@ -173,6 +192,23 @@ An empty task card is always visible at the top of the task feed for immediate t
 - **Instance controls**: +/- buttons to adjust instance count per model
 - **Model status**: Real-time availability indicators
 - **Model capabilities**: Hover tooltip with context window, pricing
+
+##### Arena Mode (Agent vs Agent)
+
+When exactly two agents from different providers are selected, arena mode becomes available:
+
+- **Activation**: Toggle button (⚔ ARENA) in draft card controls
+- **Display**: Draft card shows PRIMARY and OPPONENT model selectors instead of single selector
+- **Auto-Selection**: System automatically pairs with a compatible opponent agent:
+  - Claude primary → prefers Codex/Copilot opponent
+  - Codex primary → prefers Claude opponent
+  - Falls back to best available from different provider
+- **Active Card Display**: When running, card splits into side-by-side panes showing:
+  - Left pane: Primary agent (name, status, elapsed time, token count, output)
+  - Right pane: Opponent agent (same layout)
+  - Each pane has independent scrolling for output
+- **Resolution**: Winner/Loser determined by completion; user can "Keep" either result
+- **Card Title**: Prefixed with ⚔ when arena mode
 
 ##### Advanced Options Modal
 
@@ -528,6 +564,17 @@ When multiple feedback requests are pending:
 
 #### Global Controls
 
+#### Filter Bar
+
+A compact filter bar sits between draft cards and existing task cards:
+
+- **Layout**: Single horizontal line with integrated controls
+- **Controls**: Repository filter, Status filter, Creator filter (for multi-user mode)
+- **Display**: `Existing tasks  Repo [all]  Status [all]  Creator [all]`
+- **Behavior**: Clicking a filter opens an inline dropdown
+- **Keyboard**: Tab navigates between filters, Enter/Space toggles selection
+- **Styling**: Subtle separator line, filters highlighted when active
+
 - **Search/Filter bar**: Global search across tasks with filters for status, agent, repository
 - **Settings panel**: Theme selection (light/dark), IDE preferences, repository management
 - **Admin panel**: For enterprise mode - manage tenants, agents, runtimes, hosts (role-gated)
@@ -590,6 +637,12 @@ Single-line footer (like Lazygit) showing keyboard shortcuts as hints:
 - Footer shortcuts must be modeled as part of application state. The logic that changes this state must be testable in vitest unit tests
 - Shortcuts can change even within a single page based on focus state, modal dialogs, or component interactions
 - "Agent(s)" in "Launch Agent(s)" adjusts to singular/plural based on number of selected agents
+
+**Footer Token Display**: The keyboard shortcuts footer also shows aggregate token usage:
+
+- **Format**: `↓ {count} total out` (right-aligned in footer)
+- **Visibility**: Only shown when total output tokens > 0
+- **Color**: Uses muted color to avoid distraction
 
 ### Real-Time Behavior
 
