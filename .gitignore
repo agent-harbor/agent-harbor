@@ -238,3 +238,6 @@ scripts/*.js
 
 # Build output
 dist/
+
+# Storybook PID file (per-worktree)
+.storybook.pid

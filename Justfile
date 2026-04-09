@@ -2132,10 +2132,44 @@ webui-dev:
 webui-mock-server:
     cargo run -p ah-rest-server --bin mock_server -- --bind 127.0.0.1:3001 --cors
 
-# Start Storybook development server for component exploration
-# Opens at http://localhost:6006 with hot reload
+# Start Storybook development server for component exploration.
+# Uses a PID file so multiple worktrees each get their own instance
+# on a dynamically allocated port. Re-running the command when
+# Storybook is already alive just opens the browser.
 webui-storybook:
-    yarn workspace ah-webui-ssr-sidecar run storybook
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pidfile="{{root-dir}}/.storybook.pid"
+    # Check for an existing live instance
+    if [[ -f "$pidfile" ]]; then
+        read -r pid port < "$pidfile"
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "Storybook already running (pid $pid) at http://localhost:$port"
+            open "http://localhost:$port" 2>/dev/null || xdg-open "http://localhost:$port" 2>/dev/null || true
+            exit 0
+        fi
+        rm -f "$pidfile"
+    fi
+    # Pick a free port
+    port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')
+    echo "Starting Storybook on port $port …"
+    # Launch in background, record PID
+    yarn workspace ah-webui-ssr-sidecar exec storybook dev --port "$port" --no-open &
+    sb_pid=$!
+    echo "$sb_pid $port" > "$pidfile"
+    # Clean up PID file on exit
+    trap 'rm -f "$pidfile"' EXIT
+    # Wait for Storybook to be ready, then open browser
+    for i in $(seq 1 60); do
+        if curl -s -o /dev/null "http://localhost:$port" 2>/dev/null; then
+            echo "Storybook is ready at http://localhost:$port"
+            open "http://localhost:$port" 2>/dev/null || xdg-open "http://localhost:$port" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+    done
+    # Keep running in foreground so Ctrl-C stops it
+    wait "$sb_pid"
 
 # Build Storybook as a static site for deployment preview
 # Output: webui/app/storybook-static/
