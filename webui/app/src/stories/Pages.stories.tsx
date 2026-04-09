@@ -44,6 +44,8 @@ import { AuditLogViewer } from '../components/admin/AuditLogViewer';
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { PortalDocs } from '../components/portal/PortalDocs';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
+import { AgentActivityView } from '../components/task-details/AgentActivityView';
+import { AgentActivityVM } from '../viewmodel/agent-activity-vm';
 
 // =============================================================================
 // Mock data factories
@@ -390,25 +392,29 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
             if (idx >= 0) setSelectedFileIndex(idx);
           }}
         />
-        {/* Agent activity section - keep the existing styled version since
-            the real AgentActivity component needs SSE data */}
-        <div class="flex-1 overflow-y-auto p-4">
-          <div class="flex items-center gap-2 mb-3">
-            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
-            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
-          </div>
-          <div class="space-y-2">
-            <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
-              <span class="text-gray-500">10:23:15</span> Analyzing codebase structure...
-            </div>
-            <div class="rounded bg-gray-800 p-2 text-xs text-gray-400">
-              <span class="text-gray-500">10:23:45</span> Running cargo check
-            </div>
-            <div class="rounded bg-brand/10 p-2 text-xs text-brand border-l-2 border-brand">
-              <span>10:24:12</span> Modified src/auth/oauth2.ts (+25 -3)
-            </div>
-          </div>
-        </div>
+        {/* Agent activity panel using real component with mock events */}
+        <AgentActivityView
+          {...new AgentActivityVM({
+            events: [
+              {
+                type: 'thinking',
+                content: 'Analyzing codebase structure...',
+                timestamp: '10:23:15',
+              },
+              {
+                type: 'tool',
+                content: 'cargo check',
+                timestamp: '10:23:45',
+                lastLine: 'Compiling agent-harbor v0.1.0',
+              },
+              {
+                type: 'file_edit',
+                content: 'Modified src/auth/oauth2.ts (+25 -3)',
+                timestamp: '10:24:12',
+              },
+            ],
+          }).viewProps}
+        />
       </div>
 
       {/* Main content with real FileDiff */}
