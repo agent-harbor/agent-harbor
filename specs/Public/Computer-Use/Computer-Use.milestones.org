@@ -27,8 +27,22 @@
   Process rules:
   - Deterministic fixtures and mock-style contract tests are kept permanently alongside real end-to-end managed-image tests. Mocks are not removed when live tests become stable.
   - The milestone file is the single source of truth for milestone state. Narrative status documents must derive from this file, not duplicate state manually.
+  - Session-creation probes (M0.c, M0.e) are a hard gate: do not proceed to dependent milestones until each probe has a clear pass/fail result and the spec is updated to reflect what actually works.
+  - Although the dependency graph allows Linux feature work to start before macOS/Windows probes complete, implementers should consider the cross-platform viability signal from M0.c/M0.e before investing deeply in platform-specific features that may need to change if session models prove unviable.
 
 * Milestones
+
+  Delivery scope per milestone group:
+  - M0.*: Linux, macOS, and Windows prerequisite substrates only. No end-user feature surface is shipped.
+  - M1.*: Shared runtime contracts. Platform-neutral schemas and Linux-based lifecycle smoke.
+  - M2.*: Linux only (managed sway sessions).
+  - M3.a, M3.b*: macOS current-user mode only.
+  - M3.c, M3.d: macOS managed executor images only for isolated mode.
+  - M4.a, M4.b*: Windows current-user mode only.
+  - M4.c, M4.d: Windows managed Pro/Enterprise/Server executor images only for isolated mode.
+  - M5.*: Linux, macOS, and Windows (per-platform milestones).
+  - M6.*: All previously shipped modes.
+  - M7.*: All shipped Linux, macOS, and Windows modes.
 
 ** M0.a1: Toolchain and runtime pinning
    :PROPERTIES:
@@ -447,7 +461,8 @@
 
 *** Deliverables
     - [ ] Implement `desktop_screenshot` and recording for Linux sessions.
-    - [ ] Standardize artifact metadata for screenshots and videos against the M1.c manifest schema.
+    - [ ] Expose remote-view session start, stop, and status through the public CLI and MCP surfaces using the provider-neutral contract from M1.d.
+    - [ ] Standardize artifact metadata for screenshots, videos, and OCR output against the M1.c manifest schema.
 
 *** Verification
     - test_name: e2e_linux_screenshot_recording_pipeline
@@ -824,6 +839,7 @@
    :END:
 
 *** Deliverables
+    - [ ] Replace the cross-account browser-profile-sharing design with the agent-owned profile model in all code paths and documentation.
     - [ ] Define the agent-owned browser profile contract: per-session or per-agent-account profile materialization for Chromium/Electron within the desktop session owner account.
     - [ ] Define the login-continuation contract: user authenticates inside the agent-owned session through RustDesk, automation resumes without restart.
 
