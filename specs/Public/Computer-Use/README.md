@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess -->
 
 ## Computer Use Automation
 
@@ -475,6 +475,103 @@ When the agent-harbor account is used for isolated sessions, it must have access
 - On Linux, this uses standard Unix group permissions or ACLs.
 - On macOS and Windows, equivalent group-based access is configured.
 - The agent can check out code, run builds, and test applications within its isolated session while operating on the same AgentFS branches as the main user.
+
+### Dependencies and Feature Availability
+
+Computer use functionality is split into **bundled components** (shipped with Agent Harbor, version-controlled) and **system dependencies** (pre-installed or user-installed, detected at runtime). Features degrade gracefully — the install script suggests missing dependencies with platform-specific instructions.
+
+#### Bundled with Agent Harbor
+
+These components are npm packages managed as part of Agent Harbor's Electron app. Their versions are pinned for consistency across installations.
+
+| Component                                                                     | License      | Purpose                             |
+| ----------------------------------------------------------------------------- | ------------ | ----------------------------------- |
+| [Appium](https://github.com/appium/appium) server                             | Apache-2.0   | Core automation engine              |
+| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)            | Apache-2.0   | macOS desktop automation            |
+| [Appium windows driver](https://github.com/appium/appium-windows-driver)      | Apache-2.0   | Windows desktop automation          |
+| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi) | BSD-3-Clause | Linux desktop automation via AT-SPI |
+| Node.js runtime                                                               | MIT          | Bundled via Electron                |
+
+All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
+
+The bundled Appium setup installs automatically on first use of `ah use desktop` — no user action required beyond having Agent Harbor installed.
+
+#### System Dependencies
+
+These components must be pre-installed on the system. Agent Harbor detects their presence at runtime and enables features accordingly. The install script (`scripts/install.sh`) suggests installation commands using the detected distro's package manager.
+
+##### Core (required for `ah use desktop`)
+
+| Component   | Platform | Pre-installed?                      | Install command                                                        | Purpose                                         |
+| ----------- | -------- | ----------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------- |
+| sway        | Linux    | Rarely                              | `apt install sway` / `pacman -S sway` / `dnf install sway`             | Nested Wayland compositor for agent sessions    |
+| FFmpeg      | All      | Often on Linux, no on macOS/Windows | `apt install ffmpeg` / `brew install ffmpeg` / `winget install ffmpeg` | Session recording (H.264 encoding)              |
+| wf-recorder | Linux    | No                                  | `apt install wf-recorder` / `pacman -S wf-recorder`                    | Wayland session recording (uses wlr-screencopy) |
+
+##### Remote Desktop (optional)
+
+| Component                               | Platform | License  | Install                                   | Purpose                                        |
+| --------------------------------------- | -------- | -------- | ----------------------------------------- | ---------------------------------------------- |
+| RustDesk fork (`agent-harbor-rustdesk`) | All      | AGPL-3.0 | Separate binary download                  | Low-latency remote desktop with browser client |
+| wayvnc                                  | Linux    | ISC      | `apt install wayvnc` / `pacman -S wayvnc` | VNC fallback for agent session access          |
+
+The RustDesk fork is maintained as a **separate public repository** under AGPL-3.0. It is distributed as a standalone binary that Agent Harbor launches as a subprocess — process-level isolation avoids AGPL license propagation to Agent Harbor itself.
+
+##### Accessibility Testing (optional — see [Accessibility-Testing](Accessibility-Testing.md))
+
+| Component         | Platform | Pre-installed?      | License              | Install                                                                                      |
+| ----------------- | -------- | ------------------- | -------------------- | -------------------------------------------------------------------------------------------- |
+| Orca              | Linux    | Yes (GNOME distros) | GPL-2.0+             | `apt install orca`                                                                           |
+| speech-dispatcher | Linux    | Yes (with Orca)     | GPL-2.0+ / LGPL-2.1+ | `apt install speech-dispatcher`                                                              |
+| NVDA              | Windows  | No                  | GPL-2.0+             | Download from [nvaccess.org](https://www.nvaccess.org/download/), portable version available |
+| VoiceOver         | macOS    | **Always**          | Proprietary (Apple)  | Built-in, enable via System Settings                                                         |
+
+Screen readers are **never bundled** — they are GPL-licensed system software. Agent Harbor detects their presence and enables accessibility testing tools (`desktop_sr_*`) only when a screen reader is available. On macOS, VoiceOver is always available. On Linux, Orca is pre-installed on most desktop distributions. On Windows, the user must install NVDA separately (the portable version requires no admin privileges).
+
+#### Feature Availability by Platform
+
+| Feature                     | Linux                        | macOS                        | Windows                  |
+| --------------------------- | ---------------------------- | ---------------------------- | ------------------------ |
+| Desktop automation (Appium) | Available                    | Available                    | Available                |
+| Nested agent sessions       | sway (bundled or system)     | Fast User Switching          | Separate user account    |
+| Session recording           | wf-recorder / FFmpeg         | FFmpeg                       | FFmpeg                   |
+| Remote desktop              | RustDesk fork (optional)     | RustDesk fork (optional)     | RustDesk fork (optional) |
+| VNC fallback                | wayvnc (optional)            | Built-in Screen Sharing      | TightVNC (optional)      |
+| Accessibility testing       | Orca (usually pre-installed) | VoiceOver (always available) | NVDA (user installs)     |
+
+#### Install Script Integration
+
+The install script (`scripts/install.sh`) gains a `--with-computer-use` flag (or includes it in `--full`). After installing the Agent Harbor packages, it checks for system dependencies and prints suggestions:
+
+```
+✓ Agent Harbor CLI installed
+✓ Appium + drivers bundled
+
+Checking computer use dependencies...
+  ✓ sway 1.9 found
+  ✓ wf-recorder 0.5 found
+  ✓ FFmpeg 6.1 found
+  ✗ wayvnc not found (optional — remote desktop fallback)
+    → Install with: sudo apt install wayvnc
+  ✗ agent-harbor-rustdesk not found (optional — low-latency remote desktop)
+    → Install from: https://github.com/agent-harbor/rustdesk/releases
+
+Checking accessibility testing dependencies...
+  ✓ Orca 46.0 found
+  ✓ speech-dispatcher 0.11 found
+    Screen reader testing: enabled
+```
+
+On macOS:
+
+```
+Checking computer use dependencies...
+  ✓ FFmpeg 7.0 found
+  ✓ VoiceOver available (built-in)
+    Screen reader testing: enabled
+  ✗ agent-harbor-rustdesk not found (optional)
+    → Install with: brew install agent-harbor/tap/rustdesk
+```
 
 ### Open Questions
 
