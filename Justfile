@@ -5451,6 +5451,11 @@ computer-use-smoke:
 computer-use-fixtures-smoke:
     tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh
 
+# Validate the Linux computer-use prerequisite substrate (doctor + session bootstrap)
+computer-use-linux-substrate:
+    tests/computer-use/e2e_linux_doctor_reports_capabilities.sh
+    tests/computer-use/e2e_linux_zero_touch_session_bootstrap.sh
+
 # Run the unified E2E test
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}

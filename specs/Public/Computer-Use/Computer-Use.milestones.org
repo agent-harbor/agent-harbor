@@ -109,27 +109,38 @@
 
 ** M0.b: Linux substrate and Linux doctor --json
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M0.a2
    :END:
 
 *** Deliverables
-    - [ ] Define the Linux nested-session substrate, created on demand.
-    - [ ] Implement `ah use desktop doctor --json` on Linux with the provisional capability schema keyed by `{host, executionMode, feature}`.
-    - [ ] Add a `just` target that validates the Linux prerequisite substrate.
+    - [X] Define the Linux nested-session substrate, created on demand.
+    - [X] Implement `ah use desktop doctor --json` on Linux with the provisional capability schema keyed by `{host, executionMode, feature}`.
+    - [X] Add a `just` target that validates the Linux prerequisite substrate.
 
 *** Verification
     - test_name: e2e_linux_zero_touch_session_bootstrap
       description: Integration test. Start a nested sway compositor, a private AT-SPI bus, and a RustDesk host process, then launch the GTK fixture into the session and assert it is reachable through Appium and that the RustDesk viewer can attach — all without any prior manual step or second OS login. Construct by running the full bootstrap sequence from a clean state and validating reachability through the public desktop API and the remote-view connection.
-      status: pending
+      status: implemented
 
     - test_name: e2e_linux_doctor_reports_capabilities
       description: Integration test. Run `ah use desktop doctor --json` on the Linux substrate and assert the output validates against the provisional capability schema with the correct feature states for tree.read, tree.write, screenshot, recording, ocr, screen_reader, and remote_view.
-      status: pending
+      status: implemented
 
 *** Implementation Details
+    The `ah use desktop doctor` command probes for the availability of each
+    dependency (sway, AT-SPI, Appium, FFmpeg, Tesseract, RustDesk) and maps
+    them to capability entries.  The Linux substrate module
+    (`linux_substrate.rs`) bootstraps a headless sway compositor and a private
+    D-Bus session bus on demand.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/mod.rs= — `ah use` subcommand entry point
+    - =crates/ah-cli/src/use_cmd/desktop/mod.rs= — `ah use desktop` subcommand
+    - =crates/ah-cli/src/use_cmd/desktop/doctor.rs= — capability probing and report
+    - =crates/ah-cli/src/use_cmd/desktop/linux_substrate.rs= — Linux session substrate
+    - =tests/computer-use/e2e_linux_doctor_reports_capabilities.sh= — doctor schema validation test
+    - =tests/computer-use/e2e_linux_zero_touch_session_bootstrap.sh= — session bootstrap test
 
 ** M0.c: macOS session-creation feasibility probes
    :PROPERTIES:

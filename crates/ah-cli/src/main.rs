@@ -254,5 +254,14 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             ah_cli::workspace_cmd::run(args, &cwd).await
         }
+        Commands::Use(args) => match args.subcommand {
+            ah_cli::use_cmd::UseCommands::Desktop(ref desktop_args) => {
+                match desktop_args.subcommand {
+                    ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
+                        doctor_args.clone().run().await
+                    }
+                }
+            }
+        },
     }
 }

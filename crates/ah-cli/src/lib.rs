@@ -42,6 +42,7 @@ pub mod test_config;
 pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
+pub mod use_cmd;
 pub mod vm;
 pub mod voice;
 pub mod webui;
@@ -160,6 +161,9 @@ pub enum Commands {
     Voice(voice::VoiceArgs),
     /// Workspace management commands (list, show, create)
     Workspace(workspace_cmd::WorkspaceArgs),
+    /// Automation substrate commands (desktop, browser, ...)
+    #[command(name = "use")]
+    Use(use_cmd::UseArgs),
 }
 
 #[derive(Subcommand)]
@@ -291,6 +295,7 @@ impl Cli {
             Commands::Vm(_) => {}
             Commands::Voice(_) => {}
             Commands::Workspace(_) => {}
+            Commands::Use(_) => {}
         }
     }
 
