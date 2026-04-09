@@ -1,0 +1,577 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah use desktop tree` — query the accessibility tree via Appium WebDriver.
+
+#![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
+
+use ah_domain_types::desktop_protocol::AccessibilityNode;
+use anyhow::Result;
+use clap::Args;
+
+// ---------------------------------------------------------------------------
+// CLI args
+// ---------------------------------------------------------------------------
+
+#[derive(Args, Clone, Debug)]
+pub struct TreeArgs {
+    /// Target application name (optional, defaults to entire desktop)
+    #[arg(long)]
+    pub app: Option<String>,
+
+    /// Maximum depth of the tree to return
+    #[arg(long, default_value = "10")]
+    pub max_depth: u32,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+
+    /// Reuse an existing Appium session instead of creating a new one
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Appium server endpoint (default: http://127.0.0.1:4723)
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+impl TreeArgs {
+    pub async fn run(self) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &self;
+            anyhow::bail!("desktop_get_tree is only implemented for Linux in this milestone");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let tree = self.fetch_linux_tree().await?;
+            if self.json {
+                println!("{}", serde_json::to_string_pretty(&tree)?);
+            } else {
+                render_human(&tree, 0);
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn fetch_linux_tree(&self) -> Result<AccessibilityNode> {
+        use appium_client::AppiumClient;
+
+        let client = AppiumClient::new(&self.endpoint);
+
+        // 1. Check Appium is reachable.
+        client.check_status().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to reach Appium at {}: {}. \
+                 Make sure Appium is running with the AT-SPI driver. \
+                 Run 'ah use desktop doctor --json' to check prerequisites.",
+                self.endpoint,
+                e,
+            )
+        })?;
+
+        let (session_id, owns_session) = if let Some(ref sid) = self.session {
+            // Reuse an existing session — caller is responsible for lifecycle.
+            (sid.clone(), false)
+        } else {
+            // 2. Create a WebDriver session with AT-SPI capabilities.
+            (client.create_session(self.app.as_deref()).await?, true)
+        };
+
+        // 3. Get the page source (accessibility tree XML).
+        let source_result = client.get_source(&session_id).await;
+
+        // 4. Delete the session only if we created it.
+        if owns_session {
+            let _ = client.delete_session(&session_id).await;
+        }
+
+        let source = source_result?;
+
+        // 5. Parse the XML/JSON source into our AccessibilityNode tree.
+        parse_atspi_source(&source, self.max_depth)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human-readable rendering
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn render_human(node: &AccessibilityNode, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let states_str = if node.states.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", node.states.join(", "))
+    };
+    println!("{}{}: \"{}\"{}", indent, node.role, node.name, states_str);
+    for child in &node.children {
+        render_human(child, depth + 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Appium WebDriver client (lightweight, uses reqwest which is already a dep)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod appium_client {
+    use anyhow::{Context, Result};
+
+    /// Lightweight Appium WebDriver client.
+    ///
+    /// Speaks just enough of the W3C WebDriver protocol to create a
+    /// session, fetch the page source, and tear the session down.
+    pub struct AppiumClient {
+        base_url: String,
+        http: reqwest::Client,
+    }
+
+    impl AppiumClient {
+        pub fn new(base_url: &str) -> Self {
+            Self {
+                base_url: base_url.trim_end_matches('/').to_string(),
+                http: reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .expect("failed to build HTTP client"),
+            }
+        }
+
+        /// GET /status — verify Appium is reachable.
+        pub async fn check_status(&self) -> Result<()> {
+            let url = format!("{}/status", self.base_url);
+            let resp = self.http.get(&url).send().await.context("connecting to Appium")?;
+            if !resp.status().is_success() {
+                anyhow::bail!("Appium returned HTTP {}", resp.status());
+            }
+            Ok(())
+        }
+
+        /// POST /session — create a WebDriver session with AT-SPI capabilities.
+        ///
+        /// If `app` is provided, it is passed as `appium:app` so the
+        /// AT-SPI driver attaches to that application.
+        pub async fn create_session(&self, app: Option<&str>) -> Result<String> {
+            let url = format!("{}/session", self.base_url);
+
+            let mut always_match = serde_json::json!({
+                "platformName": "linux",
+                "appium:automationName": "linux",
+            });
+
+            if let Some(app_name) = app {
+                always_match["appium:app"] = serde_json::Value::String(app_name.to_string());
+            }
+
+            let body = serde_json::json!({
+                "capabilities": {
+                    "alwaysMatch": always_match,
+                }
+            });
+
+            let resp = self
+                .http
+                .post(&url)
+                .json(&body)
+                .send()
+                .await
+                .context("creating Appium session")?;
+
+            let status = resp.status();
+            let resp_body: serde_json::Value =
+                resp.json().await.context("parsing create-session response")?;
+
+            if !status.is_success() {
+                let msg = resp_body["value"]["message"].as_str().unwrap_or("unknown error");
+                anyhow::bail!("Appium create-session failed (HTTP {}): {}", status, msg);
+            }
+
+            resp_body["value"]["sessionId"].as_str().map(|s| s.to_string()).ok_or_else(|| {
+                anyhow::anyhow!("No sessionId in create-session response: {}", resp_body)
+            })
+        }
+
+        /// GET /session/{id}/source — retrieve the accessibility tree.
+        pub async fn get_source(&self, session_id: &str) -> Result<String> {
+            let url = format!("{}/session/{}/source", self.base_url, session_id);
+            let resp = self.http.get(&url).send().await.context("getting page source")?;
+
+            let status = resp.status();
+            let resp_body: serde_json::Value =
+                resp.json().await.context("parsing source response")?;
+
+            if !status.is_success() {
+                let msg = resp_body["value"]["message"].as_str().unwrap_or("unknown error");
+                anyhow::bail!("Appium get-source failed (HTTP {}): {}", status, msg);
+            }
+
+            resp_body["value"]
+                .as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| anyhow::anyhow!("No string value in source response: {}", resp_body))
+        }
+
+        /// DELETE /session/{id} — tear down the session.
+        pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+            let url = format!("{}/session/{}", self.base_url, session_id);
+            let _ = self.http.delete(&url).send().await;
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AT-SPI XML parser
+// ---------------------------------------------------------------------------
+
+/// Parse the XML source returned by the Appium AT-SPI driver into an
+/// [`AccessibilityNode`] tree.
+///
+/// The AT-SPI driver returns XML like:
+/// ```xml
+/// <node role="application" name="Firefox" ...>
+///   <node role="frame" name="Main Window" ...>
+///     <node role="push button" name="OK" .../>
+///   </node>
+/// </node>
+/// ```
+///
+/// We walk the XML and build the tree up to `max_depth` levels.
+#[cfg(target_os = "linux")]
+fn parse_atspi_source(source: &str, max_depth: u32) -> anyhow::Result<AccessibilityNode> {
+    // If the source looks like JSON, try parsing it directly.
+    let trimmed = source.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Ok(serde_json::from_str(trimmed)?);
+    }
+
+    // Otherwise treat it as XML from the AT-SPI driver.
+    parse_xml_tree(trimmed, max_depth)
+}
+
+/// Minimal XML parser for AT-SPI source.
+///
+/// Rather than pulling in a full XML crate, we use a lightweight
+/// recursive-descent approach that handles the subset of XML produced
+/// by the Appium Linux driver.  The driver emits a single root element
+/// with nested child elements; attributes carry the node metadata.
+#[cfg(target_os = "linux")]
+fn parse_xml_tree(xml: &str, max_depth: u32) -> anyhow::Result<AccessibilityNode> {
+    // Find the first opening tag.
+    let Some(tag_start) = xml.find('<') else {
+        anyhow::bail!("no XML element found in AT-SPI source");
+    };
+
+    // Skip XML declarations and processing instructions.
+    let working = &xml[tag_start..];
+    let working = skip_xml_prolog(working);
+
+    parse_element(working, "/", 0, max_depth)
+        .map(|(node, _)| node)
+        .ok_or_else(|| anyhow::anyhow!("failed to parse root XML element"))
+}
+
+/// Skip `<?xml ... ?>` and similar processing instructions.
+#[cfg(target_os = "linux")]
+fn skip_xml_prolog(s: &str) -> &str {
+    let mut rest = s;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with("<?") {
+            if let Some(end) = trimmed.find("?>") {
+                rest = &trimmed[end + 2..];
+                continue;
+            }
+        }
+        if trimmed.starts_with("<!") {
+            if let Some(end) = trimmed.find('>') {
+                rest = &trimmed[end + 1..];
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+/// Parse a single XML element and its children.
+///
+/// Returns `(node, remaining_input)` or `None` if no element is found.
+#[cfg(target_os = "linux")]
+fn parse_element<'a>(
+    input: &'a str,
+    parent_path: &str,
+    depth: u32,
+    max_depth: u32,
+) -> Option<(AccessibilityNode, &'a str)> {
+    let s = input.trim_start();
+    if !s.starts_with('<') || s.starts_with("</") {
+        return None;
+    }
+
+    // Find the end of the opening tag.
+    let tag_end = s.find('>')?;
+    let self_closing = s[..tag_end].ends_with('/');
+
+    let tag_content = if self_closing {
+        &s[1..tag_end - 1]
+    } else {
+        &s[1..tag_end]
+    };
+
+    // Extract tag name (first whitespace-delimited token).
+    let tag_name = tag_content.split_whitespace().next().unwrap_or("node");
+
+    // Extract attributes.
+    let attrs = parse_attributes(tag_content);
+    let role = attrs
+        .iter()
+        .find(|(k, _)| *k == "role")
+        .map(|(_, v)| v.clone())
+        .or_else(|| attrs.iter().find(|(k, _)| *k == "class").map(|(_, v)| v.clone()))
+        .unwrap_or_else(|| tag_name.to_string());
+
+    let name = attrs
+        .iter()
+        .find(|(k, _)| *k == "name" || *k == "text" || *k == "content-desc")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+
+    let path = if parent_path == "/" {
+        format!("/{}", tag_name)
+    } else {
+        format!("{}/{}", parent_path, tag_name)
+    };
+
+    let value = attrs.iter().find(|(k, _)| *k == "value").map(|(_, v)| v.clone());
+
+    let text = attrs.iter().find(|(k, _)| *k == "text").map(|(_, v)| v.clone());
+
+    let bounds = parse_bounds_attr(&attrs);
+
+    let mut rest = &s[tag_end + 1..];
+    let mut children = Vec::new();
+
+    if !self_closing {
+        // Parse children until we hit the closing tag.
+        if depth < max_depth {
+            let mut child_index: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+
+            while let Some((mut child, after)) = parse_element(rest, &path, depth + 1, max_depth) {
+                // Make paths unique by appending indices.
+                let idx = child_index.entry(child.role.clone()).or_insert(0);
+                let base = child.path.clone();
+                child.path = format!("{}[{}]", base, idx);
+                *child_index.get_mut(&child.role).unwrap() += 1;
+
+                children.push(child);
+                rest = after;
+            }
+        }
+
+        // Skip to closing tag.
+        let close_tag = format!("</{}>", tag_name);
+        if let Some(pos) = rest.find(&close_tag) {
+            rest = &rest[pos + close_tag.len()..];
+        } else {
+            // Closing tag may use a different pattern; skip past next '>'.
+            if let Some(pos) = rest.find('>') {
+                rest = &rest[pos + 1..];
+            }
+        }
+    }
+
+    let node = AccessibilityNode {
+        path,
+        role,
+        name,
+        states: vec![],
+        value,
+        text,
+        bounds,
+        actions: vec![],
+        children,
+    };
+
+    Some((node, rest))
+}
+
+/// Parse XML attributes from a tag body string.
+///
+/// Handles both `attr="value"` and `attr='value'` forms.
+#[cfg(target_os = "linux")]
+fn parse_attributes(tag_body: &str) -> Vec<(String, String)> {
+    let chars = tag_body.char_indices();
+
+    // Skip tag name, then parse attributes from the remainder.
+    for (i, c) in chars {
+        if c.is_whitespace() {
+            return parse_attrs_from(&tag_body[i..]);
+        }
+    }
+
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_attrs_from(s: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let mut rest = s;
+
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+
+        // Find '='
+        let Some(eq_pos) = rest.find('=') else {
+            break;
+        };
+        let key = rest[..eq_pos].trim();
+        rest = rest[eq_pos + 1..].trim_start();
+
+        // Value is quoted.
+        let quote = match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => q,
+            _ => break,
+        };
+        rest = &rest[1..];
+        let Some(end) = rest.find(quote) else {
+            break;
+        };
+        let value = xml_unescape(&rest[..end]);
+        attrs.push((key.to_string(), value));
+        rest = &rest[end + 1..];
+    }
+
+    attrs
+}
+
+/// Basic XML entity unescaping.
+#[cfg(target_os = "linux")]
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Try to parse a `bounds` attribute like `[x,y][w,h]` or `x,y,w,h`.
+#[cfg(target_os = "linux")]
+fn parse_bounds_attr(attrs: &[(String, String)]) -> Option<[f64; 4]> {
+    let raw = attrs.iter().find(|(k, _)| *k == "bounds").map(|(_, v)| v.as_str())?;
+
+    // Format: "[x1,y1][x2,y2]" (Android-style) or "x,y,w,h"
+    let nums: Vec<f64> = raw
+        .replace(['[', ']'], ",")
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .collect();
+
+    if nums.len() >= 4 {
+        Some([nums[0], nums[1], nums[2], nums[3]])
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_simple_xml() {
+        let xml = r#"<application name="Test" role="application">
+            <frame name="Main" role="frame">
+                <button name="OK" role="push button"/>
+            </frame>
+        </application>"#;
+
+        let node = parse_atspi_source(xml, 10).expect("should parse");
+        assert_eq!(node.role, "application");
+        assert_eq!(node.name, "Test");
+        assert_eq!(node.children.len(), 1);
+
+        let frame = &node.children[0];
+        assert_eq!(frame.role, "frame");
+        assert_eq!(frame.name, "Main");
+        assert_eq!(frame.children.len(), 1);
+
+        let button = &frame.children[0];
+        assert_eq!(button.role, "push button");
+        assert_eq!(button.name, "OK");
+    }
+
+    #[test]
+    fn test_parse_json_fallback() {
+        let json = r#"{
+            "path": "/app",
+            "role": "application",
+            "name": "Test",
+            "states": ["enabled"],
+            "actions": [],
+            "children": []
+        }"#;
+
+        let node = parse_atspi_source(json, 10).expect("should parse JSON");
+        assert_eq!(node.role, "application");
+        assert_eq!(node.name, "Test");
+    }
+
+    #[test]
+    fn test_max_depth_limits_children() {
+        let xml = r#"<app role="application" name="Deep">
+            <frame role="frame" name="F1">
+                <panel role="panel" name="P1">
+                    <button role="button" name="B1"/>
+                </panel>
+            </frame>
+        </app>"#;
+
+        let node = parse_atspi_source(xml, 1).expect("should parse");
+        assert_eq!(node.role, "application");
+        // At depth 0 we parse children (depth 1), but depth-1 children
+        // should have no further children since max_depth=1.
+        assert_eq!(node.children.len(), 1);
+        let frame = &node.children[0];
+        assert!(
+            frame.children.is_empty(),
+            "children beyond max_depth should be omitted"
+        );
+    }
+
+    #[test]
+    fn test_xml_prolog_skipped() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <app role="application" name="WithProlog">
+            <button role="push button" name="Click"/>
+        </app>"#;
+
+        let node = parse_atspi_source(xml, 10).expect("should parse with prolog");
+        assert_eq!(node.role, "application");
+        assert_eq!(node.name, "WithProlog");
+    }
+
+    #[test]
+    fn test_xml_unescape() {
+        assert_eq!(xml_unescape("a &amp; b"), "a & b");
+        assert_eq!(xml_unescape("&lt;tag&gt;"), "<tag>");
+        assert_eq!(xml_unescape("&quot;hi&apos;"), "\"hi'");
+    }
+}

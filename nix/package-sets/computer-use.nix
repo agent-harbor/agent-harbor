@@ -44,6 +44,14 @@
           pkgs.at-spi2-core # AT-SPI2 accessibility bus (Linux)
           pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
           pkgs.tesseract # OCR engine (Linux)
+
+          # KDE selenium-webdriver-at-spi — the Appium Linux driver
+          # that bridges WebDriver to AT-SPI2.
+          # Not yet packaged in nixpkgs (C++/Qt project from KDE).
+          # Upstream: https://invent.kde.org/nicofee/selenium-webdriver-at-spi
+          # TODO(M2.a1): Package or overlay selenium-webdriver-at-spi.
+          #   For now the driver is installed via `appium driver install
+          #   --source=npm appium-linux-driver` at runtime.
         ];
       };
     };

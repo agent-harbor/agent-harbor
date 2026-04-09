@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod linux_substrate;
 pub mod rustdesk_provider;
 pub mod session_supervisor;
+pub mod tree;
 
 use clap::{Args, Subcommand};
 
@@ -21,4 +22,6 @@ pub struct DesktopArgs {
 pub enum DesktopCommands {
     /// Check desktop automation prerequisites and report capabilities
     Doctor(doctor::DoctorArgs),
+    /// Query the accessibility tree via Appium WebDriver
+    Tree(tree::TreeArgs),
 }
