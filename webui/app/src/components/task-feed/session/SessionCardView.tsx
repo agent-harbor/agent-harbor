@@ -42,7 +42,8 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       aria-labelledby={`session-heading-${props.sessionId}`}
       aria-selected={props.isSelected}
       class={`
-        relative rounded-xl border bg-[#0d1117] p-4 pt-5
+        relative rounded-xl border bg-[#0d1117]
+        ${props.showActivity ? 'p-4 pt-5' : 'p-3 pt-4'}
         font-mono text-[11px] leading-relaxed
         shadow-lg transition-all duration-200
         hover:border-gray-700 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)]
@@ -127,10 +128,16 @@ export const SessionCardView = (props: SessionCardViewProps) => {
             {props.createdAtFormatted}
           </time>
 
+          {/* Delivery indicator for completed sessions */}
+          <Show when={props.sessionStatus === 'completed'}>
+            <span class="text-gray-600">•</span>
+            <span class="text-green-400 text-[10px]">✓ merged</span>
+          </Show>
+
           {/* Change summary for completed/terminal sessions */}
           <Show when={props.changeSummary && !isRunning()}>
             <span class="text-gray-600">&bull;</span>
-            <span class="text-gray-400">{props.changeSummary}</span>
+            <span class="text-gray-300">{props.changeSummary}</span>
           </Show>
 
           {/* Needs follow-up indicator for paused sessions */}

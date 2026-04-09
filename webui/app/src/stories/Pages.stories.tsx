@@ -46,6 +46,8 @@ import { PortalDocs } from '../components/portal/PortalDocs';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { AgentActivityView } from '../components/task-details/AgentActivityView';
 import { AgentActivityVM } from '../viewmodel/agent-activity-vm';
+import { HeroCard } from '../components/task-details/HeroCard';
+import { RanCard } from '../components/task-details/cards/RanCard';
 
 // =============================================================================
 // Mock data factories
@@ -415,6 +417,12 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
             ],
           }).viewProps}
         />
+        {/* Hero card showing currently active action */}
+        <div class="border-t border-gray-800 p-4">
+          <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
+            <RanCard command="cargo test --all-features" exitCode={-1} timestamp="10:24:30" />
+          </HeroCard>
+        </div>
       </div>
 
       {/* Main content with real FileDiff */}
