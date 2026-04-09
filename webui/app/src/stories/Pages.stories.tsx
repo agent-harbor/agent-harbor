@@ -44,10 +44,13 @@ import { AuditLogViewer } from '../components/admin/AuditLogViewer';
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { PortalDocs } from '../components/portal/PortalDocs';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
-import { AgentActivityView } from '../components/task-details/AgentActivityView';
-import { AgentActivityVM } from '../viewmodel/agent-activity-vm';
+import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
+import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
+import { EditedCard } from '../components/task-details/cards/EditedCard';
+import { UserCard } from '../components/task-details/cards/UserCard';
 import { HeroCard } from '../components/task-details/HeroCard';
 import { RanCard } from '../components/task-details/cards/RanCard';
+import { useHeroCardDocking } from '../hooks/useHeroCardDocking';
 
 // =============================================================================
 // Mock data factories
@@ -372,6 +375,7 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal('all');
   const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
+  const { isDocked, registerHeroRef, undock } = useHeroCardDocking();
 
   const filteredFiles = () => {
     const filter = statusFilter();
@@ -394,32 +398,41 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
             if (idx >= 0) setSelectedFileIndex(idx);
           }}
         />
-        {/* Agent activity panel using real component with mock events */}
-        <AgentActivityView
-          {...new AgentActivityVM({
-            events: [
-              {
-                type: 'thinking',
-                content: 'Analyzing codebase structure...',
-                timestamp: '10:23:15',
-              },
-              {
-                type: 'tool',
-                content: 'cargo check',
-                timestamp: '10:23:45',
-                lastLine: 'Compiling agent-harbor v0.1.0',
-              },
-              {
-                type: 'file_edit',
-                content: 'Modified src/auth/oauth2.ts (+25 -3)',
-                timestamp: '10:24:12',
-              },
-            ],
-          }).viewProps}
-        />
+        {/* Activity timeline with fork insertion points */}
+        <div class="flex-1 overflow-y-auto p-4">
+          <div class="flex items-center gap-2 mb-3">
+            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
+            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
+          </div>
+          <div class="space-y-0">
+            <UserCard
+              content="Implement OAuth2 authentication with refresh tokens"
+              inputType="text"
+              isConfirmed={true}
+              timestamp="10:22:00"
+            />
+            <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
+            <ThoughtCard
+              thought="I'll analyze the existing auth module and implement OAuth2 with PKCE flow and refresh token rotation..."
+              timestamp="10:23:15"
+            />
+            <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
+            <EditedCard
+              files={[{ path: 'src/auth/oauth2.ts', linesAdded: 25, linesRemoved: 3 }]}
+              timestamp="10:24:00"
+            />
+            <BranchInsertionPoint position={2} onBranch={pos => console.log('Branch at', pos)} />
+          </div>
+        </div>
         {/* Hero card showing currently active action */}
-        <div class="border-t border-gray-800 p-4">
-          <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
+        <div class="border-t border-gray-800 p-4" ref={registerHeroRef}>
+          <HeroCard
+            elapsedMs={45000}
+            isRunning={true}
+            onStop={() => {}}
+            isDocked={isDocked()}
+            onUndock={undock}
+          >
             <RanCard command="cargo test --all-features" exitCode={-1} timestamp="10:24:30" />
           </HeroCard>
         </div>

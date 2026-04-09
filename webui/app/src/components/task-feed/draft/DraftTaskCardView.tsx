@@ -12,7 +12,7 @@
  * - Styled "Go" button
  */
 
-import { Show } from 'solid-js';
+import { Show, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm';
 import { SaveStatus } from './SaveStatus';
@@ -25,12 +25,16 @@ import {
   DEFAULT_BRANCH_OPTIONS,
   DEFAULT_MODEL_OPTIONS,
 } from './DraftExecutionControls';
+import { LaunchOptionsModal } from './LaunchOptionsModal';
 
 /**
  * Pure presentational view for a draft task card.
  * Matches the visual style of the NewTaskForm demo on agent-harbor.com.
  */
 export const DraftTaskCardView = (props: DraftCardViewProps) => {
+  const [arenaMode, setArenaMode] = createSignal(false);
+  const [showOptions, setShowOptions] = createSignal(false);
+
   return (
     <article
       id={`draft-task-${props.draftId}`}
@@ -115,15 +119,16 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             rounded-md border px-1.5 py-1 h-7
             text-[9px] font-bold
             transition-colors duration-150 cursor-pointer
-            text-gray-600 border-gray-800 hover:text-gray-400 hover:border-gray-700
             focus-visible:ring-2 focus-visible:ring-cyan-400
             focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
           `}
+          classList={{
+            'text-brand border-brand/50 bg-brand/10': arenaMode(),
+            'text-gray-600 border-gray-800 hover:text-gray-400 hover:border-gray-700': !arenaMode(),
+          }}
           aria-label="Toggle arena mode"
           title="Arena mode: run two agents side-by-side"
-          onClick={() => {
-            /* TODO: toggle arena mode */
-          }}
+          onClick={() => setArenaMode(!arenaMode())}
         >
           ⚔ ARENA
         </button>
@@ -176,8 +181,16 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         {/* Model badge-style selector */}
         <div class="flex items-center">
           <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-purple-400 border-r border-gray-700">
-              <Icon variant="cpu" size="xs" />
+            <span
+              class="px-1.5 py-1 flex items-center gap-1 border-r border-gray-700"
+              classList={{
+                'text-brand': arenaMode(),
+                'text-purple-400': !arenaMode(),
+              }}
+            >
+              <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
+                <span class="text-[9px] font-bold">1ST</span>
+              </Show>
             </span>
             <ModelMultiSelect
               availableModels={DEFAULT_MODEL_OPTIONS}
@@ -189,6 +202,19 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             />
           </div>
         </div>
+
+        {/* Arena mode: VS separator and opponent placeholder */}
+        <Show when={arenaMode()}>
+          <span class="text-gray-600 text-[9px] font-bold self-center">VS</span>
+          <div class="flex items-center">
+            <div class="bg-gray-800/80 rounded-md border border-red-900/30 flex items-center h-7">
+              <span class="px-1.5 py-1 flex items-center gap-1 text-red-400 border-r border-red-900/30 text-[9px] font-bold">
+                🆚
+              </span>
+              <span class="px-2 py-1 text-[10px] text-gray-400">Select opponent...</span>
+            </div>
+          </div>
+        </Show>
 
         {/* Right side: Options + Go */}
         <div class="ml-auto flex items-center gap-1.5 self-center">
@@ -205,9 +231,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             `}
             aria-label="Launch options"
             title="Advanced launch options"
-            onClick={() => {
-              /* TODO: open options modal */
-            }}
+            onClick={() => setShowOptions(true)}
           >
             ≡
           </button>
@@ -241,6 +265,11 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           </button>
         </div>
       </div>
+      <LaunchOptionsModal
+        isOpen={showOptions()}
+        onClose={() => setShowOptions(false)}
+        onApply={options => console.log('Launch options:', options)}
+      />
     </article>
   );
 };
