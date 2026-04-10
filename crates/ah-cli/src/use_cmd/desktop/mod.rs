@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod appium_manager;
+pub mod browser_profile;
 pub mod capture;
 pub mod convenience;
 pub mod doctor;
@@ -92,4 +93,8 @@ pub enum DesktopCommands {
     SrSpeakElement(speech::SrSpeakElementArgs),
     /// Assert expected text was spoken
     SrAssertSpeech(speech::SrAssertSpeechArgs),
+    /// Create a new agent-owned browser profile directory
+    ProfileCreate(browser_profile::ProfileCreateArgs),
+    /// Start login continuation: open URL in agent-owned profile for user auth
+    ProfileLogin(browser_profile::ProfileLoginArgs),
 }

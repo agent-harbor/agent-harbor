@@ -981,63 +981,79 @@
 
 ** M5.a1: Shared browser-profile and login-continuation schema
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1.a1 M1.b M1.c M1.d
    :END:
 
 *** Deliverables
-    - [ ] Replace the cross-account browser-profile-sharing design with the agent-owned profile model in all code paths and documentation.
-    - [ ] Define the agent-owned browser profile contract: per-session or per-agent-account profile materialization for Chromium/Electron within the desktop session owner account.
-    - [ ] Define the login-continuation contract: user authenticates inside the agent-owned session through RustDesk, automation resumes without restart.
+    - [X] Replace the cross-account browser-profile-sharing design with the agent-owned profile model in all code paths and documentation.
+    - [X] Define the agent-owned browser profile contract: per-session or per-agent-account profile materialization for Chromium/Electron within the desktop session owner account.
+    - [X] Define the login-continuation contract: user authenticates inside the agent-owned session through RustDesk, automation resumes without restart.
 
 *** Verification
     - test_name: test_agent_owned_profile_contract_schema_validates
       description: Unit test. Construct valid agent-owned profile configurations and login-continuation request/response payloads and assert they validate against the contract schema.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Agent-owned browser profile types (AgentBrowserProfile, BrowserEngine, ProfileState) and
+    login-continuation types (LoginContinuationRequest, LoginContinuationResponse,
+    LoginContinuationState) defined in ah-domain-types with serde JSON serialization and
+    field validation.
 
 *** Key Source Files
+    - crates/ah-domain-types/src/browser_profile.rs
 
 ** M5.a2: Mock login fixture
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M5.a1
    :END:
 
 *** Deliverables
-    - [ ] Add a mock authenticated website or embedded login fixture testable without third-party services.
+    - [X] Add a mock authenticated website or embedded login fixture testable without third-party services.
 
 *** Verification
     - test_name: smoke_mock_login_fixture_serves_and_authenticates
       description: Smoke test. Start the mock login fixture, verify it serves a login page, submit valid credentials, and assert the fixture transitions to an authenticated state detectable by automation.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    Node.js HTTP server with GET /, POST /login, GET /dashboard (protected),
+    GET /status (JSON auth state). Valid credentials: agent/harbor. Sets a
+    session cookie on successful login.
 
 *** Key Source Files
+    - fixtures/computer-use/mock-login/server.js
+    - tests/computer-use/smoke_mock_login_fixture_serves_and_authenticates.sh
 
 ** M5.b: Linux login continuation
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M5.a2 M2.e
    :END:
 
 *** Deliverables
-    - [ ] Implement agent-owned browser profile materialization on Linux.
-    - [ ] Implement login continuation on Linux isolated sessions.
+    - [X] Implement agent-owned browser profile materialization on Linux.
+    - [X] Implement login continuation on Linux isolated sessions.
 
 *** Verification
     - test_name: e2e_linux_agent_owned_profile_persists_login_without_profile_transfer
       description: Integration test. In a Linux isolated session, start a Chromium or Electron fixture against a mock login site, assert the site is logged out, connect through RustDesk, complete the login in the remote browser, disconnect, and assert the same browser profile is still logged in after automation resumes without any process restart. Construct by checking the authenticated state through a follow-up automation read and by verifying the browser PID and profile directory stay unchanged.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    CLI commands `ah use desktop profile-create` and `ah use desktop profile-login`
+    implemented in browser_profile.rs. Profile directories created at
+    $XDG_DATA_HOME/agent-browser-profiles/<session-id>/chromium/. Chromium launched
+    with --user-data-dir and optional --password-store=basic for keyring-free operation.
 
 *** Key Source Files
+    - crates/ah-cli/src/use_cmd/desktop/browser_profile.rs
+    - tests/computer-use/e2e_linux_agent_owned_profile_persists_login_without_profile_transfer.sh
 
 *** Outstanding Tasks
-    - [ ] Keep Linux `--password-store=basic` support explicitly optional and outside the core cross-platform contract.
+    - [X] Keep Linux `--password-store=basic` support explicitly optional and outside the core cross-platform contract.
 
 ** M5.c: macOS login continuation
    :PROPERTIES:
