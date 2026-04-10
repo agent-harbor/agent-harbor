@@ -114,6 +114,7 @@ const DEFAULT_SOCKET_PATH: &str = "/tmp/ah-speech-dispatcher.sock";
 /// 3. Buffers incoming [`SpeechEvent`]s for later query / assertion.
 ///
 /// The background task is cancelled on [`SpeechCaptureManager::stop`].
+#[cfg(unix)]
 pub struct SpeechCaptureManager {
     buffer: SpeechEventBuffer,
     socket_path: PathBuf,
@@ -123,6 +124,7 @@ pub struct SpeechCaptureManager {
     orca_process: Option<tokio::process::Child>,
 }
 
+#[cfg(unix)]
 impl SpeechCaptureManager {
     pub fn new(socket_path: Option<PathBuf>) -> Self {
         Self {
@@ -229,6 +231,7 @@ impl SpeechCaptureManager {
 // Concurrent speech capture wrapper (M2.g3)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 /// Provides synchronised access to speech capture that can run alongside
 /// Appium automation without missed actions or corrupted speech capture.
 ///
@@ -244,6 +247,7 @@ pub struct ConcurrentSpeechCapture {
     manager: SpeechCaptureManager,
 }
 
+#[cfg(unix)]
 impl ConcurrentSpeechCapture {
     pub fn new(socket_path: Option<PathBuf>) -> Self {
         Self {
