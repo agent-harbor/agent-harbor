@@ -316,6 +316,12 @@ ah agent models --agent copilot
 ah agent start --agent copilot --model claude-sonnet-4
 ```
 
+### Skill Files
+
+GitHub Copilot CLI discovers skill files from `.copilot/skills/<skill-name>/SKILL.md` in the project directory or `~/.copilot/skills/` in the user's home.
+
+Agent Harbor's `supports_skills()` returns `true` for Copilot. When `--use-desktop-skill` is set, the desktop automation skill is written to `.copilot/skills/desktop-automation/SKILL.md`.
+
 ### Known issues and quirks
 
 - **Public preview**: Still in development, features may change

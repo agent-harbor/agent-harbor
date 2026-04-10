@@ -354,6 +354,10 @@ ah agent models --agent gemini
 ah agent start --agent gemini --model gemini-2.5-pro
 ```
 
+### Skill Files
+
+Gemini CLI does not support discrete skill files. It uses hierarchical `GEMINI.md` context files instead. Agent Harbor's `supports_skills()` returns `false` for Gemini — desktop automation is available via MCP tools only.
+
 ### Known Issues
 
 - **Experimental status**: Many features are marked as experimental (ACP mode, some extensions)

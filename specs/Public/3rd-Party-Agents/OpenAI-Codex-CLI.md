@@ -258,6 +258,12 @@ ah agent models --agent codex
 ah agent start --agent codex --model gpt-5
 ```
 
+### Skill Files
+
+Codex discovers skill files from `.codex/skills/<skill-name>/SKILL.md` in the project directory or `~/.codex/skills/` in the user's home. Skill files use YAML frontmatter with `name` and `description` fields, matching the same format as Claude Code.
+
+Agent Harbor's `supports_skills()` returns `true` for Codex. When `--use-desktop-skill` is set, the desktop automation skill is written to `.codex/skills/desktop-automation/SKILL.md`.
+
 ### Known Issues
 
 - **Git repository dependency**: By default requires execution within a Git repository

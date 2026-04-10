@@ -354,6 +354,12 @@ ah agent models --agent cursor
 ah agent start --agent cursor --model sonnet-4-thinking
 ```
 
+### Skill Files
+
+Cursor discovers skill files from `.cursor/skills/<skill-name>/SKILL.md` in the project directory. Skills are loaded on demand to keep context lean.
+
+Agent Harbor's `supports_skills()` returns `true` for Cursor CLI. When `--use-desktop-skill` is set, the desktop automation skill is written to `.cursor/skills/desktop-automation/SKILL.md`.
+
 ### Known issues and quirks
 
 - **Platform support**: Linux, macOS, Windows - cross-platform

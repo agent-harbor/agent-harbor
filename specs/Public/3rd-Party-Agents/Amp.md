@@ -424,6 +424,12 @@ Amp's "official integration surface" for a TUI supervisor is:
 - **Credential storage is file-based for the CLI**: the secrets file path is explicitly documented; you should treat it as sensitive material in any diagnostics bundle your app collects.
 - **Threads exist both locally and on the server**: Amp Server stores threads in a database for sharing and auditing, while the CLI appears to cache thread JSON files locally (reverse-engineered). This duality means your integration should treat `session_id` (thread id) as the stable identifier, not any particular local file path.
 
+### Skill Files
+
+Amp discovers skill files from `.agents/skills/<skill-name>/SKILL.md` in the project directory or `~/.config/amp/skills/` in the user's home.
+
+Agent Harbor's `supports_skills()` returns `true` for Amp. When `--use-desktop-skill` is set, the desktop automation skill is written to `.config/amp/skills/desktop-automation/SKILL.md`.
+
 ## Capabilities
 
 Amp can perform complex autonomous tasks:

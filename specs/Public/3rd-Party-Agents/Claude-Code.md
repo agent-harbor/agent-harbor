@@ -493,6 +493,12 @@ Claude Code also supports enterprise gateways via additional environment variabl
 
 This makes Claude Code highly flexible for enterprise deployments with custom LLM infrastructure.
 
+### Skill Files
+
+Claude Code discovers skill files from `.claude/skills/<skill-name>/SKILL.md` in the project directory, the user's home directory (`~/.claude/skills/`), or directories added via `--add-dir`. Skill files use YAML frontmatter with `name` and `description` fields.
+
+Agent Harbor's `supports_skills()` returns `true` for Claude Code. When `--use-desktop-skill` is set, the desktop automation skill is written to `.claude/skills/desktop-automation/SKILL.md` in the agent's home directory.
+
 ## Findings — Session File Experiments (2025-09-10)
 
 - Tooling: `specs/Research/Tools/SessionFileExperiments/claude.py` runs a minimal session (pexpect‑only) and sets up a temporary `PostToolUse` hook. It also includes a filesystem fallback to discover transcripts without relying on hooks.
