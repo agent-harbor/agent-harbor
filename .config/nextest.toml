@@ -74,6 +74,10 @@ vm-tests = { max-threads = 1 }
 # AppContainer profiles that the residue scanner checks for after each test.
 # Running them concurrently causes the scanner to see pipes from in-flight tests.
 windows-sandbox-e2e = { max-threads = 1 }
+# Browser credentials E2E tests spawn Node.js cookie test servers.
+# On Windows, concurrent server starts under high parallel load can cause
+# stdout pipe buffering issues (server doesn't report its port in time).
+browser-credentials-e2e = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -209,6 +213,12 @@ package(mock-agent) & test(run_smoke_via_just)
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# Browser credentials E2E tests spawn Node.js cookie servers that need time
+# to start under heavy parallel load.
+filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
+test-group = 'browser-credentials-e2e'
+
 [[profile.single.scripts]]
 filter = 'all()'
 setup = 'resource-guard'
@@ -294,6 +304,10 @@ package(mock-agent) & test(run_smoke_via_just)
 '''
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.single.overrides]]
+filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
+test-group = 'browser-credentials-e2e'
 
 [[profile.single.overrides]]
 # Match all VM tests in ah-harness-vm and ah-vm packages (same as default profile).
