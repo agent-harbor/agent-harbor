@@ -367,8 +367,9 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub allow_desktop_sharing: bool,
 
-    /// Use a desktop automation skill file instead of MCP server
-    /// (for agents that support skills, e.g., Claude)
+    /// Additionally install a desktop automation skill file alongside the
+    /// MCP server (for agents that support skills, e.g., Claude). Provides
+    /// best-practice usage guidelines for the desktop tools.
     #[arg(long)]
     pub use_desktop_skill: bool,
 }
@@ -730,22 +731,31 @@ impl AgentStartArgs {
             }
 
             // Generate and inject MCP config for desktop automation
-            if !self.use_desktop_skill {
-                let mcp_config_path = lifecycle.generate_mcp_config()?;
-                // Load the generated MCP config and merge servers into the config
-                match ah_agents::mcp_config::load_mcp_config_file(&mcp_config_path) {
-                    Ok(servers) => {
-                        for server in servers {
-                            config = config.mcp_server(server);
-                        }
-                        tracing::info!("Desktop automation MCP server added to agent config");
+            let mcp_config_path = lifecycle.generate_mcp_config()?;
+            // Load the generated MCP config and merge servers into the config
+            match ah_agents::mcp_config::load_mcp_config_file(&mcp_config_path) {
+                Ok(servers) => {
+                    for server in servers {
+                        config = config.mcp_server(server);
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Failed to load generated desktop MCP config; continuing without it"
-                        );
-                    }
+                    tracing::info!("Desktop automation MCP server added to agent config");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to load generated desktop MCP config; continuing without it"
+                    );
+                }
+            }
+
+            // If --use-desktop-skill is set, also install the skill file
+            // so the agent gets best-practice usage guidelines for the tools
+            if self.use_desktop_skill {
+                if let Err(e) = lifecycle.install_skill(&config.home_dir) {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to install desktop automation skill file; continuing without it"
+                    );
                 }
             }
         }

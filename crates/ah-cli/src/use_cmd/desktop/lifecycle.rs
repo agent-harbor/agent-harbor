@@ -20,7 +20,7 @@ use ah_domain_types::desktop_session::ExecutionMode;
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 #[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Manages the lifecycle of a desktop session for an agent.
 ///
@@ -126,6 +126,20 @@ impl DesktopSessionLifecycle {
             pairs.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), addr.clone()));
         }
         pairs
+    }
+
+    /// Install the desktop automation skill file into the agent's home directory.
+    /// This makes the skill discoverable by Claude Code at startup.
+    pub fn install_skill(&self, agent_home: &Path) -> Result<()> {
+        let skill_dir = agent_home.join(".claude/skills/desktop-automation");
+        std::fs::create_dir_all(&skill_dir)?;
+
+        let skill_content = include_str!("skill/SKILL.md");
+        let skill_path = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_path, skill_content)?;
+
+        tracing::info!(path = %skill_path.display(), "Installed desktop automation skill");
+        Ok(())
     }
 
     /// Clean up the MCP config file.
