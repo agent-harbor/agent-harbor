@@ -105,6 +105,40 @@ Both commands:
 - Support `--json` for machine-readable output.
 - Support `--session <name>` to target a specific agent desktop session.
 
+#### Session Management
+
+Desktop sessions are created on demand and persist until explicitly killed. Multiple sessions can run simultaneously, similar to terminal multiplexer sessions.
+
+```bash
+# Create a new desktop session
+ah desktop session new                          # auto-named, returns session ID
+ah desktop session new --name "debug-ui"        # named session
+
+# List active sessions
+ah desktop session list [--json]
+
+# Target a specific session for any command
+ah desktop tree --session debug-ui
+ah desktop click 100 200 --session sess-abc123
+ah desktop screenshot --session debug-ui --output screenshot.png
+
+# Make a session the default (so --session can be omitted)
+ah desktop session attach debug-ui
+
+# Destroy a session
+ah desktop session kill debug-ui
+```
+
+**Platform session limits:**
+
+| Platform | Max Concurrent Sessions | How                                                                                                    |
+| -------- | ----------------------- | ------------------------------------------------------------------------------------------------------ |
+| Linux    | Unlimited               | Each session is a nested Wayland compositor — no second OS login needed                                |
+| macOS    | N (account-limited)     | Each session uses a separate `agent-harbor-N` account; N is the number of pre-provisioned accounts     |
+| Windows  | N (account-limited)     | Each session uses a separate `agent-harbor-N` RDP session; N is the number of pre-provisioned accounts |
+
+When `--session` is omitted, commands target the **default session** — the most recently created or attached session. If no sessions exist, a new one is created automatically on first use.
+
 #### Executor and OS Targeting
 
 When Agent Harbor is connected to a server with enrolled executors (see [Executor-Enrollment](../Executor-Enrollment.md)), automation scripts can be dispatched to a specific executor or operating system. This enables cross-platform workflows — e.g., running a macOS GUI automation from a Linux host.
@@ -205,11 +239,16 @@ The MCP server exposes tools organized in three tiers, reflecting the accessibil
 
 #### Session Management
 
-| Tool                | Parameters                              | Description                                                                              |
-| ------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `desktop_launch`    | `command: string`, `args?: string[]`    | Launch an application and wait for it to appear in the accessibility tree.               |
-| `desktop_list_apps` | —                                       | List running applications with accessibility support status.                             |
-| `desktop_wait`      | `condition: string`, `timeout?: number` | Wait for an accessibility tree condition (element appears, state changes, text matches). |
+| Tool                   | Parameters                              | Description                                                                              |
+| ---------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `desktop_launch`       | `command: string`, `args?: string[]`    | Launch an application and wait for it to appear in the accessibility tree.               |
+| `desktop_list_apps`    | —                                       | List running applications with accessibility support status.                             |
+| `desktop_wait`         | `condition: string`, `timeout?: number` | Wait for an accessibility tree condition (element appears, state changes, text matches). |
+| `desktop_session_new`  | `name?: string`                         | Create a new desktop session. Returns session ID and connection details.                 |
+| `desktop_session_list` | —                                       | List all active desktop sessions with their state and resource usage.                    |
+| `desktop_session_kill` | `session: string`                       | Destroy a desktop session and release its resources.                                     |
+
+All tools in Tiers 1–3 and Script Execution accept an optional `session?: string` parameter to target a specific desktop session. When omitted, the default session is used.
 
 #### Script Execution
 
@@ -290,7 +329,7 @@ Public commands MUST declare the capabilities they require. If a required capabi
 
 #### Desktop Session Object
 
-Each live desktop session is represented by a stable `DesktopSession` object:
+Multiple desktop sessions can coexist on the same host, each identified by a unique `sessionId`. Each live desktop session is represented by a stable `DesktopSession` object:
 
 ```json
 {
@@ -366,7 +405,7 @@ Version 1 Linux support is defined only for Agent Harbor managed Wayland session
 
 Linux supports both `current_user` and `isolated_executor_session` modes in version 1 because the isolated session is created on demand with a nested sway compositor. No second OS login is needed — first-use session creation is **fully automated and zero-touch**.
 
-On Linux, each agent session runs in its own nested Wayland compositor (sway with `WLR_BACKENDS=headless`). This requires no elevated privileges and provides full isolation:
+On Linux, each agent session runs in its own nested Wayland compositor (sway with `WLR_BACKENDS=headless`). Any number of concurrent sessions can be created — each is a separate compositor process, so there is no account-based limit. This requires no elevated privileges and provides full isolation:
 
 - The agent's compositor has its own window management, clipboard, and focus state.
 - AT-SPI2 accessibility works in nested sessions — each compositor can have its own accessibility bus instance via a separate `at-spi-bus-launcher`.

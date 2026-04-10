@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Complete M0.a1 (toolchain pinning) then M0.a2 (fixtures). Session-creation probes (M0.c, M0.e) run in parallel with M0.b. Shared runtime contracts (M1.*) must be green before any platform feature track begins.
+  :next_steps: Complete M0.a1 (toolchain pinning) then M0.a2 (fixtures). Session-creation probes (M0.c, M0.e) run in parallel with M0.b. Shared runtime contracts (M1.*) must be green before any platform feature track begins. Multi-session management commands (session new/list/kill/attach, --session targeting) need implementation as part of M1.a2/M2.d work — the session supervisor already manages DesktopSession objects and needs to be extended with create-on-demand, concurrent session tracking, and default-session selection.
   :last_updated: 2026-04-09
   :current_milestone: M0.a1
   :END:
@@ -290,6 +290,16 @@
     - [X] Implement the session supervisor that manages the lifecycle of DesktopSession objects on Linux.
     - [X] Verify session creation, state transitions, and identity preservation under Appium restart.
 
+*** Outstanding Extension: Multi-Session Management
+    The session supervisor needs to be extended to support concurrent session management:
+    - =ah desktop session new [--name <name>]= — create a new session, return session ID. On Linux, each session spawns a new nested compositor (unlimited). On macOS/Windows, sessions are limited to the number of pre-provisioned =agent-harbor-N= accounts.
+    - =ah desktop session list [--json]= — list all active sessions with state and resource usage.
+    - =ah desktop session kill <name-or-id>= — destroy a session and release resources.
+    - =ah desktop session attach <name-or-id>= — set the default session for subsequent commands.
+    - All existing commands accept =--session <name-or-id>= to target a specific session; without it, the default session (most recently created or attached) is used.
+    - MCP tools: =desktop_session_new=, =desktop_session_list=, =desktop_session_kill=, plus =session?= parameter on all existing tools.
+    This work is an extension of the existing M1.a2 session supervisor and M2.d CLI/MCP parity milestones, not a separate milestone.
+
 *** Verification
     - test_name: e2e_linux_session_identity_survives_appium_restart
       description: Integration test. Create a Linux desktop session, record its sessionId, kill the Appium process, wait for the session supervisor to restart it, and assert the sessionId is unchanged and a subsequent tree query succeeds.
@@ -568,6 +578,7 @@
 
 *** Outstanding Tasks
     - [ ] Keep error payloads machine-readable because later cross-platform orchestration depends on them.
+    - [ ] Implement multi-session management CLI subcommands (=session new=, =session list=, =session kill=, =session attach=) and corresponding MCP tools (=desktop_session_new=, =desktop_session_list=, =desktop_session_kill=). Add =--session= flag to all existing convenience subcommands and =session?= parameter to all MCP tools.
 
 ** M2.e: Linux screenshot and recording
    :PROPERTIES:
