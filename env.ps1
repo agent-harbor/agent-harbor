@@ -420,7 +420,13 @@ function Ensure-MsvcSdkEnvironment {
     }
   }
 
-  $env:PATH = "$LlvmBinDir;$vcBin;$env:PATH"
+  # Add VS-bundled CMake to PATH so native builds (e.g. whisper-rs-sys) can find it.
+  $vsCmakeBin = Join-Path $vsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+  if (Test-Path (Join-Path $vsCmakeBin "cmake.exe")) {
+    $env:PATH = "$LlvmBinDir;$vcBin;$vsCmakeBin;$env:PATH"
+  } else {
+    $env:PATH = "$LlvmBinDir;$vcBin;$env:PATH"
+  }
   $env:INCLUDE = (@($vcInclude) + $sdkIncludeDirs) -join ";"
   $env:LIB = (@($vcLib) + $sdkLibDirs) -join ";"
   $clExe = Join-Path $vcBin "cl.exe"
