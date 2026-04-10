@@ -244,7 +244,7 @@ MATCHED_NAMES=0
 TOTAL_GOLDEN_NAMES=$(echo "$GOLDEN_NAMES" | wc -w)
 for name in $GOLDEN_NAMES; do
   if echo "$TREE_NAMES" | grep -qi "$name"; then
-    ((MATCHED_NAMES++))
+    MATCHED_NAMES=$((MATCHED_NAMES + 1))
   fi
 done
 
