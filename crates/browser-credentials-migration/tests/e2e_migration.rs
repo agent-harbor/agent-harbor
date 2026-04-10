@@ -49,10 +49,7 @@ fn npx_command(args: &[&str]) -> Command {
             // Try to find the Node.js CLI script for the requested tool (e.g. tsx)
             // in node_modules, then invoke it directly with node.exe.
             let root = repo_root();
-            let cli_script = root
-                .join("node_modules")
-                .join(args[0])
-                .join("dist/cli.mjs");
+            let cli_script = root.join("node_modules").join(args[0]).join("dist/cli.mjs");
             if cli_script.exists() {
                 if let Some(node) = find_node_exe() {
                     let mut cmd = Command::new(node);

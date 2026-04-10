@@ -17,7 +17,7 @@
 
 use crate::policy::PolicyStore;
 use ah_sandbox_supervisor_proto::{
-    deserialize_message, serialize_message, AccessRequest, AccessResponse, Decision, PIPE_PREFIX,
+    AccessRequest, AccessResponse, Decision, PIPE_PREFIX, deserialize_message, serialize_message,
 };
 use std::sync::{Arc, Mutex};
 
