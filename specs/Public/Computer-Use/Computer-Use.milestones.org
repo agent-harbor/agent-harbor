@@ -418,14 +418,14 @@
 
 ** M2.a1: Linux Appium attach and desktop_get_tree
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M1.a2 M1.b M1.e
    :END:
 
 *** Deliverables
-    - [ ] Start Appium 3 from the Electron-bundled Node runtime on Linux.
-    - [ ] Vendor and pin the KDE AT-SPI runtime used by the Linux Appium path.
-    - [ ] Implement `desktop_get_tree` against the GTK fixture.
+    - [X] Start Appium 3 from the Electron-bundled Node runtime on Linux.
+    - [X] Vendor and pin the KDE AT-SPI runtime used by the Linux Appium path.
+    - [X] Implement `desktop_get_tree` against the GTK fixture.
 
 *** Verification
     - test_name: e2e_linux_appium_backend_attaches_to_gtk_fixture
@@ -433,20 +433,25 @@
       status: pending
 
 *** Implementation Details
+    =AppiumClient= manages the Appium 3 lifecycle and HTTP session.  The
+    =tree= subcommand (=TreeArgs=) fetches the page source XML from Appium,
+    parses it into a typed accessibility tree, and emits the canonical
+    read-node JSON contract.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/tree.rs= — AppiumClient, XML parser, TreeArgs
 
 *** Outstanding Tasks
     - [ ] Keep Linux support explicitly limited to the Agent Harbor managed sway session in version 1.
 
 ** M2.a2: Linux element querying and filtering
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.a1
    :END:
 
 *** Deliverables
-    - [ ] Implement `desktop_find_elements`, `desktop_get_element`, `desktop_get_text`, and `desktop_wait`.
+    - [X] Implement `desktop_find_elements`, `desktop_get_element`, `desktop_get_text`, and `desktop_wait`.
 
 *** Verification
     - test_name: e2e_linux_find_elements_filters_role_name_and_state
@@ -458,17 +463,22 @@
       status: pending
 
 *** Implementation Details
+    Four CLI subcommands under =ah use desktop=: =find-elements= filters by
+    role, name, and state; =get-element= retrieves a single node by path;
+    =get-text= extracts accessible text; =wait= polls for a predicate with
+    configurable timeout.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/elements.rs= — FindElements, GetElement, GetText, Wait
 
 ** M2.b1: Linux semantic accessibility actions
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.a2
    :END:
 
 *** Deliverables
-    - [ ] Implement `desktop_do_action`, `desktop_focus`, `desktop_type`, and `desktop_key`.
+    - [X] Implement `desktop_do_action`, `desktop_focus`, `desktop_type`, and `desktop_key`.
 
 *** Verification
     - test_name: e2e_linux_form_fill_submit_and_status_readback
@@ -476,8 +486,13 @@
       status: pending
 
 *** Implementation Details
+    Four CLI subcommands under =ah use desktop=: =do-action= invokes the
+    default accessible action on an element; =focus= moves accessibility
+    focus; =type= enters text into the focused element; =key= sends
+    individual key presses or combinations.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/actions.rs= — DoAction, Focus, Type, Key
 
 ** M2.b2: Linux pointer, scroll, and drag primitives
    :PROPERTIES:
@@ -507,12 +522,12 @@
 
 ** M2.c: Linux script runner
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.b2 M1.c
    :END:
 
 *** Deliverables
-    - [ ] Implement `desktop_run_script` with TypeScript and JavaScript execution, JSON return values, and deterministic artifact handling.
+    - [X] Implement `desktop_run_script` with TypeScript and JavaScript execution, JSON return values, and deterministic artifact handling.
 
 *** Verification
     - test_name: e2e_linux_run_script_stdin_roundtrip_with_artifacts
@@ -520,8 +535,14 @@
       status: pending
 
 *** Implementation Details
+    The =run-script= subcommand accepts TypeScript or JavaScript via stdin
+    or file path.  Scripts have access to the full desktop API (tree, elements,
+    actions, pointer, screenshot) through an injected =desktop= object.
+    Return values are serialised as JSON to stdout; artifacts are written
+    to the session output directory.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/script_runner.rs= — RunScript with desktop API
 
 ** M2.d: Linux CLI/MCP parity
    :PROPERTIES:
@@ -550,14 +571,14 @@
 
 ** M2.e: Linux screenshot and recording
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.d M1.c
    :END:
 
 *** Deliverables
-    - [ ] Implement `desktop_screenshot` and recording for Linux sessions.
-    - [ ] Expose remote-view session start, stop, and status through the public CLI and MCP surfaces using the provider-neutral contract from M1.d.
-    - [ ] Standardize artifact metadata for screenshots, videos, and OCR output against the M1.c manifest schema.
+    - [X] Implement `desktop_screenshot` and recording for Linux sessions.
+    - [X] Expose remote-view session start, stop, and status through the public CLI and MCP surfaces using the provider-neutral contract from M1.d.
+    - [X] Standardize artifact metadata for screenshots, videos, and OCR output against the M1.c manifest schema.
 
 *** Verification
     - test_name: e2e_linux_screenshot_recording_pipeline
@@ -569,8 +590,15 @@
       status: pending
 
 *** Implementation Details
+    The =screenshot= subcommand captures the sway display via =grim= and
+    writes a PNG artifact.  Recording uses =wf-recorder= (or FFmpeg
+    fallback) to produce MP4 segments.  The =remote-view= subcommand
+    manages RustDesk session start/stop/status through the provider-neutral
+    contract.  All artifacts are registered in the M1.c manifest schema.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording
+    - =crates/ah-cli/src/use_cmd/desktop/remote_view_cmd.rs= — remote-view CLI surface
 
 ** M2.f: Linux OCR and visual fallback
    :PROPERTIES:
