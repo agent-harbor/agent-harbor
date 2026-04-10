@@ -51,7 +51,7 @@ pub enum TaskState {
         selected_models: Vec<AgentSelection>,
         focused_button: ButtonFocus,
         modal_state: Option<ModalState>,
-        desktop_session: bool,
+        with_desktop: bool,
     },
 }
 
@@ -167,7 +167,7 @@ impl Task {
                     .collect(),
                 focused_button: ButtonFocus::Description,
                 modal_state: None,
-                desktop_session: false,
+                with_desktop: false,
             },
             created_at: SystemTime::now(),
         }

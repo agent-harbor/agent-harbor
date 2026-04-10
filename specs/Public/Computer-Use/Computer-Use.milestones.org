@@ -263,21 +263,21 @@
     - [X] Remote-view attach/detach and Appium restarts must not change `sessionId`.
 
 *** Verification
-    - test_name: test_desktop_session_schema_validates
+    - test_name: test_with_desktop_schema_validates
       description: Unit test. Construct valid and invalid DesktopSession JSON payloads and assert the schema validator accepts/rejects them correctly.
       status: passing
 
 *** Implementation Details
     The =DesktopSession= struct and its supporting enums (=ExecutionMode=,
     =DesktopSessionState=, =RemoteViewState=) and =RemoteView= struct are defined in a
-    new =desktop_session= module within =ah-domain-types=.  All types derive
+    new =with_desktop= module within =ah-domain-types=.  All types derive
     =Serialize= / =Deserialize= with =camelCase= field renaming to match the spec JSON
     contract.  A =validate()= method checks that required string fields are non-empty.
     Three unit tests cover: valid/invalid JSON deserialization (schema validation),
     remote-view state changes preserving =session_id=, and empty-field rejection.
 
 *** Key Source Files
-    - =crates/ah-domain-types/src/desktop_session.rs= — DesktopSession types, validation, and tests
+    - =crates/ah-domain-types/src/with_desktop.rs= — DesktopSession types, validation, and tests
     - =crates/ah-domain-types/src/lib.rs= — module registration
 
 ** M1.a2: Session supervisor lifecycle smoke
@@ -297,7 +297,7 @@
     - =ah desktop session kill <name-or-id>= — destroy a session and release resources.
     - =ah desktop session attach <name-or-id>= — set the default session for subsequent commands.
     - All existing commands accept =--session <name-or-id>= to target a specific session; without it, the default session (most recently created or attached) is used.
-    - MCP tools: =desktop_session_new=, =desktop_session_list=, =desktop_session_kill=, plus =session?= parameter on all existing tools.
+    - MCP tools: =with_desktop_new=, =with_desktop_list=, =with_desktop_kill=, plus =session?= parameter on all existing tools.
     This work is an extension of the existing M1.a2 session supervisor and M2.d CLI/MCP parity milestones, not a separate milestone.
 
 *** Verification
@@ -578,8 +578,8 @@
 
 *** Outstanding Tasks
     - [ ] Keep error payloads machine-readable because later cross-platform orchestration depends on them.
-    - [ ] Implement multi-session management CLI subcommands (=session new=, =session list=, =session kill=, =session attach=) and corresponding MCP tools (=desktop_session_new=, =desktop_session_list=, =desktop_session_kill=). Add =--session= flag to all existing convenience subcommands and =session?= parameter to all MCP tools.
-    - [ ] Implement =--desktop-session= and =--shared-desktop-session= flags on =ah agent start= and =ah task create=, propagating through REST API CreateTaskRequest/CreateSessionRequest.
+    - [ ] Implement multi-session management CLI subcommands (=session new=, =session list=, =session kill=, =session attach=) and corresponding MCP tools (=with_desktop_new=, =with_desktop_list=, =with_desktop_kill=). Add =--session= flag to all existing convenience subcommands and =session?= parameter to all MCP tools.
+    - [ ] Implement =--with-desktop= and =--allow-desktop-sharing= flags on =ah agent start= and =ah task create=, propagating through REST API CreateTaskRequest/CreateSessionRequest.
     - [ ] Add desktop session checkbox to TUI task creation dialog and WebUI LaunchOptionsModal.
 
 ** M2.e: Linux screenshot and recording

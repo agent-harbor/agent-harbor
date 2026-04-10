@@ -77,8 +77,8 @@ fn test_args() -> ah_cli::agent::start::AgentStartArgs {
         vm_orchestrator: "auto".to_string(),
         vm_name: None,
         account: None,
-        desktop_session: None,
-        shared_desktop_session: false,
+        with_desktop: None,
+        allow_desktop_sharing: false,
     }
 }
 

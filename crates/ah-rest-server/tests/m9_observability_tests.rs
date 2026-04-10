@@ -139,8 +139,8 @@ async fn create_test_session(client: &Client, base_url: &str, prompt: &str) -> S
         output: None,
         task_executor: None,
         labels: HashMap::new(),
-        desktop_session: None,
-        shared_desktop_session: false,
+        with_desktop: None,
+        allow_desktop_sharing: false,
     };
 
     let response = client

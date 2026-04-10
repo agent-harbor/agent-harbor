@@ -435,11 +435,11 @@ pub struct TaskCreateArgs {
     /// Request a desktop session. Use without a value for auto-allocation,
     /// or specify a session name to target.
     #[arg(long = "desktop-session", value_name = "NAME", num_args = 0..=1, default_missing_value = "auto")]
-    pub desktop_session: Option<String>,
+    pub with_desktop: Option<String>,
 
     /// Allow sharing the desktop session with another agent.
     #[arg(long = "shared-desktop-session")]
-    pub shared_desktop_session: bool,
+    pub allow_desktop_sharing: bool,
 }
 
 /// Delivery method for task results
@@ -1867,8 +1867,8 @@ mod tests {
             mcp_config: None,
             starting_point: None,
             from_snapshot: None,
-            desktop_session: None,
-            shared_desktop_session: false,
+            with_desktop: None,
+            allow_desktop_sharing: false,
         }
     }
 
@@ -2645,8 +2645,8 @@ Ensure MFA is enforced
             mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
             starting_point: None,
             from_snapshot: None,
-            desktop_session: None,
-            shared_desktop_session: false,
+            with_desktop: None,
+            allow_desktop_sharing: false,
             voice_input: false,
             voice_prompt_file: None,
         };
@@ -2788,8 +2788,8 @@ Ensure MFA is enforced
             mcp_config: Some(config_path.clone()),
             starting_point: None,
             from_snapshot: None,
-            desktop_session: None,
-            shared_desktop_session: false,
+            with_desktop: None,
+            allow_desktop_sharing: false,
             voice_input: false,
             voice_prompt_file: None,
         };

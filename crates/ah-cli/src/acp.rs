@@ -1647,8 +1647,8 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         webhooks: Default::default(),
         fleet: None,
         from_snapshot: None,
-        desktop_session: None,
-        shared_desktop_session: false,
+        with_desktop: None,
+        allow_desktop_sharing: false,
     })
 }
 

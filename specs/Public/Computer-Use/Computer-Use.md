@@ -239,14 +239,14 @@ The MCP server exposes tools organized in three tiers, reflecting the accessibil
 
 #### Session Management
 
-| Tool                   | Parameters                              | Description                                                                              |
-| ---------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `desktop_launch`       | `command: string`, `args?: string[]`    | Launch an application and wait for it to appear in the accessibility tree.               |
-| `desktop_list_apps`    | —                                       | List running applications with accessibility support status.                             |
-| `desktop_wait`         | `condition: string`, `timeout?: number` | Wait for an accessibility tree condition (element appears, state changes, text matches). |
-| `desktop_session_new`  | `name?: string`                         | Create a new desktop session. Returns session ID and connection details.                 |
-| `desktop_session_list` | —                                       | List all active desktop sessions with their state and resource usage.                    |
-| `desktop_session_kill` | `session: string`                       | Destroy a desktop session and release its resources.                                     |
+| Tool                | Parameters                              | Description                                                                              |
+| ------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `desktop_launch`    | `command: string`, `args?: string[]`    | Launch an application and wait for it to appear in the accessibility tree.               |
+| `desktop_list_apps` | —                                       | List running applications with accessibility support status.                             |
+| `desktop_wait`      | `condition: string`, `timeout?: number` | Wait for an accessibility tree condition (element appears, state changes, text matches). |
+| `with_desktop_new`  | `name?: string`                         | Create a new desktop session. Returns session ID and connection details.                 |
+| `with_desktop_list` | —                                       | List all active desktop sessions with their state and resource usage.                    |
+| `with_desktop_kill` | `session: string`                       | Destroy a desktop session and release its resources.                                     |
 
 All tools in Tiers 1–3 and Script Execution accept an optional `session?: string` parameter to target a specific desktop session. When omitted, the default session is used.
 
@@ -256,40 +256,40 @@ Desktop sessions are integrated with Agent Harbor's agent lifecycle and task sys
 
 **CLI flags for `ah agent start`:**
 
-| Flag                         | Description                                                                                                                                           |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--desktop-session [<name>]` | Request a desktop session. Without a name, auto-selects a free session or creates a new one. With a name, targets that specific session.              |
-| `--shared-desktop-session`   | Allow sharing the session with another agent. By default, each session is exclusive to one agent. Both agents must set this flag for sharing to work. |
+| Flag                      | Description                                                                                                                                           |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--with-desktop [<name>]` | Request a desktop session. Without a name, auto-selects a free session or creates a new one. With a name, targets that specific session.              |
+| `--allow-desktop-sharing` | Allow sharing the session with another agent. By default, each session is exclusive to one agent. Both agents must set this flag for sharing to work. |
 
 ```bash
 # Start an agent with an auto-allocated desktop session
-ah agent start --agent claude --desktop-session
+ah agent start --agent claude --with-desktop
 
 # Start an agent targeting a named session
-ah agent start --agent claude --desktop-session debug-ui
+ah agent start --agent claude --with-desktop debug-ui
 
 # Allow two agents to share a session
-ah agent start --agent claude --desktop-session shared-env --shared-desktop-session
-ah agent start --agent codex --desktop-session shared-env --shared-desktop-session
+ah agent start --agent claude --with-desktop shared-env --allow-desktop-sharing
+ah agent start --agent codex --with-desktop shared-env --allow-desktop-sharing
 ```
 
 **`ah task create` flags:**
 
-The same flags are available on `ah task create`. When a task specifies `--desktop-session`, all agents started for that task inherit the session allocation.
+The same flags are available on `ah task create`. When a task specifies `--with-desktop`, all agents started for that task inherit the session allocation.
 
 ```bash
-ah task create --prompt "Test the UI" --desktop-session
-ah task create --prompt "Collaborate on UI" --desktop-session collab --shared-desktop-session
+ah task create --prompt "Test the UI" --with-desktop
+ah task create --prompt "Collaborate on UI" --with-desktop collab --allow-desktop-sharing
 ```
 
 **REST API:**
 
 The `CreateTaskRequest` and `CreateSessionRequest` accept:
 
-| Field                  | Type             | Description                                                                                                |
-| ---------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
-| `desktopSession`       | `string \| null` | `"auto"` for auto-allocation, a session name/ID for targeting, or `null` (default) for no desktop session. |
-| `sharedDesktopSession` | `boolean`        | Whether to allow session sharing with other agents. Default `false`.                                       |
+| Field                 | Type             | Description                                                                                                |
+| --------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
+| `withDesktop`         | `string \| null` | `"auto"` for auto-allocation, a session name/ID for targeting, or `null` (default) for no desktop session. |
+| `allowDesktopSharing` | `boolean`        | Whether to allow session sharing with other agents. Default `false`.                                       |
 
 **TUI and WebUI:**
 
@@ -297,7 +297,7 @@ The task creation dialog includes a "Desktop Session" checkbox. When checked, a 
 
 **Session exclusivity:**
 
-By default, when an agent is allocated a desktop session, that session is marked as in-use and no other agent can target it. This prevents agents from interfering with each other's UI state. The `--shared-desktop-session` flag overrides this for cases where intentional collaboration is needed (e.g., one agent drives the UI while another monitors screen reader output).
+By default, when an agent is allocated a desktop session, that session is marked as in-use and no other agent can target it. This prevents agents from interfering with each other's UI state. The `--allow-desktop-sharing` flag overrides this for cases where intentional collaboration is needed (e.g., one agent drives the UI while another monitors screen reader output).
 
 #### Script Execution
 

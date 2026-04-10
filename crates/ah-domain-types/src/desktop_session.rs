@@ -110,7 +110,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_desktop_session_schema_validates() {
+    fn test_with_desktop_schema_validates() {
         // Test valid session
         let valid_json = r#"{
             "sessionId": "sess-001",

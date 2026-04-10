@@ -361,11 +361,11 @@ pub struct AgentStartArgs {
     /// Request a desktop session. Use without a value for auto-allocation,
     /// or specify a session name to target.
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "auto")]
-    pub desktop_session: Option<String>,
+    pub with_desktop: Option<String>,
 
     /// Allow sharing the desktop session with another agent.
     #[arg(long)]
-    pub shared_desktop_session: bool,
+    pub allow_desktop_sharing: bool,
 }
 
 /// AH-internal env vars that must not leak to agent-spawned child processes.
@@ -3698,8 +3698,8 @@ mod tests {
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
             vm_name: None,
-            desktop_session: None,
-            shared_desktop_session: false,
+            with_desktop: None,
+            allow_desktop_sharing: false,
         };
 
         let result = args
@@ -3793,8 +3793,8 @@ mod tests {
             nodejs_interpreter: "auto".to_string(),
             vm_orchestrator: "auto".to_string(),
             vm_name: None,
-            desktop_session: None,
-            shared_desktop_session: false,
+            with_desktop: None,
+            allow_desktop_sharing: false,
         };
 
         let result = args
