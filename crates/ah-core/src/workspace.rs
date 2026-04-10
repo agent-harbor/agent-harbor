@@ -140,33 +140,26 @@ fn find_ancestor_with(start: &Path, marker: &str) -> Option<PathBuf> {
 }
 
 fn find_top_most_vcs_parent(start: &Path) -> Option<PathBuf> {
-    // Walk up from CWD, find the highest ancestor that directly contains VCS-root children.
-    // Stop before scanning top-level system directories (e.g. /tmp, /home) to avoid
-    // false positives from unrelated directories.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut current = Some(start.to_path_buf());
+    // Walk up from CWD to find the nearest ancestor that directly contains multiple
+    // VCS-root children (i.e. a multi-repo workspace root).
+    //
+    // We return the first (nearest) match rather than the highest to avoid false
+    // positives from system directories (e.g. /tmp, temp dirs) that may contain
+    // unrelated VCS repos from concurrent processes.
+    let mut current = start.parent().map(|p| p.to_path_buf());
 
     while let Some(dir) = current {
         // Don't consider filesystem root or its direct children as workspace candidates
         if is_system_root_or_child(&dir) {
             break;
         }
-        // Check if this directory directly contains any VCS-root children
-        if has_vcs_root_children(&dir) {
-            candidates.push(dir.clone());
+        // Check if this directory directly contains multiple VCS-root children
+        if has_vcs_root_children(&dir) && count_vcs_root_children(&dir) > 1 {
+            return Some(dir);
         }
         current = dir.parent().map(|p| p.to_path_buf());
     }
 
-    // Return the highest candidate that has multiple VCS children.
-    // We iterate from the topmost (last) downward so that the highest qualifying
-    // ancestor wins, but we don't discard lower candidates just because a higher
-    // one has only a single VCS child.
-    for dir in candidates.iter().rev() {
-        if count_vcs_root_children(dir) > 1 {
-            return Some(dir.clone());
-        }
-    }
     None
 }
 
