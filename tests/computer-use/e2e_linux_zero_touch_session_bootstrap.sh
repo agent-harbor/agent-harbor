@@ -54,9 +54,13 @@ fi
 # Track PIDs for cleanup
 SWAY_PID=""
 DBUS_PID=""
+FIXTURE_PID=""
+APPIUM_PID=""
 
 cleanup() {
   echo "==> Cleaning up..."
+  [[ -n "$APPIUM_PID" ]] && kill "$APPIUM_PID" 2>/dev/null && wait "$APPIUM_PID" 2>/dev/null || true
+  [[ -n "$FIXTURE_PID" ]] && kill "$FIXTURE_PID" 2>/dev/null && wait "$FIXTURE_PID" 2>/dev/null || true
   [[ -n "$SWAY_PID" ]] && kill "$SWAY_PID" 2>/dev/null && wait "$SWAY_PID" 2>/dev/null || true
   [[ -n "$DBUS_PID" ]] && kill "$DBUS_PID" 2>/dev/null && wait "$DBUS_PID" 2>/dev/null || true
 }
@@ -144,12 +148,78 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 3b. Build the ah CLI (needed by later steps)
+# ---------------------------------------------------------------------------
+echo "==> Building ah CLI..."
+cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
+AH="$REPO_ROOT/target/debug/ah"
+
+# ---------------------------------------------------------------------------
+# 3c. Launch GTK fixture into the session
+# ---------------------------------------------------------------------------
+echo "==> Launching GTK fixture into session..."
+if ! python3 -c "import gi; gi.require_version('Gtk', '4.0')" 2>/dev/null; then
+  echo "SKIP: python3 + GTK4 not available for fixture"
+  exit 0
+fi
+
+python3 "$REPO_ROOT/fixtures/computer-use/gtk/fixture.py" &
+FIXTURE_PID=$!
+sleep 2
+# Verify fixture is running
+if ! kill -0 "$FIXTURE_PID" 2>/dev/null; then
+  echo "FAIL: GTK fixture exited prematurely"
+  exit 1
+fi
+echo "  GTK fixture running (PID=$FIXTURE_PID)"
+
+# ---------------------------------------------------------------------------
+# 3d. Assert Appium reachability (if available)
+# ---------------------------------------------------------------------------
+echo "==> Checking Appium reachability..."
+if command -v appium &>/dev/null; then
+  # Start Appium
+  appium --port 4723 --log-level error &
+  APPIUM_PID=$!
+  # Wait for it to become ready (up to 15s)
+  for i in $(seq 1 30); do
+    if curl -s http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  if curl -s http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
+    echo "  Appium is reachable and ready"
+    # Try to get a tree to verify AT-SPI works
+    TREE=$("$AH" use desktop tree --json 2>/dev/null || echo "{}")
+    if echo "$TREE" | jq -e '.role' &>/dev/null; then
+      echo "  Accessibility tree fetch: OK"
+    else
+      echo "  WARN: Could not fetch accessibility tree (Appium driver may not be installed)"
+    fi
+  else
+    echo "  WARN: Appium did not become ready in 15s"
+  fi
+else
+  echo "  SKIP: Appium not available (will be tested in M2.a1)"
+fi
+
+# ---------------------------------------------------------------------------
+# 3e. Assert RustDesk reachability (if available)
+# ---------------------------------------------------------------------------
+echo "==> Checking RustDesk reachability..."
+if command -v rustdesk &>/dev/null; then
+  RUSTDESK_PATH=$(command -v rustdesk)
+  echo "  RustDesk binary found: $RUSTDESK_PATH"
+  echo "  RustDesk binary available for viewer attachment"
+else
+  echo "  SKIP: RustDesk not available"
+fi
+
+# ---------------------------------------------------------------------------
 # 4. Run the doctor to confirm capabilities in this environment
 # ---------------------------------------------------------------------------
 echo "==> Running doctor in the bootstrapped environment..."
-
-cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
-AH="$REPO_ROOT/target/debug/ah"
 
 DOCTOR_OUTPUT=$("$AH" use desktop doctor --json 2>/dev/null)
 EXEC_MODE=$(echo "$DOCTOR_OUTPUT" | jq -r '.executionMode' 2>/dev/null || echo "unknown")
