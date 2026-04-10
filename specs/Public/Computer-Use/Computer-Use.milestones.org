@@ -579,6 +579,8 @@
 *** Outstanding Tasks
     - [ ] Keep error payloads machine-readable because later cross-platform orchestration depends on them.
     - [ ] Implement multi-session management CLI subcommands (=session new=, =session list=, =session kill=, =session attach=) and corresponding MCP tools (=desktop_session_new=, =desktop_session_list=, =desktop_session_kill=). Add =--session= flag to all existing convenience subcommands and =session?= parameter to all MCP tools.
+    - [ ] Implement =--desktop-session= and =--shared-desktop-session= flags on =ah agent start= and =ah task create=, propagating through REST API CreateTaskRequest/CreateSessionRequest.
+    - [ ] Add desktop session checkbox to TUI task creation dialog and WebUI LaunchOptionsModal.
 
 ** M2.e: Linux screenshot and recording
    :PROPERTIES:

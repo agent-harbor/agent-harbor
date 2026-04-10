@@ -165,6 +165,8 @@ mod tests {
             webhooks: vec![],
             fleet: None, // No fleet configuration
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -212,6 +214,8 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -308,6 +312,8 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -593,6 +599,8 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -654,6 +662,8 @@ mod tests {
             output: None,
             task_executor: Some(TaskExecutorRequest::native()),
             labels: Default::default(),
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         // Verify serialization includes taskExecutor

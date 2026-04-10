@@ -602,6 +602,8 @@ impl RestTaskHarness {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         // Create task via REST API

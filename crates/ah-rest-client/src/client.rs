@@ -331,6 +331,8 @@ impl RestClient {
             webhooks: vec![],
             fleet: None, // No fleet configuration for drafts
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

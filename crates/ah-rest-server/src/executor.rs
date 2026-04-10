@@ -2427,6 +2427,8 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2515,6 +2517,8 @@ mod tests {
             webhooks: Vec::new(),
             fleet: None,
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         }
     }
 
@@ -3999,6 +4003,8 @@ mod tests {
             webhooks: vec![],
             from_snapshot: None,
             fleet: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         // Create a session (mimicking what the REST handler does).

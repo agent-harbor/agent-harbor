@@ -593,6 +593,15 @@ pub struct CreateTaskRequest {
         default
     )]
     pub from_snapshot: Option<String>,
+
+    /// Desktop session allocation: "auto" for auto-allocation, a name/ID for
+    /// targeting, or None for no desktop session.
+    #[serde(rename = "desktopSession", skip_serializing_if = "Option::is_none")]
+    pub desktop_session: Option<String>,
+
+    /// Whether to allow sharing the desktop session with other agents.
+    #[serde(rename = "sharedDesktopSession", default)]
+    pub shared_desktop_session: bool,
 }
 
 impl CreateTaskRequest {
@@ -2499,6 +2508,15 @@ pub struct CreateSessionRequest {
     /// Labels for session categorization and filtering
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
+
+    /// Desktop session allocation: "auto" for auto-allocation, a name/ID for
+    /// targeting, or None for no desktop session.
+    #[serde(rename = "desktopSession", skip_serializing_if = "Option::is_none")]
+    pub desktop_session: Option<String>,
+
+    /// Whether to allow sharing the desktop session with other agents.
+    #[serde(rename = "sharedDesktopSession", default)]
+    pub shared_desktop_session: bool,
 }
 
 /// Response body for session creation.

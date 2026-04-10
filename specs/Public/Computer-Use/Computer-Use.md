@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab -->
 
 ## Computer Use Automation
 
@@ -249,6 +249,55 @@ The MCP server exposes tools organized in three tiers, reflecting the accessibil
 | `desktop_session_kill` | `session: string`                       | Destroy a desktop session and release its resources.                                     |
 
 All tools in Tiers 1–3 and Script Execution accept an optional `session?: string` parameter to target a specific desktop session. When omitted, the default session is used.
+
+#### Agent and Task Integration
+
+Desktop sessions are integrated with Agent Harbor's agent lifecycle and task system. When an agent or task needs desktop automation, a session is allocated automatically or by name.
+
+**CLI flags for `ah agent start`:**
+
+| Flag                         | Description                                                                                                                                           |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--desktop-session [<name>]` | Request a desktop session. Without a name, auto-selects a free session or creates a new one. With a name, targets that specific session.              |
+| `--shared-desktop-session`   | Allow sharing the session with another agent. By default, each session is exclusive to one agent. Both agents must set this flag for sharing to work. |
+
+```bash
+# Start an agent with an auto-allocated desktop session
+ah agent start --agent claude --desktop-session
+
+# Start an agent targeting a named session
+ah agent start --agent claude --desktop-session debug-ui
+
+# Allow two agents to share a session
+ah agent start --agent claude --desktop-session shared-env --shared-desktop-session
+ah agent start --agent codex --desktop-session shared-env --shared-desktop-session
+```
+
+**`ah task create` flags:**
+
+The same flags are available on `ah task create`. When a task specifies `--desktop-session`, all agents started for that task inherit the session allocation.
+
+```bash
+ah task create --prompt "Test the UI" --desktop-session
+ah task create --prompt "Collaborate on UI" --desktop-session collab --shared-desktop-session
+```
+
+**REST API:**
+
+The `CreateTaskRequest` and `CreateSessionRequest` accept:
+
+| Field                  | Type             | Description                                                                                                |
+| ---------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
+| `desktopSession`       | `string \| null` | `"auto"` for auto-allocation, a session name/ID for targeting, or `null` (default) for no desktop session. |
+| `sharedDesktopSession` | `boolean`        | Whether to allow session sharing with other agents. Default `false`.                                       |
+
+**TUI and WebUI:**
+
+The task creation dialog includes a "Desktop Session" checkbox. When checked, a text field allows specifying a session name (optional — blank means auto). A "Shared" checkbox controls whether multiple agents can use the same session.
+
+**Session exclusivity:**
+
+By default, when an agent is allocated a desktop session, that session is marked as in-use and no other agent can target it. This prevents agents from interfering with each other's UI state. The `--shared-desktop-session` flag overrides this for cases where intentional collaboration is needed (e.g., one agent drives the UI while another monitors screen reader output).
 
 #### Script Execution
 

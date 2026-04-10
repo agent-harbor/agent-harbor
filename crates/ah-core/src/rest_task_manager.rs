@@ -479,6 +479,8 @@ where
             webhooks: vec![],
             fleet: None, // No fleet configuration
             from_snapshot: None,
+            desktop_session: None,
+            shared_desktop_session: false,
         };
 
         // Make the API call

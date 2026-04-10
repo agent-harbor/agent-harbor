@@ -21,6 +21,9 @@ export interface LaunchOptions {
   fsSnapshots: boolean;
   interactiveMode: boolean;
   deliveryMethod: string;
+  desktopSession: boolean;
+  desktopSessionName: string;
+  sharedDesktopSession: boolean;
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -29,6 +32,9 @@ const DEFAULT_OPTIONS: LaunchOptions = {
   fsSnapshots: true,
   interactiveMode: true,
   deliveryMethod: 'pr',
+  desktopSession: false,
+  desktopSessionName: '',
+  sharedDesktopSession: false,
 };
 
 export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
@@ -92,6 +98,31 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   checked={options().interactiveMode}
                   onChange={v => updateOption('interactiveMode', v)}
                 />
+              </OptionSection>
+
+              <OptionSection title="Desktop Session">
+                <ToggleOption
+                  label="Enable Desktop Session"
+                  checked={options().desktopSession}
+                  onChange={v => updateOption('desktopSession', v)}
+                />
+                <Show when={options().desktopSession}>
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm text-gray-300">Session Name (blank for auto)</span>
+                    <input
+                      type="text"
+                      value={options().desktopSessionName}
+                      onInput={e => updateOption('desktopSessionName', e.currentTarget.value)}
+                      placeholder="auto"
+                      class="w-36 rounded-lg border border-gray-700 bg-gray-800 px-3 py-1.5 text-sm text-gray-200 placeholder-gray-500 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                    />
+                  </div>
+                  <ToggleOption
+                    label="Allow Shared Session"
+                    checked={options().sharedDesktopSession}
+                    onChange={v => updateOption('sharedDesktopSession', v)}
+                  />
+                </Show>
               </OptionSection>
 
               <OptionSection title="Task Management">

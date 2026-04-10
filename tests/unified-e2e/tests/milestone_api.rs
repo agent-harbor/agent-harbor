@@ -162,6 +162,8 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         output: OutputConfig::default(),
         task_executor: None,
         labels: std::collections::HashMap::new(),
+        desktop_session: None,
+        shared_desktop_session: false,
         webhooks: vec![],
         fleet: None,
         from_snapshot: None,
