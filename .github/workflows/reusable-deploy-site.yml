@@ -44,7 +44,7 @@ jobs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
