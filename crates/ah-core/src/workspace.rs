@@ -158,16 +158,16 @@ fn find_top_most_vcs_parent(start: &Path) -> Option<PathBuf> {
         current = dir.parent().map(|p| p.to_path_buf());
     }
 
-    // Return the highest (last found when walking up) candidate
-    // But only if it has multiple VCS children (otherwise it's a single-repo case)
-    candidates.last().and_then(|dir| {
-        let child_repos = count_vcs_root_children(dir);
-        if child_repos > 1 {
-            Some(dir.clone())
-        } else {
-            None
+    // Return the highest candidate that has multiple VCS children.
+    // We iterate from the topmost (last) downward so that the highest qualifying
+    // ancestor wins, but we don't discard lower candidates just because a higher
+    // one has only a single VCS child.
+    for dir in candidates.iter().rev() {
+        if count_vcs_root_children(dir) > 1 {
+            return Some(dir.clone());
         }
-    })
+    }
+    None
 }
 
 /// Returns true if `dir` is the filesystem root or a direct child of root.
