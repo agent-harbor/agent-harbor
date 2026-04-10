@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod elements;
 pub mod linux_substrate;
 pub mod mcp_tools;
+pub mod ocr;
 pub mod pointer;
 pub mod remote_view_cmd;
 pub mod rustdesk_provider;
@@ -74,4 +75,6 @@ pub enum DesktopCommands {
     RemoteViewStop(remote_view_cmd::RemoteViewStopArgs),
     /// Query remote-view session status
     RemoteViewStatus(remote_view_cmd::RemoteViewStatusArgs),
+    /// Run OCR on a screenshot of the desktop or a region
+    Ocr(ocr::OcrArgs),
 }

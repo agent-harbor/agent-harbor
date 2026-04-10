@@ -271,7 +271,7 @@ impl ScreenshotArgs {
     }
 
     #[cfg(target_os = "linux")]
-    fn capture_with_grim(&self, output: &std::path::Path) -> Result<()> {
+    pub(crate) fn capture_with_grim(&self, output: &std::path::Path) -> Result<()> {
         let mut cmd = std::process::Command::new("grim");
         if let Some(ref region) = self.region {
             let (x, y, w, h) = parse_region(region)?;
@@ -286,7 +286,7 @@ impl ScreenshotArgs {
     }
 
     #[cfg(target_os = "linux")]
-    fn capture_with_ffmpeg(&self, output: &std::path::Path) -> Result<()> {
+    pub(crate) fn capture_with_ffmpeg(&self, output: &std::path::Path) -> Result<()> {
         // Use ffmpeg to capture a single frame from the Wayland/X11 display.
         // With pipewire screen capture or x11grab as fallback.
         let mut cmd = std::process::Command::new("ffmpeg");

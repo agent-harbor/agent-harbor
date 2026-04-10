@@ -574,12 +574,16 @@
 
 ** M2.f: Linux OCR and visual fallback
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.e
    :END:
 
 *** Deliverables
-    - [ ] Integrate Tesseract-based `desktop_ocr` and the explicit visual-fallback path.
+    - [X] Integrate Tesseract-based `desktop_ocr` and the explicit visual-fallback path.
+    - [X] Tesseract TSV parsing extracts text, confidence, and bounding boxes.
+    - [X] Visual fallback pipeline: tree attempt first, then screenshot, then OCR.
+    - [X] Execution trace records each stage and its status.
+    - [X] 18 unit tests covering TSV parsing, text reconstruction, crop args, and fallback logic.
 
 *** Verification
     - test_name: e2e_linux_ocr_extracts_text_from_canvas_fixture
@@ -590,12 +594,28 @@
       description: Integration test. Run a script that asks for text from the sparse-accessibility fixture, assert that the execution trace first records a failed or insufficient tree stage and then records screenshot plus OCR stages, and finally returns the expected text. Construct by inspecting the production operation log emitted by the real script runner instead of mocking the fallback decision.
       status: pending
 
+    - test_name: unit_tesseract_tsv_parsing
+      description: Unit tests validating TSV parsing, confidence filtering, bounding box extraction, and edge cases (empty, malformed input).
+      status: passing
+
+    - test_name: unit_visual_fallback_pipeline
+      description: Unit tests for the VisualFallback pipeline covering tree-sufficient, tree-insufficient, tree-none, OCR-fail, OCR-empty, and trace ordering scenarios.
+      status: passing
+
 *** Implementation Details
+    The OCR module (`ocr.rs`) provides:
+    - `parse_tesseract_tsv()` — parses Tesseract's TSV output into `OcrWord` structs with text, confidence (0-100), bounding box `[x, y, w, h]`, and positional metadata (level, block_num, line_num).
+    - `words_to_full_text()` — reconstructs readable text from OCR words, inserting newlines at block/line boundaries.
+    - `ffmpeg_crop_args()` — builds ffmpeg arguments to crop a region from a screenshot.
+    - `VisualFallback` — orchestrates the fallback pipeline: tries accessibility tree first, falls back to screenshot + OCR if tree text is absent or insufficient. Records an execution trace with stage name, status (success/insufficient/failed/skipped), and detail string.
+    - `OcrArgs::run()` — CLI entry point (`ah use desktop ocr`) that captures a screenshot via grim or ffmpeg, optionally crops to a region, runs Tesseract, and outputs results as plain text or JSON.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/ocr.rs=
 
 *** Outstanding Tasks
     - [ ] Keep OCR strictly optional in the doctor matrix even though Linux version 1 ships it.
+    - [ ] Wire e2e integration tests once a canvas fixture is available.
 
 ** M2.g1: Linux speech-dispatcher output module
    :PROPERTIES:
