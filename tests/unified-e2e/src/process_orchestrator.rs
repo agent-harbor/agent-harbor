@@ -814,7 +814,11 @@ fn symlink_workspace_to_followers(
             std::fs::remove_dir_all(dir)?;
         }
         // Create a symlink from follower dir → leader workspace
-        std::os::unix::fs::symlink(workspace_dir, dir).with_context(|| {
+        #[cfg(unix)]
+        let symlink_result = std::os::unix::fs::symlink(workspace_dir, dir);
+        #[cfg(windows)]
+        let symlink_result = std::os::windows::fs::symlink_dir(workspace_dir, dir);
+        symlink_result.with_context(|| {
             format!(
                 "Failed to symlink {} → {}",
                 dir.display(),

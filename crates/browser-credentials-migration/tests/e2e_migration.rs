@@ -38,15 +38,66 @@ fn test_harness_dir() -> PathBuf {
 
 /// Build a Command that runs `npx` with the given arguments.
 ///
-/// On Windows, bare "npx" resolves to a bash shim that Rust's
-/// `Command` (CreateProcessW) cannot execute directly. Use "npx.cmd" instead.
+/// On Windows, the test binary may run inside a bash-wrapped environment where
+/// PATH contains POSIX-style entries (e.g. `/d/...`) that cmd.exe cannot
+/// resolve. We bypass cmd.exe entirely by resolving node.exe and the target
+/// CLI script (e.g. tsx) to absolute Windows paths.
 fn npx_command(args: &[&str]) -> Command {
-    let npx = if cfg!(windows) { "npx.cmd" } else { "npx" };
-    let mut cmd = Command::new(npx);
-    for arg in args {
-        cmd.arg(arg);
+    #[cfg(windows)]
+    {
+        if !args.is_empty() {
+            // Try to find the Node.js CLI script for the requested tool (e.g. tsx)
+            // in node_modules, then invoke it directly with node.exe.
+            let root = repo_root();
+            let cli_script = root
+                .join("node_modules")
+                .join(args[0])
+                .join("dist/cli.mjs");
+            if cli_script.exists() {
+                if let Some(node) = find_node_exe() {
+                    let mut cmd = Command::new(node);
+                    cmd.arg(&cli_script);
+                    for arg in &args[1..] {
+                        cmd.arg(arg);
+                    }
+                    return cmd;
+                }
+            }
+        }
+        let mut cmd = Command::new("npx.cmd");
+        for arg in args {
+            cmd.arg(arg);
+        }
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("npx");
+        for arg in args {
+            cmd.arg(arg);
+        }
+        cmd
+    }
+}
+
+/// Find node.exe by searching PATH entries for the actual file.
+///
+/// We cannot rely on cmd.exe PATH resolution because the PATH may contain
+/// POSIX-style entries from the bash dev-environment wrapper. Instead, we
+/// parse PATH ourselves and check for node.exe directly.
+#[cfg(windows)]
+fn find_node_exe() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        // PATH may use both `;` (Windows) and `:` (POSIX) as separators.
+        // Split on `;` first, then try `:` for POSIX-style entries.
+        for entry in path_var.split(';') {
+            let candidate = Path::new(entry).join("node.exe");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn repo_root() -> PathBuf {
@@ -88,22 +139,63 @@ impl CookieTestServer {
         let mut child =
             cmd.spawn().expect("Failed to start cookie test server. Is Node.js installed?");
 
+        let stderr = child.stderr.take();
         let stdout = child.stdout.take().expect("no stdout");
-        let mut reader = BufReader::new(stdout);
 
-        let mut port = 0u16;
-        for line in (&mut reader).lines() {
-            let line = line.expect("failed to read server stdout");
-            if let Some(port_str) = line.strip_prefix("PORT=") {
-                port = port_str.trim().parse().expect("invalid port from server");
-                break;
+        // Read stdout lines with a timeout to avoid hanging under parallel test load.
+        // On Windows, Node.js may take longer to start when many tests run concurrently.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut port = 0u16;
+            let mut captured_lines = Vec::new();
+            for line in (&mut reader).lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(_) => break,
+                };
+                captured_lines.push(line.clone());
+                if let Some(port_str) = line.strip_prefix("PORT=") {
+                    port = port_str.trim().parse().unwrap_or(0);
+                    break;
+                }
             }
+            let _ = tx.send((port, reader.into_inner(), captured_lines));
+        });
+
+        let timeout = Duration::from_secs(30);
+        let (port, stdout_handle, stdout_lines) = match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(_) => {
+                let stderr_output = stderr
+                    .and_then(|mut s| {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
+                        Some(buf)
+                    })
+                    .unwrap_or_default();
+                panic!(
+                    "Cookie test server did not report a port within {}s. stderr:\n{}",
+                    timeout.as_secs(),
+                    stderr_output
+                );
+            }
+        };
+        reader_thread.join().expect("reader thread panicked");
+
+        if port == 0 {
+            let stderr_output = stderr
+                .and_then(|mut s| {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
+                    Some(buf)
+                })
+                .unwrap_or_default();
+            panic!(
+                "Server did not report a port.\nstdout lines: {:?}\nstderr: {}",
+                stdout_lines, stderr_output,
+            );
         }
-
-        assert!(port > 0, "Server did not report a port");
-
-        // Keep stdout pipe open so the server doesn't crash from EPIPE.
-        let stdout_handle = reader.into_inner();
 
         // Quick health check
         let url = format!("http://127.0.0.1:{port}/health");

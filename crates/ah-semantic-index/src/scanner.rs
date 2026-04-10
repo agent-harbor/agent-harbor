@@ -140,6 +140,9 @@ fn try_scan_file(path: &Path, root: &Path) -> Option<ScannedDocument> {
 }
 
 fn classify_doc_type(rel_path: &str, extension: &str) -> Option<DocType> {
+    // Normalize to forward slashes so pattern matching works on all platforms.
+    let rel_path = &rel_path.replace('\\', "/");
+
     // Memory files
     if rel_path.starts_with(".ah/memory") {
         return Some(DocType::Memory);
