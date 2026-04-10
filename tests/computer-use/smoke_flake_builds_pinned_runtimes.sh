@@ -20,10 +20,10 @@ check_output() {
   local out
   if out=$("$@" 2>&1) && echo "$out" | grep -qE "$pattern"; then
     echo "  PASS  $label  ($out)"
-    ((pass++))
+    pass=$((pass + 1))
   else
     echo "  FAIL  $label  (got: ${out:-<empty>})"
-    ((fail++))
+    fail=$((fail + 1))
   fi
 }
 
@@ -48,7 +48,7 @@ if [[ -n "$rustdesk_bin" ]]; then
   check_output "rustdesk version (store path)" "rustdesk-[0-9]" readlink -f "$rustdesk_bin"
 else
   echo "  FAIL  rustdesk version (store path)  (binary not found)"
-  ((fail++))
+  fail=$((fail + 1))
 fi
 
 # --- Linux-only checks ---
@@ -62,7 +62,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 else
   echo "  SKIP  tesseract --version  (not Linux)"
   echo "  SKIP  pkg-config atspi-2   (not Linux)"
-  ((skip += 2))
+  skip=$((skip + 2))
 fi
 
 echo ""

@@ -110,10 +110,10 @@ check_golden_contract "electron/golden-contract.json schema" "$FIXTURES/electron
 # Validate main.js is syntactically valid JavaScript
 if node --check "$FIXTURES/electron/main.js" 2>/dev/null; then
   echo "  PASS  electron/main.js syntax check"
-  ((pass++))
+  pass=$((pass + 1))
 else
   echo "  FAIL  electron/main.js syntax check"
-  ((fail++))
+  fail=$((fail + 1))
 fi
 echo ""
 
@@ -127,10 +127,10 @@ check_golden_contract "gtk/golden-contract.json schema" "$FIXTURES/gtk/golden-co
 # Validate fixture.py is syntactically valid Python
 if python3 -c "import py_compile; py_compile.compile('$FIXTURES/gtk/fixture.py', doraise=True)" 2>/dev/null; then
   echo "  PASS  gtk/fixture.py syntax check"
-  ((pass++))
+  pass=$((pass + 1))
 else
   echo "  FAIL  gtk/fixture.py syntax check"
-  ((fail++))
+  fail=$((fail + 1))
 fi
 echo ""
 
