@@ -184,5 +184,75 @@ echo "  root role=$ROLE"
 # The tree should have at least one node (the root)
 echo "  Tree structure valid"
 
+# ---------------------------------------------------------------------------
+# Golden contract comparison
+# ---------------------------------------------------------------------------
+echo "==> Comparing tree against golden contract..."
+
+GOLDEN="$REPO_ROOT/fixtures/computer-use/gtk/golden-contract.json"
+if [[ ! -f "$GOLDEN" ]]; then
+  echo "FAIL: Golden contract not found at $GOLDEN"
+  exit 1
+fi
+
+# Extract required roles from the golden contract
+REQUIRED_ROLES=$(jq -r '.requiredRoles[]' "$GOLDEN")
+echo "  Required roles: $(echo $REQUIRED_ROLES | tr '\n' ', ')"
+
+# Check that each required role appears somewhere in the actual tree
+# Walk the tree recursively to collect all roles
+ALL_ROLES=$(echo "$OUTPUT" | jq -r '.. | .role? // empty' | sort -u)
+
+MISSING_ROLES=""
+for role in $REQUIRED_ROLES; do
+  if ! echo "$ALL_ROLES" | grep -qi "^${role}$"; then
+    MISSING_ROLES="$MISSING_ROLES $role"
+  fi
+done
+
+if [[ -n "$MISSING_ROLES" ]]; then
+  echo "FAIL: Missing required roles from golden contract:$MISSING_ROLES"
+  echo "  Actual roles found: $(echo $ALL_ROLES | tr '\n' ', ')"
+  exit 1
+fi
+echo "  All required roles present in tree"
+
+# Check that required states appear somewhere in the tree
+REQUIRED_STATES=$(jq -r '.requiredStates[]' "$GOLDEN")
+ALL_STATES=$(echo "$OUTPUT" | jq -r '.. | .states? // empty | .[]?' | sort -u)
+
+MISSING_STATES=""
+for state in $REQUIRED_STATES; do
+  if ! echo "$ALL_STATES" | grep -qi "^${state}$"; then
+    MISSING_STATES="$MISSING_STATES $state"
+  fi
+done
+
+if [[ -n "$MISSING_STATES" ]]; then
+  echo "FAIL: Missing required states from golden contract:$MISSING_STATES"
+  echo "  Actual states found: $(echo $ALL_STATES | tr '\n' ', ')"
+  exit 1
+fi
+echo "  All required states present in tree"
+
+# Check that the fixture's expected top-level elements are present
+# (e.g., there should be elements named "Username", "Password", "Login", etc.)
+GOLDEN_NAMES=$(jq -r '.. | .name? // empty' "$GOLDEN" | sort -u)
+TREE_NAMES=$(echo "$OUTPUT" | jq -r '.. | .name? // empty' | sort -u)
+
+MATCHED_NAMES=0
+TOTAL_GOLDEN_NAMES=$(echo "$GOLDEN_NAMES" | wc -w)
+for name in $GOLDEN_NAMES; do
+  if echo "$TREE_NAMES" | grep -qi "$name"; then
+    ((MATCHED_NAMES++))
+  fi
+done
+
+echo "  Golden contract names matched: $MATCHED_NAMES / $TOTAL_GOLDEN_NAMES"
+if [[ "$MATCHED_NAMES" -lt 2 ]]; then
+  echo "FAIL: Too few golden contract element names found in tree"
+  exit 1
+fi
+
 echo ""
 echo "PASS: Appium AT-SPI backend attached to GTK fixture and returned valid tree"
