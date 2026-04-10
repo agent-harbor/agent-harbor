@@ -391,6 +391,14 @@ pub trait AgentExecutor: Send + Sync {
     /// This is a streaming parser that processes chunks of output as they arrive
     fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>>;
 
+    /// Whether this agent supports skill files (SKILL.md).
+    /// Agents that return true will have skill files written to their
+    /// agent-specific skills directory during prepare_launch().
+    /// Agents that return false will rely on MCP tool descriptions only.
+    fn supports_skills(&self) -> bool {
+        false // Default: no skill support
+    }
+
     /// Get the expected configuration directory path for this agent
     ///
     /// For example: ~/.cursor, ~/.config/crush, ~/.copilot

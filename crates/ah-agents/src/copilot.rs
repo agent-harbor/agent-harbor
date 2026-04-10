@@ -318,6 +318,10 @@ impl AgentExecutor for CopilotAgent {
         "copilot-cli"
     }
 
+    fn supports_skills(&self) -> bool {
+        true
+    }
+
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting GitHub Copilot CLI version");
 
@@ -497,6 +501,28 @@ impl AgentExecutor for CopilotAgent {
                 "GitHub Copilot CLI: Using MCP config with {} servers at {:?}",
                 config.mcp_servers.len(),
                 mcp_config_path
+            );
+        }
+
+        // Install skill files
+        for skill in &config.skill_files {
+            let skill_dir = config.home_dir.join(format!(".copilot/skills/{}", skill.name));
+            std::fs::create_dir_all(&skill_dir).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create skill directory {:?}: {}",
+                    skill_dir, e
+                ))
+            })?;
+            let skill_path = skill_dir.join("SKILL.md");
+            std::fs::write(&skill_path, &skill.content).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to write skill file {:?}: {}",
+                    skill_path, e
+                ))
+            })?;
+            info!(
+                "Copilot CLI: Installed skill '{}' at {:?}",
+                skill.name, skill_path
             );
         }
 

@@ -580,6 +580,10 @@ impl AgentExecutor for CodexAgent {
         "codex"
     }
 
+    fn supports_skills(&self) -> bool {
+        true
+    }
+
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Codex CLI version");
 

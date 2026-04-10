@@ -298,6 +298,10 @@ impl AgentExecutor for CursorAgent {
         "cursor-cli"
     }
 
+    fn supports_skills(&self) -> bool {
+        true
+    }
+
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Cursor CLI version");
 
@@ -405,6 +409,28 @@ impl AgentExecutor for CursorAgent {
             if !prompt.is_empty() {
                 cmd.arg(prompt);
             }
+        }
+
+        // Install skill files
+        for skill in &config.skill_files {
+            let skill_dir = config.home_dir.join(format!(".cursor/skills/{}", skill.name));
+            std::fs::create_dir_all(&skill_dir).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create skill directory {:?}: {}",
+                    skill_dir, e
+                ))
+            })?;
+            let skill_path = skill_dir.join("SKILL.md");
+            std::fs::write(&skill_path, &skill.content).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to write skill file {:?}: {}",
+                    skill_path, e
+                ))
+            })?;
+            info!(
+                "Cursor CLI: Installed skill '{}' at {:?}",
+                skill.name, skill_path
+            );
         }
 
         debug!("Cursor CLI command prepared successfully");

@@ -751,10 +751,17 @@ impl AgentStartArgs {
             // If --use-desktop-skill is set, add the skill to the config
             // so the agent gets best-practice usage guidelines for the tools
             if self.use_desktop_skill {
-                config = config.skill(ah_agents::SkillConfig {
-                    name: "desktop-automation".to_string(),
-                    content: include_str!("../use_cmd/desktop/skill/SKILL.md").to_string(),
-                });
+                if agent.supports_skills() {
+                    config = config.skill(ah_agents::SkillConfig {
+                        name: "desktop-automation".to_string(),
+                        content: include_str!("../use_cmd/desktop/skill/SKILL.md").to_string(),
+                    });
+                    tracing::info!("Desktop skill file will be installed for this agent");
+                } else {
+                    tracing::info!(
+                        "Agent does not support skills; desktop automation available via MCP tools only"
+                    );
+                }
             }
         }
 
