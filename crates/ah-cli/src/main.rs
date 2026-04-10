@@ -326,6 +326,9 @@ async fn main() -> Result<()> {
             ah_cli::use_cmd::desktop::DesktopCommands::ProfileLogin(ref args) => {
                 args.clone().run().await
             }
+            ah_cli::use_cmd::desktop::DesktopCommands::McpServer(ref args) => {
+                args.clone().run().await
+            }
         },
     }
 }

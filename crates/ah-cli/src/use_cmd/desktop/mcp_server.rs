@@ -1,0 +1,343 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! MCP stdio server for desktop automation.
+//!
+//! Implements the Model Context Protocol (JSON-RPC 2.0 over stdio) so that
+//! an MCP client can discover and invoke desktop automation tools.
+
+use clap::Args;
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Args, Clone, Debug)]
+pub struct McpServerArgs {
+    /// Session ID to target
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Appium endpoint
+    #[arg(long, default_value = "http://127.0.0.1:4723")]
+    pub endpoint: String,
+}
+
+impl McpServerArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let stdin = tokio::io::stdin();
+        let stdout = tokio::io::stdout();
+        let mut reader = BufReader::new(stdin);
+        let mut writer = stdout;
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes_read = reader.read_line(&mut line).await?;
+            if bytes_read == 0 {
+                break; // EOF
+            }
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
+                Ok(req) => req,
+                Err(e) => {
+                    let error_response =
+                        json_rpc_error(None, -32700, &format!("Parse error: {}", e));
+                    writer.write_all(error_response.as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                    writer.flush().await?;
+                    continue;
+                }
+            };
+
+            let response = self.handle_request(&request).await;
+            if response.is_empty() {
+                // Notifications produce no response.
+                continue;
+            }
+            writer.write_all(response.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_request(&self, request: &JsonRpcRequest) -> String {
+        match request.method.as_str() {
+            "initialize" => self.handle_initialize(request),
+            "notifications/initialized" => String::new(),
+            "tools/list" => self.handle_tools_list(request),
+            "tools/call" => self.handle_tools_call(request).await,
+            _ if request.id.is_none() => {
+                // Unknown notification — ignore per MCP spec.
+                String::new()
+            }
+            _ => json_rpc_error(request.id.clone(), -32601, "Method not found"),
+        }
+    }
+
+    fn handle_initialize(&self, request: &JsonRpcRequest) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request.id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "ah-desktop-automation",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn handle_tools_list(&self, request: &JsonRpcRequest) -> String {
+        let tools = super::mcp_tools::desktop_mcp_tools();
+        let tool_list: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": t.input_schema,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request.id,
+            "result": { "tools": tool_list }
+        })
+        .to_string()
+    }
+
+    async fn handle_tools_call(&self, request: &JsonRpcRequest) -> String {
+        let params = request.params.as_ref();
+        let tool_name = params.and_then(|p| p.get("name")).and_then(|n| n.as_str()).unwrap_or("");
+        let arguments = params
+            .and_then(|p| p.get("arguments"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Object(Default::default()));
+
+        let desktop_request = match super::mcp_tools::mcp_input_to_request(tool_name, &arguments) {
+            Ok(req) => req,
+            Err(e) => {
+                return json_rpc_error(
+                    request.id.clone(),
+                    -32602,
+                    &format!("Invalid params: {}", e),
+                );
+            }
+        };
+
+        // Serialize the DesktopRequest as the tool result.
+        // Actual execution will be wired in a follow-up when the Appium
+        // executor integration is ready.
+        let result_text =
+            serde_json::to_string_pretty(&desktop_request).unwrap_or_else(|_| "{}".to_string());
+
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request.id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": result_text
+                }]
+            }
+        })
+        .to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC types
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    method: String,
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
+fn json_rpc_error(id: Option<serde_json::Value>, code: i32, message: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_json_rpc_error_format() {
+        let err = json_rpc_error(Some(serde_json::json!(1)), -32601, "Method not found");
+        let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["error"]["code"], -32601);
+        assert_eq!(parsed["error"]["message"], "Method not found");
+    }
+
+    #[test]
+    fn test_json_rpc_error_null_id() {
+        let err = json_rpc_error(None, -32700, "Parse error");
+        let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert!(parsed["id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_handle_initialize() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        let request = JsonRpcRequest {
+            id: Some(serde_json::json!(1)),
+            method: "initialize".to_string(),
+            params: Some(serde_json::json!({"protocolVersion": "2024-11-05"})),
+        };
+        let response = args.handle_request(&request).await;
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["id"], 1);
+        assert_eq!(parsed["result"]["protocolVersion"], "2024-11-05");
+        assert!(parsed["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(
+            parsed["result"]["serverInfo"]["name"],
+            "ah-desktop-automation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_tools_list() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        let request = JsonRpcRequest {
+            id: Some(serde_json::json!(2)),
+            method: "tools/list".to_string(),
+            params: None,
+        };
+        let response = args.handle_request(&request).await;
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["id"], 2);
+        let tools = parsed["result"]["tools"].as_array().unwrap();
+        assert!(!tools.is_empty());
+        // Every tool should have name, description, and inputSchema.
+        for tool in tools {
+            assert!(tool["name"].is_string());
+            assert!(tool["description"].is_string());
+            assert!(tool["inputSchema"].is_object());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_tools_call() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        let request = JsonRpcRequest {
+            id: Some(serde_json::json!(3)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "desktop_get_tree",
+                "arguments": { "app": "firefox" }
+            })),
+        };
+        let response = args.handle_request(&request).await;
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["id"], 3);
+        let content = parsed["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "text");
+        // The text should be valid JSON representing the DesktopRequest.
+        let inner: serde_json::Value =
+            serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert!(inner.is_object());
+    }
+
+    #[tokio::test]
+    async fn test_handle_notification_no_response() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        let request = JsonRpcRequest {
+            id: None,
+            method: "notifications/initialized".to_string(),
+            params: None,
+        };
+        let response = args.handle_request(&request).await;
+        assert!(response.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_handle_unknown_method() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        let request = JsonRpcRequest {
+            id: Some(serde_json::json!(99)),
+            method: "unknown/method".to_string(),
+            params: None,
+        };
+        let response = args.handle_request(&request).await;
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn test_handle_unknown_notification_no_response() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        // Unknown method with no id = notification, should be silently ignored.
+        let request = JsonRpcRequest {
+            id: None,
+            method: "notifications/something_else".to_string(),
+            params: None,
+        };
+        let response = args.handle_request(&request).await;
+        assert!(response.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_handle_tools_call_invalid_tool() {
+        let args = McpServerArgs {
+            session: None,
+            endpoint: "http://127.0.0.1:4723".to_string(),
+        };
+        let request = JsonRpcRequest {
+            id: Some(serde_json::json!(4)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "nonexistent_tool",
+                "arguments": {}
+            })),
+        };
+        let response = args.handle_request(&request).await;
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602);
+    }
+}

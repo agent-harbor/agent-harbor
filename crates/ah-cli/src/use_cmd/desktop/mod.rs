@@ -12,6 +12,7 @@ pub mod doctor;
 pub mod elements;
 pub mod lifecycle;
 pub mod linux_substrate;
+pub mod mcp_server;
 pub mod mcp_tools;
 pub mod ocr;
 pub mod pointer;
@@ -98,4 +99,6 @@ pub enum DesktopCommands {
     ProfileCreate(browser_profile::ProfileCreateArgs),
     /// Start login continuation: open URL in agent-owned profile for user auth
     ProfileLogin(browser_profile::ProfileLoginArgs),
+    /// Run as an MCP stdio server for desktop automation tools
+    McpServer(mcp_server::McpServerArgs),
 }
