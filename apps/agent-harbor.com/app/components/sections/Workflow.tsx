@@ -5,7 +5,7 @@
 
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import * as React from 'react';
 import Icon from '../ui/Icon';
 
 type Phase = 'idle' | 'sent' | 'spawning' | 'ready' | 'result';
@@ -14,15 +14,15 @@ const USER_MESSAGE =
   'Find and fix bugs in the latest release on MacOS and Windows. Spawn agents in copy on write sandbox locally';
 
 export default function Workflow() {
-  const [phase, setPhase] = useState<Phase>('idle');
-  const chatBodyRef = useRef<HTMLDivElement>(null);
+  const [phase, setPhase] = React.useState<Phase>('idle');
+  const chatBodyRef = React.useRef<HTMLDivElement>(null);
 
   const scrollToBottom = () => {
     const el = chatBodyRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   };
 
-  useEffect(scrollToBottom, [phase]);
+  React.useEffect(scrollToBottom, [phase]);
 
   const handleSend = () => {
     if (phase !== 'idle') return;
@@ -33,7 +33,7 @@ export default function Workflow() {
   };
 
   return (
-    <section className="max-w-7xl mx-auto px-8 py-40" data-no-matrix-hover>
+    <section className="max-w-7xl mx-auto px-8 pt-40 pb-32" data-no-matrix-hover>
       <div className="text-center mb-24" data-no-matrix-hover>
         <h2 className="font-headline text-4xl md:text-5xl font-bold mb-4">Command &amp; Control</h2>
         <p className="text-on-surface-variant max-w-xl mx-auto">

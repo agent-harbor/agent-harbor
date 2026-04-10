@@ -5,58 +5,201 @@
 
 'use client';
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import * as React from 'react';
 import Icon from '../ui/Icon';
+import { capabilities } from './capabilities-data';
 
 const VH_PER_PANEL = 30;
+const MOBILE_CARD_REVEAL_OFFSET_PX = 56;
+const MOBILE_CARD_REVEAL_START = 0.92;
+const MOBILE_CARD_REVEAL_END = 0.24;
 
-const capabilities = [
-  {
-    label: 'The most advanced agent sandbox',
-    title: 'Isolated Execution',
-    description:
-      'Spawn agents in copy-on-write sandboxes that mirror your production environment without risking data integrity. Spawn new worktrees with 10x faster boot-up time and >100x less disk usage compared to git.',
-    checks: [
-      'Ephemeral Containerization',
-      'State Persistence Layers',
-      'Resource Quota Policing',
-      'Filesystem- and network-level control',
-    ],
-  },
-  {
-    label: 'Anti-halting harness',
-    title: 'Self-Healing Agents',
-    description:
-      'Agents that run for hours without stalling. The anti-halting harness detects stuck states, recovers context, and keeps your long-horizon tasks moving forward automatically.',
-    checks: [
-      'Automatic Stall Detection',
-      'Context Recovery',
-      'Deep research enabled',
-      'Graceful Degradation',
-    ],
-  },
-  {
-    label: 'Enterprise-Grade Workflows',
-    title: 'Built for professional development',
-    description:
-      'Advanced leader-follower orchestration for multi-OS testing. Team and agent level monitoring. Ship confidently knowing every agent action is tracked, reproducible, and verifiable across platforms.',
-    checks: ['Multi-OS Validation', 'Full Session Recording', 'Audit Trail', 'Reproducible Builds'],
-  },
-  {
-    label: 'Control plane orchestration',
-    title: 'Fleet Management',
-    description:
-      'A unified dashboard to orchestrate, monitor, and debug your entire fleet of coding agents. Route tasks, inspect outputs, and manage resources from a single pane of glass.',
-    checks: ['Real-Time Monitoring', 'Task Routing', 'Resource Management', 'Agent Telemetry'],
-  },
-];
+type LayoutMode = 'responsive' | 'mobile' | 'desktop';
 
-export default function Capabilities() {
-  const sectionRef = useRef<HTMLDivElement>(null);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const scrollLockRef = useRef(false);
+interface CapabilitiesProps {
+  layoutMode?: LayoutMode;
+}
 
-  useEffect(() => {
+function MobileCapabilityReveal({ index, children }: React.PropsWithChildren<{ index: number }>) {
+  const cardRef = React.useRef<HTMLDivElement>(null);
+  const [progress, setProgress] = React.useState(0);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setProgress(1);
+      return;
+    }
+
+    let frameId = 0;
+
+    const updateProgress = () => {
+      frameId = 0;
+
+      const card = cardRef.current;
+      if (!card) return;
+
+      const rect = card.getBoundingClientRect();
+      const viewportHeight = window.innerHeight || 1;
+      const start = viewportHeight * MOBILE_CARD_REVEAL_START;
+      const end = viewportHeight * MOBILE_CARD_REVEAL_END;
+      const nextProgress = Math.max(0, Math.min(1, (start - rect.top) / (start - end)));
+
+      setProgress(current => (Math.abs(current - nextProgress) < 0.01 ? current : nextProgress));
+    };
+
+    const scheduleUpdate = () => {
+      if (frameId !== 0) return;
+      frameId = window.requestAnimationFrame(updateProgress);
+    };
+
+    scheduleUpdate();
+    window.addEventListener('scroll', scheduleUpdate, { passive: true });
+    window.addEventListener('resize', scheduleUpdate);
+
+    return () => {
+      if (frameId !== 0) window.cancelAnimationFrame(frameId);
+      window.removeEventListener('scroll', scheduleUpdate);
+      window.removeEventListener('resize', scheduleUpdate);
+    };
+  }, []);
+
+  const opacity = progress;
+  const translateY = (1 - progress) * (MOBILE_CARD_REVEAL_OFFSET_PX + index * 6);
+  const scale = 0.965 + progress * 0.035;
+  const revealState = progress <= 0.01 ? 'hidden' : progress >= 0.99 ? 'settled' : 'revealing';
+
+  return (
+    <div
+      ref={cardRef}
+      data-capability-reveal={revealState}
+      className="will-change-[opacity,transform]"
+      style={{
+        opacity,
+        transform: `translate3d(0, ${translateY}px, 0) scale(${scale})`,
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+function CapabilityCard({ label, title, description, checks }: (typeof capabilities)[number]) {
+  return (
+    <article className="bg-surface-container-low rounded-xl border-l-4 border-primary px-6 py-7 sm:px-8 sm:py-9 lg:px-7 lg:py-7 xl:px-8 xl:py-9">
+      <div className="text-primary font-label text-xs tracking-[0.24em] uppercase mb-4">
+        {label}
+      </div>
+      <h3 className="font-headline text-3xl sm:text-4xl lg:text-3xl xl:text-4xl mb-5 lg:mb-4 xl:mb-5">
+        {title}
+      </h3>
+      <p className="text-on-surface-variant text-base sm:text-lg lg:text-base xl:text-lg mb-8 lg:mb-6 xl:mb-8 leading-relaxed">
+        {description}
+      </p>
+      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        {checks.map(check => (
+          <li key={check} className="flex items-center gap-2 text-on-surface">
+            <Icon name="check_circle" className="w-4 h-4 text-primary" />
+            <span className="font-body text-sm">{check}</span>
+          </li>
+        ))}
+      </ul>
+    </article>
+  );
+}
+
+function MobileCapabilities() {
+  return (
+    <section
+      className="lg:hidden max-w-7xl mx-auto px-6 pt-20 pb-14"
+      data-capabilities-layout="mobile"
+      data-no-matrix-hover
+    >
+      <h2 className="font-headline text-3xl font-bold mb-8">Capabilities</h2>
+      <div className="space-y-5">
+        {capabilities.map((capability, index) => (
+          <MobileCapabilityReveal key={capability.title} index={index}>
+            <CapabilityCard {...capability} />
+          </MobileCapabilityReveal>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function DesktopCapabilities({
+  sectionRef,
+  activeIndex,
+  onPanelClick,
+}: {
+  sectionRef: React.RefObject<HTMLDivElement | null>;
+  activeIndex: number;
+  onPanelClick: (index: number) => void;
+}) {
+  const active = capabilities[activeIndex];
+
+  return (
+    <section
+      ref={sectionRef}
+      style={{ height: `${capabilities.length * VH_PER_PANEL}vh` }}
+      className="relative hidden lg:block"
+      data-capabilities-layout="desktop"
+    >
+      <div className="sticky top-0 flex h-[60vh] items-start pt-[15vh]">
+        <div
+          className="max-w-7xl mx-auto px-8 w-full grid grid-cols-1 md:grid-cols-12 gap-10 xl:gap-16"
+          data-no-matrix-hover
+        >
+          <div className="md:col-span-4">
+            <h2 className="font-headline text-2xl xl:text-3xl font-bold mb-6 xl:mb-8">
+              Capabilities
+            </h2>
+            <ul className="space-y-5 xl:space-y-6 font-label">
+              {capabilities.map((cap, i) => (
+                <li
+                  key={cap.title}
+                  onClick={() => onPanelClick(i)}
+                  className={`flex items-center gap-4 transition-colors cursor-pointer ${
+                    i === activeIndex
+                      ? 'text-primary'
+                      : 'text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  <div
+                    className={`w-1 h-8 transition-colors ${
+                      i === activeIndex ? 'bg-primary' : 'bg-outline-variant/20'
+                    }`}
+                  />
+                  <span className={`text-lg xl:text-xl ${i === activeIndex ? 'font-bold' : ''}`}>
+                    {cap.label}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="md:col-span-8 flex items-start">
+            <div key={activeIndex} className="w-full animate-fade-in">
+              <CapabilityCard {...active} />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export default function Capabilities({ layoutMode = 'responsive' }: CapabilitiesProps) {
+  const sectionRef = React.useRef<HTMLDivElement>(null);
+  const [activeIndex, setActiveIndex] = React.useState(0);
+  const scrollLockRef = React.useRef(false);
+  const showMobile = layoutMode !== 'desktop';
+  const showDesktop = layoutMode !== 'mobile';
+
+  React.useEffect(() => {
+    if (!showDesktop) return;
+
     const section = sectionRef.current;
     if (!section) return;
 
@@ -79,93 +222,45 @@ export default function Capabilities() {
     window.addEventListener('scroll', handleScroll, { passive: true });
     handleScroll();
     return () => window.removeEventListener('scroll', handleScroll);
-  }, []);
+  }, [showDesktop]);
 
-  const scrollToPanel = useCallback((index: number) => {
-    const section = sectionRef.current;
-    if (!section) return;
+  const scrollToPanel = React.useCallback(
+    (index: number) => {
+      if (!showDesktop) return;
 
-    // Immediately show the target panel, suppress scroll handler during animation
-    setActiveIndex(index);
-    scrollLockRef.current = true;
+      const section = sectionRef.current;
+      if (!section) return;
 
-    const sectionTop = section.offsetTop;
-    const sectionHeight = section.offsetHeight;
-    const viewportHeight = window.innerHeight;
-    const scrollableRange = sectionHeight - viewportHeight;
+      // Immediately show the target panel, suppress scroll handler during animation
+      setActiveIndex(index);
+      scrollLockRef.current = true;
 
-    const targetScroll = sectionTop + (index / capabilities.length) * scrollableRange;
-    window.scrollTo({ top: targetScroll, behavior: 'smooth' });
+      const sectionTop = section.offsetTop;
+      const sectionHeight = section.offsetHeight;
+      const viewportHeight = window.innerHeight;
+      const scrollableRange = sectionHeight - viewportHeight;
 
-    // Re-enable scroll handler after animation settles
-    setTimeout(() => {
-      scrollLockRef.current = false;
-    }, 600);
-  }, []);
+      const targetScroll = sectionTop + (index / capabilities.length) * scrollableRange;
+      window.scrollTo({ top: targetScroll, behavior: 'smooth' });
 
-  const active = capabilities[activeIndex];
+      // Re-enable scroll handler after animation settles
+      setTimeout(() => {
+        scrollLockRef.current = false;
+      }, 600);
+    },
+    [showDesktop],
+  );
 
   return (
-    <section
-      id="capabilities"
-      ref={sectionRef}
-      style={{ height: `${capabilities.length * VH_PER_PANEL}vh` }}
-      className="relative"
-    >
-      <div className="sticky top-0 h-[60vh] flex items-start pt-[10vh]">
-        <div
-          className="max-w-7xl mx-auto px-8 w-full grid grid-cols-1 md:grid-cols-12 gap-16"
-          data-no-matrix-hover
-        >
-          {/* Sidebar */}
-          <div className="md:col-span-4">
-            <h2 className="font-headline text-3xl font-bold mb-8">Capabilities</h2>
-            <ul className="space-y-6 font-label">
-              {capabilities.map((cap, i) => (
-                <li
-                  key={i}
-                  onClick={() => scrollToPanel(i)}
-                  className={`flex items-center gap-4 transition-colors cursor-pointer ${
-                    i === activeIndex
-                      ? 'text-primary'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  <div
-                    className={`w-1 h-8 transition-colors ${
-                      i === activeIndex ? 'bg-primary' : 'bg-outline-variant/20'
-                    }`}
-                  />
-                  <span className={`text-xl ${i === activeIndex ? 'font-bold' : ''}`}>
-                    {cap.label}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          {/* Detail Card */}
-          <div className="md:col-span-8 flex items-start">
-            <div
-              key={activeIndex}
-              className="bg-surface-container-low p-12 rounded-xl border-l-4 border-primary w-full animate-fade-in"
-            >
-              <h3 className="font-headline text-4xl mb-6">{active.title}</h3>
-              <p className="text-on-surface-variant text-lg mb-8 leading-relaxed">
-                {active.description}
-              </p>
-              <ul className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {active.checks.map(check => (
-                  <li key={check} className="flex items-center gap-2 text-on-surface">
-                    <Icon name="check_circle" className="w-4 h-4 text-primary" />
-                    <span className="font-body text-sm">{check}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
+    <div id="capabilities" className="relative">
+      {showMobile ? <MobileCapabilities /> : null}
+      {showDesktop ? (
+        <DesktopCapabilities
+          sectionRef={sectionRef}
+          activeIndex={activeIndex}
+          onPanelClick={scrollToPanel}
+        />
+      ) : null}
+    </div>
   );
 }

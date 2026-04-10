@@ -7,6 +7,7 @@
 
 import { useEffect, useRef } from 'react';
 import { prepare, layout } from '@chenglou/pretext';
+import { getDeltaFrames, scalePerFrameDecay, scalePerFrameLerp } from './matrixAnimation';
 
 const FONT = '14px monospace';
 const LINE_HEIGHT = 20;
@@ -25,7 +26,7 @@ const CLICK_IMPULSE = 6.0;
 // Click boost
 const MAX_CLICK_STACK = 10;
 const CLICK_BOOST_MULTIPLIER = 0.25;
-const CLICK_DECAY_INTERVAL = 30; // frames between stack decays
+const CLICK_DECAY_INTERVAL_MS = 500;
 
 // Asymmetric lerp speeds
 const LERP_EXPAND = 0.12;
@@ -136,6 +137,7 @@ export default function MatrixBackground() {
   const clickDecayTimerRef = useRef(0);
   const clickPendingRef = useRef(false);
   const visibleRef = useRef(true);
+  const lastFrameTimeRef = useRef<number | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -232,13 +234,20 @@ export default function MatrixBackground() {
     );
     visibilityObserver.observe(canvas);
 
-    const draw = () => {
+    const draw = (timestamp: number) => {
       if (!visibleRef.current) return;
       const states = statesRef.current;
       if (!states) {
+        lastFrameTimeRef.current = timestamp;
         rafRef.current = requestAnimationFrame(draw);
         return;
       }
+
+      const lastFrameTime = lastFrameTimeRef.current;
+      const deltaFrames = getDeltaFrames(
+        lastFrameTime === null ? 1000 / 60 : timestamp - lastFrameTime,
+      );
+      lastFrameTimeRef.current = timestamp;
 
       const { cols, rows, spacing: sp } = gridRef.current;
       const { x: mx, y: my } = mouseRef.current;
@@ -251,8 +260,8 @@ export default function MatrixBackground() {
       const canvasH = canvas.height / dpr;
 
       // Mouse velocity in grid cells
-      const mouseDx = (mx - pmx) / sp;
-      const mouseDy = (my - pmy) / sp;
+      const mouseDx = (mx - pmx) / sp / deltaFrames;
+      const mouseDy = (my - pmy) / sp / deltaFrames;
       const mouseSpeed = Math.sqrt(mouseDx * mouseDx + mouseDy * mouseDy);
       const mouseMoving = mouseSpeed > 0.1 && mx > -9000 && pmx > -9000;
 
@@ -262,9 +271,12 @@ export default function MatrixBackground() {
 
       // Click boost decay
       if (clickBoostRef.current > 0) {
-        clickDecayTimerRef.current++;
-        if (clickDecayTimerRef.current >= CLICK_DECAY_INTERVAL) {
-          clickDecayTimerRef.current = 0;
+        clickDecayTimerRef.current += deltaFrames * (1000 / 60);
+        if (clickDecayTimerRef.current >= CLICK_DECAY_INTERVAL_MS) {
+          clickDecayTimerRef.current = Math.max(
+            0,
+            clickDecayTimerRef.current - CLICK_DECAY_INTERVAL_MS,
+          );
           clickBoostRef.current--;
         }
       }
@@ -355,19 +367,19 @@ export default function MatrixBackground() {
           }
 
           // Damp velocity (no spring force — avoids overshoot)
-          state.velocityX *= BOUNCE_DAMPING;
-          state.velocityY *= BOUNCE_DAMPING;
+          state.velocityX *= scalePerFrameDecay(BOUNCE_DAMPING, deltaFrames);
+          state.velocityY *= scalePerFrameDecay(BOUNCE_DAMPING, deltaFrames);
 
           // Integrate position
           state.offsetX += state.velocityX;
           state.offsetY += state.velocityY;
 
           // Direct decay toward origin — smooth return, no oscillation
-          state.offsetX *= RETURN_RATE;
-          state.offsetY *= RETURN_RATE;
+          state.offsetX *= scalePerFrameDecay(RETURN_RATE, deltaFrames);
+          state.offsetY *= scalePerFrameDecay(RETURN_RATE, deltaFrames);
 
           // Decay bounce energy
-          state.bounceEnergy *= 0.95;
+          state.bounceEnergy *= scalePerFrameDecay(0.95, deltaFrames);
 
           // Snap to rest when below threshold
           if (
@@ -387,11 +399,11 @@ export default function MatrixBackground() {
           const isExpanding = targetOpacity > state.opacity;
           let lerpSpeed: number;
           if (isExpanding) {
-            lerpSpeed = LERP_EXPAND;
+            lerpSpeed = scalePerFrameLerp(LERP_EXPAND, deltaFrames);
           } else if (hasClickBoost) {
-            lerpSpeed = LERP_CONTRACT_CLICK;
+            lerpSpeed = scalePerFrameLerp(LERP_CONTRACT_CLICK, deltaFrames);
           } else {
-            lerpSpeed = LERP_CONTRACT_NORMAL;
+            lerpSpeed = scalePerFrameLerp(LERP_CONTRACT_NORMAL, deltaFrames);
           }
 
           state.opacity = lerp(state.opacity, targetOpacity, lerpSpeed);
@@ -413,6 +425,7 @@ export default function MatrixBackground() {
 
     return () => {
       cancelAnimationFrame(rafRef.current);
+      lastFrameTimeRef.current = null;
       window.removeEventListener('resize', resize);
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mousedown', handleMouseDown);
