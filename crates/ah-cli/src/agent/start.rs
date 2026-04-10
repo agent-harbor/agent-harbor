@@ -366,6 +366,11 @@ pub struct AgentStartArgs {
     /// Allow sharing the desktop session with another agent.
     #[arg(long)]
     pub allow_desktop_sharing: bool,
+
+    /// Use a desktop automation skill file instead of MCP server
+    /// (for agents that support skills, e.g., Claude)
+    #[arg(long)]
+    pub use_desktop_skill: bool,
 }
 
 /// AH-internal env vars that must not leak to agent-spawned child processes.
@@ -619,6 +624,31 @@ impl AgentStartArgs {
         // Validate command-line arguments
         self.validate_args()?;
 
+        // Desktop session lifecycle — must be created before agent starts
+        // and kept alive until agent exits. When this goes out of scope,
+        // Drop shuts down sway and cleans up.
+        #[cfg(target_os = "linux")]
+        let mut _desktop_lifecycle = if self.with_desktop.is_some() {
+            let session_name = self.with_desktop.as_deref().filter(|s| *s != "auto");
+            let lifecycle =
+                crate::use_cmd::desktop::lifecycle::DesktopSessionLifecycle::new(session_name)?;
+            tracing::info!(
+                session_id = %lifecycle.session_id(),
+                "Desktop session ready for agent"
+            );
+            Some(lifecycle)
+        } else {
+            None
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        if self.with_desktop.is_some() {
+            anyhow::bail!(
+                "--with-desktop is only supported on Linux. \
+                 Desktop automation requires a Wayland compositor (sway)."
+            );
+        }
+
         // Detect whether the task-manager-socket was inherited via env var
         // (set by the outer `ah agent record` process).  When it was, we
         // skip the direct-connection path because the recorder already has
@@ -690,6 +720,35 @@ impl AgentStartArgs {
         } else {
             self.build_agent_config(agent_software, &resolved_credentials).await?
         };
+
+        // If --with-desktop is set, generate MCP config and inject env vars
+        #[cfg(target_os = "linux")]
+        if let Some(ref mut lifecycle) = _desktop_lifecycle {
+            // Inject desktop environment variables into the agent config
+            for (key, value) in lifecycle.env_pairs() {
+                config = config.env(key, value);
+            }
+
+            // Generate and inject MCP config for desktop automation
+            if !self.use_desktop_skill {
+                let mcp_config_path = lifecycle.generate_mcp_config()?;
+                // Load the generated MCP config and merge servers into the config
+                match ah_agents::mcp_config::load_mcp_config_file(&mcp_config_path) {
+                    Ok(servers) => {
+                        for server in servers {
+                            config = config.mcp_server(server);
+                        }
+                        tracing::info!("Desktop automation MCP server added to agent config");
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "Failed to load generated desktop MCP config; continuing without it"
+                        );
+                    }
+                }
+            }
+        }
 
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
@@ -1142,6 +1201,23 @@ impl AgentStartArgs {
                 unreachable!("exec() should replace the current process")
             }
         } else {
+            // When --with-desktop is set, we cannot use exec() because we need
+            // the DesktopSessionLifecycle's Drop to run and clean up sway.
+            // Instead, spawn the agent as a child process and wait for it.
+            #[cfg(target_os = "linux")]
+            if _desktop_lifecycle.is_some() {
+                tracing::info!("Using spawn+wait path (desktop session requires cleanup on exit)");
+                let mut child = agent.launch(config).await?;
+                let status = child.wait().await?;
+                // desktop_lifecycle drops here, killing sway
+                drop(_desktop_lifecycle);
+                // Clean up workspace if needed
+                if let Some(workspace) = prepared_workspace {
+                    cleanup_prepared_workspace(&workspace);
+                }
+                std::process::exit(status.code().unwrap_or(1));
+            }
+
             // When running inside a recorder (socket inherited via env var),
             // re-inject the session ID so the ACP-client forwarder registers
             // with the correct session.  scrub_internal_env_vars() removed it
@@ -3700,6 +3776,7 @@ mod tests {
             vm_name: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            use_desktop_skill: false,
         };
 
         let result = args
@@ -3795,6 +3872,7 @@ mod tests {
             vm_name: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            use_desktop_skill: false,
         };
 
         let result = args

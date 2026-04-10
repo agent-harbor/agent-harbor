@@ -87,6 +87,7 @@ fn test_vm_args() -> ah_cli::agent::start::AgentStartArgs {
         account: None,
         with_desktop: None,
         allow_desktop_sharing: false,
+        use_desktop_skill: false,
     }
 }
 

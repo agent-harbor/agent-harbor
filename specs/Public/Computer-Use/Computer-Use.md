@@ -256,10 +256,11 @@ Desktop sessions are integrated with Agent Harbor's agent lifecycle and task sys
 
 **CLI flags for `ah agent start`:**
 
-| Flag                      | Description                                                                                                                                           |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--with-desktop [<name>]` | Request a desktop session. Without a name, auto-selects a free session or creates a new one. With a name, targets that specific session.              |
-| `--allow-desktop-sharing` | Allow sharing the session with another agent. By default, each session is exclusive to one agent. Both agents must set this flag for sharing to work. |
+| Flag                      | Description                                                                                                                                                       |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--with-desktop [<name>]` | Request a desktop session. Without a name, auto-selects a free session or creates a new one. With a name, targets that specific session.                          |
+| `--allow-desktop-sharing` | Allow sharing the session with another agent. By default, each session is exclusive to one agent. Both agents must set this flag for sharing to work.             |
+| `--use-desktop-skill`     | Use a desktop automation skill file instead of the MCP server. For agents that support skills (e.g., Claude). By default, `--with-desktop` injects an MCP server. |
 
 ```bash
 # Start an agent with an auto-allocated desktop session

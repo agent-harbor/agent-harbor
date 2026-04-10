@@ -68,6 +68,31 @@ impl LinuxSubstrate {
         }
     }
 
+    /// Apply the substrate's environment to a tokio [`Command`].
+    pub fn apply_env_tokio(&self, cmd: &mut tokio::process::Command) {
+        if let Some(ref socket) = self.wayland_display {
+            cmd.env("WAYLAND_DISPLAY", socket);
+            cmd.env("XDG_SESSION_TYPE", "wayland");
+            cmd.env_remove("DISPLAY");
+        }
+        if let Some(ref addr) = self.dbus_session_bus_address {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        }
+    }
+
+    /// Return env vars as a JSON map (for MCP config generation).
+    pub fn env_vars(&self) -> serde_json::Value {
+        let mut env = serde_json::Map::new();
+        if let Some(ref display) = self.wayland_display {
+            env.insert("WAYLAND_DISPLAY".into(), display.clone().into());
+            env.insert("XDG_SESSION_TYPE".into(), "wayland".into());
+        }
+        if let Some(ref addr) = self.dbus_session_bus_address {
+            env.insert("DBUS_SESSION_BUS_ADDRESS".into(), addr.clone().into());
+        }
+        serde_json::Value::Object(env)
+    }
+
     // -- compositor ----------------------------------------------------------
 
     fn ensure_compositor() -> Result<(Option<Child>, Option<String>)> {

@@ -10,6 +10,7 @@ pub mod capture;
 pub mod convenience;
 pub mod doctor;
 pub mod elements;
+pub mod lifecycle;
 pub mod linux_substrate;
 pub mod mcp_tools;
 pub mod ocr;
