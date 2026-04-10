@@ -34,7 +34,7 @@ version = "0.16"
 optional = true
 
 [features]
-default = ["local-whisper"]
+default = []
 local-whisper = ["dep:whisper-rs"]
 cloud-whisper = ["dep:reqwest"]
 communication-channel = ["dep:ah-core"]
