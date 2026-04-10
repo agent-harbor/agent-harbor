@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop run-script` — execute TypeScript/JavaScript desktop automation
+//! `ah desktop run-script` — execute TypeScript/JavaScript desktop automation
 //! scripts with a `desktop` API that talks to Appium.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
@@ -468,7 +468,7 @@ fn indent_user_code(code: &str) -> String {
 fn find_node() -> Result<PathBuf> {
     which::which("node").context(
         "Node.js (node) not found on PATH. \
-         Install Node.js 18+ to use desktop script execution.",
+         Install Node.js 18+ to use the desktop script execution.",
     )
 }
 

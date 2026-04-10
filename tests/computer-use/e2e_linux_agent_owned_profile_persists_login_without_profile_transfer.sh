@@ -6,7 +6,7 @@
 # without requiring cross-account profile transfer.
 #
 # This test:
-# 1. Creates an agent-owned browser profile via `ah use desktop profile-create`
+# 1. Creates an agent-owned browser profile via `ah desktop profile-create`
 # 2. Starts the mock-login fixture
 # 3. Uses curl with a cookie jar scoped to the profile directory to simulate
 #    a browser login (since launching a real browser requires a display)
@@ -55,7 +55,7 @@ SESSION_ID="test-$(date +%s)"
 export XDG_DATA_HOME="${TMPDIR:-/tmp}/ah-e2e-profiles-$$"
 mkdir -p "$XDG_DATA_HOME"
 
-profile_json=$(ah use desktop profile-create --session-id "$SESSION_ID" --json 2>/dev/null || true)
+profile_json=$(ah desktop profile-create --session-id "$SESSION_ID" --json 2>/dev/null || true)
 if [ -z "$profile_json" ]; then
   # Fallback: create manually if ah binary not available
   PROFILE_DIR="$XDG_DATA_HOME/agent-browser-profiles/$SESSION_ID/chromium"

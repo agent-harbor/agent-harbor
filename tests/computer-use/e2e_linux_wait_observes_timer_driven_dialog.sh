@@ -48,7 +48,7 @@ DIALOG_PID=$!
 
 # Use desktop_wait to wait for the dialog to appear
 echo "==> Waiting for dialog with role:dialog or name:TestDialog..."
-WAIT_OUTPUT=$("$AH" use desktop wait "role:dialog,name:TestDialog" --timeout 10 --json 2>/dev/null) || {
+WAIT_OUTPUT=$("$AH" desktop wait "role:dialog,name:TestDialog" --timeout 10 --json 2>/dev/null) || {
   # Clean up background process
   kill "$DIALOG_PID" 2>/dev/null || true
   wait "$DIALOG_PID" 2>/dev/null || true

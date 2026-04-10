@@ -56,7 +56,7 @@ ACTION_LOG="$TMPDIR_WORK/actions.log"
 SPEECH_LOG="$TMPDIR_WORK/speech.log"
 
 cleanup() {
-  "$AH" use desktop sr-stop --json 2>/dev/null || true
+  "$AH" desktop sr-stop --json 2>/dev/null || true
   rm -rf "$TMPDIR_WORK"
 }
 trap cleanup EXIT
@@ -65,7 +65,7 @@ trap cleanup EXIT
 # Step 1: Start screen-reader capture
 # -----------------------------------------------------------------------
 echo "==> Step 1: Starting screen-reader capture..."
-SR_START_OUTPUT=$("$AH" use desktop sr-start --json 2>&1) || {
+SR_START_OUTPUT=$("$AH" desktop sr-start --json 2>&1) || {
   echo "SKIP: sr-start failed"
   exit 0
 }
@@ -88,7 +88,7 @@ echo "  screen-reader capture started"
 echo "==> Step 2: Discovering interactive elements..."
 
 # Find all interactive elements (buttons, entries, etc.)
-ELEMENTS=$("$AH" use desktop find --json 2>/dev/null || echo "[]")
+ELEMENTS=$("$AH" desktop find --json 2>/dev/null || echo "[]")
 BUTTON_PATHS=$(echo "$ELEMENTS" | jq -r '[.[] | select(.role | test("button|push"; "i")) | .path] | .[:5]' 2>/dev/null || echo "[]")
 ENTRY_PATHS=$(echo "$ELEMENTS" | jq -r '[.[] | select(.role | test("text|entry|edit"; "i")) | .path] | .[:3]' 2>/dev/null || echo "[]")
 
@@ -120,19 +120,19 @@ perform_action() {
 
   case "$action_type" in
   navigate)
-    RESULT=$("$AH" use desktop sr-navigate next --json 2>&1) || RESULT='{"error":"failed"}'
+    RESULT=$("$AH" desktop sr-navigate next --json 2>&1) || RESULT='{"error":"failed"}'
     ;;
   focus)
-    RESULT=$("$AH" use desktop focus "$target" --json 2>&1) || RESULT='{"error":"failed"}'
+    RESULT=$("$AH" desktop focus "$target" --json 2>&1) || RESULT='{"error":"failed"}'
     ;;
   type)
-    RESULT=$("$AH" use desktop type "$detail" --json 2>&1) || RESULT='{"error":"failed"}'
+    RESULT=$("$AH" desktop type "$detail" --json 2>&1) || RESULT='{"error":"failed"}'
     ;;
   click)
-    RESULT=$("$AH" use desktop action "$target" click --json 2>&1) || RESULT='{"error":"failed"}'
+    RESULT=$("$AH" desktop action "$target" click --json 2>&1) || RESULT='{"error":"failed"}'
     ;;
   key)
-    RESULT=$("$AH" use desktop key "$detail" --json 2>&1) || RESULT='{"error":"failed"}'
+    RESULT=$("$AH" desktop key "$detail" --json 2>&1) || RESULT='{"error":"failed"}'
     ;;
   esac
 
@@ -214,7 +214,7 @@ echo "  completed: $ACTION_COUNT actions, $FAILED_ACTIONS failures"
 # Step 4: Collect all speech events
 # -----------------------------------------------------------------------
 echo "==> Step 4: Collecting speech events..."
-SPEECH_OUTPUT=$("$AH" use desktop sr-get-speech --json 2>&1) || {
+SPEECH_OUTPUT=$("$AH" desktop sr-get-speech --json 2>&1) || {
   echo "FAIL: sr-get-speech failed"
   exit 1
 }
@@ -304,7 +304,7 @@ echo "  all speech events have non-empty text"
 # Step 8: Stop screen-reader capture
 # -----------------------------------------------------------------------
 echo "==> Step 8: Stopping screen-reader capture..."
-"$AH" use desktop sr-stop --json 2>/dev/null || true
+"$AH" desktop sr-stop --json 2>/dev/null || true
 echo "  screen-reader capture stopped"
 
 echo ""

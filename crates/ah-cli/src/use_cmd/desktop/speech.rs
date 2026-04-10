@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop {sr-start,sr-stop,sr-get-speech,sr-last-utterance,
+//! `ah desktop {sr-start,sr-stop,sr-get-speech,sr-last-utterance,
 //! sr-navigate,sr-speak-element,sr-assert-speech}` — Linux screen-reader
 //! speech capture and assertion commands.
 //!

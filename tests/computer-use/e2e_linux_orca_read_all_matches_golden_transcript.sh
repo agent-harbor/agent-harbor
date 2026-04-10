@@ -53,7 +53,7 @@ AH="$REPO_ROOT/target/debug/ah"
 # -----------------------------------------------------------------------
 TMPDIR_WORK="$(mktemp -d)"
 cleanup() {
-  "$AH" use desktop sr-stop --json 2>/dev/null || true
+  "$AH" desktop sr-stop --json 2>/dev/null || true
   rm -rf "$TMPDIR_WORK"
 }
 trap cleanup EXIT
@@ -62,7 +62,7 @@ trap cleanup EXIT
 # Step 1: Start screen-reader capture
 # -----------------------------------------------------------------------
 echo "==> Step 1: Starting screen-reader capture..."
-SR_START_OUTPUT=$("$AH" use desktop sr-start --json 2>&1) || {
+SR_START_OUTPUT=$("$AH" desktop sr-start --json 2>&1) || {
   echo "SKIP: sr-start command failed"
   exit 0
 }
@@ -83,7 +83,7 @@ echo "  screen-reader capture started"
 # Step 2: Navigate with read_all
 # -----------------------------------------------------------------------
 echo "==> Step 2: Triggering read_all navigation..."
-READ_ALL_OUTPUT=$("$AH" use desktop sr-navigate read_all --json 2>&1) || {
+READ_ALL_OUTPUT=$("$AH" desktop sr-navigate read_all --json 2>&1) || {
   echo "FAIL: sr-navigate read_all failed"
   echo "$READ_ALL_OUTPUT"
   exit 1
@@ -103,7 +103,7 @@ sleep 5
 # Step 3: Get all speech events
 # -----------------------------------------------------------------------
 echo "==> Step 3: Collecting speech events..."
-SPEECH_OUTPUT=$("$AH" use desktop sr-get-speech --json 2>&1) || {
+SPEECH_OUTPUT=$("$AH" desktop sr-get-speech --json 2>&1) || {
   echo "FAIL: sr-get-speech failed"
   exit 1
 }
@@ -199,7 +199,7 @@ echo "  all events have non-empty text"
 # Step 7: Stop screen-reader capture
 # -----------------------------------------------------------------------
 echo "==> Step 7: Stopping screen-reader capture..."
-"$AH" use desktop sr-stop --json 2>/dev/null || true
+"$AH" desktop sr-stop --json 2>/dev/null || true
 echo "  screen-reader capture stopped"
 
 echo ""

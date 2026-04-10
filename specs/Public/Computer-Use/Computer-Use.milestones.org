@@ -115,7 +115,7 @@
 
 *** Deliverables
     - [X] Define the Linux nested-session substrate, created on demand.
-    - [X] Implement `ah use desktop doctor --json` on Linux with the provisional capability schema keyed by `{host, executionMode, feature}`.
+    - [X] Implement `ah desktop doctor --json` on Linux with the provisional capability schema keyed by `{host, executionMode, feature}`.
     - [X] Add a `just` target that validates the Linux prerequisite substrate.
 
 *** Verification
@@ -124,11 +124,11 @@
       status: implemented
 
     - test_name: e2e_linux_doctor_reports_capabilities
-      description: Integration test. Run `ah use desktop doctor --json` on the Linux substrate and assert the output validates against the provisional capability schema with the correct feature states for tree.read, tree.write, screenshot, recording, ocr, screen_reader, and remote_view.
+      description: Integration test. Run `ah desktop doctor --json` on the Linux substrate and assert the output validates against the provisional capability schema with the correct feature states for tree.read, tree.write, screenshot, recording, ocr, screen_reader, and remote_view.
       status: implemented
 
 *** Implementation Details
-    The `ah use desktop doctor` command probes for the availability of each
+    The `ah desktop doctor` command probes for the availability of each
     dependency (sway, AT-SPI, Appium, FFmpeg, Tesseract, RustDesk) and maps
     them to capability entries.  The Linux substrate module
     (`linux_substrate.rs`) bootstraps a headless sway compositor and a private
@@ -136,7 +136,7 @@
 
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/mod.rs= — `ah use` subcommand entry point
-    - =crates/ah-cli/src/use_cmd/desktop/mod.rs= — `ah use desktop` subcommand
+    - =crates/ah-cli/src/use_cmd/desktop/mod.rs= — `ah desktop` subcommand
     - =crates/ah-cli/src/use_cmd/desktop/doctor.rs= — capability probing and report
     - =crates/ah-cli/src/use_cmd/desktop/linux_substrate.rs= — Linux session substrate
     - =tests/computer-use/e2e_linux_doctor_reports_capabilities.sh= — doctor schema validation test
@@ -185,7 +185,7 @@
 
 *** Deliverables
     - [ ] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity.
-    - [ ] Implement `ah use desktop doctor --json` on macOS with the provisional capability schema.
+    - [ ] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
 
 *** Verification
     - test_name: e2e_macos_managed_substrate_reports_pregranted_permissions
@@ -212,7 +212,7 @@
       (c) CreateProcessWithLogonW — same comparison.
       Record which approach(es) produce full session parity and update the spec with the selected primary and fallback paths.
     - [ ] Define the Windows managed executor image with the selected session-creation method and a dedicated `agent-harbor` interactive desktop session.
-    - [ ] Implement `ah use desktop doctor --json` on Windows with the provisional capability schema.
+    - [ ] Implement `ah desktop doctor --json` on Windows with the provisional capability schema.
 
 *** Verification
     - test_name: e2e_windows_session_creation_approach_evaluation
@@ -242,7 +242,7 @@
 
 *** Verification
     - test_name: e2e_doctor_schema_is_identical_across_substrates
-      description: Integration test. Boot the Linux, macOS, and Windows managed substrates from code, run `ah use desktop doctor --json` on each, and assert that all three results validate against the same JSON schema with the mandatory capability fields `feature`, `state`, `requires`, and `reasonCode`. Construct by invoking the real CLI on each substrate and validating the JSON using the production schema file rather than in-test structs.
+      description: Integration test. Boot the Linux, macOS, and Windows managed substrates from code, run `ah desktop doctor --json` on each, and assert that all three results validate against the same JSON schema with the mandatory capability fields `feature`, `state`, `requires`, and `reasonCode`. Construct by invoking the real CLI on each substrate and validating the JSON using the production schema file rather than in-test structs.
       status: pending
 
 *** Implementation Details
@@ -463,7 +463,7 @@
       status: pending
 
 *** Implementation Details
-    Four CLI subcommands under =ah use desktop=: =find-elements= filters by
+    Four CLI subcommands under =ah desktop=: =find-elements= filters by
     role, name, and state; =get-element= retrieves a single node by path;
     =get-text= extracts accessible text; =wait= polls for a predicate with
     configurable timeout.
@@ -486,7 +486,7 @@
       status: pending
 
 *** Implementation Details
-    Four CLI subcommands under =ah use desktop=: =do-action= invokes the
+    Four CLI subcommands under =ah desktop=: =do-action= invokes the
     default accessible action on an element; =focus= moves accessibility
     focus; =type= enters text into the focused element; =key= sends
     individual key presses or combinations.
@@ -509,7 +509,7 @@
       status: pending
 
 *** Implementation Details
-    Three new CLI subcommands under =ah use desktop=:
+    Three new CLI subcommands under =ah desktop=:
     - =click <x> <y> [--button left|right|middle|double] [--modifiers ctrl+shift]=
     - =scroll [--x X --y Y] --direction up|down|left|right --amount N=
     - =drag --from X1,Y1 --to X2,Y2=
@@ -531,7 +531,7 @@
 
 *** Verification
     - test_name: e2e_linux_run_script_stdin_roundtrip_with_artifacts
-      description: Integration test. Pipe a TypeScript script to `ah use desktop` that launches a fixture, fills a field, waits for a dialog, captures a screenshot, and returns JSON. Assert that the process exits zero, that stdout is valid JSON, and that the declared artifact exists exactly once in the output directory. Construct by invoking the real CLI binary from a shell subprocess and checking files on disk after completion.
+      description: Integration test. Pipe a TypeScript script to `ah desktop` that launches a fixture, fills a field, waits for a dialog, captures a screenshot, and returns JSON. Assert that the process exits zero, that stdout is valid JSON, and that the declared artifact exists exactly once in the output directory. Construct by invoking the real CLI binary from a shell subprocess and checking files on disk after completion.
       status: pending
 
 *** Implementation Details
@@ -636,7 +636,7 @@
     - `words_to_full_text()` — reconstructs readable text from OCR words, inserting newlines at block/line boundaries.
     - `ffmpeg_crop_args()` — builds ffmpeg arguments to crop a region from a screenshot.
     - `VisualFallback` — orchestrates the fallback pipeline: tries accessibility tree first, falls back to screenshot + OCR if tree text is absent or insufficient. Records an execution trace with stage name, status (success/insufficient/failed/skipped), and detail string.
-    - `OcrArgs::run()` — CLI entry point (`ah use desktop ocr`) that captures a screenshot via grim or ffmpeg, optionally crops to a region, runs Tesseract, and outputs results as plain text or JSON.
+    - `OcrArgs::run()` — CLI entry point (`ah desktop ocr`) that captures a screenshot via grim or ffmpeg, optionally crops to a region, runs Tesseract, and outputs results as plain text or JSON.
 
 *** Key Source Files
     - =crates/ah-cli/src/use_cmd/desktop/ocr.rs=
@@ -694,7 +694,7 @@
       status: pending
 
 *** Implementation Details
-    - 7 CLI subcommands under =ah use desktop sr-*=, each with =--json= output support.
+    - 7 CLI subcommands under =ah desktop sr-*=, each with =--json= output support.
     - MCP tool definitions added to =desktop_mcp_tools()= with =mcp_input_to_request()= converters.
     - DesktopRequest enum extended with 7 SR variants (SrStart, SrStop, SrGetSpeech, SrLastUtterance, SrNavigate, SrSpeakElement, SrAssertSpeech).
 
@@ -1071,7 +1071,7 @@
       status: passing
 
 *** Implementation Details
-    CLI commands `ah use desktop profile-create` and `ah use desktop profile-login`
+    CLI commands `ah desktop profile-create` and `ah desktop profile-login`
     implemented in browser_profile.rs. Profile directories created at
     $XDG_DATA_HOME/agent-browser-profiles/<session-id>/chromium/. Chromium launched
     with --user-data-dir and optional --password-store=basic for keyring-free operation.
@@ -1134,7 +1134,7 @@
 
 *** Verification
     - test_name: e2e_linux_controller_dispatches_tree_query_to_macos_executor
-      description: Integration test. From a Linux controller host, invoke `ah use desktop --os macos` for the AppKit fixture, assert that the request is scheduled onto the correct executor, and verify that the returned tree matches the macOS local contract for the same fixture. Construct by going through the real executor-dispatch path and validating the returned host metadata together with the payload.
+      description: Integration test. From a Linux controller host, invoke `ah desktop --os macos` for the AppKit fixture, assert that the request is scheduled onto the correct executor, and verify that the returned tree matches the macOS local contract for the same fixture. Construct by going through the real executor-dispatch path and validating the returned host metadata together with the payload.
       status: pending
 
 *** Implementation Details
@@ -1152,7 +1152,7 @@
 
 *** Verification
     - test_name: e2e_linux_controller_dispatches_screenshot_to_windows_executor
-      description: Integration test. From a Linux controller host, invoke `ah use desktop --os windows` requesting a screenshot artifact from the WPF fixture, and assert the artifact is returned to the controller with correct metadata and file contents. Construct by using the real artifact transport and saving the artifact on the Linux side.
+      description: Integration test. From a Linux controller host, invoke `ah desktop --os windows` requesting a screenshot artifact from the WPF fixture, and assert the artifact is returned to the controller with correct metadata and file contents. Construct by using the real artifact transport and saving the artifact on the Linux side.
       status: pending
 
 *** Implementation Details

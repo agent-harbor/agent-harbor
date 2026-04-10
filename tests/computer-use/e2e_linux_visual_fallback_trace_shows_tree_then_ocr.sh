@@ -57,7 +57,7 @@ echo "==> Step 1: Integration test for fallback trace ordering..."
 
 # Try to get text from a canvas element (which has no accessible text,
 # triggering the tree -> screenshot -> OCR fallback)
-FALLBACK_OUTPUT=$("$AH" use desktop get-text --fallback --trace --json 2>&1) || {
+FALLBACK_OUTPUT=$("$AH" desktop get-text --fallback --trace --json 2>&1) || {
   echo "SKIP: get-text with --fallback/--trace not available yet"
   exit 0
 }

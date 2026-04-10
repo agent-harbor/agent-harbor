@@ -52,7 +52,7 @@ AH="$REPO_ROOT/target/debug/ah"
 # Step 1: Capture initial session state
 # -----------------------------------------------------------------------
 echo "==> Step 1: Capturing initial session state..."
-INITIAL_STATUS=$("$AH" use desktop session-status --json 2>&1) || {
+INITIAL_STATUS=$("$AH" desktop session-status --json 2>&1) || {
   echo "SKIP: session-status command failed (session may not be active)"
   exit 0
 }
@@ -79,7 +79,7 @@ echo "  AT-SPI bus: ${INITIAL_ATSPI:-<not reported>}"
 # Step 2: Start remote view
 # -----------------------------------------------------------------------
 echo "==> Step 2: Starting remote view..."
-START_OUTPUT=$("$AH" use desktop remote-view-start --json 2>&1) || {
+START_OUTPUT=$("$AH" desktop remote-view-start --json 2>&1) || {
   echo "FAIL: remote-view-start command exited with error"
   echo "$START_OUTPUT"
   exit 1
@@ -103,7 +103,7 @@ echo "  remote view started"
 # Step 3: Verify session identity after start
 # -----------------------------------------------------------------------
 echo "==> Step 3: Checking session identity after remote-view-start..."
-DURING_STATUS=$("$AH" use desktop session-status --json 2>&1) || {
+DURING_STATUS=$("$AH" desktop session-status --json 2>&1) || {
   echo "FAIL: session-status failed after remote-view-start"
   exit 1
 }
@@ -140,7 +140,7 @@ echo "  AT-SPI bus preserved"
 # Step 4: Stop remote view
 # -----------------------------------------------------------------------
 echo "==> Step 4: Stopping remote view..."
-STOP_OUTPUT=$("$AH" use desktop remote-view-stop --json 2>&1) || {
+STOP_OUTPUT=$("$AH" desktop remote-view-stop --json 2>&1) || {
   echo "FAIL: remote-view-stop command exited with error"
   echo "$STOP_OUTPUT"
   exit 1
@@ -157,7 +157,7 @@ echo "  remote view stopped"
 # Step 5: Verify session identity after stop
 # -----------------------------------------------------------------------
 echo "==> Step 5: Checking session identity after remote-view-stop..."
-AFTER_STATUS=$("$AH" use desktop session-status --json 2>&1) || {
+AFTER_STATUS=$("$AH" desktop session-status --json 2>&1) || {
   echo "FAIL: session-status failed after remote-view-stop"
   exit 1
 }
@@ -190,7 +190,7 @@ echo "  AT-SPI bus preserved"
 # Step 6: Verify remote view shows disconnected state
 # -----------------------------------------------------------------------
 echo "==> Step 6: Verifying remote-view status shows disconnected..."
-RV_STATUS=$("$AH" use desktop remote-view-status --json 2>&1) || {
+RV_STATUS=$("$AH" desktop remote-view-status --json 2>&1) || {
   echo "FAIL: remote-view-status failed after stop"
   exit 1
 }

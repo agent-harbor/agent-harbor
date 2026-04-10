@@ -9,7 +9,7 @@ Computer Use Automation extends Agent Harbor's existing browser automation capab
 The system is exposed as both:
 
 - An **MCP server** — so AI agents (Claude Code, etc.) can drive desktop applications during coding tasks.
-- A **CLI tool** — `ah use desktop` and `ah use browser` — accepting JavaScript/TypeScript automation scripts and producing structured output (text, screenshots, saved files).
+- A **CLI tool** — `ah desktop` and `ah browser` — accepting JavaScript/TypeScript automation scripts and producing structured output (text, screenshots, saved files).
 
 ### Motivation
 
@@ -69,7 +69,7 @@ Appium is the sole automation engine for this system. Where Appium's drivers fal
 
 ```
 ┌─────────────────────────────────────┐
-│  MCP Server / CLI (ah use desktop)  │
+│  MCP Server / CLI (ah desktop)  │
 ├─────────────────────────────────────┤
 │  Script Engine (JS/TS)              │  ← runs via Electron's Node.js
 ├─────────────────────────────────────┤
@@ -84,17 +84,17 @@ Appium is the sole automation engine for this system. Where Appium's drivers fal
 
 ### CLI Interface
 
-The primary CLI commands are `ah use desktop` and `ah use browser`, which accept automation scripts:
+The primary CLI commands are `ah desktop` and `ah browser`, which accept automation scripts:
 
 ```bash
 # Execute a desktop automation script from a file
-ah use desktop path/to/script.ts
+ah desktop path/to/script.ts
 
 # Execute from stdin
-echo 'await desktop.getTree()' | ah use desktop
+echo 'await desktop.getTree()' | ah desktop
 
 # Execute a browser automation script (Playwright)
-ah use browser path/to/browser-script.ts
+ah browser path/to/browser-script.ts
 ```
 
 Both commands:
@@ -111,17 +111,17 @@ When Agent Harbor is connected to a server with enrolled executors (see [Executo
 
 ```bash
 # Run on a specific executor
-ah use desktop --executor macos-build-01 path/to/script.ts
+ah desktop --executor macos-build-01 path/to/script.ts
 
 # Run on any available executor matching an OS
-ah use desktop --os macos path/to/script.ts
-ah use desktop --os windows path/to/script.ts
+ah desktop --os macos path/to/script.ts
+ah desktop --os windows path/to/script.ts
 
 # Combine with labels for finer targeting
-ah use desktop --os linux --label gpu=true path/to/script.ts
+ah desktop --os linux --label gpu=true path/to/script.ts
 
 # Browser automation also supports executor targeting
-ah use browser --os windows path/to/browser-script.ts
+ah browser --os windows path/to/browser-script.ts
 ```
 
 **Flags:**
@@ -149,26 +149,26 @@ For interactive exploration and simple one-off operations, convenience subcomman
 
 ```bash
 # Accessibility tree inspection
-ah use desktop tree [--app <name>] [--max-depth <n>]
-ah use desktop find --role button --name "Save"
-ah use desktop element <path>
+ah desktop tree [--app <name>] [--max-depth <n>]
+ah desktop find --role button --name "Save"
+ah desktop element <path>
 
 # Actions
-ah use desktop action <path> click
-ah use desktop type "Hello, world"
-ah use desktop key "ctrl+s"
-ah use desktop click 500 300
+ah desktop action <path> click
+ah desktop type "Hello, world"
+ah desktop key "ctrl+s"
+ah desktop click 500 300
 
 # Visual
-ah use desktop screenshot [--app <name>] [--region <x1,y1,x2,y2>] [--output <file>]
-ah use desktop ocr [--region <x1,y1,x2,y2>]
+ah desktop screenshot [--app <name>] [--region <x1,y1,x2,y2>] [--output <file>]
+ah desktop ocr [--region <x1,y1,x2,y2>]
 
 # Session management
-ah use desktop launch "firefox" --wait-for-window
-ah use desktop list-apps
+ah desktop launch "firefox" --wait-for-window
+ah desktop list-apps
 ```
 
-These are syntactic sugar — each maps to a pre-packaged script executed through the general `ah use desktop` interface.
+These are syntactic sugar — each maps to a pre-packaged script executed through the general `ah desktop` interface.
 
 ### MCP Tools
 
@@ -258,7 +258,7 @@ The system defines two execution modes:
 
 ### Capability Model and Session Contract
 
-All public desktop automation commands are gated by capabilities discovered via `ah use desktop doctor --json`.
+All public desktop automation commands are gated by capabilities discovered via `ah desktop doctor --json`.
 
 #### Capability Discovery
 
@@ -615,7 +615,7 @@ When the agent-harbor account is used for isolated sessions, it must have access
 
 Computer use functionality is split into **bundled components** (shipped with Agent Harbor, version-controlled) and **system dependencies** (pre-installed or user-installed, detected at runtime).
 
-`ah use desktop` MUST remain usable when optional capabilities are unavailable, and `doctor --json` MUST report which features are unavailable and why (see [Capability Model](#capability-model-and-session-contract)).
+`ah desktop` MUST remain usable when optional capabilities are unavailable, and `doctor --json` MUST report which features are unavailable and why (see [Capability Model](#capability-model-and-session-contract)).
 
 #### Bundled with Agent Harbor
 
@@ -632,7 +632,7 @@ These components are npm packages managed as part of Agent Harbor's Electron app
 
 All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
 
-These npm packages are **pre-bundled at build time** into the Electron app's `node_modules`. They ship as part of the Electron app bundle (macOS `.app`), the platform packages (`.deb`, `.rpm`, etc.), and the Nix closure. No internet connection is required at runtime — `ah use desktop` works offline. Electron's bundled Node.js interpreter (`ELECTRON_RUN_AS_NODE=1`) drives Appium directly, exactly as it already drives Playwright for browser automation.
+These npm packages are **pre-bundled at build time** into the Electron app's `node_modules`. They ship as part of the Electron app bundle (macOS `.app`), the platform packages (`.deb`, `.rpm`, etc.), and the Nix closure. No internet connection is required at runtime — `ah desktop` works offline. Electron's bundled Node.js interpreter (`ELECTRON_RUN_AS_NODE=1`) drives Appium directly, exactly as it already drives Playwright for browser automation.
 
 #### Dependencies by Capability
 

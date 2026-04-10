@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop {screenshot,record,record-start,record-stop}` — Linux
+//! `ah desktop {screenshot,record,record-start,record-stop}` — Linux
 //! screenshot and recording using `grim`/`ffmpeg` (screenshot) and
 //! `wf-recorder` (video).
 //!
@@ -394,7 +394,7 @@ impl RecordStartArgs {
         if pid_path.exists() {
             anyhow::bail!(
                 "A recording appears to be in progress (PID file exists at {}). \
-                 Run `ah use desktop record-stop` first.",
+                 Run `ah desktop record-stop` first.",
                 pid_path.display()
             );
         }
@@ -439,7 +439,7 @@ impl RecordStartArgs {
                 "Recording started (PID {pid}). Output: {}",
                 output_path.display()
             );
-            println!("Run `ah use desktop record-stop` to finish.");
+            println!("Run `ah desktop record-stop` to finish.");
         }
         Ok(())
     }

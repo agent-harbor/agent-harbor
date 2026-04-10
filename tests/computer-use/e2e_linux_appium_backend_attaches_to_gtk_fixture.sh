@@ -5,7 +5,7 @@
 # e2e_linux_appium_backend_attaches_to_gtk_fixture
 # -------------------------------------------------
 # Integration test for M2.a1: Start Appium with AT-SPI driver, attach to a
-# GTK fixture application, and verify `ah use desktop tree` returns a
+# GTK fixture application, and verify `ah desktop tree` returns a
 # valid accessibility tree.
 #
 # Prerequisites (all must be available for the test to run):
@@ -152,8 +152,8 @@ fi
 # -----------------------------------------------------------------------
 # Run the tree command and validate
 # -----------------------------------------------------------------------
-echo "==> Running 'ah use desktop tree --json'..."
-OUTPUT=$("$AH" use desktop tree --json 2>&1) || {
+echo "==> Running 'ah desktop tree --json'..."
+OUTPUT=$("$AH" desktop tree --json 2>&1) || {
   echo "FAIL: tree command exited with error:"
   echo "$OUTPUT"
   exit 1

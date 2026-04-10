@@ -39,7 +39,7 @@ cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
 AH="$REPO_ROOT/target/debug/ah"
 
 echo "==> Testing find by role (push button)..."
-BUTTONS=$("$AH" use desktop find --role "push button" --json 2>/dev/null) || {
+BUTTONS=$("$AH" desktop find --role "push button" --json 2>/dev/null) || {
   echo "SKIP: desktop find command failed (Appium/AT-SPI may not be configured)"
   exit 0
 }
@@ -62,7 +62,7 @@ echo "$BUTTONS" | jq -e '.[0].role' >/dev/null || {
 }
 
 echo "==> Testing find by state (enabled)..."
-ENABLED=$("$AH" use desktop find --state "enabled" --json 2>/dev/null)
+ENABLED=$("$AH" desktop find --state "enabled" --json 2>/dev/null)
 ENABLED_COUNT=$(echo "$ENABLED" | jq 'length')
 echo "  Found $ENABLED_COUNT enabled element(s)"
 
@@ -80,7 +80,7 @@ fi
 
 echo "==> Testing find by name (substring match)..."
 # Try to find an element by partial name — use a common UI term
-NAME_RESULTS=$("$AH" use desktop find --name "Close" --json 2>/dev/null || echo "[]")
+NAME_RESULTS=$("$AH" desktop find --name "Close" --json 2>/dev/null || echo "[]")
 NAME_COUNT=$(echo "$NAME_RESULTS" | jq 'length')
 echo "  Found $NAME_COUNT element(s) matching name 'Close'"
 

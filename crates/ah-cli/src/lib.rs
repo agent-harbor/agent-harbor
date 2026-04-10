@@ -161,9 +161,9 @@ pub enum Commands {
     Voice(voice::VoiceArgs),
     /// Workspace management commands (list, show, create)
     Workspace(workspace_cmd::WorkspaceArgs),
-    /// Automation substrate commands (desktop, browser, ...)
-    #[command(name = "use")]
-    Use(use_cmd::UseArgs),
+    /// Desktop automation commands (accessibility tree, actions, OCR, …)
+    #[command(name = "desktop")]
+    Desktop(use_cmd::desktop::DesktopArgs),
 }
 
 #[derive(Subcommand)]
@@ -295,7 +295,7 @@ impl Cli {
             Commands::Vm(_) => {}
             Commands::Voice(_) => {}
             Commands::Workspace(_) => {}
-            Commands::Use(_) => {}
+            Commands::Desktop(_) => {}
         }
     }
 

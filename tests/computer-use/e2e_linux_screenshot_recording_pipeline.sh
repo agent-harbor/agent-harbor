@@ -119,7 +119,7 @@ fi
 # -----------------------------------------------------------------------
 SCREENSHOT_PATH="$OUTPUT_DIR/test-screenshot.png"
 echo "==> Step 1: Capturing screenshot..."
-SCREENSHOT_OUTPUT=$("$AH" use desktop screenshot --json --output "$SCREENSHOT_PATH" 2>&1) || {
+SCREENSHOT_OUTPUT=$("$AH" desktop screenshot --json --output "$SCREENSHOT_PATH" 2>&1) || {
   echo "FAIL: screenshot command exited with error"
   echo "$SCREENSHOT_OUTPUT"
   exit 1
@@ -164,7 +164,7 @@ fi
 if [[ "$HAS_RECORDER" == "true" ]]; then
   RECORDING_PATH="$OUTPUT_DIR/test-recording.mp4"
   echo "==> Step 2: Recording video (3 seconds)..."
-  RECORD_OUTPUT=$("$AH" use desktop record --duration 3 --output "$RECORDING_PATH" --json 2>&1) || {
+  RECORD_OUTPUT=$("$AH" desktop record --duration 3 --output "$RECORDING_PATH" --json 2>&1) || {
     echo "FAIL: record command exited with error"
     echo "$RECORD_OUTPUT"
     exit 1

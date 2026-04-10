@@ -254,109 +254,77 @@ async fn main() -> Result<()> {
             let cwd = std::env::current_dir()?;
             ah_cli::workspace_cmd::run(args, &cwd).await
         }
-        Commands::Use(args) => match args.subcommand {
-            ah_cli::use_cmd::UseCommands::Desktop(ref desktop_args) => {
-                match desktop_args.subcommand {
-                    ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
-                        doctor_args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Tree(ref tree_args) => {
-                        tree_args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Element(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Text(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Wait(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Action(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Focus(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Type(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Key(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Drag(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::RunScript(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Launch(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::ListApps(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Screenshot(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Record(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::RecordStart(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::RecordStop(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStart(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStop(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStatus(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrStop(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrGetSpeech(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrLastUtterance(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrNavigate(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrSpeakElement(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::SrAssertSpeech(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::ProfileCreate(ref args) => {
-                        args.clone().run().await
-                    }
-                    ah_cli::use_cmd::desktop::DesktopCommands::ProfileLogin(ref args) => {
-                        args.clone().run().await
-                    }
-                }
+        Commands::Desktop(ref desktop_args) => match desktop_args.subcommand {
+            ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
+                doctor_args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Tree(ref tree_args) => {
+                tree_args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Element(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Text(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Wait(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Action(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Focus(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Type(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Key(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::Drag(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::RunScript(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Launch(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::ListApps(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Screenshot(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Record(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::RecordStart(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::RecordStop(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStart(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStop(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::RemoteViewStatus(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::SrStop(ref args) => args.clone().run().await,
+            ah_cli::use_cmd::desktop::DesktopCommands::SrGetSpeech(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::SrLastUtterance(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::SrNavigate(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::SrSpeakElement(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::SrAssertSpeech(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::ProfileCreate(ref args) => {
+                args.clone().run().await
+            }
+            ah_cli::use_cmd::desktop::DesktopCommands::ProfileLogin(ref args) => {
+                args.clone().run().await
             }
         },
     }

@@ -103,7 +103,7 @@ LISTENER_PID=$!
 sleep 1
 
 # Try to trigger speech through the desktop SR commands
-SR_OUTPUT=$("$AH" use desktop sr-start --json --speech-socket "$SOCKET_PATH" 2>&1) || {
+SR_OUTPUT=$("$AH" desktop sr-start --json --speech-socket "$SOCKET_PATH" 2>&1) || {
   kill "$LISTENER_PID" 2>/dev/null || true
   echo "SKIP: sr-start failed (Orca integration may not be fully configured)"
   exit 0
@@ -113,7 +113,7 @@ SR_OUTPUT=$("$AH" use desktop sr-start --json --speech-socket "$SOCKET_PATH" 2>&
 sleep 3
 
 # Stop capture
-"$AH" use desktop sr-stop --json 2>/dev/null || true
+"$AH" desktop sr-stop --json 2>/dev/null || true
 kill "$LISTENER_PID" 2>/dev/null || true
 wait "$LISTENER_PID" 2>/dev/null || true
 

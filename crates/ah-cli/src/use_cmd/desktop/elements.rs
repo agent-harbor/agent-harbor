@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop {find,element,text,wait}` — element querying and filtering
+//! `ah desktop {find,element,text,wait}` — element querying and filtering
 //! via the accessibility tree.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr

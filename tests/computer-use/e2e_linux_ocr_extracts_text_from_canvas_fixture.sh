@@ -156,7 +156,7 @@ echo "  screenshot captured ($SCREENSHOT_SIZE bytes)"
 # Step 2: Run OCR via the CLI
 # -----------------------------------------------------------------------
 echo "==> Step 2: Running OCR..."
-OCR_OUTPUT=$("$AH" use desktop ocr --json 2>&1) || {
+OCR_OUTPUT=$("$AH" desktop ocr --json 2>&1) || {
   echo "FAIL: OCR command exited with error"
   echo "$OCR_OUTPUT"
   exit 1

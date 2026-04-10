@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop {launch,list-apps}` — convenience subcommands.
+//! `ah desktop {launch,list-apps}` — convenience subcommands.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
@@ -145,7 +145,7 @@ impl LaunchArgs {
                                 "App '{}' did not appear in the tree within {}s",
                                 self.command, self.timeout
                             ),
-                            recovery_hint: "The app may have started but is not exposing accessibility. Check with 'ah use desktop tree'.".into(),
+                            recovery_hint: "The app may have started but is not exposing accessibility. Check with 'ah desktop tree'.".into(),
                         }),
                     };
                     println!("{}", serde_json::to_string_pretty(&dr)?);

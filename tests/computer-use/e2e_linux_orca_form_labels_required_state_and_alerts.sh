@@ -52,7 +52,7 @@ AH="$REPO_ROOT/target/debug/ah"
 # Step 1: Start screen-reader capture
 # -----------------------------------------------------------------------
 echo "==> Step 1: Starting screen-reader capture..."
-SR_START_OUTPUT=$("$AH" use desktop sr-start --json 2>&1) || {
+SR_START_OUTPUT=$("$AH" desktop sr-start --json 2>&1) || {
   echo "SKIP: sr-start command failed (screen-reader infrastructure may not be ready)"
   exit 0
 }
@@ -72,7 +72,7 @@ echo "  screen-reader capture started"
 
 # Ensure we stop capture on exit
 cleanup() {
-  "$AH" use desktop sr-stop --json 2>/dev/null || true
+  "$AH" desktop sr-stop --json 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -80,7 +80,7 @@ trap cleanup EXIT
 # Step 2: Navigate to form elements and check speech
 # -----------------------------------------------------------------------
 echo "==> Step 2: Navigating to first form element..."
-NAV_OUTPUT=$("$AH" use desktop sr-navigate next --json 2>&1) || {
+NAV_OUTPUT=$("$AH" desktop sr-navigate next --json 2>&1) || {
   echo "FAIL: sr-navigate next failed"
   exit 1
 }
@@ -99,7 +99,7 @@ sleep 1
 # Step 3: Get speech events and verify labels
 # -----------------------------------------------------------------------
 echo "==> Step 3: Checking speech events for form labels..."
-SPEECH_OUTPUT=$("$AH" use desktop sr-get-speech --json 2>&1) || {
+SPEECH_OUTPUT=$("$AH" desktop sr-get-speech --json 2>&1) || {
   echo "FAIL: sr-get-speech failed"
   exit 1
 }
@@ -162,7 +162,7 @@ fi
 # Step 4: Navigate further and check more speech
 # -----------------------------------------------------------------------
 echo "==> Step 4: Navigating to next element..."
-NAV_OUTPUT2=$("$AH" use desktop sr-navigate next --json 2>&1) || {
+NAV_OUTPUT2=$("$AH" desktop sr-navigate next --json 2>&1) || {
   echo "  WARN: second sr-navigate next failed"
 }
 sleep 1
@@ -173,7 +173,7 @@ sleep 1
 echo "==> Step 5: Looking for submit button and triggering alert..."
 
 # Try to find and click a submit button
-BUTTONS=$("$AH" use desktop find --role "push button" --json 2>/dev/null || echo "[]")
+BUTTONS=$("$AH" desktop find --role "push button" --json 2>/dev/null || echo "[]")
 SUBMIT_PATH=$(echo "$BUTTONS" | jq -r '
   [.[] | select(.name | test("submit|login|ok|sign"; "i"))] |
   if length > 0 then .[0].path else empty end
@@ -181,12 +181,12 @@ SUBMIT_PATH=$(echo "$BUTTONS" | jq -r '
 
 if [[ -n "$SUBMIT_PATH" ]]; then
   echo "  clicking submit button at: $SUBMIT_PATH"
-  "$AH" use desktop action "$SUBMIT_PATH" click --json 2>/dev/null || true
+  "$AH" desktop action "$SUBMIT_PATH" click --json 2>/dev/null || true
   sleep 2
 
   # Check for alert utterance after submit
-  ALERT_SPEECH=$("$AH" use desktop sr-get-speech --since-last --json 2>&1) || {
-    ALERT_SPEECH=$("$AH" use desktop sr-get-speech --json 2>&1) || true
+  ALERT_SPEECH=$("$AH" desktop sr-get-speech --since-last --json 2>&1) || {
+    ALERT_SPEECH=$("$AH" desktop sr-get-speech --json 2>&1) || true
   }
 
   if echo "$ALERT_SPEECH" | jq . >/dev/null 2>&1; then
@@ -213,7 +213,7 @@ fi
 # Step 6: Stop screen-reader capture
 # -----------------------------------------------------------------------
 echo "==> Step 6: Stopping screen-reader capture..."
-SR_STOP_OUTPUT=$("$AH" use desktop sr-stop --json 2>&1) || {
+SR_STOP_OUTPUT=$("$AH" desktop sr-stop --json 2>&1) || {
   echo "WARN: sr-stop failed"
 }
 

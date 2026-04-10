@@ -4,7 +4,7 @@
 //! Shared request model for desktop automation.
 //!
 //! [`DesktopRequest`] is the single enum through which both the CLI
-//! (`ah use desktop <subcommand>`) and the MCP server dispatch desktop
+//! (`ah desktop <subcommand>`) and the MCP server dispatch desktop
 //! operations.  Having one canonical request type guarantees that the
 //! two entry points always accept the same parameters and produce the
 //! same results.
@@ -252,7 +252,7 @@ impl DesktopRequest {
     pub fn cli_equivalent(&self) -> String {
         match self {
             Self::GetTree { app, max_depth } => {
-                let mut cmd = "ah use desktop tree --json".to_string();
+                let mut cmd = "ah desktop tree --json".to_string();
                 if let Some(a) = app {
                     cmd.push_str(&format!(" --app {}", a));
                 }
@@ -267,7 +267,7 @@ impl DesktopRequest {
                 state,
                 app,
             } => {
-                let mut cmd = "ah use desktop find --json".to_string();
+                let mut cmd = "ah desktop find --json".to_string();
                 if let Some(r) = role {
                     cmd.push_str(&format!(" --role {}", r));
                 }
@@ -282,38 +282,38 @@ impl DesktopRequest {
                 }
                 cmd
             }
-            Self::GetElement { path } => format!("ah use desktop element {} --json", path),
-            Self::GetText { path } => format!("ah use desktop text {}", path),
+            Self::GetElement { path } => format!("ah desktop element {} --json", path),
+            Self::GetText { path } => format!("ah desktop text {}", path),
             Self::DoAction {
                 path,
                 action,
                 value,
             } => {
-                let mut cmd = format!("ah use desktop action {} {} --json", path, action);
+                let mut cmd = format!("ah desktop action {} {} --json", path, action);
                 if let Some(v) = value {
                     cmd.push_str(&format!(" --value {}", v));
                 }
                 cmd
             }
-            Self::Focus { path } => format!("ah use desktop focus {} --json", path),
-            Self::Type { text } => format!("ah use desktop type {} --json", text),
-            Self::Key { key } => format!("ah use desktop key {} --json", key),
-            Self::Click { x, y, .. } => format!("ah use desktop click {} {} --json", x, y),
+            Self::Focus { path } => format!("ah desktop focus {} --json", path),
+            Self::Type { text } => format!("ah desktop type {} --json", text),
+            Self::Key { key } => format!("ah desktop key {} --json", key),
+            Self::Click { x, y, .. } => format!("ah desktop click {} {} --json", x, y),
             Self::Scroll {
                 direction, amount, ..
             } => {
                 format!(
-                    "ah use desktop scroll --direction {} --amount {} --json",
+                    "ah desktop scroll --direction {} --amount {} --json",
                     direction, amount
                 )
             }
             Self::Drag { from, to } => format!(
-                "ah use desktop drag --from {},{} --to {},{} --json",
+                "ah desktop drag --from {},{} --to {},{} --json",
                 from[0], from[1], to[0], to[1]
             ),
-            Self::RunScript { .. } => "ah use desktop run-script --json".to_string(),
+            Self::RunScript { .. } => "ah desktop run-script --json".to_string(),
             Self::Launch { program, args } => {
-                let mut cmd = format!("ah use desktop launch {}", program);
+                let mut cmd = format!("ah desktop launch {}", program);
                 if let Some(a) = args {
                     for arg in a {
                         cmd.push(' ');
@@ -322,37 +322,37 @@ impl DesktopRequest {
                 }
                 cmd
             }
-            Self::ListApps => "ah use desktop list-apps --json".to_string(),
+            Self::ListApps => "ah desktop list-apps --json".to_string(),
             Self::Wait {
                 condition, timeout, ..
             } => {
-                let mut cmd = format!("ah use desktop wait {} --json", condition);
+                let mut cmd = format!("ah desktop wait {} --json", condition);
                 if let Some(t) = timeout {
                     cmd.push_str(&format!(" --timeout {}", t));
                 }
                 cmd
             }
-            Self::Screenshot { .. } => "ah use desktop screenshot --json".to_string(),
-            Self::Ocr { .. } => "ah use desktop ocr --json".to_string(),
-            Self::SrStart { .. } => "ah use desktop sr-start --json".to_string(),
-            Self::SrStop { .. } => "ah use desktop sr-stop --json".to_string(),
+            Self::Screenshot { .. } => "ah desktop screenshot --json".to_string(),
+            Self::Ocr { .. } => "ah desktop ocr --json".to_string(),
+            Self::SrStart { .. } => "ah desktop sr-start --json".to_string(),
+            Self::SrStop { .. } => "ah desktop sr-stop --json".to_string(),
             Self::SrGetSpeech { kind, .. } => {
-                let mut cmd = "ah use desktop sr-get-speech --json".to_string();
+                let mut cmd = "ah desktop sr-get-speech --json".to_string();
                 if let Some(k) = kind {
                     cmd.push_str(&format!(" --kind {}", k));
                 }
                 cmd
             }
-            Self::SrLastUtterance { .. } => "ah use desktop sr-last-utterance --json".to_string(),
+            Self::SrLastUtterance { .. } => "ah desktop sr-last-utterance --json".to_string(),
             Self::SrNavigate { direction, app } => {
-                let mut cmd = format!("ah use desktop sr-navigate {} --json", direction);
+                let mut cmd = format!("ah desktop sr-navigate {} --json", direction);
                 if let Some(a) = app {
                     cmd.push_str(&format!(" --app {}", a));
                 }
                 cmd
             }
             Self::SrSpeakElement { path, app } => {
-                let mut cmd = format!("ah use desktop sr-speak-element {} --json", path);
+                let mut cmd = format!("ah desktop sr-speak-element {} --json", path);
                 if let Some(a) = app {
                     cmd.push_str(&format!(" --app {}", a));
                 }
@@ -361,7 +361,7 @@ impl DesktopRequest {
             Self::SrAssertSpeech {
                 expected, timeout, ..
             } => {
-                let mut cmd = format!("ah use desktop sr-assert-speech {} --json", expected);
+                let mut cmd = format!("ah desktop sr-assert-speech {} --json", expected);
                 if let Some(t) = timeout {
                     cmd.push_str(&format!(" --timeout {}", t));
                 }

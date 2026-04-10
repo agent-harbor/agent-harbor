@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop {remote-view-start,remote-view-stop,remote-view-status}` —
+//! `ah desktop {remote-view-start,remote-view-stop,remote-view-status}` —
 //! CLI surface for remote-view session management using the provider-neutral
 //! contract from `ah_domain_types::remote_view`.
 

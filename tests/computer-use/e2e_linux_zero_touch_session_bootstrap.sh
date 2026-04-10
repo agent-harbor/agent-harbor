@@ -191,7 +191,7 @@ if command -v appium &>/dev/null; then
   if curl -s http://127.0.0.1:4723/status | jq -e '.value.ready' &>/dev/null; then
     echo "  Appium is reachable and ready"
     # Try to get a tree to verify AT-SPI works
-    TREE=$("$AH" use desktop tree --json 2>/dev/null || echo "{}")
+    TREE=$("$AH" desktop tree --json 2>/dev/null || echo "{}")
     if echo "$TREE" | jq -e '.role' &>/dev/null; then
       echo "  Accessibility tree fetch: OK"
     else
@@ -221,7 +221,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Running doctor in the bootstrapped environment..."
 
-DOCTOR_OUTPUT=$("$AH" use desktop doctor --json 2>/dev/null)
+DOCTOR_OUTPUT=$("$AH" desktop doctor --json 2>/dev/null)
 EXEC_MODE=$(echo "$DOCTOR_OUTPUT" | jq -r '.executionMode' 2>/dev/null || echo "unknown")
 echo "  executionMode=$EXEC_MODE"
 

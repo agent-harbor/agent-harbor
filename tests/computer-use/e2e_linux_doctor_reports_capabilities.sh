@@ -4,7 +4,7 @@
 #
 # e2e_linux_doctor_reports_capabilities
 # -------------------------------------
-# Integration test for M0.b: Run `ah use desktop doctor --json` and validate
+# Integration test for M0.b: Run `ah desktop doctor --json` and validate
 # the output against the provisional capability schema.
 
 set -euo pipefail
@@ -23,8 +23,8 @@ cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
 
 AH="$REPO_ROOT/target/debug/ah"
 
-echo "==> Running 'ah use desktop doctor --json'..."
-OUTPUT=$("$AH" use desktop doctor --json 2>/dev/null)
+echo "==> Running 'ah desktop doctor --json'..."
+OUTPUT=$("$AH" desktop doctor --json 2>/dev/null)
 
 echo "==> Validating JSON structure..."
 

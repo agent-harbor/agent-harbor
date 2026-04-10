@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop doctor` — probe the host for desktop-automation capabilities
+//! `ah desktop doctor` — probe the host for desktop-automation capabilities
 //! and report them in the provisional capability schema keyed by
 //! `{host, executionMode, feature}`.
 

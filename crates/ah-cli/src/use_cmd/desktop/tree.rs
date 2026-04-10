@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop tree` — query the accessibility tree via Appium WebDriver.
+//! `ah desktop tree` — query the accessibility tree via Appium WebDriver.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
@@ -71,7 +71,7 @@ impl TreeArgs {
             anyhow::anyhow!(
                 "Failed to reach Appium at {}: {}. \
                  Make sure Appium is running with the AT-SPI driver. \
-                 Run 'ah use desktop doctor --json' to check prerequisites.",
+                 Run 'ah desktop doctor --json' to check prerequisites.",
                 self.endpoint,
                 e,
             )

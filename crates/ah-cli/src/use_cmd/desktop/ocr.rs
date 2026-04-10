@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop ocr` — Linux OCR using Tesseract and visual-fallback path.
+//! `ah desktop ocr` — Linux OCR using Tesseract and visual-fallback path.
 //!
 //! When the accessibility tree yields insufficient text (e.g. canvas-rendered
 //! content), this module captures a screenshot and runs Tesseract to extract

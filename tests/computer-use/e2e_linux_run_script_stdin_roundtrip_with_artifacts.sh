@@ -4,7 +4,7 @@
 #
 # e2e_linux_run_script_stdin_roundtrip_with_artifacts
 # ----------------------------------------------------
-# Integration test for M2.c: Pipe a script to `ah use desktop run-script`,
+# Integration test for M2.c: Pipe a script to `ah desktop run-script`,
 # assert exit zero, stdout is valid JSON, and declared artifacts exist on disk.
 
 set -euo pipefail
@@ -74,7 +74,7 @@ return {
 # Replace output dir placeholder
 SCRIPT_CONTENT="${SCRIPT_CONTENT//__OUTPUT_DIR__/$OUTPUT_DIR}"
 
-OUTPUT=$(echo "$SCRIPT_CONTENT" | "$AH" use desktop run-script --output-dir "$OUTPUT_DIR" --json 2>&1) || {
+OUTPUT=$(echo "$SCRIPT_CONTENT" | "$AH" desktop run-script --output-dir "$OUTPUT_DIR" --json 2>&1) || {
   echo "FAIL: run-script exited with non-zero status"
   echo "$OUTPUT"
   exit 1

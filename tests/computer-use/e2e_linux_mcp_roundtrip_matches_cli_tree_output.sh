@@ -5,7 +5,7 @@
 # e2e_linux_mcp_roundtrip_matches_cli_tree_output
 # -------------------------------------------------
 # Integration test for M2.d: Verify that the MCP server's desktop_get_tree
-# tool produces the same normalized result as the CLI `ah use desktop tree`.
+# tool produces the same normalized result as the CLI `ah desktop tree`.
 
 set -euo pipefail
 
@@ -54,7 +54,7 @@ trap cleanup EXIT
 # Step 1: Get tree via CLI
 # -----------------------------------------------------------------------
 echo "==> Step 1: Getting tree via CLI..."
-CLI_OUTPUT=$("$AH" use desktop tree --json 2>&1) || {
+CLI_OUTPUT=$("$AH" desktop tree --json 2>&1) || {
   echo "SKIP: CLI tree command failed (infrastructure may not be ready)"
   exit 0
 }
@@ -79,7 +79,7 @@ echo "==> Step 2: Getting tree via MCP transport..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_get_tree","arguments":{}}}'
 
 # Try MCP server via stdio transport
-MCP_OUTPUT=$(echo "$MCP_REQUEST" | "$AH" use desktop mcp-server --stdio 2>/dev/null) || {
+MCP_OUTPUT=$(echo "$MCP_REQUEST" | "$AH" desktop mcp-server --stdio 2>/dev/null) || {
   echo "SKIP: MCP stdio server not reachable"
   exit 0
 }

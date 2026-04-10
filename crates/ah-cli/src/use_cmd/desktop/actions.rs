@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah use desktop {action,focus,type,key}` — semantic accessibility actions
+//! `ah desktop {action,focus,type,key}` — semantic accessibility actions
 //! via the Appium WebDriver protocol.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr

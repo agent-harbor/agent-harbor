@@ -40,7 +40,7 @@ AH="$REPO_ROOT/target/debug/ah"
 # Step 1: Click a canvas element at known coordinates
 # ---------------------------------------------------------------------------
 echo "==> Step 1: Clicking canvas element at coordinates (200, 300)..."
-CLICK_RESULT=$("$AH" use desktop click --x 200 --y 300 --json 2>/dev/null) || {
+CLICK_RESULT=$("$AH" desktop click --x 200 --y 300 --json 2>/dev/null) || {
   echo "SKIP: desktop click command failed (Appium/AT-SPI may not be configured)"
   exit 0
 }
@@ -54,7 +54,7 @@ echo "  Click action succeeded."
 
 # Read back UI state to verify the click had an effect
 sleep 0.5
-LABELS_AFTER_CLICK=$("$AH" use desktop find --role "label" --json 2>/dev/null || echo "[]")
+LABELS_AFTER_CLICK=$("$AH" desktop find --role "label" --json 2>/dev/null || echo "[]")
 LABEL_COUNT_CLICK=$(echo "$LABELS_AFTER_CLICK" | jq 'length')
 echo "  Found $LABEL_COUNT_CLICK label(s) after click. UI state read back OK."
 
@@ -62,7 +62,7 @@ echo "  Found $LABEL_COUNT_CLICK label(s) after click. UI state read back OK."
 # Step 2: Scroll a list widget
 # ---------------------------------------------------------------------------
 echo "==> Step 2: Scrolling list widget down..."
-SCROLL_RESULT=$("$AH" use desktop scroll --x 200 --y 400 --direction down --amount 3 --json 2>/dev/null) || {
+SCROLL_RESULT=$("$AH" desktop scroll --x 200 --y 400 --direction down --amount 3 --json 2>/dev/null) || {
   echo "SKIP: desktop scroll command failed"
   exit 0
 }
@@ -76,7 +76,7 @@ echo "  Scroll action succeeded."
 
 # Read back UI state to verify the scroll had an effect
 sleep 0.5
-LABELS_AFTER_SCROLL=$("$AH" use desktop find --role "label" --json 2>/dev/null || echo "[]")
+LABELS_AFTER_SCROLL=$("$AH" desktop find --role "label" --json 2>/dev/null || echo "[]")
 LABEL_COUNT_SCROLL=$(echo "$LABELS_AFTER_SCROLL" | jq 'length')
 echo "  Found $LABEL_COUNT_SCROLL label(s) after scroll. UI state read back OK."
 
@@ -84,7 +84,7 @@ echo "  Found $LABEL_COUNT_SCROLL label(s) after scroll. UI state read back OK."
 # Step 3: Drag a slider to change its value
 # ---------------------------------------------------------------------------
 echo "==> Step 3: Finding slider element..."
-SLIDERS=$("$AH" use desktop find --role "slider" --json 2>/dev/null || echo "[]")
+SLIDERS=$("$AH" desktop find --role "slider" --json 2>/dev/null || echo "[]")
 SLIDER_COUNT=$(echo "$SLIDERS" | jq 'length')
 
 if [[ "$SLIDER_COUNT" -lt 1 ]]; then
@@ -97,7 +97,7 @@ SLIDER_VALUE_BEFORE=$(echo "$SLIDERS" | jq -r '.[0].value // .[0].name // "unkno
 echo "  Found slider at: $SLIDER_PATH (value before: $SLIDER_VALUE_BEFORE)"
 
 echo "==> Step 3b: Dragging slider..."
-DRAG_RESULT=$("$AH" use desktop drag --start-x 200 --start-y 500 --end-x 350 --end-y 500 --json 2>/dev/null) || {
+DRAG_RESULT=$("$AH" desktop drag --start-x 200 --start-y 500 --end-x 350 --end-y 500 --json 2>/dev/null) || {
   echo "SKIP: desktop drag command failed"
   exit 0
 }
@@ -111,7 +111,7 @@ echo "  Drag action succeeded."
 
 # Read back the slider to verify the drag changed its value
 sleep 0.5
-SLIDERS_AFTER=$("$AH" use desktop find --role "slider" --json 2>/dev/null || echo "[]")
+SLIDERS_AFTER=$("$AH" desktop find --role "slider" --json 2>/dev/null || echo "[]")
 SLIDER_VALUE_AFTER=$(echo "$SLIDERS_AFTER" | jq -r '.[0].value // .[0].name // "unknown"')
 echo "  Slider value after drag: $SLIDER_VALUE_AFTER"
 

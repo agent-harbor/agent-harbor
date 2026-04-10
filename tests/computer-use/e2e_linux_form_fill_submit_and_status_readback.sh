@@ -40,7 +40,7 @@ AH="$REPO_ROOT/target/debug/ah"
 # Step 1: Discover the form — find text entry elements
 # ---------------------------------------------------------------------------
 echo "==> Step 1: Discovering form elements..."
-ENTRIES=$("$AH" use desktop find --role "text" --state "editable" --json 2>/dev/null) || {
+ENTRIES=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null) || {
   echo "SKIP: desktop find command failed (Appium/AT-SPI may not be configured)"
   exit 0
 }
@@ -60,7 +60,7 @@ echo "  Using entry at: $ENTRY_PATH"
 # Step 2: Focus and type into the field
 # ---------------------------------------------------------------------------
 echo "==> Step 2: Focusing and typing into entry..."
-FOCUS_RESULT=$("$AH" use desktop focus "$ENTRY_PATH" --json 2>/dev/null) || {
+FOCUS_RESULT=$("$AH" desktop focus "$ENTRY_PATH" --json 2>/dev/null) || {
   echo "SKIP: desktop focus command failed"
   exit 0
 }
@@ -72,7 +72,7 @@ if [[ "$FOCUS_OK" != "true" ]]; then
 fi
 echo "  Focus succeeded."
 
-TYPE_RESULT=$("$AH" use desktop type "testuser" --json 2>/dev/null) || {
+TYPE_RESULT=$("$AH" desktop type "testuser" --json 2>/dev/null) || {
   echo "SKIP: desktop type command failed"
   exit 0
 }
@@ -85,7 +85,7 @@ fi
 echo "  Typed 'testuser'."
 
 # Verify the typed text was actually entered
-ENTRY_READ=$("$AH" use desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
+ENTRY_READ=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
 ENTRY_TEXT=$(echo "$ENTRY_READ" | jq -r '.[0].name // .[0].text // ""')
 if echo "$ENTRY_TEXT" | grep -qi "testuser"; then
   echo "  Verified: entry contains 'testuser'."
@@ -97,7 +97,7 @@ fi
 # Step 3: Find and click the submit button
 # ---------------------------------------------------------------------------
 echo "==> Step 3: Finding submit button..."
-BUTTONS=$("$AH" use desktop find --role "push button" --json 2>/dev/null)
+BUTTONS=$("$AH" desktop find --role "push button" --json 2>/dev/null)
 BUTTON_COUNT=$(echo "$BUTTONS" | jq 'length')
 
 if [[ "$BUTTON_COUNT" -lt 1 ]]; then
@@ -119,7 +119,7 @@ else
 fi
 
 echo "==> Step 4: Clicking submit button via do_action..."
-ACTION_RESULT=$("$AH" use desktop action "$SUBMIT_PATH" click --json 2>/dev/null) || {
+ACTION_RESULT=$("$AH" desktop action "$SUBMIT_PATH" click --json 2>/dev/null) || {
   echo "SKIP: desktop action command failed"
   exit 0
 }
@@ -138,7 +138,7 @@ echo "==> Step 5: Reading back UI state after submit..."
 sleep 1 # Give the UI a moment to update
 
 # Verify status label changed from "Status: Ready" to "Status: Logged in"
-LABELS=$("$AH" use desktop find --role "label" --json 2>/dev/null || echo "[]")
+LABELS=$("$AH" desktop find --role "label" --json 2>/dev/null || echo "[]")
 STATUS_LABEL=$(echo "$LABELS" | jq -r '
   [.[] | select(.name | test("Status:"; "i"))] | .[0].name // ""
 ')
@@ -154,7 +154,7 @@ else
 fi
 
 # Verify the username entry still contains the typed text
-ENTRIES_AFTER=$("$AH" use desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
+ENTRIES_AFTER=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
 ENTRY_TEXT_AFTER=$(echo "$ENTRIES_AFTER" | jq -r '.[0].name // .[0].text // ""')
 if echo "$ENTRY_TEXT_AFTER" | grep -qi "testuser"; then
   echo "  Verified: entry still contains 'testuser' after submit."
@@ -166,7 +166,7 @@ fi
 # Step 6: Test key press
 # ---------------------------------------------------------------------------
 echo "==> Step 6: Testing key press (Tab)..."
-KEY_RESULT=$("$AH" use desktop key "Tab" --json 2>/dev/null) || {
+KEY_RESULT=$("$AH" desktop key "Tab" --json 2>/dev/null) || {
   echo "SKIP: desktop key command failed"
   exit 0
 }
