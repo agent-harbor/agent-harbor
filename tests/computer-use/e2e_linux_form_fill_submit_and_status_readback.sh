@@ -84,6 +84,15 @@ if [[ "$TYPE_OK" != "true" ]]; then
 fi
 echo "  Typed 'testuser'."
 
+# Verify the typed text was actually entered
+ENTRY_READ=$("$AH" use desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
+ENTRY_TEXT=$(echo "$ENTRY_READ" | jq -r '.[0].name // .[0].text // ""')
+if echo "$ENTRY_TEXT" | grep -qi "testuser"; then
+  echo "  Verified: entry contains 'testuser'."
+else
+  echo "  WARNING: Could not verify entry text (got: '$ENTRY_TEXT'). Continuing anyway."
+fi
+
 # ---------------------------------------------------------------------------
 # Step 3: Find and click the submit button
 # ---------------------------------------------------------------------------
@@ -128,10 +137,30 @@ echo "  Click action succeeded."
 echo "==> Step 5: Reading back UI state after submit..."
 sleep 1 # Give the UI a moment to update
 
-# Re-read the tree to see if anything changed
-TREE=$("$AH" use desktop find --role "label" --json 2>/dev/null || echo "[]")
-LABEL_COUNT=$(echo "$TREE" | jq 'length')
-echo "  Found $LABEL_COUNT label(s) after submit"
+# Verify status label changed from "Status: Ready" to "Status: Logged in"
+LABELS=$("$AH" use desktop find --role "label" --json 2>/dev/null || echo "[]")
+STATUS_LABEL=$(echo "$LABELS" | jq -r '
+  [.[] | select(.name | test("Status:"; "i"))] | .[0].name // ""
+')
+echo "  Status label text: '$STATUS_LABEL'"
+
+if echo "$STATUS_LABEL" | grep -qi "Logged in"; then
+  echo "  Status verified: label shows 'Logged in' after submit."
+else
+  echo "FAIL: Expected status label to contain 'Logged in' after submit, got: '$STATUS_LABEL'"
+  echo "  All labels:"
+  echo "$LABELS" | jq -r '.[].name' 2>/dev/null || true
+  exit 1
+fi
+
+# Verify the username entry still contains the typed text
+ENTRIES_AFTER=$("$AH" use desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
+ENTRY_TEXT_AFTER=$(echo "$ENTRIES_AFTER" | jq -r '.[0].name // .[0].text // ""')
+if echo "$ENTRY_TEXT_AFTER" | grep -qi "testuser"; then
+  echo "  Verified: entry still contains 'testuser' after submit."
+else
+  echo "  WARNING: Could not verify entry text after submit (got: '$ENTRY_TEXT_AFTER')."
+fi
 
 # ---------------------------------------------------------------------------
 # Step 6: Test key press
