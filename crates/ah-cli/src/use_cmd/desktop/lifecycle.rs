@@ -20,7 +20,7 @@ use ah_domain_types::desktop_session::ExecutionMode;
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Manages the lifecycle of a desktop session for an agent.
 ///
@@ -126,29 +126,6 @@ impl DesktopSessionLifecycle {
             pairs.push(("DBUS_SESSION_BUS_ADDRESS".to_string(), addr.clone()));
         }
         pairs
-    }
-
-    /// Install the desktop automation skill file into the agent's home directory.
-    ///
-    /// Writes the skill to both `.claude/skills/` and `.codex/skills/` so it
-    /// is discoverable by Claude Code and Codex at startup.  Other agents
-    /// rely solely on MCP tool descriptions.
-    pub fn install_skill(&self, agent_home: &Path) -> Result<()> {
-        let skill_content = include_str!("skill/SKILL.md");
-
-        // Claude Code: ~/.claude/skills/desktop-automation/SKILL.md
-        let claude_dir = agent_home.join(".claude/skills/desktop-automation");
-        std::fs::create_dir_all(&claude_dir)?;
-        std::fs::write(claude_dir.join("SKILL.md"), skill_content)?;
-        tracing::info!(path = %claude_dir.display(), "Installed desktop skill (Claude)");
-
-        // Codex: ~/.codex/skills/desktop-automation/SKILL.md
-        let codex_dir = agent_home.join(".codex/skills/desktop-automation");
-        std::fs::create_dir_all(&codex_dir)?;
-        std::fs::write(codex_dir.join("SKILL.md"), skill_content)?;
-        tracing::info!(path = %codex_dir.display(), "Installed desktop skill (Codex)");
-
-        Ok(())
     }
 
     /// Clean up the MCP config file.

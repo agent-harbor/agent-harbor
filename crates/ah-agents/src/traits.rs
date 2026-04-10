@@ -14,6 +14,15 @@ use tracing::{debug, info};
 
 use crate::mcp_config::McpServerConfig;
 
+/// A skill file to install for the agent.
+#[derive(Debug, Clone)]
+pub struct SkillConfig {
+    /// Skill name (used as directory name, e.g., "desktop-automation")
+    pub name: String,
+    /// Skill file content (the SKILL.md content)
+    pub content: String,
+}
+
 /// Agent launch configuration
 #[derive(Debug, Clone)]
 pub struct AgentLaunchConfig {
@@ -74,6 +83,9 @@ pub struct AgentLaunchConfig {
     /// Optional path to task manager socket for direct event forwarding
     /// When specified, ACP agents will forward SessionEvents to this socket
     pub task_manager_socket: Option<PathBuf>,
+
+    /// Skill files to install for the agent
+    pub skill_files: Vec<SkillConfig>,
 }
 
 /// Agent version information
@@ -420,6 +432,7 @@ impl AgentLaunchConfig {
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
             task_manager_socket: None,
+            skill_files: Vec::new(),
         }
     }
 
@@ -468,6 +481,11 @@ impl AgentLaunchConfig {
 
     pub fn mcp_servers(mut self, servers: Vec<McpServerConfig>) -> Self {
         self.mcp_servers = servers;
+        self
+    }
+
+    pub fn skill(mut self, skill: SkillConfig) -> Self {
+        self.skill_files.push(skill);
         self
     }
 

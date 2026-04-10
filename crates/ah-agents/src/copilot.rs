@@ -1479,6 +1479,7 @@ mod tests {
             output_config: AgentOutputConfig::default(),
             mcp_servers,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1598,6 +1599,7 @@ mod tests {
             output_config: AgentOutputConfig::default(),
             mcp_servers,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1646,6 +1648,7 @@ mod tests {
             output_config: AgentOutputConfig::default(),
             mcp_servers: vec![], // No MCP servers
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let result = agent.prepare_launch(config).await;

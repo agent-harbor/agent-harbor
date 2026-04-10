@@ -187,6 +187,7 @@ pub mod common;
 // Re-export core types
 pub use traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+    SkillConfig,
 };
 
 // Re-export ACP session types

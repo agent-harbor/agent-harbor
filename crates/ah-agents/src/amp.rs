@@ -767,6 +767,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         }
     }
 

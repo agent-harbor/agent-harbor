@@ -742,6 +742,28 @@ impl AgentExecutor for CodexAgent {
             }
         }
 
+        // Install skill files
+        for skill in &config.skill_files {
+            let skill_dir = config.home_dir.join(format!(".codex/skills/{}", skill.name));
+            std::fs::create_dir_all(&skill_dir).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create skill directory {:?}: {}",
+                    skill_dir, e
+                ))
+            })?;
+            let skill_path = skill_dir.join("SKILL.md");
+            std::fs::write(&skill_path, &skill.content).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to write skill file {:?}: {}",
+                    skill_path, e
+                ))
+            })?;
+            info!(
+                "Codex: Installed skill '{}' at {:?}",
+                skill.name, skill_path
+            );
+        }
+
         debug!("Codex CLI command prepared successfully");
         Ok(cmd)
     }
@@ -1075,6 +1097,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -1128,6 +1151,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -1222,6 +1246,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

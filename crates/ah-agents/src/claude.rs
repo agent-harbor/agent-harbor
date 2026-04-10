@@ -1090,6 +1090,28 @@ impl AgentExecutor for ClaudeAgent {
             );
         }
 
+        // Install skill files
+        for skill in &config.skill_files {
+            let skill_dir = config.home_dir.join(format!(".claude/skills/{}", skill.name));
+            std::fs::create_dir_all(&skill_dir).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create skill directory {:?}: {}",
+                    skill_dir, e
+                ))
+            })?;
+            let skill_path = skill_dir.join("SKILL.md");
+            std::fs::write(&skill_path, &skill.content).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to write skill file {:?}: {}",
+                    skill_path, e
+                ))
+            })?;
+            info!(
+                "Claude Code: Installed skill '{}' at {:?}",
+                skill.name, skill_path
+            );
+        }
+
         debug!("Claude Code command prepared successfully");
         Ok(cmd)
     }
@@ -1685,6 +1707,7 @@ mod tests {
             acp_stdio_command: None,
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         // This should fail because no credentials are available
@@ -1740,6 +1763,7 @@ mod tests {
             acp_stdio_command: None,
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2335,6 +2359,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2405,6 +2430,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2464,6 +2490,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2532,6 +2559,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2617,6 +2645,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -2666,6 +2695,7 @@ mod tests {
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
+            skill_files: vec![],
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();

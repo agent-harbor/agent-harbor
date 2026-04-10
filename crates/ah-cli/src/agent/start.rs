@@ -748,15 +748,13 @@ impl AgentStartArgs {
                 }
             }
 
-            // If --use-desktop-skill is set, also install the skill file
+            // If --use-desktop-skill is set, add the skill to the config
             // so the agent gets best-practice usage guidelines for the tools
             if self.use_desktop_skill {
-                if let Err(e) = lifecycle.install_skill(&config.home_dir) {
-                    tracing::warn!(
-                        error = %e,
-                        "Failed to install desktop automation skill file; continuing without it"
-                    );
-                }
+                config = config.skill(ah_agents::SkillConfig {
+                    name: "desktop-automation".to_string(),
+                    content: include_str!("../use_cmd/desktop/skill/SKILL.md").to_string(),
+                });
             }
         }
 
