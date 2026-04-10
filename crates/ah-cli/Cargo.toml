@@ -93,6 +93,7 @@ dirs = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 futures-util = "0.3"
+gethostname = { workspace = true }
 nucleo-matcher = "0.3"
 quinn = { workspace = true }
 ratatui = "0.29"

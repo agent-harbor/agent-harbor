@@ -220,8 +220,7 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
         },
         McpToolDef {
             name: "desktop_screenshot".into(),
-            description:
-                "Take a screenshot of the desktop or a specific application (placeholder).".into(),
+            description: "Take a screenshot of the desktop or a specific application.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -251,6 +250,47 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
                     },
                     "app": { "type": "string", "description": "Target application name" }
                 }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_record".into(),
+            description: "Record the desktop for a fixed duration.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "duration": { "type": "number", "description": "Recording duration in seconds" },
+                    "output": { "type": "string", "description": "Output file path" }
+                },
+                "required": ["duration"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_remote_view_start".into(),
+            description: "Start a remote-view session (RustDesk host).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Relay server endpoint" },
+                    "host_id": { "type": "string", "description": "Host ID for the session" },
+                    "access_token": { "type": "string", "description": "Access token for viewers" },
+                    "web_client_url": { "type": "string", "description": "Web client URL" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_remote_view_stop".into(),
+            description: "Stop the running remote-view session.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        McpToolDef {
+            name: "desktop_remote_view_status".into(),
+            description: "Query remote-view session status.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {}
             }),
         },
     ]
@@ -440,6 +480,10 @@ mod tests {
             "desktop_launch",
             "desktop_list_apps",
             "desktop_wait",
+            "desktop_record",
+            "desktop_remote_view_start",
+            "desktop_remote_view_stop",
+            "desktop_remote_view_status",
         ];
 
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();

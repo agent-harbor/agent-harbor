@@ -5,12 +5,14 @@
 
 pub mod actions;
 pub mod appium_manager;
+pub mod capture;
 pub mod convenience;
 pub mod doctor;
 pub mod elements;
 pub mod linux_substrate;
 pub mod mcp_tools;
 pub mod pointer;
+pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
 pub mod session_supervisor;
@@ -58,4 +60,18 @@ pub enum DesktopCommands {
     Launch(convenience::LaunchArgs),
     /// List running applications with their accessibility status
     ListApps(convenience::ListAppsArgs),
+    /// Take a screenshot of the desktop
+    Screenshot(capture::ScreenshotArgs),
+    /// Record the desktop for a fixed duration
+    Record(capture::RecordArgs),
+    /// Start an asynchronous desktop recording
+    RecordStart(capture::RecordStartArgs),
+    /// Stop an asynchronous desktop recording
+    RecordStop(capture::RecordStopArgs),
+    /// Start a remote-view session (RustDesk host)
+    RemoteViewStart(remote_view_cmd::RemoteViewStartArgs),
+    /// Stop a running remote-view session
+    RemoteViewStop(remote_view_cmd::RemoteViewStopArgs),
+    /// Query remote-view session status
+    RemoteViewStatus(remote_view_cmd::RemoteViewStatusArgs),
 }
