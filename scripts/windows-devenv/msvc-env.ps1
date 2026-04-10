@@ -183,3 +183,9 @@ $sdkLibDirs = @(
 Write-Output ("VC_BIN=" + $vcBin)
 Write-Output ("VC_INCLUDE=" + ($vcInclude + ";" + ($sdkIncludeDirs -join ";")))
 Write-Output ("VC_LIB=" + ($vcLib + ";" + ($sdkLibDirs -join ";")))
+
+# Expose VS-bundled CMake so native build scripts (e.g. whisper-rs-sys) can find it.
+$vsCmakeBin = Join-Path $vsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+if (Test-Path (Join-Path $vsCmakeBin "cmake.exe")) {
+  Write-Output ("VS_CMAKE_BIN=" + $vsCmakeBin)
+}

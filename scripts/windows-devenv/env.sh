@@ -43,6 +43,11 @@ if [[ -z "${WINDOWS_DIY_INSTALL_ROOT:-}" ]]; then
     WINDOWS_DIY_INSTALL_ROOT="$windows_diy_local_app_data/agent-harbor/windows-diy"
   fi
 fi
+# Convert from Windows path (e.g. D:\blocksense-dev-deps) to POSIX path when
+# the variable was inherited from PowerShell (env.ps1 sets it before calling bash).
+if command -v cygpath >/dev/null 2>&1; then
+  WINDOWS_DIY_INSTALL_ROOT="$(cygpath -u "$WINDOWS_DIY_INSTALL_ROOT")"
+fi
 install_root="$WINDOWS_DIY_INSTALL_ROOT"
 export WINDOWS_DIY_INSTALL_ROOT
 
@@ -132,12 +137,14 @@ ensure_msvc_env() {
   local vc_bin=""
   local vc_include=""
   local vc_lib=""
+  local vs_cmake_bin=""
   local line
   while IFS= read -r line; do
     case "$line" in
     VC_BIN=*) vc_bin="${line#VC_BIN=}" ;;
     VC_INCLUDE=*) vc_include="${line#VC_INCLUDE=}" ;;
     VC_LIB=*) vc_lib="${line#VC_LIB=}" ;;
+    VS_CMAKE_BIN=*) vs_cmake_bin="${line#VS_CMAKE_BIN=}" ;;
     esac
   done <<<"$msvc_info"
   if [[ -z "$vc_bin" || -z "$vc_include" || -z "$vc_lib" ]]; then
@@ -146,7 +153,14 @@ ensure_msvc_env() {
   fi
   local vc_bin_posix
   vc_bin_posix="$(cygpath -u "$vc_bin")"
-  export PATH="$vc_bin_posix:$PATH"
+  local msvc_path_prefix="$vc_bin_posix"
+  # Add VS-bundled CMake to PATH so native build scripts (e.g. whisper-rs-sys) can find it.
+  if [[ -n "$vs_cmake_bin" ]]; then
+    local vs_cmake_bin_posix
+    vs_cmake_bin_posix="$(cygpath -u "$vs_cmake_bin")"
+    msvc_path_prefix="$vc_bin_posix:$vs_cmake_bin_posix"
+  fi
+  export PATH="$msvc_path_prefix:$PATH"
   export INCLUDE="$vc_include"
   export LIB="$vc_lib"
   local windows_arch
