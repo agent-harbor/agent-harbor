@@ -5,7 +5,7 @@
 
 'use client';
 
-import { FormEvent, useState } from 'react';
+import * as React from 'react';
 import { sanitizeFormData } from '../../utils/validation';
 
 /**
@@ -20,14 +20,14 @@ import { sanitizeFormData } from '../../utils/validation';
  */
 
 export default function CTASection() {
-  const [email, setEmail] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submitStatus, setSubmitStatus] = useState<{
+  const [email, setEmail] = React.useState('');
+  const [isSubmitting, setIsSubmitting] = React.useState(false);
+  const [submitStatus, setSubmitStatus] = React.useState<{
     type: 'success' | 'error' | null;
     message: string;
   }>({ type: null, message: '' });
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setIsSubmitting(true);
     setSubmitStatus({ type: null, message: '' });
@@ -90,7 +90,7 @@ export default function CTASection() {
   return (
     <section
       id="early-access"
-      className="max-w-5xl mx-auto px-8 py-32 text-center border-t border-outline-variant/20"
+      className="max-w-5xl mx-auto px-8 pt-24 pb-32 text-center border-t border-outline-variant/20"
       data-no-matrix-hover
     >
       <h2 className="font-headline text-4xl md:text-6xl font-bold mb-8" data-no-matrix-hover>
