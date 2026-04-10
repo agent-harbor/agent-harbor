@@ -754,7 +754,10 @@ impl AgentStartArgs {
                 if agent.supports_skills() {
                     config = config.skill(ah_agents::SkillConfig {
                         name: "desktop-automation".to_string(),
-                        content: include_str!("../use_cmd/desktop/skill/SKILL.md").to_string(),
+                        content: include_str!(
+                            "../../../../specs/Public/Computer-Use/Skills/Desktop-Automation.md"
+                        )
+                        .to_string(),
                     });
                     tracing::info!("Desktop skill file will be installed for this agent");
                 } else {
