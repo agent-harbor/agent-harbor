@@ -329,6 +329,27 @@ async fn main() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrStop(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrGetSpeech(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrLastUtterance(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrNavigate(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrSpeakElement(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrAssertSpeech(ref args) => {
+                        args.clone().run().await
+                    }
                 }
             }
         },

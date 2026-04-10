@@ -293,6 +293,86 @@ pub fn desktop_mcp_tools() -> Vec<McpToolDef> {
                 "properties": {}
             }),
         },
+        // -- Screen reader tools (M2.g1/g2/g3) --
+        McpToolDef {
+            name: "desktop_sr_start".into(),
+            description: "Start speech capture (launch Orca with custom output module).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "socket": { "type": "string", "description": "Unix socket path for NDJSON output" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_sr_stop".into(),
+            description: "Stop speech capture.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "socket": { "type": "string", "description": "Unix socket path" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_sr_get_speech".into(),
+            description: "Get all captured speech events, optionally filtered by kind.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "description": "Filter by event kind (navigation, announcement, alert, read_all, label, state)" },
+                    "socket": { "type": "string", "description": "Unix socket path" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_sr_last_utterance".into(),
+            description: "Get the most recent speech utterance.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "socket": { "type": "string", "description": "Unix socket path" }
+                }
+            }),
+        },
+        McpToolDef {
+            name: "desktop_sr_navigate".into(),
+            description: "Send a navigation command to Orca (next, previous, read_all).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "description": "Direction: next, previous, or read_all" },
+                    "app": { "type": "string", "description": "Target application name" }
+                },
+                "required": ["direction"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_sr_speak_element".into(),
+            description: "Speak a specific element via AT-SPI (focus and let Orca announce it)."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Element path (e.g., /app/frame/button[0])" },
+                    "app": { "type": "string", "description": "Target application name" }
+                },
+                "required": ["path"]
+            }),
+        },
+        McpToolDef {
+            name: "desktop_sr_assert_speech".into(),
+            description: "Assert that expected text was spoken (polls with timeout).".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "expected": { "type": "string", "description": "Expected text (substring match, case-insensitive)" },
+                    "timeout": { "type": "integer", "description": "Timeout in seconds (default: 5)" },
+                    "socket": { "type": "string", "description": "Unix socket path" }
+                },
+                "required": ["expected"]
+            }),
+        },
     ]
 }
 
@@ -447,6 +527,42 @@ pub fn mcp_input_to_request(
             }),
             app: input["app"].as_str().map(|s| s.to_string()),
         }),
+        "desktop_sr_start" => Ok(DesktopRequest::SrStart {
+            socket: input["socket"].as_str().map(|s| s.to_string()),
+        }),
+        "desktop_sr_stop" => Ok(DesktopRequest::SrStop {
+            socket: input["socket"].as_str().map(|s| s.to_string()),
+        }),
+        "desktop_sr_get_speech" => Ok(DesktopRequest::SrGetSpeech {
+            kind: input["kind"].as_str().map(|s| s.to_string()),
+            socket: input["socket"].as_str().map(|s| s.to_string()),
+        }),
+        "desktop_sr_last_utterance" => Ok(DesktopRequest::SrLastUtterance {
+            socket: input["socket"].as_str().map(|s| s.to_string()),
+        }),
+        "desktop_sr_navigate" => {
+            let direction =
+                input["direction"].as_str().ok_or("missing required field: direction")?;
+            Ok(DesktopRequest::SrNavigate {
+                direction: direction.to_string(),
+                app: input["app"].as_str().map(|s| s.to_string()),
+            })
+        }
+        "desktop_sr_speak_element" => {
+            let path = input["path"].as_str().ok_or("missing required field: path")?;
+            Ok(DesktopRequest::SrSpeakElement {
+                path: path.to_string(),
+                app: input["app"].as_str().map(|s| s.to_string()),
+            })
+        }
+        "desktop_sr_assert_speech" => {
+            let expected = input["expected"].as_str().ok_or("missing required field: expected")?;
+            Ok(DesktopRequest::SrAssertSpeech {
+                expected: expected.to_string(),
+                timeout: input["timeout"].as_u64(),
+                socket: input["socket"].as_str().map(|s| s.to_string()),
+            })
+        }
         _ => Err(format!("unknown desktop MCP tool: {}", tool_name)),
     }
 }
@@ -484,6 +600,13 @@ mod tests {
             "desktop_remote_view_start",
             "desktop_remote_view_stop",
             "desktop_remote_view_status",
+            "desktop_sr_start",
+            "desktop_sr_stop",
+            "desktop_sr_get_speech",
+            "desktop_sr_last_utterance",
+            "desktop_sr_navigate",
+            "desktop_sr_speak_element",
+            "desktop_sr_assert_speech",
         ];
 
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();

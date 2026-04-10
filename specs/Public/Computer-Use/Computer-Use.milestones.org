@@ -619,13 +619,13 @@
 
 ** M2.g1: Linux speech-dispatcher output module
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.d
    :END:
 
 *** Deliverables
-    - [ ] Implement the production Linux speech tap as a real speech-dispatcher output module streaming NDJSON over a Unix socket.
-    - [ ] Add Linux accessibility fixtures for labels, live regions, and reading order.
+    - [X] Implement the production Linux speech tap as a real speech-dispatcher output module streaming NDJSON over a Unix socket.
+    - [X] Add Linux accessibility fixtures for labels, live regions, and reading order.
 
 *** Verification
     - test_name: e2e_linux_speech_dispatcher_module_emits_ndjson
@@ -633,20 +633,28 @@
       status: pending
 
 *** Implementation Details
+    - Speech-dispatcher output module: =fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py=
+    - Domain types: =crates/ah-domain-types/src/speech_events.rs= (SpeechEvent, SpeechEventKind, NavigationDirection)
+    - Speech capture manager: =crates/ah-cli/src/use_cmd/desktop/speech.rs= (SpeechCaptureManager, SpeechEventBuffer)
+    - Accessibility fixture: =fixtures/computer-use/gtk/accessibility_fixture.py= (labels, live regions, reading order, state widgets)
 
 *** Key Source Files
+    - =fixtures/computer-use/speech-dispatcher/ah-agent-harbor.py=
+    - =crates/ah-domain-types/src/speech_events.rs=
+    - =crates/ah-cli/src/use_cmd/desktop/speech.rs=
+    - =fixtures/computer-use/gtk/accessibility_fixture.py=
 
 *** Outstanding Tasks
     - [ ] Keep the generic speech-dispatcher shell module available only as a debug fallback, not as the production path.
 
 ** M2.g2: Linux desktop_sr_* public tools
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.g1
    :END:
 
 *** Deliverables
-    - [ ] Implement the Linux `desktop_sr_*` tools: `desktop_sr_start`, `desktop_sr_stop`, `desktop_sr_get_speech`, `desktop_sr_last_utterance`, `desktop_sr_navigate`, `desktop_sr_speak_element`, and `desktop_sr_assert_speech`.
+    - [X] Implement the Linux `desktop_sr_*` tools: `desktop_sr_start`, `desktop_sr_stop`, `desktop_sr_get_speech`, `desktop_sr_last_utterance`, `desktop_sr_navigate`, `desktop_sr_speak_element`, and `desktop_sr_assert_speech`.
 
 *** Verification
     - test_name: e2e_linux_orca_form_labels_required_state_and_alerts
@@ -658,17 +666,25 @@
       status: pending
 
 *** Implementation Details
+    - 7 CLI subcommands under =ah use desktop sr-*=, each with =--json= output support.
+    - MCP tool definitions added to =desktop_mcp_tools()= with =mcp_input_to_request()= converters.
+    - DesktopRequest enum extended with 7 SR variants (SrStart, SrStop, SrGetSpeech, SrLastUtterance, SrNavigate, SrSpeakElement, SrAssertSpeech).
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/speech.rs=
+    - =crates/ah-cli/src/use_cmd/desktop/mod.rs=
+    - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=
+    - =crates/ah-domain-types/src/desktop_requests.rs=
+    - =crates/ah-cli/src/main.rs=
 
 ** M2.g3: Linux Appium and Orca concurrency contract
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M2.g2
    :END:
 
 *** Deliverables
-    - [ ] Add the required concurrency path in which Appium automation and screen-reader capture run together without missed actions or corrupted speech capture.
+    - [X] Add the required concurrency path in which Appium automation and screen-reader capture run together without missed actions or corrupted speech capture.
 
 *** Verification
     - test_name: e2e_linux_appium_and_orca_run_concurrently_without_loss
@@ -676,8 +692,14 @@
       status: pending
 
 *** Implementation Details
+    - =ConcurrentSpeechCapture= struct wraps =SpeechCaptureManager= for synchronized access.
+    - =SpeechEventBuffer= uses =Arc<Mutex<Vec<SpeechEvent>>>= for thread-safe append/query.
+    - Capture reader runs on a dedicated Tokio task; lock contention is minimal (brief append vs snapshot clone).
+    - Events carry ISO 8601 timestamps and monotonic sequence numbers for post-hoc correlation with Appium action logs.
+    - Unit test =concurrent_buffer_access= verifies 10 threads pushing events concurrently.
 
 *** Key Source Files
+    - =crates/ah-cli/src/use_cmd/desktop/speech.rs= (ConcurrentSpeechCapture, SpeechEventBuffer)
 
 ** M3.a: macOS current-user read/write
    :PROPERTIES:

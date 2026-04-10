@@ -23,6 +23,7 @@ pub mod multi_os;
 pub mod remote_view;
 pub mod repository;
 pub mod session;
+pub mod speech_events;
 pub mod starting_point;
 pub mod task;
 pub mod workspace;

@@ -17,6 +17,7 @@ pub mod remote_view_cmd;
 pub mod rustdesk_provider;
 pub mod script_runner;
 pub mod session_supervisor;
+pub mod speech;
 pub mod tree;
 
 use clap::{Args, Subcommand};
@@ -77,4 +78,18 @@ pub enum DesktopCommands {
     RemoteViewStatus(remote_view_cmd::RemoteViewStatusArgs),
     /// Run OCR on a screenshot of the desktop or a region
     Ocr(ocr::OcrArgs),
+    /// Start speech capture (launch Orca with custom speech-dispatcher output module)
+    SrStart(speech::SrStartArgs),
+    /// Stop speech capture
+    SrStop(speech::SrStopArgs),
+    /// Get all captured speech events
+    SrGetSpeech(speech::SrGetSpeechArgs),
+    /// Get the most recent utterance
+    SrLastUtterance(speech::SrLastUtteranceArgs),
+    /// Send a navigation command to Orca (next, previous, read_all)
+    SrNavigate(speech::SrNavigateArgs),
+    /// Speak a specific element via AT-SPI
+    SrSpeakElement(speech::SrSpeakElementArgs),
+    /// Assert expected text was spoken
+    SrAssertSpeech(speech::SrAssertSpeechArgs),
 }

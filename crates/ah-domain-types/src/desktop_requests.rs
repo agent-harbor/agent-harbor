@@ -153,6 +153,68 @@ pub enum DesktopRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         app: Option<String>,
     },
+
+    // -- Screen reader commands (M2.g1/g2/g3) --
+    /// Start speech capture (`desktop_sr_start`).
+    SrStart {
+        /// Unix socket path for NDJSON output.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+    },
+
+    /// Stop speech capture (`desktop_sr_stop`).
+    SrStop {
+        /// Unix socket path.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+    },
+
+    /// Get all captured speech events (`desktop_sr_get_speech`).
+    SrGetSpeech {
+        /// Filter by event kind.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// Unix socket path.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+    },
+
+    /// Get the most recent utterance (`desktop_sr_last_utterance`).
+    SrLastUtterance {
+        /// Unix socket path.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+    },
+
+    /// Send a navigation command to Orca (`desktop_sr_navigate`).
+    SrNavigate {
+        /// Direction: next, previous, or read_all.
+        direction: String,
+        /// Target application name.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
+
+    /// Speak a specific element via AT-SPI (`desktop_sr_speak_element`).
+    SrSpeakElement {
+        /// Element path.
+        path: String,
+        /// Target application name.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
+
+    /// Assert expected text was spoken (`desktop_sr_assert_speech`).
+    SrAssertSpeech {
+        /// Expected text (substring match).
+        expected: String,
+        /// Timeout in seconds.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout: Option<u64>,
+        /// Unix socket path.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+    },
 }
 
 impl DesktopRequest {
@@ -176,6 +238,13 @@ impl DesktopRequest {
             Self::Wait { .. } => "desktop_wait",
             Self::Screenshot { .. } => "desktop_screenshot",
             Self::Ocr { .. } => "desktop_ocr",
+            Self::SrStart { .. } => "desktop_sr_start",
+            Self::SrStop { .. } => "desktop_sr_stop",
+            Self::SrGetSpeech { .. } => "desktop_sr_get_speech",
+            Self::SrLastUtterance { .. } => "desktop_sr_last_utterance",
+            Self::SrNavigate { .. } => "desktop_sr_navigate",
+            Self::SrSpeakElement { .. } => "desktop_sr_speak_element",
+            Self::SrAssertSpeech { .. } => "desktop_sr_assert_speech",
         }
     }
 
@@ -265,6 +334,39 @@ impl DesktopRequest {
             }
             Self::Screenshot { .. } => "ah use desktop screenshot --json".to_string(),
             Self::Ocr { .. } => "ah use desktop ocr --json".to_string(),
+            Self::SrStart { .. } => "ah use desktop sr-start --json".to_string(),
+            Self::SrStop { .. } => "ah use desktop sr-stop --json".to_string(),
+            Self::SrGetSpeech { kind, .. } => {
+                let mut cmd = "ah use desktop sr-get-speech --json".to_string();
+                if let Some(k) = kind {
+                    cmd.push_str(&format!(" --kind {}", k));
+                }
+                cmd
+            }
+            Self::SrLastUtterance { .. } => "ah use desktop sr-last-utterance --json".to_string(),
+            Self::SrNavigate { direction, app } => {
+                let mut cmd = format!("ah use desktop sr-navigate {} --json", direction);
+                if let Some(a) = app {
+                    cmd.push_str(&format!(" --app {}", a));
+                }
+                cmd
+            }
+            Self::SrSpeakElement { path, app } => {
+                let mut cmd = format!("ah use desktop sr-speak-element {} --json", path);
+                if let Some(a) = app {
+                    cmd.push_str(&format!(" --app {}", a));
+                }
+                cmd
+            }
+            Self::SrAssertSpeech {
+                expected, timeout, ..
+            } => {
+                let mut cmd = format!("ah use desktop sr-assert-speech {} --json", expected);
+                if let Some(t) = timeout {
+                    cmd.push_str(&format!(" --timeout {}", t));
+                }
+                cmd
+            }
         }
     }
 }
@@ -345,6 +447,28 @@ mod tests {
             DesktopRequest::Ocr {
                 region: None,
                 app: Some("Firefox".into()),
+            },
+            DesktopRequest::SrStart {
+                socket: Some("/tmp/test.sock".into()),
+            },
+            DesktopRequest::SrStop { socket: None },
+            DesktopRequest::SrGetSpeech {
+                kind: Some("navigation".into()),
+                socket: None,
+            },
+            DesktopRequest::SrLastUtterance { socket: None },
+            DesktopRequest::SrNavigate {
+                direction: "next".into(),
+                app: None,
+            },
+            DesktopRequest::SrSpeakElement {
+                path: "/app/button[0]".into(),
+                app: Some("TestApp".into()),
+            },
+            DesktopRequest::SrAssertSpeech {
+                expected: "Login".into(),
+                timeout: Some(10),
+                socket: None,
             },
         ];
 
@@ -428,6 +552,26 @@ mod tests {
                 region: None,
                 app: None,
             },
+            DesktopRequest::SrStart { socket: None },
+            DesktopRequest::SrStop { socket: None },
+            DesktopRequest::SrGetSpeech {
+                kind: None,
+                socket: None,
+            },
+            DesktopRequest::SrLastUtterance { socket: None },
+            DesktopRequest::SrNavigate {
+                direction: "next".into(),
+                app: None,
+            },
+            DesktopRequest::SrSpeakElement {
+                path: String::new(),
+                app: None,
+            },
+            DesktopRequest::SrAssertSpeech {
+                expected: String::new(),
+                timeout: None,
+                socket: None,
+            },
         ];
 
         let names: Vec<&str> = requests.iter().map(|r| r.mcp_tool_name()).collect();
@@ -497,7 +641,7 @@ mod tests {
         assert!(matches!(req, DesktopRequest::ListApps));
     }
 
-    /// Verify all 17 spec tools are represented.
+    /// Verify all spec tools (17 original + 7 SR) are represented.
     #[test]
     fn test_all_spec_tools_present() {
         let expected_tools = [
@@ -518,6 +662,13 @@ mod tests {
             "desktop_launch",
             "desktop_list_apps",
             "desktop_wait",
+            "desktop_sr_start",
+            "desktop_sr_stop",
+            "desktop_sr_get_speech",
+            "desktop_sr_last_utterance",
+            "desktop_sr_navigate",
+            "desktop_sr_speak_element",
+            "desktop_sr_assert_speech",
         ];
 
         // Build one request per variant and collect tool names.
@@ -585,6 +736,26 @@ mod tests {
             DesktopRequest::Ocr {
                 region: None,
                 app: None,
+            },
+            DesktopRequest::SrStart { socket: None },
+            DesktopRequest::SrStop { socket: None },
+            DesktopRequest::SrGetSpeech {
+                kind: None,
+                socket: None,
+            },
+            DesktopRequest::SrLastUtterance { socket: None },
+            DesktopRequest::SrNavigate {
+                direction: "next".into(),
+                app: None,
+            },
+            DesktopRequest::SrSpeakElement {
+                path: String::new(),
+                app: None,
+            },
+            DesktopRequest::SrAssertSpeech {
+                expected: String::new(),
+                timeout: None,
+                socket: None,
             },
         ];
 
