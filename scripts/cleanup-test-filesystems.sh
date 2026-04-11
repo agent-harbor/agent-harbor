@@ -117,6 +117,24 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     rmdir "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
   fi
   rm -f "$FSKIT_BUMP_FILE"
+
+  # --- Clean up orphaned agentfs-fskit-* temp mounts ---
+  # These are created by the Rust FSKitMode::setup() via tempfile and may
+  # be leaked when tests panic or processes are killed before teardown runs.
+  ORPHAN_MOUNTS=$(mount | grep 'agentfs-fskit-' | awk '{print $1 " " $3}' || true)
+  if [ -n "$ORPHAN_MOUNTS" ]; then
+    ORPHAN_COUNT=$(echo "$ORPHAN_MOUNTS" | wc -l | tr -d ' ')
+    echo "Found $ORPHAN_COUNT orphaned agentfs-fskit temp mount(s), cleaning up..."
+    echo "$ORPHAN_MOUNTS" | while read -r device mountpoint; do
+      echo "  Unmounting $mountpoint (device $device)..."
+      if ! umount "$mountpoint" 2>/dev/null; then
+        umount -f "$mountpoint" 2>/dev/null || echo "  WARNING: Failed to unmount $mountpoint" >&2
+      fi
+      hdiutil detach "$device" 2>/dev/null || hdiutil detach -force "$device" 2>/dev/null || echo "  WARNING: Failed to detach $device" >&2
+    done
+    # Clean up leftover temp directories
+    find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'agentfs-fskit-*' -type d -exec rm -rf {} + 2>/dev/null || true
+  fi
 fi
 
 # Clean up WinFsp/AgentFS (Windows/MSYS only)
