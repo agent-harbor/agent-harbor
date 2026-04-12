@@ -459,24 +459,32 @@ impl DatabaseSessionStore {
     }
 
     /// Convert InternalSession to SessionRecord for database storage
-    fn internal_session_to_record(session: &InternalSession) -> SessionRecord {
+    fn internal_session_to_record(
+        session: &InternalSession,
+        existing: Option<&SessionRecord>,
+    ) -> SessionRecord {
+        let started_at = session.session.started_at.unwrap_or(session.created_at);
         SessionRecord {
             id: session.session.id.clone(),
-            task_id: None,                              // TODO: Link to parent task
-            repo_id: None,                              // TODO: Implement repo lookup
-            workspace_id: None,                         // TODO: Implement workspace lookup
-            agent_id: None,                             // TODO: Implement agent lookup
-            runtime_id: None,                           // TODO: Implement runtime lookup
-            multiplexer_kind: Some("tmux".to_string()), // Default multiplexer
-            mux_session: None,
-            mux_window: None,
-            pane_left: None,
-            pane_right: None,
-            pid_agent: None, // Will be set when process starts
+            task_id: existing.and_then(|record| record.task_id.clone()),
+            repo_id: existing.and_then(|record| record.repo_id),
+            workspace_id: existing.and_then(|record| record.workspace_id),
+            agent_id: existing.and_then(|record| record.agent_id),
+            runtime_id: existing.and_then(|record| record.runtime_id),
+            multiplexer_kind: existing
+                .and_then(|record| record.multiplexer_kind.clone())
+                .or(Some("tmux".to_string())),
+            mux_session: existing.and_then(|record| record.mux_session.clone()),
+            mux_window: existing.and_then(|record| record.mux_window),
+            pane_left: existing.and_then(|record| record.pane_left.clone()),
+            pane_right: existing.and_then(|record| record.pane_right.clone()),
+            pid_agent: existing.and_then(|record| record.pid_agent),
             status: Self::session_status_to_string(session.session.status.clone()),
-            log_path: None,       // Will be set when recording starts
-            workspace_path: None, // Will be set when workspace is provisioned
-            started_at: session.session.started_at.unwrap_or_else(Utc::now).to_rfc3339(),
+            log_path: existing.and_then(|record| record.log_path.clone()),
+            workspace_path: Some(session.session.workspace.mount_path.clone())
+                .filter(|path| !path.is_empty())
+                .or_else(|| existing.and_then(|record| record.workspace_path.clone())),
+            started_at: started_at.to_rfc3339(),
             ended_at: session.session.ended_at.map(|dt| dt.to_rfc3339()),
             agent_config: Some(
                 serde_json::to_string(&session.session.agent).unwrap_or("{}".to_string()),
@@ -527,6 +535,14 @@ impl DatabaseSessionStore {
                     .and_then(|ext| ext.sandbox)
             });
 
+        let started_at = DateTime::parse_from_rfc3339(&record.started_at)
+            .unwrap_or_else(|_| Utc::now().into())
+            .with_timezone(&Utc);
+        let ended_at = record.ended_at.as_ref().map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .unwrap_or_else(|_| Utc::now().into())
+                .with_timezone(&Utc)
+        });
         let session_id = record.id.clone();
         InternalSession {
             session: Session {
@@ -580,22 +596,16 @@ impl DatabaseSessionStore {
                 // TODO: Persist and retrieve llm_provider from database
                 llm_provider: None,
                 status: Self::string_to_session_status(&record.status),
-                started_at: Some(
-                    DateTime::parse_from_rfc3339(&record.started_at)
-                        .unwrap_or_else(|_| Utc::now().into())
-                        .into(),
-                ),
-                ended_at: record.ended_at.map(|s| {
-                    DateTime::parse_from_rfc3339(&s).unwrap_or_else(|_| Utc::now().into()).into()
-                }),
+                started_at: Some(started_at),
+                ended_at,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
             },
-            created_at: Utc::now(), // TODO: Track creation time
-            updated_at: Utc::now(),
+            created_at: started_at,
+            updated_at: ended_at.unwrap_or(started_at),
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
             observed_timeline: None, // Timeline is populated when command tracing is enabled
@@ -817,7 +827,12 @@ impl SessionStore for DatabaseSessionStore {
         // Update the in-memory cache
         self.sessions.write().await.insert(session_id.to_string(), session.clone());
 
-        let record = Self::internal_session_to_record(session);
+        let existing_record = {
+            let tenant = ah_local_db::TenantContext::default();
+            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            session_store.get(session_id).await?
+        };
+        let record = Self::internal_session_to_record(session, existing_record.as_ref());
         {
             let tenant = ah_local_db::TenantContext::default();
             let session_store = DbSessionStore::new(self.db.pool(), &tenant);
@@ -996,5 +1011,105 @@ impl SessionStore for DatabaseSessionStore {
         let mut timelines = self.observed_timelines.write().await;
         timelines.insert(session_id.to_string(), timeline);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_local_db::{SessionStore as DbSessionStore, TenantContext};
+    use tempfile::TempDir;
+
+    fn sample_agent_choice() -> ah_domain_types::AgentChoice {
+        ah_domain_types::AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Acp,
+                version: "latest".to_string(),
+            },
+            model: "default".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("test-agent".to_string()),
+            acp_stdio_launch_command: None,
+        }
+    }
+
+    fn sample_task_request(workspace_root: &str) -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "Investigate the Telegram bridge follow-up flow.".to_string(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: Some(workspace_root.to_string()),
+            working_copy_mode: Some("in_place".to_string()),
+            sandbox: None,
+            agents: vec![sample_agent_choice()],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: Some(TaskExecutorRequest::agent_harbor()),
+            labels: HashMap::new(),
+            webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn database_session_store_preserves_task_id_across_updates() {
+        let _tmp = TempDir::new().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().await.expect("open database"));
+        let store = DatabaseSessionStore::new(db.clone());
+        let request = sample_task_request("/tmp/manager-bridge");
+
+        let session_id = store
+            .create_session(&request)
+            .await
+            .expect("create session")
+            .into_iter()
+            .next()
+            .expect("session id");
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let mut record =
+            db_store.get(&session_id).await.expect("fetch session").expect("session record");
+        record.task_id = Some("task-123".to_string());
+        db_store.insert(&record).await.expect("bind session to task");
+
+        let mut session = store
+            .get_session(&session_id)
+            .await
+            .expect("load cached session")
+            .expect("cached session");
+        session.session.status = SessionStatus::Running;
+        session.session.started_at = Some(Utc::now());
+        store.update_session(&session_id, &session).await.expect("update session");
+
+        let updated = db_store
+            .get(&session_id)
+            .await
+            .expect("fetch updated session")
+            .expect("updated session record");
+        assert_eq!(updated.task_id.as_deref(), Some("task-123"));
+        assert_eq!(
+            updated.workspace_path.as_deref(),
+            Some("/tmp/manager-bridge")
+        );
+        assert_eq!(updated.status, "running");
     }
 }

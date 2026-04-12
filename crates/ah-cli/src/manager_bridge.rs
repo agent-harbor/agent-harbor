@@ -27,6 +27,7 @@ use ah_rest_client::{AuthConfig, RestClient};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use clap::Args;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ use tokio::time::MissedTickBehavior;
 const DEFAULT_SERVER_PORT: u16 = 9080;
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 3;
 const STARTUP_HISTORY_GRACE_SECS: u64 = 5;
+const MANAGER_BRIDGE_STATE_FILENAME: &str = ".ah/manager-bridge-state.json";
+const MANAGER_BRIDGE_STATE_VERSION: u32 = 1;
 
 #[derive(Args, Clone, Debug)]
 pub struct ListenArgs {
@@ -158,7 +161,7 @@ impl ManagerBridgeApi for RestManagerBridgeApi {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ActiveTaskState {
     task_id: String,
     last_thread_id: Option<String>,
@@ -175,16 +178,24 @@ impl ActiveTaskState {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManagerBridgeStateFile {
+    version: u32,
+    active_tasks: HashMap<String, ActiveTaskState>,
+}
+
 struct TelegramManagerBridge<A> {
     api: A,
     workspace_root: PathBuf,
     configured_chat_id: String,
     startup_cutoff: u64,
     agent_choice: AgentChoice,
+    state_path: Option<PathBuf>,
     active_tasks: HashMap<String, ActiveTaskState>,
 }
 
 impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
+    #[cfg(test)]
     fn new(
         api: A,
         workspace_root: PathBuf,
@@ -192,14 +203,62 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
         startup_cutoff: u64,
         agent_choice: AgentChoice,
     ) -> Self {
+        Self::new_with_state(
+            api,
+            workspace_root,
+            configured_chat_id,
+            startup_cutoff,
+            agent_choice,
+            None,
+            HashMap::new(),
+        )
+    }
+
+    fn load(
+        api: A,
+        workspace_root: PathBuf,
+        configured_chat_id: String,
+        startup_cutoff: u64,
+        agent_choice: AgentChoice,
+    ) -> Result<Self> {
+        let state_path = manager_bridge_state_path(&workspace_root);
+        let active_tasks = load_bridge_state(&state_path)?;
+        Ok(Self::new_with_state(
+            api,
+            workspace_root,
+            configured_chat_id,
+            startup_cutoff,
+            agent_choice,
+            Some(state_path),
+            active_tasks,
+        ))
+    }
+
+    fn new_with_state(
+        api: A,
+        workspace_root: PathBuf,
+        configured_chat_id: String,
+        startup_cutoff: u64,
+        agent_choice: AgentChoice,
+        state_path: Option<PathBuf>,
+        active_tasks: HashMap<String, ActiveTaskState>,
+    ) -> Self {
         Self {
             api,
             workspace_root,
             configured_chat_id,
             startup_cutoff,
             agent_choice,
-            active_tasks: HashMap::new(),
+            state_path,
+            active_tasks,
         }
+    }
+
+    fn persist_state(&self) -> Result<()> {
+        if let Some(path) = &self.state_path {
+            save_bridge_state(path, &self.active_tasks)?;
+        }
+        Ok(())
     }
 
     async fn handle_inbound_message(&mut self, msg: InboundMessage) -> Result<Vec<ChannelMessage>> {
@@ -238,6 +297,7 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
                     state.notified_feedback_ids.insert(feedback.id.clone());
                     state.last_thread_id = conversation.thread_id.clone();
                 }
+                self.persist_state()?;
                 return Ok(vec![bridge_message(
                     format!(
                         "Recorded your answer for feedback {} on task {}.",
@@ -251,6 +311,23 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
             }
 
             let sessions = self.api.get_task_sessions(&task_id).await?;
+            if is_status_query(trimmed) {
+                if let Some(state) = self.active_tasks.get_mut(&chat_id) {
+                    state.last_thread_id = conversation.thread_id.clone();
+                }
+                let is_terminal = summarize_terminal_status(&sessions.sessions).is_some();
+                if is_terminal {
+                    self.active_tasks.remove(&chat_id);
+                }
+                self.persist_state()?;
+                return Ok(vec![current_task_status_message(
+                    &task_id,
+                    &chat_id,
+                    conversation.thread_id.clone(),
+                    &sessions,
+                )]);
+            }
+
             if let Some(session_id) = pick_promptable_session_id(&sessions) {
                 let response = self
                     .api
@@ -264,6 +341,7 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
                 if let Some(state) = self.active_tasks.get_mut(&chat_id) {
                     state.last_thread_id = conversation.thread_id.clone();
                 }
+                self.persist_state()?;
 
                 let content = if response.accepted {
                     format!("Sent your message to task {}.", task_id)
@@ -286,7 +364,20 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
                 )]);
             }
 
-            self.active_tasks.remove(&chat_id);
+            let is_terminal = summarize_terminal_status(&sessions.sessions).is_some();
+            if let Some(state) = self.active_tasks.get_mut(&chat_id) {
+                state.last_thread_id = conversation.thread_id.clone();
+            }
+            if is_terminal {
+                self.active_tasks.remove(&chat_id);
+            }
+            self.persist_state()?;
+            return Ok(vec![current_task_status_message(
+                &task_id,
+                &chat_id,
+                conversation.thread_id.clone(),
+                &sessions,
+            )]);
         }
 
         let response = self.api.create_task(&self.build_task_request(trimmed)).await?;
@@ -294,6 +385,7 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
             chat_id,
             ActiveTaskState::new(response.task_id.clone(), conversation.thread_id.clone()),
         );
+        self.persist_state()?;
 
         Ok(vec![bridge_message(
             format!(
@@ -310,6 +402,7 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
     async fn poll_updates(&mut self) -> Result<Vec<ChannelMessage>> {
         let mut outbound = Vec::new();
         let mut finished_chats = Vec::new();
+        let mut state_changed = false;
 
         for chat_id in self.active_tasks.keys().cloned().collect::<Vec<_>>() {
             let Some(snapshot) = self.active_tasks.get(&chat_id).cloned() else {
@@ -327,6 +420,7 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
                 for feedback in &new_feedback {
                     state.notified_feedback_ids.insert(feedback.id.clone());
                 }
+                state_changed |= !new_feedback.is_empty();
             }
 
             for feedback in new_feedback {
@@ -348,11 +442,15 @@ impl<A: ManagerBridgeApi> TelegramManagerBridge<A> {
             {
                 outbound.push(message);
                 finished_chats.push(chat_id);
+                state_changed = true;
             }
         }
 
         for chat_id in finished_chats {
             self.active_tasks.remove(&chat_id);
+        }
+        if state_changed {
+            self.persist_state()?;
         }
 
         Ok(outbound)
@@ -444,13 +542,13 @@ pub async fn run(args: &ListenArgs, workspace_root: &Path) -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut bridge = TelegramManagerBridge::new(
+    let mut bridge = TelegramManagerBridge::load(
         RestManagerBridgeApi { client },
         workspace_root,
         configured_chat_id.clone(),
         startup_cutoff,
         agent_choice,
-    );
+    )?;
 
     println!(
         "Listening for Telegram messages on chat {} and bridging them to {}.",
@@ -498,6 +596,57 @@ pub async fn run(args: &ListenArgs, workspace_root: &Path) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn manager_bridge_state_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(MANAGER_BRIDGE_STATE_FILENAME)
+}
+
+fn load_bridge_state(path: &Path) -> Result<HashMap<String, ActiveTaskState>> {
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+
+    let raw = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "Failed to read manager bridge state from {}",
+            path.display()
+        )
+    })?;
+    let state: ManagerBridgeStateFile = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "Failed to parse manager bridge state from {}",
+            path.display()
+        )
+    })?;
+    if state.version != MANAGER_BRIDGE_STATE_VERSION {
+        bail!(
+            "Unsupported manager bridge state version {} in {}",
+            state.version,
+            path.display()
+        );
+    }
+    Ok(state.active_tasks)
+}
+
+fn save_bridge_state(path: &Path, active_tasks: &HashMap<String, ActiveTaskState>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create {}", parent.display()))?;
+    }
+
+    let contents = serde_json::to_string_pretty(&ManagerBridgeStateFile {
+        version: MANAGER_BRIDGE_STATE_VERSION,
+        active_tasks: active_tasks.clone(),
+    })
+    .context("Failed to serialize manager bridge state")?;
+
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, contents)
+        .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("Failed to update {}", path.display()))?;
     Ok(())
 }
 
@@ -653,26 +802,12 @@ fn terminal_status_message(
     state: &ActiveTaskState,
     sessions: &TaskSessionsResponse,
 ) -> Option<ChannelMessage> {
-    let final_status = summarize_terminal_status(&sessions.sessions)?;
-    let (title, content, urgency) = match final_status {
-        TerminalTaskStatus::Completed => (
-            "Task completed".to_string(),
-            format!("Task {task_id} completed successfully."),
-            Urgency::Normal,
-        ),
-        TerminalTaskStatus::Failed(status) => (
-            "Task ended".to_string(),
-            format!("Task {task_id} finished with terminal session status `{status}`."),
-            Urgency::High,
-        ),
-    };
-
-    Some(bridge_message(
-        content,
-        Some(title),
-        urgency,
-        Some("task_terminal".to_string()),
-        Some(conversation_for_chat(chat_id, state.last_thread_id.clone())),
+    summarize_terminal_status(&sessions.sessions)?;
+    Some(current_task_status_message(
+        task_id,
+        chat_id,
+        state.last_thread_id.clone(),
+        sessions,
     ))
 }
 
@@ -735,6 +870,68 @@ fn parse_option_reply(feedback: &FeedbackResponse, reply: &str) -> Result<serde_
     bail!("Unrecognized option. Valid replies: {valid}");
 }
 
+fn is_status_query(reply: &str) -> bool {
+    let normalized = reply.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "status"
+            | "done"
+            | "done?"
+            | "is it done"
+            | "is it done?"
+            | "are you done"
+            | "are you done?"
+            | "what's the status"
+            | "whats the status"
+            | "what is the status"
+            | "what is the status?"
+    ) || normalized.contains("status update")
+}
+
+fn current_task_status_message(
+    task_id: &str,
+    chat_id: &str,
+    thread_id: Option<String>,
+    sessions: &TaskSessionsResponse,
+) -> ChannelMessage {
+    if let Some(final_status) = summarize_terminal_status(&sessions.sessions) {
+        let (title, content, urgency) = match final_status {
+            TerminalTaskStatus::Completed => (
+                "Task completed".to_string(),
+                format!("Task {task_id} completed successfully."),
+                Urgency::Normal,
+            ),
+            TerminalTaskStatus::Failed(status) => (
+                "Task ended".to_string(),
+                format!("Task {task_id} finished with terminal session status `{status}`."),
+                Urgency::High,
+            ),
+        };
+        return bridge_message(
+            content,
+            Some(title),
+            urgency,
+            Some("task_terminal".to_string()),
+            Some(conversation_for_chat(chat_id, thread_id)),
+        );
+    }
+
+    let latest = sessions
+        .sessions
+        .last()
+        .map(|session| session.status.as_str())
+        .unwrap_or("queued");
+    bridge_message(
+        format!(
+            "Task {task_id} is currently `{latest}`. I’ll keep forwarding feedback requests and completion updates here."
+        ),
+        Some("Task status".to_string()),
+        Urgency::Low,
+        Some("task_status".to_string()),
+        Some(conversation_for_chat(chat_id, thread_id)),
+    )
+}
+
 fn pick_promptable_session_id(sessions: &TaskSessionsResponse) -> Option<String> {
     sessions
         .sessions
@@ -779,6 +976,7 @@ mod tests {
     use ah_rest_api_contract::{FeedbackLinks, FeedbackStatus, SessionStatus, TaskLinks};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
 
     #[derive(Default, Clone)]
     struct FakeApi {
@@ -963,6 +1161,10 @@ mod tests {
         }
     }
 
+    fn test_workspace_root() -> TempDir {
+        TempDir::new().expect("tempdir")
+    }
+
     #[tokio::test]
     async fn inbound_message_without_active_task_creates_task() {
         let api = FakeApi::default();
@@ -971,9 +1173,10 @@ mod tests {
             .unwrap()
             .create_task_responses
             .push_back(sample_create_task_response("task-1"));
+        let workspace = test_workspace_root();
         let mut bridge = TelegramManagerBridge::new(
             api.clone(),
-            PathBuf::from("/tmp/workspace"),
+            workspace.path().to_path_buf(),
             "chat-1".to_string(),
             1,
             sample_agent_choice(),
@@ -1009,9 +1212,10 @@ mod tests {
             "task-1".to_string(),
             vec![sample_feedback(FeedbackType::Confirmation)],
         );
+        let workspace = test_workspace_root();
         let mut bridge = TelegramManagerBridge::new(
             api.clone(),
-            PathBuf::from("/tmp/workspace"),
+            workspace.path().to_path_buf(),
             "chat-1".to_string(),
             1,
             sample_agent_choice(),
@@ -1040,9 +1244,10 @@ mod tests {
             "task-1".to_string(),
             sample_sessions("task-1", &["queued", "running"]),
         );
+        let workspace = test_workspace_root();
         let mut bridge = TelegramManagerBridge::new(
             api.clone(),
-            PathBuf::from("/tmp/workspace"),
+            workspace.path().to_path_buf(),
             "chat-1".to_string(),
             1,
             sample_agent_choice(),
@@ -1078,9 +1283,10 @@ mod tests {
             sample_sessions("task-2", &["completed"]),
         );
 
+        let workspace = test_workspace_root();
         let mut bridge = TelegramManagerBridge::new(
             api.clone(),
-            PathBuf::from("/tmp/workspace"),
+            workspace.path().to_path_buf(),
             "chat-1".to_string(),
             1,
             sample_agent_choice(),
@@ -1117,6 +1323,89 @@ mod tests {
             !bridge.active_tasks.contains_key("chat-2"),
             "completed task should be cleared"
         );
+    }
+
+    #[tokio::test]
+    async fn status_query_reports_progress_without_prompting_or_spawning() {
+        let api = FakeApi::default();
+        api.state.lock().unwrap().task_sessions.insert(
+            "task-1".to_string(),
+            sample_sessions("task-1", &["running"]),
+        );
+        let workspace = test_workspace_root();
+        let mut bridge = TelegramManagerBridge::new(
+            api.clone(),
+            workspace.path().to_path_buf(),
+            "chat-1".to_string(),
+            1,
+            sample_agent_choice(),
+        );
+        bridge.active_tasks.insert(
+            "chat-1".to_string(),
+            ActiveTaskState::new("task-1".to_string(), Some("42".to_string())),
+        );
+
+        let messages = bridge
+            .handle_inbound_message(inbound_message("is it done?"))
+            .await
+            .expect("status query should succeed");
+
+        assert_eq!(
+            api.state.lock().unwrap().created_prompts,
+            Vec::<String>::new()
+        );
+        assert!(api.state.lock().unwrap().prompted_sessions.is_empty());
+        assert!(messages[0].content.contains("currently `running`"));
+        assert!(bridge.active_tasks.contains_key("chat-1"));
+    }
+
+    #[tokio::test]
+    async fn terminal_status_reply_clears_active_task_without_spawning_new_work() {
+        let api = FakeApi::default();
+        api.state.lock().unwrap().task_sessions.insert(
+            "task-1".to_string(),
+            sample_sessions("task-1", &["completed"]),
+        );
+        let workspace = test_workspace_root();
+        let mut bridge = TelegramManagerBridge::new(
+            api.clone(),
+            workspace.path().to_path_buf(),
+            "chat-1".to_string(),
+            1,
+            sample_agent_choice(),
+        );
+        bridge.active_tasks.insert(
+            "chat-1".to_string(),
+            ActiveTaskState::new("task-1".to_string(), Some("42".to_string())),
+        );
+
+        let messages = bridge
+            .handle_inbound_message(inbound_message("is it done?"))
+            .await
+            .expect("terminal status query should succeed");
+
+        assert_eq!(
+            api.state.lock().unwrap().created_prompts,
+            Vec::<String>::new()
+        );
+        assert!(api.state.lock().unwrap().prompted_sessions.is_empty());
+        assert!(messages[0].content.contains("completed successfully"));
+        assert!(!bridge.active_tasks.contains_key("chat-1"));
+    }
+
+    #[test]
+    fn bridge_state_round_trip_preserves_active_tasks() {
+        let workspace = test_workspace_root();
+        let path = manager_bridge_state_path(workspace.path());
+        let mut active_tasks = HashMap::new();
+        let mut state = ActiveTaskState::new("task-1".to_string(), Some("42".to_string()));
+        state.notified_feedback_ids.insert("feedback-1".to_string());
+        active_tasks.insert("chat-1".to_string(), state);
+
+        save_bridge_state(&path, &active_tasks).expect("save state");
+        let restored = load_bridge_state(&path).expect("load state");
+
+        assert_eq!(restored, active_tasks);
     }
 
     #[test]
