@@ -5,8 +5,12 @@
 
 import { defineConfig } from '@solidjs/start/config';
 import tailwindcss from '@tailwindcss/vite';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
+
+const configDir = dirname(fileURLToPath(import.meta.url));
 
 // Suppress specific SolidJS Start warnings in quiet mode
 if (process.env['QUIET_MODE'] === 'true') {
@@ -63,6 +67,12 @@ export default defineConfig({
     // Define environment variables available at build time
     define: {
       'import.meta.env.VITE_STATIC_BUILD': JSON.stringify(isStaticBuild ? 'true' : 'false'),
+    },
+    resolve: {
+      alias: {
+        '@agent-harbor/rest-client': resolve(configDir, '../../js-libs/rest-client/src/index.ts'),
+        '@agent-harbor/sse-client': resolve(configDir, '../../js-libs/sse-client/src/index.ts'),
+      },
     },
     plugins: [
       tailwindcss(),

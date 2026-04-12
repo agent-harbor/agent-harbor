@@ -1637,7 +1637,12 @@ build-tui-test-binaries:
 
 # Build FUSE test binaries (requires FUSE support)
 build-fuse-test-binaries:
-    ./scripts/build-fuse-test-binaries.sh
+    {{ if os_family() == "windows" {
+         "echo 'Skipping FUSE test binary build on Windows'"
+       } else {
+         "./scripts/build-fuse-test-binaries.sh"
+       }
+    }}
 
 # Build FUSE host binary (requires FUSE support)
 build-fuse-host:
@@ -2202,7 +2207,7 @@ webui-format:
     yarn workspace ah-webui-e2e-tests run format
 
 # Run WebUI E2E tests
-webui-test-unit:
+webui-test-unit: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run test:run
 
 webui-test *args: webui-build-libs webui-build-mock
@@ -2533,7 +2538,7 @@ electron-test: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests..."
-    yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
+    yarn workspace agent-harbor-gui run test --project=unit --project=electron
 
 # Test Electron GUI with Playwright (headed mode for debugging)
 electron-test-headed: electron-build-webui electron-build-mock-server
@@ -2548,7 +2553,7 @@ electron-test-unit:
     @echo "Building Electron app for unit testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running unit tests..."
-    yarn workspace agent-harbor-gui playwright test --project=unit
+    yarn workspace agent-harbor-gui run test --project=unit
 
 # Test Electron GUI integration tests only (requires WebUI mock server)
 # This launches the full Electron app with a mock WebUI server
@@ -2556,7 +2561,7 @@ electron-test-integration: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for integration testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running integration tests (Electron + mock server)..."
-    yarn workspace agent-harbor-gui playwright test --project=electron
+    yarn workspace agent-harbor-gui run test --project=electron
 
 # Run Electron integration tests with mock server (fast, for development)
 # Uses ELECTRON_TEST_MODE=mock which starts the Node.js mock server
@@ -2564,7 +2569,7 @@ electron-test-mock: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for mock mode testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running integration tests (Electron + mock server)..."
-    ELECTRON_TEST_MODE=mock yarn workspace agent-harbor-gui playwright test --project=electron-mock
+    ELECTRON_TEST_MODE=mock yarn workspace agent-harbor-gui run test --project=electron-mock
 
 # Run Electron integration tests with bundled ah binary (production-like)
 # This tests the actual app bundle layout where Electron spawns ah webui

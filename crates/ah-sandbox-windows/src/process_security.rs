@@ -74,7 +74,14 @@ mod windows_impl {
     /// * `process` - Handle to the process whose DACL should be set.
     /// * `allowed_sids` - SIDs that should receive limited access. These are
     ///   typically the session identity SID and the launching user's SID.
-    pub fn set_process_dacl(process: HANDLE, allowed_sids: &[&[u8]]) -> Result<(), SecurityError> {
+    ///
+    /// # Safety
+    /// `process` must be a valid process handle with permission to update the
+    /// process object's security descriptor.
+    pub unsafe fn set_process_dacl(
+        process: HANDLE,
+        allowed_sids: &[&[u8]],
+    ) -> Result<(), SecurityError> {
         // Calculate ACL size:
         // Base ACL header: size_of::<ACL>()
         // For each ACE: sizeof(ACCESS_ALLOWED_ACE) - sizeof(u32) + GetLengthSid(sid)

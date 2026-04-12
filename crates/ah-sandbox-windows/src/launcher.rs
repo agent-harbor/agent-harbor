@@ -169,14 +169,18 @@ impl SandboxSession {
     }
 
     /// Assign a process to the sandbox Job Object.
-    pub fn assign_process(
+    ///
+    /// # Safety
+    /// `process_handle` must be a valid process handle that remains open for
+    /// the duration of this call.
+    pub unsafe fn assign_process(
         &self,
         #[cfg(windows)] process_handle: windows_sys::Win32::Foundation::HANDLE,
         #[cfg(not(windows))] _process_handle: u64,
     ) -> Result<(), LauncherError> {
         #[cfg(windows)]
         {
-            self.job.assign_process(process_handle).map_err(LauncherError::JobObject)
+            unsafe { self.job.assign_process(process_handle) }.map_err(LauncherError::JobObject)
         }
         #[cfg(not(windows))]
         {
@@ -332,7 +336,7 @@ impl SandboxSession {
         }
 
         // Step 2: Assign to Job Object
-        if let Err(e) = self.job.assign_process(pi.hProcess) {
+        if let Err(e) = unsafe { self.job.assign_process(pi.hProcess) } {
             // Kill the suspended process on failure
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
@@ -389,7 +393,7 @@ impl SandboxSession {
         let restricted_token = token::create_restricted_token()?;
 
         // Step 2: Set low integrity on the restricted token
-        token::set_low_integrity(restricted_token.raw())?;
+        unsafe { token::set_low_integrity(restricted_token.raw())? };
 
         // Step 3: Build command line
         let cmd_line = build_command_line(command, args);
@@ -429,7 +433,7 @@ impl SandboxSession {
         }
 
         // Step 5: Assign to Job Object
-        if let Err(e) = self.job.assign_process(pi.hProcess) {
+        if let Err(e) = unsafe { self.job.assign_process(pi.hProcess) } {
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hProcess);
@@ -626,7 +630,7 @@ impl SandboxSession {
         }
 
         // Step 6: Assign to Job Object
-        if let Err(e) = self.job.assign_process(pi.hProcess) {
+        if let Err(e) = unsafe { self.job.assign_process(pi.hProcess) } {
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hProcess);

@@ -243,7 +243,11 @@ mod windows_impl {
         ///
         /// The process should be created with `CREATE_SUSPENDED` and assigned
         /// before resuming to prevent race conditions.
-        pub fn assign_process(&self, process_handle: HANDLE) -> Result<(), ContainError> {
+        ///
+        /// # Safety
+        /// `process_handle` must be a valid process handle that remains open for
+        /// the duration of this call.
+        pub unsafe fn assign_process(&self, process_handle: HANDLE) -> Result<(), ContainError> {
             if self.destroyed.load(Ordering::Acquire) {
                 return Err(ContainError::AlreadyDestroyed);
             }
@@ -261,7 +265,11 @@ mod windows_impl {
         }
 
         /// Check if a process is in this Job Object.
-        pub fn is_process_in_job(&self, process_handle: HANDLE) -> bool {
+        ///
+        /// # Safety
+        /// `process_handle` must be a valid process handle that remains open for
+        /// the duration of this call.
+        pub unsafe fn is_process_in_job(&self, process_handle: HANDLE) -> bool {
             let mut result: i32 = 0;
             let ok = unsafe { IsProcessInJob(process_handle, self.handle, &mut result) };
             ok != 0 && result != 0

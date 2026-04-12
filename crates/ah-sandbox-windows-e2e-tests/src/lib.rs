@@ -580,7 +580,11 @@ pub mod inject {
 
     /// Wait for a process handle with a timeout. Returns the exit code on
     /// success, or an error message on timeout / failure.
-    pub fn wait_process(handle: HANDLE, timeout_ms: u32) -> Result<u32, String> {
+    ///
+    /// # Safety
+    /// `handle` must be a valid process handle that remains open for the
+    /// duration of this call.
+    pub unsafe fn wait_process(handle: HANDLE, timeout_ms: u32) -> Result<u32, String> {
         let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
         if wait == WAIT_TIMEOUT {
             return Err("wait timed out".to_string());
@@ -600,7 +604,11 @@ pub mod inject {
     }
 
     /// Resume a suspended thread.
-    pub fn resume_thread(thread_handle: HANDLE) -> Result<(), String> {
+    ///
+    /// # Safety
+    /// `thread_handle` must be a valid thread handle that remains open for the
+    /// duration of this call.
+    pub unsafe fn resume_thread(thread_handle: HANDLE) -> Result<(), String> {
         let result = unsafe { ResumeThread(thread_handle) };
         if result == u32::MAX {
             let err = unsafe { GetLastError() };
@@ -610,7 +618,11 @@ pub mod inject {
     }
 
     /// Check if a process handle is still running (has not exited).
-    pub fn is_process_running(handle: HANDLE) -> bool {
+    ///
+    /// # Safety
+    /// `handle` must be a valid process handle that remains open for the
+    /// duration of this call.
+    pub unsafe fn is_process_running(handle: HANDLE) -> bool {
         let wait = unsafe { WaitForSingleObject(handle, 0) };
         wait == WAIT_TIMEOUT
     }

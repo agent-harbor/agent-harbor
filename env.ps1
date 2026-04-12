@@ -462,6 +462,31 @@ function Convert-WindowsPathsInCommandToPosix {
   })
 }
 
+function Resolve-BashCommand {
+  $bash = Get-Command bash.exe -ErrorAction SilentlyContinue
+  if ($bash) {
+    return $bash.Source
+  }
+
+  $git = Get-Command git.exe -ErrorAction SilentlyContinue
+  if (-not $git) {
+    return $null
+  }
+
+  $gitCmdDir = Split-Path -Parent $git.Source
+  $gitRoot = Split-Path -Parent $gitCmdDir
+  foreach ($candidate in @(
+    (Join-Path $gitRoot "bin\bash.exe"),
+    (Join-Path $gitRoot "usr\bin\bash.exe")
+  )) {
+    if (Test-Path $candidate) {
+      return $candidate
+    }
+  }
+
+  return $null
+}
+
 $versions = Get-Versions -Path (Join-Path $envScriptsDir "toolchain-versions.env")
 $nodeVersion = $versions["DIY_NODE_VERSION"]
 $yarnVersion = $versions["DIY_YARN_VERSION"]
@@ -627,11 +652,11 @@ if ($Gc) {
 
 if ($Command.Count -gt 0) {
   if ($Command.Count -eq 1) {
-    $bash = Get-Command bash.exe -ErrorAction SilentlyContinue
+    $bash = Resolve-BashCommand
     if ($bash) {
       $repoRootPosix = Convert-ToPosixPath $repoRoot
       $commandText = Convert-WindowsPathsInCommandToPosix $Command[0]
-      & $bash.Source -lc "cd '$repoRootPosix' && source ./scripts/windows-devenv/env.sh && $commandText"
+      & $bash -lc "cd '$repoRootPosix' && source ./scripts/windows-devenv/env.sh && $commandText"
     } else {
       Invoke-Expression -Command $Command[0]
     }

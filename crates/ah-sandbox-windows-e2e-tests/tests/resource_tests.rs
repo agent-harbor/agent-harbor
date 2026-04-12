@@ -162,12 +162,13 @@ mod windows_resource_tests {
             inject::launch_plain(&helper_str, &["echo", "cpu-test"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
-        job.assign_process(process.raw()).expect("failed to assign process to job");
+        unsafe { job.assign_process(process.raw()) }.expect("failed to assign process to job");
 
-        inject::resume_thread(thread.raw()).expect("failed to resume thread");
+        unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
         let exit_code =
-            inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
+            unsafe { inject::wait_process(process.raw(), 10_000) }
+                .expect("failed to wait for process");
 
         assert_eq!(
             exit_code, 0,
@@ -193,12 +194,13 @@ mod windows_resource_tests {
             inject::launch_plain(&helper_str, &["echo", "weight-test"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
-        job.assign_process(process.raw()).expect("failed to assign process to job");
+        unsafe { job.assign_process(process.raw()) }.expect("failed to assign process to job");
 
-        inject::resume_thread(thread.raw()).expect("failed to resume thread");
+        unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
         let exit_code =
-            inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
+            unsafe { inject::wait_process(process.raw(), 10_000) }
+                .expect("failed to wait for process");
 
         assert_eq!(
             exit_code, 0,
@@ -221,12 +223,13 @@ mod windows_resource_tests {
             inject::launch_plain(&helper_str, &["cpu-spin", "1"], CREATE_SUSPENDED)
                 .expect("failed to launch process");
 
-        job.assign_process(process.raw()).expect("failed to assign process to job");
+        unsafe { job.assign_process(process.raw()) }.expect("failed to assign process to job");
 
-        inject::resume_thread(thread.raw()).expect("failed to resume thread");
+        unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
         let _exit_code =
-            inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
+            unsafe { inject::wait_process(process.raw(), 10_000) }
+                .expect("failed to wait for process");
 
         let metrics = job.query_metrics().expect("failed to query metrics");
 
@@ -269,12 +272,13 @@ mod windows_resource_tests {
         )
         .expect("failed to launch process");
 
-        job.assign_process(process.raw()).expect("failed to assign process to job");
+        unsafe { job.assign_process(process.raw()) }.expect("failed to assign process to job");
 
-        inject::resume_thread(thread.raw()).expect("failed to resume thread");
+        unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
         let _exit_code =
-            inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
+            unsafe { inject::wait_process(process.raw(), 10_000) }
+                .expect("failed to wait for process");
 
         let metrics = job.query_metrics().expect("failed to query metrics");
 

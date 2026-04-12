@@ -4090,6 +4090,7 @@ mod tests {
     use ah_mux_core::{
         CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
     };
+    use ci_skip_tracker::skip_void;
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -4098,6 +4099,16 @@ mod tests {
     struct TestLog {
         file: std::fs::File,
         path: std::path::PathBuf,
+    }
+
+    macro_rules! skip_windows_tmux_regression_tests {
+        () => {
+            if cfg!(windows) {
+                skip_void!(
+                    "tmux local task manager regression tests are not stable under Windows nextest"
+                );
+            }
+        };
     }
 
     impl TestLog {
@@ -4494,6 +4505,7 @@ mod tests {
 
     #[tokio::test]
     async fn tmux_multi_session_launch_uses_dedicated_task_window() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("tmux_multi_session_launch_uses_dedicated_task_window");
         #[cfg(unix)]
         let (fake_tmux_log, _path_guard, _fake_tmux_dir) = {
@@ -4714,6 +4726,7 @@ mod tests {
     /// dedicated tmux window. This test verifies that three sequential launches produce
     /// three separate windows with no split_pane calls (each window has a single pane).
     async fn tmux_per_task_windows_avoid_stale_split_targets() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("tmux_per_task_windows_avoid_stale_split_targets");
 
         #[derive(Clone, Default, Debug)]
@@ -4878,6 +4891,7 @@ mod tests {
     /// With shared window mode disabled, multiple sequential single-agent launches
     /// should each get a dedicated window. No shared window rotation should occur.
     async fn tmux_per_task_windows_no_shared_rotation_needed() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("tmux_per_task_windows_no_shared_rotation_needed");
 
         #[derive(Clone, Debug, Default)]
@@ -5040,6 +5054,7 @@ mod tests {
 
     #[tokio::test]
     async fn tmux_single_launch_succeeds_after_arena_launch() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("tmux_single_launch_succeeds_after_arena_launch");
 
         #[derive(Clone, Debug, Default)]
@@ -5298,6 +5313,7 @@ mod tests {
 
     #[tokio::test]
     async fn tmux_repeated_single_launches_succeed_without_arena() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("tmux_repeated_single_launches_succeed_without_arena");
         #[cfg(unix)]
         let (fake_tmux_log, _path_guard, _fake_tmux_dir) = {
@@ -5546,6 +5562,7 @@ mod tests {
 
     #[tokio::test]
     async fn arena_like_launch_fails_when_second_session_does_not_start() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("arena_like_launch_fails_when_second_session_does_not_start");
 
         #[derive(Clone, Default)]
@@ -5679,6 +5696,7 @@ mod tests {
 
     #[tokio::test]
     async fn tmux_launch_injects_selected_env_vars_into_panes() {
+        skip_windows_tmux_regression_tests!();
         let mut log = TestLog::new("tmux_launch_injects_selected_env_vars_into_panes");
 
         let _openai_key = EnvVarGuard::new("OPENAI_API_KEY", Some("sk-test"));

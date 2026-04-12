@@ -34,19 +34,20 @@ mod windows_tests {
                 .expect("failed to launch process");
 
         // Assign to job before resuming
-        job.assign_process(process.raw()).expect("failed to assign process to job");
+        unsafe { job.assign_process(process.raw()) }.expect("failed to assign process to job");
 
         // Verify the process is in the job
         assert!(
-            job.is_process_in_job(process.raw()),
+            unsafe { job.is_process_in_job(process.raw()) },
             "process should be in the job after assignment"
         );
 
         // Resume and wait for completion
-        inject::resume_thread(thread.raw()).expect("failed to resume thread");
+        unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
         let exit_code =
-            inject::wait_process(process.raw(), 10_000).expect("failed to wait for process");
+            unsafe { inject::wait_process(process.raw(), 10_000) }
+                .expect("failed to wait for process");
 
         assert_eq!(
             exit_code, 0,
@@ -72,13 +73,13 @@ mod windows_tests {
             let job = JobObjectContainer::create("test-job-kill", &JobObjectConfig::default())
                 .expect("failed to create job object");
 
-            job.assign_process(process.raw()).expect("failed to assign process to job");
+            unsafe { job.assign_process(process.raw()) }.expect("failed to assign process to job");
 
-            inject::resume_thread(thread.raw()).expect("failed to resume thread");
+            unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
             // Verify the process is running
             assert!(
-                inject::is_process_running(process.raw()),
+                unsafe { inject::is_process_running(process.raw()) },
                 "process should be running after resume"
             );
 
@@ -90,7 +91,7 @@ mod windows_tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
 
         assert!(
-            !inject::is_process_running(process.raw()),
+            !unsafe { inject::is_process_running(process.raw()) },
             "process should have been killed when job was dropped"
         );
     }

@@ -18,12 +18,12 @@
     "format": "prettier --write \"src/**/*.{ts,tsx,json}\"",
     "type-check": "tsc --noEmit",
     "pretest": "npm run build:dev",
-    "test": "playwright test",
-    "test:headed": "playwright test --headed",
-    "test:debug": "playwright test --debug",
-    "test:live": "playwright test --project=live",
-    "test:live:headed": "playwright test --project=live --headed",
-    "test:live:write": "RUN_WRITE_TESTS=true playwright test --project=live"
+    "test": "node ../node_modules/playwright/cli.js test",
+    "test:headed": "node ../node_modules/playwright/cli.js test --headed",
+    "test:debug": "node ../node_modules/playwright/cli.js test --debug",
+    "test:live": "node ../node_modules/playwright/cli.js test --project=live",
+    "test:live:headed": "node ../node_modules/playwright/cli.js test --project=live --headed",
+    "test:live:write": "RUN_WRITE_TESTS=true node ../node_modules/playwright/cli.js test --project=live"
   },
   "dependencies": {
     "electron-store": "^10.0.0",

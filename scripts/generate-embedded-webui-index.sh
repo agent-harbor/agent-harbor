@@ -26,6 +26,14 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$PROJECT_ROOT/webui/app/dist/client"
 MANIFEST="$DIST_DIR/_build/.vite/manifest.json"
 
+if command -v cygpath >/dev/null 2>&1; then
+  NODE_DIST_DIR="$(cygpath -m "$DIST_DIR")"
+  NODE_MANIFEST="$(cygpath -m "$MANIFEST")"
+else
+  NODE_DIST_DIR="$DIST_DIR"
+  NODE_MANIFEST="$MANIFEST"
+fi
+
 if [[ ! -f "$MANIFEST" ]]; then
   echo "Error: Manifest not found at $MANIFEST" >&2
   echo "Run 'just electron-build-webui' first to build the WebUI" >&2
@@ -45,7 +53,8 @@ fi
 # Paths are prefixed with /_build/ to match the Vinxi baseURL convention.
 node -e "
 const fs = require('fs');
-const viteManifest = JSON.parse(fs.readFileSync('$MANIFEST', 'utf-8'));
+const path = require('path');
+const viteManifest = JSON.parse(fs.readFileSync('$NODE_MANIFEST', 'utf-8'));
 const clientManifest = {};
 for (const [key, entry] of Object.entries(viteManifest)) {
   clientManifest[key] = {
@@ -55,8 +64,9 @@ for (const [key, entry] of Object.entries(viteManifest)) {
 }
 const js = '// Auto-generated — maps Vite chunks to output paths for dynamic imports\n'
   + 'window.manifest = ' + JSON.stringify(clientManifest, null, 2) + ';\n';
-fs.writeFileSync('$DIST_DIR/manifest.js', js);
-console.log('Generated $DIST_DIR/manifest.js');
+const outputPath = path.join('$NODE_DIST_DIR', 'manifest.js');
+fs.writeFileSync(outputPath, js);
+console.log('Generated ' + outputPath);
 "
 
 CSS_LINK=""

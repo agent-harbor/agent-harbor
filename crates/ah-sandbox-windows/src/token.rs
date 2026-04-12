@@ -179,7 +179,11 @@ mod windows_impl {
     /// Uses `SetTokenInformation` with `TokenIntegrityLevel` to assign the
     /// Low integrity label (S-1-16-4096). Processes running with this token
     /// cannot write to objects with higher integrity levels.
-    pub fn set_low_integrity(token: HANDLE) -> Result<(), TokenError> {
+    ///
+    /// # Safety
+    /// `token` must be a valid token handle opened with permission to adjust
+    /// token default information.
+    pub unsafe fn set_low_integrity(token: HANDLE) -> Result<(), TokenError> {
         let mut label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: LOW_INTEGRITY_SID.as_ptr() as *mut c_void,
@@ -211,7 +215,10 @@ mod windows_impl {
     ///
     /// Useful for testing to verify that dangerous privileges have been removed
     /// from a restricted token.
-    pub fn query_privileges(token: HANDLE) -> Result<Vec<PrivilegeInfo>, TokenError> {
+    ///
+    /// # Safety
+    /// `token` must be a valid token handle opened with `TOKEN_QUERY`.
+    pub unsafe fn query_privileges(token: HANDLE) -> Result<Vec<PrivilegeInfo>, TokenError> {
         // First call to determine required buffer size
         let mut needed: u32 = 0;
         let _ = unsafe {
@@ -269,7 +276,10 @@ mod windows_impl {
     /// Query the integrity level of a token.
     ///
     /// Returns the integrity level RID (e.g., 0x1000 for Low, 0x2000 for Medium).
-    pub fn query_integrity_level(token: HANDLE) -> Result<u32, TokenError> {
+    ///
+    /// # Safety
+    /// `token` must be a valid token handle opened with `TOKEN_QUERY`.
+    pub unsafe fn query_integrity_level(token: HANDLE) -> Result<u32, TokenError> {
         // First call to get buffer size
         let mut needed: u32 = 0;
         let _ = unsafe {
@@ -332,8 +342,11 @@ mod windows_impl {
     ///
     /// Returns `true` if the privilege is present (regardless of whether it is
     /// currently enabled), `false` otherwise.
-    pub fn has_privilege(token: HANDLE, privilege_name: &str) -> Result<bool, TokenError> {
-        let privs = query_privileges(token)?;
+    ///
+    /// # Safety
+    /// `token` must be a valid token handle opened with `TOKEN_QUERY`.
+    pub unsafe fn has_privilege(token: HANDLE, privilege_name: &str) -> Result<bool, TokenError> {
+        let privs = unsafe { query_privileges(token)? };
         Ok(privs.iter().any(|p| p.name == privilege_name))
     }
 
