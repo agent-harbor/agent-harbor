@@ -1,0 +1,40 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+schema: spec-driven
+context: |
+  Repository: Agent Harbor
+
+  Existing source-of-truth documentation already lives under specs/Public/.
+  OpenSpec in this repository is intentionally incremental and brownfield-first.
+
+  Use OpenSpec for:
+  - feature-specific requirement deltas
+  - proposal/design/tasks bundles that are easy to review
+  - tracking changes that span multiple chat sessions or multiple coding agents
+
+  Do not rewrite or duplicate the full specs/Public tree.
+  Prefer concise capability baselines in OpenSpec/specs/ that reference and
+  align with the deeper docs in specs/Public/.
+
+  Relevant existing docs for the initial OpenSpec footprint:
+  - specs/Public/Manager-Agent.md
+  - specs/Public/Communication-Channels.md
+  - specs/Public/Long-Horizon-Task-Execution.md
+  - specs/Public/Agent-Memory.md
+  - specs/Public/Semantic-Index.md
+
+rules:
+  proposal:
+    - State the product gap in current behavior, not just the implementation gap.
+    - Keep scope explicit and list non-goals.
+  specs:
+    - Treat OpenSpec/specs as concise capability baselines, not full architecture manuals.
+    - Use SHALL requirements with Given/When/Then scenarios.
+    - Reference relevant docs in specs/Public when deeper background exists.
+  design:
+    - Explain runtime ownership, state boundaries, and API/session linkages.
+    - Call out migration impact between current behavior and target behavior.
+  tasks:
+    - Include verification tasks and regression coverage.
+    - Separate spec work from implementation work when both are needed.
