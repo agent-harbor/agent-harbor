@@ -111,6 +111,25 @@ async fn rest_client_lists_mock_sessions() {
     handle.abort();
 }
 
+/// Verifies REST client can list the sessions that belong to a specific task.
+#[tokio::test]
+async fn rest_client_lists_sessions_for_task() {
+    let (base_url, handle) = spawn_mock_server().await;
+    let client = RestClient::from_url(&base_url, AuthConfig::default()).expect("client");
+
+    let request = sample_task_request("Task-session lookup smoke check");
+    let response = client.create_task(&request).await.expect("create mock task");
+
+    let task_sessions = client.get_task_sessions(&response.task_id).await.expect("task sessions");
+
+    assert_eq!(task_sessions.task_id, response.task_id);
+    assert_eq!(task_sessions.total as usize, response.session_ids.len());
+    assert_eq!(task_sessions.sessions.len(), response.session_ids.len());
+    assert_eq!(task_sessions.sessions[0].id, response.session_ids[0]);
+
+    handle.abort();
+}
+
 /// Verifies task manager can launch task against mock server.
 ///
 /// NOTE: This test is ignored because the task endpoints are now stubs that return

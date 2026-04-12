@@ -25,14 +25,15 @@ use crate::state::AppState;
 use ah_core::task_executor::TaskExecutor as _;
 use ah_domain_types::AgentSoftware;
 use ah_local_db::{
-    CreateTaskParams, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
+    CreateTaskParams, SessionStore as DbSessionStore, TaskId, TaskLaunchParamsRecord,
+    TaskLaunchParamsStore, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, FleetAssignment, LlmApiStyle, LlmProviderConfig,
     LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest, ResumeTaskRequest,
     SessionStatus, TaskControlResponse, TaskDiffResponse, TaskExecutorEngineConfig,
-    TaskFilterQuery, TaskLinks, TaskSessionsResponse,
+    TaskFilterQuery, TaskLinks, TaskSessionInfo, TaskSessionsResponse,
 };
 use axum::{
     Extension, Json,
@@ -620,16 +621,45 @@ pub async fn cancel_task(
     ))
 }
 
-/// Get sessions for a task - STUB
+/// Get sessions for a task.
 ///
 /// GET /api/v1/tasks/{task_id}/sessions
 pub async fn get_task_sessions(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<String>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
 ) -> ServerResult<Json<TaskSessionsResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task sessions are now managed by the loop driver.".to_string(),
-    ))
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let typed_task_id = TaskId(task_id.clone());
+    task_store
+        .get(&typed_task_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    let session_store = DbSessionStore::new(state.db.pool(), &tenant_ctx);
+    let sessions = session_store
+        .list_by_task(&typed_task_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list task sessions: {e}")))?;
+
+    let items = sessions
+        .into_iter()
+        .map(|session| TaskSessionInfo {
+            id: session.id,
+            role: None,
+            iteration: None,
+            status: session.status,
+            started_at: session.started_at,
+            ended_at: session.ended_at,
+        })
+        .collect::<Vec<_>>();
+
+    Ok(Json(TaskSessionsResponse {
+        task_id,
+        total: items.len() as i64,
+        sessions: items,
+    }))
 }
 
 // =============================================================================

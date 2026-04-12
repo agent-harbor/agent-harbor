@@ -80,6 +80,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// List sessions belonging to a task
+    pub async fn get_task_sessions(&self, task_id: &str) -> RestClientResult<TaskSessionsResponse> {
+        let url = format!("/api/v1/tasks/{}/sessions", task_id);
+        self.get(&url).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,
@@ -144,6 +150,35 @@ impl RestClient {
         session_id: &str,
     ) -> RestClientResult<SessionEventStream> {
         SessionEventStream::connect(&self.base_url, session_id, &self.auth).await
+    }
+
+    /// List feedback requests for a task
+    pub async fn list_feedback_for_task(
+        &self,
+        task_id: &str,
+        filters: Option<&FeedbackFilterQuery>,
+    ) -> RestClientResult<FeedbackListResponse> {
+        let mut url = self.base_url.join(&format!("/api/v1/tasks/{}/feedback", task_id))?;
+
+        if let Some(filters) = filters {
+            let query_params = self.build_query_params(filters);
+            if !query_params.is_empty() {
+                url.set_query(Some(&query_params));
+            }
+        }
+
+        self.get(url.as_ref()).await
+    }
+
+    /// Respond to a feedback request
+    pub async fn respond_to_feedback(
+        &self,
+        task_id: &str,
+        feedback_id: &str,
+        request: &RespondToFeedbackRequest,
+    ) -> RestClientResult<RespondToFeedbackResponse> {
+        let url = format!("/api/v1/tasks/{}/feedback/{}/respond", task_id, feedback_id);
+        self.post(&url, request).await
     }
 
     /// Get session info (fleet and endpoints)

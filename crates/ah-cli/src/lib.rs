@@ -25,6 +25,7 @@ pub mod gc;
 pub mod health;
 pub mod lint;
 pub mod manager;
+pub(crate) mod manager_bridge;
 pub mod milestone;
 pub mod onboard;
 pub(crate) mod parallel_query;

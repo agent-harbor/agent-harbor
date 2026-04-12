@@ -5,6 +5,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
+use crate::manager_bridge;
 use ah_core::channel_registry::ChannelRegistry;
 use ah_core::communication::ChannelRouter;
 use ah_core::heartbeat::{HeartbeatConfig, HeartbeatResult, HeartbeatScheduler};
@@ -62,6 +63,8 @@ pub enum ManagerCommands {
     },
     /// Trigger an on-demand heartbeat check
     Heartbeat,
+    /// Listen for inbound Telegram messages and bridge them into local tasks
+    Listen(manager_bridge::ListenArgs),
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -182,6 +185,9 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path) -> anyhow::Result<()
                     println!("Heartbeat OK (suppressed -- no issues to report).");
                 }
             }
+        }
+        ManagerCommands::Listen(listen_args) => {
+            manager_bridge::run(listen_args, workspace_root).await?;
         }
     }
     Ok(())
