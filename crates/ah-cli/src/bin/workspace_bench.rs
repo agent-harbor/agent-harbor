@@ -365,10 +365,7 @@ async fn main() -> Result<()> {
         && args.strategy == Strategy::Ah
         && args.fs_snapshots != FsSnapshotsType::Disable
     {
-        Some(Arc::from(provider_from_args(
-            args.fs_snapshots.clone(),
-            &repo,
-        )?))
+        Some(Arc::from(provider_from_args(args.fs_snapshots, &repo)?))
     } else {
         None
     };
@@ -725,7 +722,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         git_head,
         strategy: args.strategy,
         fs_snapshots: match args.strategy {
-            Strategy::Ah => Some(args.fs_snapshots.clone()),
+            Strategy::Ah => Some(args.fs_snapshots),
             Strategy::GitWorktree => None,
         },
         working_copy: match args.strategy {

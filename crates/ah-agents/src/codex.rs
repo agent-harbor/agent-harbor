@@ -1417,6 +1417,7 @@ mod tests {
             env_vars: vec![],
             snapshot_cmd: Some("ah agent fs snapshot".to_string()),
             mcp_servers: vec![],
+            skill_files: vec![],
             acp_binary: None,
             acp_stdio_command: None,
             task_manager_socket: None,
