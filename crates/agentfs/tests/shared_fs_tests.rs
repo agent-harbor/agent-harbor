@@ -112,8 +112,9 @@ const PREEXISTING_FSKIT_BUMP_MOUNT: &str = ".cache/agent-harbor/fskit_bump_mount
 
 /// Check if a pre-existing mount is available at the given relative path under `$HOME`.
 ///
-/// Returns the mount point path if `~/<relative_path>` exists and is an actual
-/// mount (verified via the `mount` command output).
+/// Returns the mount point path if `~/<relative_path>` exists, is an actual
+/// mount (verified via the `mount` command output), and is functionally healthy
+/// (can create, read back, and remove a probe file).
 fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let mount_point = home.join(relative_path);
@@ -125,11 +126,36 @@ fn try_preexisting_mount_at(relative_path: &str) -> Option<PathBuf> {
     let output = std::process::Command::new("mount").output().ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mount_str = mount_point.to_str()?;
-    if stdout.contains(mount_str) {
-        Some(mount_point)
-    } else {
-        None
+    if !stdout.contains(mount_str) {
+        return None;
     }
+
+    // Verify the mount is functionally healthy by doing a write/read/delete probe.
+    // A mount can appear in `mount` output but be broken (e.g., BumpAllocator full
+    // or FSKit extension unresponsive), causing tests to hang on I/O.
+    let probe_dir = mount_point.join(format!(".health_probe_{}", std::process::id()));
+    if std::fs::create_dir(&probe_dir).is_err() {
+        return None;
+    }
+    let probe_file = probe_dir.join("probe");
+    let healthy = (|| -> Option<()> {
+        std::fs::write(&probe_file, b"ok").ok()?;
+        let content = std::fs::read(&probe_file).ok()?;
+        if content != b"ok" {
+            return None;
+        }
+        std::fs::remove_file(&probe_file).ok()?;
+        std::fs::remove_dir(&probe_dir).ok()?;
+        Some(())
+    })();
+    if healthy.is_none() {
+        // Best-effort cleanup
+        let _ = std::fs::remove_file(&probe_file);
+        let _ = std::fs::remove_dir(&probe_dir);
+        return None;
+    }
+
+    Some(mount_point)
 }
 
 /// Create an isolated subdirectory within the pre-existing mount for a test.

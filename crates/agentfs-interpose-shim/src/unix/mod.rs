@@ -1727,12 +1727,16 @@ where
     let ssz_bytes = encode_ssz(&request);
     let ssz_len = ssz_bytes.len() as u32;
 
-    // Send request.
+    // Hold the stream lock for the entire request-response cycle to prevent
+    // interleaving with concurrent send_request / send_request_with_fd calls.
+    // Without this, two concurrent requests can write their requests, then each
+    // reads the other's response, causing "unexpected response type" errors and
+    // potential crashes during process shutdown.
+    //
     // Timeouts are intentionally generous (500ms/1000ms) to accommodate daemon latency
-    // under load while still catching genuine communication failures. The daemon runs
-    // asynchronously and may be processing other requests, so we need to allow time for
-    // it to respond. Too-aggressive timeouts (e.g., 50ms) cause spurious failures that
-    // manifest as "cat: memory exhausted" when mmap-based I/O falls back to malloc.
+    // under load while still catching genuine communication failures.
+    let mut len_buf = [0u8; 4];
+    let mut msg_buf: Vec<u8>;
     {
         let mut stream_guard = stream_arc.lock().unwrap();
         write_all_with_timeout(
@@ -1743,13 +1747,7 @@ where
         .map_err(|e| format!("send request failed: {}", e))?;
         write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(1000))
             .map_err(|e| format!("send request failed: {}", e))?;
-    }
 
-    // Read response
-    let mut len_buf = [0u8; 4];
-    let mut msg_buf: Vec<u8>;
-    {
-        let mut stream_guard = stream_arc.lock().unwrap();
         read_exact_with_timeout(&mut stream_guard, &mut len_buf, Duration::from_millis(500))
             .map_err(|e| format!("read response length failed: {}", e))?;
 
@@ -1834,7 +1832,10 @@ fn re_register_all_watches() -> Result<(), String> {
                 *fflags,
             );
 
-            send_request(request, |_| None)?;
+            send_request(request, |response| match response {
+                Response::WatchRegisterKqueue(_) => Some(()),
+                _ => None,
+            })?;
             log_message(&format!(
                 "Re-registered watch for fd {} on kqueue {}",
                 fd, kq_fd
@@ -1847,7 +1848,10 @@ fn re_register_all_watches() -> Result<(), String> {
         let doorbell_idents = DOORBELL_IDENTS.lock().unwrap();
         for (kq_fd, doorbell_ident) in doorbell_idents.iter() {
             let request = Request::watch_doorbell(pid, *kq_fd as u32, *doorbell_ident);
-            send_request(request, |_| None)?;
+            send_request(request, |response| match response {
+                Response::WatchDoorbell(_) => Some(()),
+                _ => None,
+            })?;
             log_message(&format!("Re-registered doorbell for kqueue {}", kq_fd));
         }
     }
@@ -5136,7 +5140,10 @@ mod interpose {
                                 let pid = std::process::id();
                     let request = Request::watch_unregister_kqueue(pid, fd as u32);
 
-                    if let Err(e) = send_request(request, |_| None::<()>) {
+                    if let Err(e) = send_request(request, |response| match response {
+                        Response::WatchUnregisterKqueue(_) | Response::Error(_) => Some(()),
+                        _ => None,
+                    }) {
                         log_message(&format!("failed to send kqueue unregister for fd {}: {}", fd, e));
                     } else {
                         log_message(&format!("sent kqueue unregister for kqueue fd {}", fd));
@@ -5167,7 +5174,10 @@ mod interpose {
                         let pid = std::process::id();
                         let request = Request::watch_unregister_fd(pid, fd as u32);
 
-                        if let Err(e) = send_request(request, |_| None::<()>) {
+                        if let Err(e) = send_request(request, |response| match response {
+                            Response::WatchUnregisterFd(_) | Response::Error(_) => Some(()),
+                            _ => None,
+                        }) {
                             log_message(&format!("failed to send watch unregister for fd {}: {}", fd, e));
                         } else {
                             log_message(&format!("sent watch unregister for fd {} on kqueue {}", fd, kq_fd));
@@ -6738,12 +6748,13 @@ mod interpose {
                 msg.msg_controllen = (*cmsg).cmsg_len;
             }
 
-            // Send the message with ancillary data
-            let send_result = {
-                let stream_guard = stream_arc.lock().unwrap();
-                let stream_fd = stream_guard.as_raw_fd();
-                libc::sendmsg(stream_fd, &msg as *const _, 0)
-            };
+            // Hold the stream lock for the entire send+receive cycle to prevent
+            // interleaving with concurrent send_request calls.
+            let mut stream_guard = stream_arc.lock().unwrap();
+
+            // Send the message with ancillary data (length + FD via SCM_RIGHTS)
+            let stream_fd = stream_guard.as_raw_fd();
+            let send_result = libc::sendmsg(stream_fd, &msg as *const _, 0);
 
             if send_result == -1 {
                 return Err(format!(
@@ -6751,17 +6762,29 @@ mod interpose {
                     std::io::Error::last_os_error()
                 ));
             }
-        }
 
-        // Now send the SSZ payload
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
+            // Send the SSZ payload
             stream_guard
                 .write_all(&ssz_bytes)
                 .map_err(|e| format!("write SSZ payload: {}", e))?;
-        }
 
-        Ok(())
+            // Read and validate the response to keep the protocol in sync.
+            let mut len_buf = [0u8; 4];
+            read_exact_with_timeout(&mut stream_guard, &mut len_buf, Duration::from_millis(500))
+                .map_err(|e| format!("read response length failed: {}", e))?;
+
+            let msg_len = u32::from_le_bytes(len_buf) as usize;
+            let mut msg_buf = vec![0u8; msg_len];
+
+            read_exact_with_timeout(&mut stream_guard, &mut msg_buf, Duration::from_millis(1000))
+                .map_err(|e| format!("read response failed: {}", e))?;
+
+            match decode_ssz::<Response>(&msg_buf) {
+                Ok(Response::WatchDoorbell(_)) => Ok(()),
+                Ok(_) => Err("unexpected response type for WatchDoorbell".to_string()),
+                Err(e) => Err(format!("decode response failed: {}", e)),
+            }
+        }
     }
 
     /// Request pending synthesized events from the daemon for a specific kqueue

@@ -22,8 +22,10 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(all(unix, any(feature = "btrfs", feature = "zfs")))]
 use libc::{EDQUOT, ENOSPC};
 #[cfg(not(all(unix, any(feature = "btrfs", feature = "zfs"))))]
+#[allow(dead_code)]
 const ENOSPC: i32 = -1;
 #[cfg(not(all(unix, any(feature = "btrfs", feature = "zfs"))))]
+#[allow(dead_code)]
 const EDQUOT: i32 = -1;
 
 #[cfg(any(feature = "btrfs", feature = "zfs"))]
@@ -338,6 +340,13 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                                 WorkingCopyMode::CowOverlay,
                                 AgentFsProvider::new,
                             )?;
+
+                            // Prevent TempDir's Drop from calling remove_dir_all through the
+                            // interpose shim. The shim's directory traversal (fdopendir returning
+                            // a fake DIR* handle) causes SIGSEGV when libc tries to use the
+                            // pointer. The workspace is ephemeral (managed by the daemon) so
+                            // leaking the path is safe.
+                            let _ = temp_dir.keep();
 
                             Ok(())
                         }

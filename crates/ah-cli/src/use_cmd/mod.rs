@@ -3,4 +3,6 @@
 
 //! `ah desktop` subcommand — desktop automation substrate.
 
+// TODO(desktop): Remove allow once the desktop automation features are fully wired up.
+#[allow(dead_code, unused_imports, clippy::needless_return)]
 pub mod desktop;
