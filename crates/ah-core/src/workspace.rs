@@ -163,14 +163,30 @@ fn find_top_most_vcs_parent(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `dir` is the filesystem root or a direct child of root.
-/// These directories (e.g. `/`, `/tmp`, `/home`, `/Users`) should not be
-/// considered workspace candidates as they may contain unrelated VCS repos.
+/// Returns true if `dir` is the filesystem root, a direct child of root,
+/// or the system temp directory.
+///
+/// These directories should not be considered workspace candidates as they
+/// may contain unrelated VCS repos from concurrent processes. On macOS the
+/// temp dir (`/private/var/folders/.../T`) is deeply nested so the simple
+/// depth check is insufficient.
 fn is_system_root_or_child(dir: &Path) -> bool {
     match dir.parent() {
-        None => true,                              // filesystem root
-        Some(parent) => parent.parent().is_none(), // direct child of root (e.g. /tmp, /home)
+        None => return true,                                      // filesystem root
+        Some(parent) if parent.parent().is_none() => return true, // e.g. /tmp, /home
+        _ => {}
     }
+    // On macOS the per-user temp dir is deeply nested (e.g.
+    // /private/var/folders/XX/.../T) and concurrent test processes
+    // populate it with VCS repos, causing false multi-repo detection.
+    if let Ok(tmp) = std::env::temp_dir().canonicalize() {
+        if let Ok(canonical) = dir.canonicalize() {
+            if canonical == tmp {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn find_single_vcs_root(start: &Path) -> Option<PathBuf> {
