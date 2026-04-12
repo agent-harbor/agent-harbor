@@ -313,6 +313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(remote_view_state)]
     fn test_load_state_returns_none_when_missing() {
         // Ensure the file doesn't exist.
         let _ = std::fs::remove_file(state_path());
@@ -320,6 +321,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(remote_view_state)]
     fn test_remote_view_start_stop_preserves_session_identity() {
         // Simulate the start -> status -> stop lifecycle.
         let config = RemoteViewConfig {

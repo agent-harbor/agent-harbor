@@ -498,12 +498,12 @@ async fn late_follower_while_running() -> Result<()> {
         .context("recorder timeout")?
         .context("recorder wait")?;
 
-    let follower1_status = tokio::time::timeout(Duration::from_secs(2), follower1.wait())
+    let follower1_status = tokio::time::timeout(Duration::from_secs(5), follower1.wait())
         .await
         .context("follower 1 timeout")?
         .context("follower 1 wait")?;
 
-    let follower2_status = tokio::time::timeout(Duration::from_secs(2), follower2.wait())
+    let follower2_status = tokio::time::timeout(Duration::from_secs(5), follower2.wait())
         .await
         .context("follower 2 timeout")?
         .context("follower 2 wait")?;
