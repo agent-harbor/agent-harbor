@@ -236,7 +236,7 @@ pub fn run_in_job_object(
         }
 
         // Assign to Job Object before resuming
-        if let Err(e) = job.assign_process(pi.hProcess) {
+        if let Err(e) = unsafe { job.assign_process(pi.hProcess) } {
             unsafe {
                 TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hProcess);
@@ -460,7 +460,7 @@ impl SandboxProvider for WindowsSandboxProvider {
             }
 
             // Assign to Job Object before resuming
-            if let Err(e) = job.assign_process(pi.hProcess) {
+            if let Err(e) = unsafe { job.assign_process(pi.hProcess) } {
                 unsafe {
                     windows_sys::Win32::System::Threading::TerminateProcess(pi.hProcess, 1);
                     CloseHandle(pi.hProcess);

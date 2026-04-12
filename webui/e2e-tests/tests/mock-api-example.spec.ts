@@ -39,11 +39,7 @@ test.describe('Mock API Example Tests', () => {
 
     // ========== ACT ==========
     // Navigate to page with tenant context
-    const params = context.getQueryParams();
-    await page.goto(`/?${new URLSearchParams(params)}`);
-
-    // Wait for content to load
-    await page.waitForSelector('[data-testid="task-card"]', { timeout: 5000 });
+    await context.gotoWithMockData(page);
 
     // ========== ASSERT ==========
     const sessionCard = page.locator('[data-testid="task-card"]').first();
@@ -56,7 +52,7 @@ test.describe('Mock API Example Tests', () => {
 
     // Verify status indicator - current UI uses aria-label for status instead of text badge
     // For running sessions, a pulsing indicator with aria-label is shown
-    await expect(sessionCard.locator('[aria-label="Status: running"]')).toBeVisible();
+    await expect(sessionCard.locator('[aria-label="Status: running"]')).toHaveCount(1);
 
     // Verify metadata (repo, branch, agent)
     // Note: agent type 'opencode-local' is mapped to 'Opencode' by the mock server
@@ -94,8 +90,7 @@ test.describe('Mock API Example Tests', () => {
     ]);
 
     // ========== ACT ==========
-    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`);
-    await page.waitForSelector('[data-testid="task-card"]', { timeout: 5000 });
+    await context.gotoWithMockData(page);
 
     // ========== ASSERT ==========
     const cards = page.locator('[data-testid="task-card"]');

@@ -202,6 +202,24 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
 /// See: <https://github.com/tmux/tmux/blob/master/imsg.h> (`MAX_IMSGSIZE`)
 const TMUX_ENV_INLINE_LIMIT: usize = 1536;
 
+fn tmux_working_dir_arg(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy().replace('\\', "/");
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' {
+            let drive = raw[..1].to_ascii_lowercase();
+            return format!("/{drive}/{}", &raw[3..]);
+        }
+        raw
+    }
+
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().to_string()
+    }
+}
+
 fn build_new_session_args(
     session_name: &str,
     cwd: Option<&std::path::Path>,
@@ -215,7 +233,7 @@ fn build_new_session_args(
     ];
 
     if let Some(cwd) = cwd {
-        args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
+        args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
     }
 
     if let Some(env_vars) = env {
@@ -542,13 +560,17 @@ impl TmuxMultiplexer {
                 Err(MuxError::CommandFailed(_)) => {
                     info!("tmux session does not exist, creating new session");
                     // Session doesn't exist, create it
+                    #[cfg(windows)]
+                    self.run_tmux_command(&["new-session", "-d", "-s", &self.session_name])?;
+
+                    #[cfg(not(windows))]
                     self.run_tmux_command(&[
                         "new-session",
                         "-d",
                         "-s",
                         &self.session_name,
                         "-c",
-                        &std::env::current_dir().map_err(MuxError::Io)?.to_string_lossy(),
+                        &tmux_working_dir_arg(&std::env::current_dir().map_err(MuxError::Io)?),
                     ])?;
                     info!("tmux session created successfully");
                     Ok(())
@@ -622,7 +644,7 @@ impl Multiplexer for TmuxMultiplexer {
 
         // Add working directory if specified
         if let Some(cwd) = opts.cwd {
-            args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
+            args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
         }
 
         // Add environment variables if specified (using tmux's -e flag)
@@ -705,7 +727,7 @@ impl Multiplexer for TmuxMultiplexer {
 
         // Add working directory if specified
         if let Some(cwd) = opts.cwd {
-            args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
+            args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
         }
 
         // Add environment variables if specified (using tmux's -e flag)
@@ -1089,13 +1111,21 @@ impl TestMultiplexer for TmuxMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ci_skip_tracker::skip_in_ci;
+    use ci_skip_tracker::{skip_in_ci, skip_void};
     use std::ffi::{OsStr, OsString};
     use std::io::Write;
 
     struct TestLog {
         file: std::fs::File,
         path: std::path::PathBuf,
+    }
+
+    macro_rules! skip_tmux_runtime_tests_on_windows {
+        () => {
+            if cfg!(windows) {
+                skip_void!("tmux runtime tests are not supported on Windows");
+            }
+        };
     }
 
     impl TestLog {
@@ -1458,6 +1488,7 @@ mod tests {
     /// Verifies ensure_session creates a new tmux session when none exists.
     #[test]
     fn test_session_ensure_creates_session() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1485,6 +1516,7 @@ mod tests {
     /// Verifies ensure_session is idempotent and does not create duplicates.
     #[test]
     fn test_session_ensure_idempotent() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1511,6 +1543,7 @@ mod tests {
     /// Verifies window creation with custom title and working directory.
     #[test]
     fn test_open_window_with_title_and_cwd() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1544,6 +1577,7 @@ mod tests {
     /// Verifies window can be opened with focus enabled.
     #[test]
     fn test_open_window_focus() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1577,6 +1611,7 @@ mod tests {
     /// Verifies horizontal pane splitting creates two side-by-side panes.
     #[test]
     fn test_split_pane_horizontal() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1669,6 +1704,7 @@ mod tests {
     /// Verifies vertical pane splitting creates two stacked panes.
     #[test]
     fn test_split_pane_vertical() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1716,6 +1752,7 @@ mod tests {
     /// Verifies pane splitting with an initial command execution.
     #[test]
     fn test_split_pane_with_initial_command() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1764,6 +1801,7 @@ mod tests {
     /// Verifies command execution and text sending to panes.
     #[test]
     fn test_run_command_and_send_text() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1827,6 +1865,7 @@ mod tests {
     /// Verifies window and pane focus switching operations.
     #[test]
     fn test_focus_window_and_pane() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1894,6 +1933,7 @@ mod tests {
     /// Verifies window listing with optional title filtering.
     #[test]
     fn test_list_windows_filtering() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -1958,6 +1998,7 @@ mod tests {
     /// Verifies error handling for operations on non-existent sessions.
     #[test]
     fn test_error_handling_invalid_session() {
+        skip_tmux_runtime_tests_on_windows!();
         let tmux = TmuxMultiplexer::with_session_name("nonexistent-session".to_string());
         if tmux.is_available() {
             // Try to focus a window in non-existent session
@@ -1971,6 +2012,7 @@ mod tests {
     /// Verifies graceful error handling for operations on invalid panes.
     #[test]
     fn test_error_handling_invalid_pane() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -2006,6 +2048,7 @@ mod tests {
     /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
     #[test]
     fn test_complex_layout_creation() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -2115,6 +2158,7 @@ mod tests {
     /// Verifies that different sessions are properly isolated.
     #[test]
     fn test_session_isolation() {
+        skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
         skip_in_ci!("tmux not available in CI environment");
 
@@ -2195,6 +2239,7 @@ mod tests {
     /// confirmed, the session is killed to unblock the thread.
     #[test]
     fn test_start_session_creates_new_session() {
+        skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
@@ -2270,6 +2315,7 @@ mod tests {
     /// session already exists.
     #[test]
     fn test_start_session_no_duplicate_for_existing_session() {
+        skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
@@ -2333,6 +2379,7 @@ mod tests {
     /// a new one.  We check the pane content for a marker string.
     #[test]
     fn test_start_session_sends_initial_command() {
+        skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
@@ -2578,6 +2625,7 @@ esac
     /// to the current session, regardless of the session name.
     #[test]
     fn test_start_session_already_inside_target_session() {
+        skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());
@@ -2683,6 +2731,7 @@ esac
     /// tmux session, regardless of the session name.
     #[test]
     fn test_start_session_inside_different_session() {
+        skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
         let tmux_check = TmuxMultiplexer::with_session_name("dummy".into());

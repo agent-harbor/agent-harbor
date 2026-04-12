@@ -4,6 +4,8 @@
 
 set -euo pipefail
 
+PLAYWRIGHT_CLI="../../node_modules/playwright/cli.js"
+
 # Cleanup function for graceful exit
 cleanup() {
   echo "Cleaning up servers..."
@@ -161,7 +163,7 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTA
   CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
   if [ -z "$CHROMIUM_DIR" ]; then
     echo "ℹ️  No local Playwright Chromium found. Installing Chromium..."
-    yarn playwright install chromium
+    node "$PLAYWRIGHT_CLI" install chromium
     CHROMIUM_DIR="$(ls -d "${PLAYWRIGHT_BROWSERS_PATH}"/chromium-* 2>/dev/null | grep -v headless | head -1 || true)"
   fi
   if [ -n "$CHROMIUM_DIR" ]; then

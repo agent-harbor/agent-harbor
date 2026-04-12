@@ -1218,6 +1218,11 @@ mod tests {
         #[serial_test::file_serial]
         fn test_tmux_comprehensive() {
             skip_in_ci!("tmux comprehensive tests require TTY environment not available in CI");
+            if cfg!(windows) {
+                ci_skip_tracker::skip_void!(
+                    "tmux comprehensive PTY attach is not supported on Windows yet"
+                );
+            }
             let log_file =
                 init_tracing_with_file("tmux_comprehensive").expect("Failed to initialize tracing");
             let result = run_tmux_comprehensive_test();

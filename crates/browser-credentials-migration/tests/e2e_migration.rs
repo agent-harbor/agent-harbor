@@ -27,6 +27,7 @@ use std::time::Duration;
 use browser_credentials_migration::chromium::ChromiumCookieStore;
 use browser_credentials_migration::firefox::FirefoxCookieStore;
 use browser_credentials_migration::{CookieReader, CookieWriter};
+use ci_skip_tracker::skip_void;
 
 // ---------------------------------------------------------------------------
 // Test harness paths
@@ -103,6 +104,96 @@ fn repo_root() -> PathBuf {
         .and_then(|p| p.parent()) // browser-automation/
         .expect("could not find repo root")
         .to_path_buf()
+}
+
+fn find_node_command() -> Command {
+    #[cfg(windows)]
+    {
+        if let Some(node) = find_node_exe() {
+            return Command::new(node);
+        }
+        Command::new("node.exe")
+    }
+
+    #[cfg(not(windows))]
+    {
+        Command::new("node")
+    }
+}
+
+fn playwright_browser_is_launchable(browser: &str) -> bool {
+    let script = match browser {
+        "chromium" => r#"const { chromium } = require('playwright');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+(async () => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-playwright-'));
+  try {
+    const context = await chromium.launchPersistentContext(profileDir, {
+      headless: true,
+      timeout: 60000,
+      args: [
+        '--no-sandbox',
+        '--disable-blink-features=AutomationControlled',
+        '--disable-features=AutomationControlled',
+        '--no-first-run',
+        '--disable-infobars',
+      ],
+    });
+    await context.close();
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+})().catch(err => { console.error(err.message); process.exit(1); });"#,
+        "firefox" => r#"const { firefox } = require('playwright');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+(async () => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-playwright-'));
+  try {
+    const context = await firefox.launchPersistentContext(profileDir, {
+      headless: true,
+      timeout: 60000,
+    });
+    await context.close();
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+})().catch(err => { console.error(err.message); process.exit(1); });"#,
+        "webkit" => r#"const { webkit } = require('playwright');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+(async () => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-playwright-'));
+  try {
+    const context = await webkit.launchPersistentContext(profileDir, {
+      headless: true,
+      timeout: 60000,
+    });
+    await context.close();
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true });
+  }
+})().catch(err => { console.error(err.message); process.exit(1); });"#,
+        _ => return false,
+    };
+
+    find_node_command()
+        .arg("-e")
+        .arg(script)
+        .current_dir(repo_root())
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn require_playwright_browser(browser: &str) {
+    if !playwright_browser_is_launchable(browser) {
+        skip_void!("Playwright browser executable is not installed");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +432,10 @@ const SUBPATH_COOKIE: &str = "path_scoped";
 
 #[test]
 fn chromium_to_chromium_migration() {
+    if cfg!(windows) {
+        skip_void!("Playwright browser bundles are not provisioned in the Windows DIY environment");
+    }
+    require_playwright_browser("chromium");
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
@@ -431,6 +526,11 @@ fn chromium_to_chromium_migration() {
 
 #[test]
 fn firefox_to_chromium_migration() {
+    if cfg!(windows) {
+        skip_void!("Playwright browser bundles are not provisioned in the Windows DIY environment");
+    }
+    require_playwright_browser("firefox");
+    require_playwright_browser("chromium");
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();
@@ -513,6 +613,10 @@ fn firefox_to_chromium_migration() {
 #[test]
 fn migrate_cookies_function_e2e() {
     // Test the high-level migrate_cookies() function end-to-end
+    if cfg!(windows) {
+        skip_void!("Playwright browser bundles are not provisioned in the Windows DIY environment");
+    }
+    require_playwright_browser("chromium");
     let server = CookieTestServer::start();
 
     let source_dir = tempfile::tempdir().unwrap();

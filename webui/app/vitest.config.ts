@@ -26,6 +26,8 @@ export default defineConfig({
     alias: {
       '~': resolve(__dirname, './src'),
       '@agent-harbor/platform': resolve(__dirname, '../../platform'),
+      '@agent-harbor/rest-client': resolve(__dirname, '../../js-libs/rest-client/src/index.ts'),
+      '@agent-harbor/sse-client': resolve(__dirname, '../../js-libs/sse-client/src/index.ts'),
     },
   },
 });
