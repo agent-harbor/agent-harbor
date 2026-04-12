@@ -3,17 +3,40 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { For } from 'solid-js';
+import { For, createMemo } from 'solid-js';
 
 import { useSession } from '../../contexts/SessionContext';
+import { type SessionsResponse } from '../../lib/server-data';
 
-export const TaskFeedHeader = () => {
-  const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
-    useSession();
+type TaskFeedHeaderProps = {
+  /** Initial sessions for SSR rendering so filter options match hydrated client state. */
+  initialSessions?: SessionsResponse;
+};
+
+export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
+  const {
+    statusFilter,
+    setStatusFilter,
+    statusOptions,
+    sessionsData,
+    repoFilter,
+    setRepoFilter,
+  } = useSession();
+
+  const sessionsInfo = createMemo<SessionsResponse>(() => {
+    const propData = props.initialSessions;
+    const contextData = sessionsData();
+
+    if (propData && propData.items.length > 0 && (contextData.items?.length ?? 0) === 0) {
+      return propData;
+    }
+
+    return contextData;
+  });
 
   /** Extract unique repository names from all sessions for the filter dropdown. */
-  const repoOptions = () => {
-    const sessions = sessionsData().items ?? [];
+  const repoOptions = createMemo(() => {
+    const sessions = sessionsInfo().items ?? [];
     const seen = new Set<string>();
     const repos: { url: string; name: string }[] = [];
     for (const session of sessions) {
@@ -26,6 +49,16 @@ export const TaskFeedHeader = () => {
       }
     }
     return repos;
+  });
+
+  const currentRepoFilter = () => {
+    const selectedRepo = repoFilter();
+    if (!selectedRepo) {
+      return '';
+    }
+
+    const hasSelectedRepo = repoOptions().some(repo => repo.url === selectedRepo);
+    return hasSelectedRepo ? selectedRepo : '';
   };
 
   return (
@@ -39,13 +72,21 @@ export const TaskFeedHeader = () => {
             data-testid="repo-filter"
             class="cursor-pointer rounded border border-gray-800 bg-[#0d1117] px-2 py-0.5 text-xs text-gray-300 focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
             aria-label="Filter sessions by repository"
-            value={repoFilter()}
+            value={currentRepoFilter()}
             onInput={event => {
               setRepoFilter(event.currentTarget.value);
             }}
           >
-            <option value="">All</option>
-            <For each={repoOptions()}>{repo => <option value={repo.url}>{repo.name}</option>}</For>
+            <option value="">
+              All
+            </option>
+            <For each={repoOptions()}>
+              {repo => (
+                <option value={repo.url}>
+                  {repo.name}
+                </option>
+              )}
+            </For>
           </select>
         </label>
 

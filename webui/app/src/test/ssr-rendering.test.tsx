@@ -287,6 +287,40 @@ describe('M6: SSR Content Validation', () => {
       expect(sessionData.items[1].prompt).toBe('Add dark mode toggle');
     });
 
+    it('test_ssr_repo_filter_options_render - Uses initial_sessions for SSR repo filter options', () => {
+      const sessions = [
+        createSession({
+          id: 'session-1',
+          vcs: {
+            repo_url: 'https://github.com/test/repo-one.git',
+            branch: 'main',
+          },
+        }),
+        createSession({
+          id: 'session-2',
+          vcs: {
+            repo_url: 'https://github.com/test/repo-two.git',
+            branch: 'feature/ui',
+          },
+        }),
+      ];
+
+      setupMocks({ sessions: [] });
+
+      render(() => (
+        <TaskFeed initialSessions={createSessionsResponse(sessions)} initialDrafts={[]} />
+      ));
+
+      const repoFilter = screen.getByTestId('repo-filter') as HTMLSelectElement;
+      const optionValues = Array.from(repoFilter.options).map(option => option.value);
+
+      expect(optionValues).toEqual([
+        '',
+        'https://github.com/test/repo-one.git',
+        'https://github.com/test/repo-two.git',
+      ]);
+    });
+
     it('test_ssr_activity_rows_render - Tests activity rows render from recent_events', () => {
       // Per status.org line 323-325: Tests activity rows render from recent_events
       // Verifies formatActivityRow() output appears in rendered content

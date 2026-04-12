@@ -34,13 +34,24 @@ test.describe('API Key Rotation', () => {
    * Helper to navigate to tenant API keys page.
    */
   async function navigateToApiKeys(page: Page, tenantId: string) {
-    await page.goto(`/admin/tenants/${tenantId}/api-keys`);
-    await page.waitForLoadState('domcontentloaded');
+    await page.goto(`/admin/tenants/${tenantId}/api-keys`, { waitUntil: 'domcontentloaded' });
+    await page.waitForLoadState('load');
+    await expect(page.getByRole('heading', { name: 'API Keys' })).toBeVisible();
+  }
+
+  async function openCreateKeyModal(page: Page) {
+    const emptyStateButton = page.getByRole('button', { name: /^Create API Key$/ });
+    if (await emptyStateButton.isVisible().catch(() => false)) {
+      await emptyStateButton.click();
+    } else {
+      await page.getByRole('button', { name: /^Create Key$/ }).click();
+    }
+
+    await expect(page.getByRole('heading', { name: 'Create New API Key' })).toBeVisible();
   }
 
   test('should display API key manager', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Verify API key manager header and action button are visible
     // These render unconditionally, even when the admin API is unavailable
@@ -49,8 +60,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should show empty state when no keys exist', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Wait for API key loading to complete (the fetch may take time to fail without a backend)
     await expect(page.locator('text=Loading API keys...')).toBeHidden({ timeout: 30000 });
@@ -67,52 +77,45 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should open create key modal', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Click create key button
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
 
-    // Verify modal is displayed
-    await expect(page.locator('text=Create New API Key')).toBeVisible();
-    await expect(page.locator('input[placeholder*="Production"]')).toBeVisible();
+    await expect(page.getByPlaceholder(/Production API/)).toBeVisible();
     await expect(page.locator('input[type="datetime-local"]')).toBeVisible();
   });
 
   test('should cancel create key modal', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Open modal
-    await page.click('button:has-text("Create Key")');
-    await expect(page.locator('text=Create New API Key')).toBeVisible();
+    await openCreateKeyModal(page);
 
     // Cancel
-    await page.click('button:has-text("Cancel")');
+    await page.getByRole('button', { name: 'Cancel' }).click();
 
     // Modal should be closed
-    await expect(page.locator('text=Create New API Key')).toBeHidden();
+    await expect(page.getByRole('heading', { name: 'Create New API Key' })).toBeHidden();
   });
 
   test('should allow entering key description', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Open modal
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
 
     // Enter description
-    const descriptionInput = page.locator('input[placeholder*="Production"]');
+    const descriptionInput = page.getByPlaceholder(/Production API/);
     await descriptionInput.fill('Test API Key');
     await expect(descriptionInput).toHaveValue('Test API Key');
   });
 
   test('should allow setting expiration date', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Open modal
-    await page.click('button:has-text("Create Key")');
+    await openCreateKeyModal(page);
 
     // Set expiration date (1 year from now)
     const expirationInput = page.locator('input[type="datetime-local"]');
@@ -247,8 +250,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should cancel revoke confirmation', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Note: This test assumes there's a key to revoke
     // In practice, we'd need to create one first or mock the data
@@ -272,8 +274,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should navigate between tabs correctly', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Click on Usage tab
     await page.click('a:has-text("Usage")');
@@ -288,8 +289,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should show key prefix in list', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // If there are keys in the list, they should show the prefix format
     const keyPrefixes = page.locator('code:has-text("ah_")');
@@ -300,8 +300,7 @@ test.describe('API Key Rotation', () => {
   });
 
   test('should display key metadata columns', async ({ page }) => {
-    await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('domcontentloaded');
+    await navigateToApiKeys(page, 'test-id');
 
     // Check for table headers
     const table = page.locator('table');
