@@ -3,13 +3,36 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createSignal, For, onMount, Show } from 'solid-js';
+import { createSignal, createMemo, For, onMount, Show } from 'solid-js';
 
 import { useSession } from '../../contexts/SessionContext';
+import { type SessionsResponse } from '../../lib/server-data';
 
-export const TaskFeedHeader = () => {
-  const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
-    useSession();
+type TaskFeedHeaderProps = {
+  /** Initial sessions for SSR rendering so filter options match hydrated client state. */
+  initialSessions?: SessionsResponse;
+};
+
+export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
+  const {
+    statusFilter,
+    setStatusFilter,
+    statusOptions,
+    sessionsData,
+    repoFilter,
+    setRepoFilter,
+  } = useSession();
+
+  const sessionsInfo = createMemo<SessionsResponse>(() => {
+    const propData = props.initialSessions;
+    const contextData = sessionsData();
+
+    if (propData && propData.items.length > 0 && (contextData.items?.length ?? 0) === 0) {
+      return propData;
+    }
+
+    return contextData;
+  });
 
   // Gate dynamic <option> rendering until after hydration to avoid SSR mismatch.
   // Server-rendered <select> contains only the static "All" option; dynamic repo
@@ -18,8 +41,8 @@ export const TaskFeedHeader = () => {
   onMount(() => setHydrated(true));
 
   /** Extract unique repository names from all sessions for the filter dropdown. */
-  const repoOptions = () => {
-    const sessions = sessionsData().items ?? [];
+  const repoOptions = createMemo(() => {
+    const sessions = sessionsInfo().items ?? [];
     const seen = new Set<string>();
     const repos: { url: string; name: string }[] = [];
     for (const session of sessions) {
@@ -32,6 +55,16 @@ export const TaskFeedHeader = () => {
       }
     }
     return repos;
+  });
+
+  const currentRepoFilter = () => {
+    const selectedRepo = repoFilter();
+    if (!selectedRepo) {
+      return '';
+    }
+
+    const hasSelectedRepo = repoOptions().some(repo => repo.url === selectedRepo);
+    return hasSelectedRepo ? selectedRepo : '';
   };
 
   return (
@@ -50,7 +83,7 @@ export const TaskFeedHeader = () => {
               'background-position': 'right 0.5rem center',
             }}
             aria-label="Filter sessions by repository"
-            value={repoFilter()}
+            value={currentRepoFilter()}
             onInput={event => {
               setRepoFilter(event.currentTarget.value);
             }}

@@ -144,6 +144,22 @@ async function captureWebVitals(page: Page) {
   return metrics as { fcp?: number; lcp?: number; ttfb?: number; cls?: number };
 }
 
+async function waitForMetric(
+  page: Page,
+  metricName: 'first-contentful-paint' | 'largest-contentful-paint',
+  timeout: number = 5000,
+) {
+  await page
+    .waitForFunction(
+      targetMetric => {
+        return performance.getEntriesByName(targetMetric).length > 0;
+      },
+      metricName,
+      { timeout },
+    )
+    .catch(() => {});
+}
+
 /**
  * Helper: Measure Time to Interactive (TTI) using Performance API
  * TTI is when the page is visually rendered and can reliably respond to user input
@@ -255,6 +271,8 @@ test.describe('M15: Performance & Load Tests', () => {
     // Navigate to home page — use 'load' to ensure all resources are fetched
     // and paint entries are recorded before measuring.
     await page.goto('/', { waitUntil: 'load' });
+    await waitForPageReady(page);
+    await waitForMetric(page, 'first-contentful-paint');
 
     // Capture Web Vitals metrics
     const metrics = await captureWebVitals(page);
@@ -285,6 +303,7 @@ test.describe('M15: Performance & Load Tests', () => {
 
     // Wait for page to be ready
     await waitForPageReady(page);
+    await waitForMetric(page, 'largest-contentful-paint');
 
     // Capture Web Vitals metrics
     const metrics = await captureWebVitals(page);

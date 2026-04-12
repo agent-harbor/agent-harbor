@@ -26,6 +26,8 @@
 import { test, expect, Page } from '@playwright/test';
 import { MockServerClient, TestContext } from '../test-helpers/mock-server';
 
+const FIXED_SESSION_STARTED_AT = '2026-01-15T12:00:00.000Z';
+
 /**
  * Helper function to wait for page to be fully loaded and stable
  */
@@ -190,6 +192,7 @@ test.describe('M14: Visual Regression Tests', () => {
         status: 'running',
         prompt: 'Visual regression baseline task',
         vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        startedAt: FIXED_SESSION_STARTED_AT,
       },
     ]);
 
@@ -291,6 +294,7 @@ test.describe('M14: Visual Regression Tests', () => {
         status: 'running',
         prompt: 'Implement authentication feature',
         vcs: { repo_url: 'https://github.com/test/repo', branch: 'feature/auth' },
+        startedAt: FIXED_SESSION_STARTED_AT,
         recent_events: [
           { type: 'thinking', thought: 'Analyzing the codebase...' },
           { type: 'tool_execution', tool_name: 'read_file', last_line: 'Reading src/auth.ts' },
@@ -326,6 +330,8 @@ test.describe('M14: Visual Regression Tests', () => {
         status: 'completed',
         prompt: 'Fix bug in authentication',
         vcs: { repo_url: 'https://github.com/test/repo', branch: 'main' },
+        startedAt: FIXED_SESSION_STARTED_AT,
+        endedAt: FIXED_SESSION_STARTED_AT,
       },
     ]);
 
@@ -357,6 +363,8 @@ test.describe('M14: Visual Regression Tests', () => {
         status: 'completed',
         prompt: 'Implement new feature',
         vcs: { repo_url: 'https://github.com/test/repo', branch: 'feature/new' },
+        startedAt: FIXED_SESSION_STARTED_AT,
+        endedAt: FIXED_SESSION_STARTED_AT,
       },
     ]);
 
@@ -396,6 +404,7 @@ test.describe('M14: Visual Regression Tests', () => {
         status: 'running',
         prompt: 'Fix authentication bug',
         vcs: { repo_url: 'https://github.com/test/repo', branch: 'bugfix/auth' },
+        startedAt: FIXED_SESSION_STARTED_AT,
       },
     ]);
 

@@ -85,7 +85,6 @@ const chromiumArgs = [
 // On macOS 26+ (Tahoe), Chromium crashes with SIGBUS on complex pages.
 // start-servers.sh sets PLAYWRIGHT_USE_FIREFOX=1 when this is detected.
 const useFirefox = process.env.PLAYWRIGHT_USE_FIREFOX === '1';
-const isWindows = process.platform === 'win32';
 if (useFirefox) {
   console.log('ℹ️  Config: using Firefox (Chromium crashes on this platform)');
 }
@@ -184,7 +183,7 @@ export default defineConfig({
     },
     {
       name: 'visual-regression-tests',
-      testIgnore: isWindows ? ['**/*'] : [],
+      fullyParallel: false,
       use: {
         browserName: desktopBrowserName,
         ...desktopDevice,
@@ -195,7 +194,6 @@ export default defineConfig({
     },
     {
       name: 'performance-tests',
-      testIgnore: isWindows ? ['**/*'] : [],
       use: {
         browserName: desktopBrowserName,
         ...desktopDevice,
