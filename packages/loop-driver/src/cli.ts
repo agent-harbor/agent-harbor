@@ -83,9 +83,9 @@ program
 program
   .command('parse')
   .description('Parse a status.org file and display its structure')
-  .argument('<file>', 'Path to the status.org file')
+  .arguments('<file>')
   .option('--json', 'Output as JSON')
-  .action(async (file, options) => {
+  .action(async (file: string, options: ParseOptions) => {
     try {
       await parseCommand(file, options);
     } catch (error) {
@@ -98,8 +98,8 @@ program
 program
   .command('summary')
   .description('Generate SUMMARY.md from an existing dump directory')
-  .argument('<dumpDir>', 'Path to the dump directory')
-  .action(async dumpDir => {
+  .arguments('<dumpDir>')
+  .action(async (dumpDir: string) => {
     try {
       await summaryCommand(dumpDir);
     } catch (error) {
@@ -112,10 +112,10 @@ program
 program
   .command('status')
   .description('Show the current state of a loop from its dump directory')
-  .argument('<dumpDir>', 'Path to the dump directory')
+  .arguments('<dumpDir>')
   .option('--json', 'Output as JSON')
   .option('--history', 'Show full transition history')
-  .action(async (dumpDir, options) => {
+  .action(async (dumpDir: string, options: StatusOptions) => {
     try {
       await statusCommand(dumpDir, options);
     } catch (error) {
@@ -128,10 +128,10 @@ program
 program
   .command('recover')
   .description('Recover a loop from persisted state and optionally resume execution')
-  .argument('<dumpDir>', 'Path to the dump directory')
+  .arguments('<dumpDir>')
   .option('--resume', 'Resume execution after recovery')
   .option('-v, --verbose', 'Enable verbose output')
-  .action(async (dumpDir, options) => {
+  .action(async (dumpDir: string, options: RecoverOptions) => {
     try {
       await recoverCommand(dumpDir, options);
     } catch (error) {
@@ -144,11 +144,11 @@ program
 program
   .command('list')
   .description('List loop dump directories and their states')
-  .argument('[dumpBaseDir]', 'Base directory containing dump directories', './dumps')
+  .arguments('[dumpBaseDir]')
   .option('--active', 'Show only non-terminal loops')
-  .action(async (dumpBaseDir, options) => {
+  .action(async (dumpBaseDir: string | undefined, options: ListOptions) => {
     try {
-      await listCommand(dumpBaseDir, options);
+      await listCommand(dumpBaseDir ?? './dumps', options);
     } catch (error) {
       console.error('Error:', error instanceof Error ? error.message : error);
       process.exit(1);

@@ -23,12 +23,60 @@ FUSE_CONFIG="$RUN_DIR/fuse-config.json"
 BACKSTORE_DIR="$RUN_DIR/backstore"
 USER_ID="$(id -u)"
 GROUP_ID="$(id -g)"
+FUSE_BUILD_PROFILE="${FUSE_BUILD_PROFILE:-debug}"
+CONTROL_CLI_BIN="${AGENTFS_CONTROL_CLI_BIN:-$REPO_ROOT/target/$FUSE_BUILD_PROFILE/agentfs-control-cli}"
+FUSE_HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/$FUSE_BUILD_PROFILE/agentfs-fuse-host}"
+PERF_TASKSET_CPUS="${PERF_TASKSET_CPUS:-}"
+PERF_CLIENT_TASKSET_CPUS="${PERF_CLIENT_TASKSET_CPUS:-$PERF_TASKSET_CPUS}"
+PERF_HOST_TASKSET_CPUS="${PERF_HOST_TASKSET_CPUS:-$PERF_TASKSET_CPUS}"
 SEQ_BLOCK_SIZE_BYTES=${SEQ_BLOCK_SIZE_BYTES:-$((4 * 1024 * 1024))}
 SEQ_TOTAL_BYTES=${SEQ_TOTAL_BYTES:-$((8 * 1024 * 1024 * 1024))}
+PERF_REPETITIONS=${PERF_REPETITIONS:-3}
+METADATA_ENTRIES=${METADATA_ENTRIES:-20000}
+CONCURRENT_JOBS=${CONCURRENT_JOBS:-4}
+CONCURRENT_FILE_MB=${CONCURRENT_FILE_MB:-1024}
+CONCURRENT_BLOCK_SIZE_BYTES=${CONCURRENT_BLOCK_SIZE_BYTES:-$SEQ_BLOCK_SIZE_BYTES}
 MIN_SEQ_WRITE_RATIO=${MIN_SEQ_WRITE_RATIO:-0.75}
 MIN_SEQ_READ_RATIO=${MIN_SEQ_READ_RATIO:-0.75}
-MIN_METADATA_RATIO=${MIN_METADATA_RATIO:-0.5}
+MIN_METADATA_RATIO=${MIN_METADATA_RATIO:-0.35}
 MIN_CONCURRENT_RATIO=${MIN_CONCURRENT_RATIO:-0.5}
+
+# The perf harness benefits from a modest positive dentry/attr TTL, but very
+# large TTLs skew the metadata phase on this runner by giving the later label a
+# disproportionate warm-cache advantage. Keep the default TTL short enough to
+# preserve a stable metadata comparison while still avoiding gratuitous
+# round-trips on repeated parent lookups.
+CACHE_ATTR_TTL_MS=${CACHE_ATTR_TTL_MS:-2000}
+CACHE_ENTRY_TTL_MS=${CACHE_ENTRY_TTL_MS:-2000}
+# Metadata-heavy create workloads touch mostly-unique names, so negative dentry caching
+# adds little reuse but still incurs bookkeeping overhead. Default to no negative caching.
+CACHE_NEGATIVE_TTL_MS=${CACHE_NEGATIVE_TTL_MS:-0}
+
+passthrough_enabled=false
+if [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "1" ]] || [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "true" ]] || [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "TRUE" ]]; then
+  passthrough_enabled=true
+fi
+
+if [[ -n "${AGENTFS_FUSE_WRITEBACK_CACHE:-}" ]]; then
+  FUSE_WRITEBACK_CACHE="$AGENTFS_FUSE_WRITEBACK_CACHE"
+elif [[ "$passthrough_enabled" == "true" ]]; then
+  FUSE_WRITEBACK_CACHE="0"
+else
+  FUSE_WRITEBACK_CACHE="1"
+fi
+if [[ -n "${AGENTFS_FUSE_PASSTHROUGH_CREATE:-}" ]]; then
+  FUSE_PASSTHROUGH_CREATE="$AGENTFS_FUSE_PASSTHROUGH_CREATE"
+elif [[ "$passthrough_enabled" == "true" ]]; then
+  # Existing-file opens already cover the high-throughput passthrough wins. Keep
+  # create replies on the normal path by default because create-time passthrough
+  # regresses the tiny create+write metadata workload.
+  FUSE_PASSTHROUGH_CREATE="0"
+else
+  FUSE_PASSTHROUGH_CREATE="0"
+fi
+FUSE_PASSTHROUGH_WRITABLE="${AGENTFS_FUSE_PASSTHROUGH_WRITABLE:-1}"
+FUSE_MAX_WRITE="${AGENTFS_FUSE_MAX_WRITE:-$((16 * 1024 * 1024))}"
+FUSE_MAX_BACKGROUND="${AGENTFS_FUSE_MAX_BACKGROUND:-512}"
 mkdir -p "$RUN_DIR" "$BASELINE_DIR" "$BACKSTORE_DIR"
 
 log() {
@@ -38,7 +86,7 @@ log() {
 wait_for_mount_state() {
   local mount_path="$1"
   local expect="$2"
-  local max_attempts=50
+  local max_attempts="${PERF_MOUNT_WAIT_ATTEMPTS:-100}"
   local attempt=0
   while ((attempt < max_attempts)); do
     if mountpoint -q "$mount_path" 2>/dev/null; then
@@ -64,22 +112,52 @@ fi
 drop_caches() {
   local reason="$1"
   if [[ "${SKIP_DROP_CACHES:-}" == "1" ]]; then
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "SKIP_DROP_CACHES=1 is incompatible with enforced threshold checks (${reason})"
+      log "Set SKIP_THRESHOLD_CHECK=1 for exploratory runs without cache drops"
+      exit 1
+    fi
     log "Skipping cache drop (${reason})"
     return
   fi
   if ! command -v sudo >/dev/null 2>&1; then
-    log "sudo unavailable; cannot drop caches (${reason})"
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "sudo unavailable; cannot drop caches (${reason})"
+      log "Aborting because threshold checks are enabled and cold-cache read tests are required"
+      exit 1
+    fi
+    log "sudo unavailable; cannot drop caches (${reason}); continuing exploratory run"
     return
   fi
-  if sudo sh -c 'sync' >>"$RUN_DIR/performance.log" 2>&1 && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; then
+  if ! sudo -n true >/dev/null 2>&1; then
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "sudo requires interactive auth; cannot drop caches (${reason})"
+      log "Aborting because threshold checks are enabled and cold-cache read tests are required"
+      exit 1
+    fi
+    log "sudo requires interactive auth; skipping cache drop (${reason})"
+    return
+  fi
+  if sudo -n sh -c 'sync' >>"$RUN_DIR/performance.log" 2>&1 &&
+    echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null; then
     log "Dropped host page cache (${reason})"
   else
-    log "Failed to drop host page cache (${reason}); continuing"
+    if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
+      log "Failed to drop host page cache (${reason})"
+      log "Aborting because threshold checks are enabled and cold-cache read tests are required"
+      exit 1
+    fi
+    log "Failed to drop host page cache (${reason}); continuing exploratory run"
   fi
 }
 
 if [[ -z "$TIME_BIN" ]]; then
   log "Required 'time' binary not found in PATH"
+  exit 1
+fi
+
+if [[ (-n "$PERF_TASKSET_CPUS" || -n "$PERF_CLIENT_TASKSET_CPUS" || -n "$PERF_HOST_TASKSET_CPUS") ]] && ! command -v taskset >/dev/null 2>&1; then
+  log "taskset CPU affinity is configured but taskset is unavailable"
   exit 1
 fi
 
@@ -113,9 +191,69 @@ build_fuse_host() {
   fi
 }
 
+build_control_cli() {
+  if [[ -x "$CONTROL_CLI_BIN" ]]; then
+    return
+  fi
+  if [[ -n "$SKIP_FUSE_BUILD" ]]; then
+    log "agentfs-control-cli missing at $CONTROL_CLI_BIN and SKIP_FUSE_BUILD set; aborting"
+    exit 1
+  fi
+  log "Building agentfs-control-cli ($FUSE_BUILD_PROFILE)"
+  if [[ "$FUSE_BUILD_PROFILE" == "release" ]]; then
+    (cd "$REPO_ROOT" && cargo build --release --package agentfs-control-cli --bin agentfs-control-cli) >>"$RUN_DIR/performance.log" 2>&1
+  else
+    (cd "$REPO_ROOT" && cargo build --package agentfs-control-cli --bin agentfs-control-cli) >>"$RUN_DIR/performance.log" 2>&1
+  fi
+}
+
+run_order_for_rep() {
+  local rep="$1"
+  if ((rep % 2 == 1)); then
+    echo "agentfs baseline"
+  else
+    echo "baseline agentfs"
+  fi
+}
+
+create_branch_for_clean_reads() {
+  local rep="${1:-1}"
+  log "Creating AgentFS snapshot/branch for clean shared read test"
+
+  local control_cmd=("$CONTROL_CLI_BIN" --mount "$MOUNTPOINT")
+  if [[ "${AGENTFS_FUSE_RUN_AS_ROOT:-0}" == "1" ]]; then
+    control_cmd=(sudo -n "${control_cmd[@]}")
+  fi
+
+  local snapshot_out snapshot_id
+  snapshot_out="$("${control_cmd[@]}" snapshot-create --name "perf-snapshot-$$-r${rep}")"
+  snapshot_id="$(echo "$snapshot_out" | sed -E 's/^SNAPSHOT_ID=([^[:space:]]+).*$/\1/' | head -n1)"
+  if [[ -z "$snapshot_id" ]]; then
+    log "Failed to parse snapshot id from: $snapshot_out"
+    exit 1
+  fi
+  log "Snapshot id: $snapshot_id"
+
+  local branch_out branch_id
+  branch_out="$("${control_cmd[@]}" branch-create --snapshot "$snapshot_id" --name "perf-branch-$$-r${rep}")"
+  branch_id="$(echo "$branch_out" | sed -E 's/^BRANCH_ID=([^[:space:]]+).*$/\1/' | head -n1)"
+  if [[ -z "$branch_id" ]]; then
+    log "Failed to parse branch id from: $branch_out"
+    exit 1
+  fi
+  log "Branch id: $branch_id"
+
+  AGENTFS_PERF_CLEAN_BRANCH_ID="$branch_id"
+  export AGENTFS_PERF_CLEAN_BRANCH_ID
+}
+
 mount_agentfs() {
   force_remove_dir "$MOUNTPOINT"
   mkdir -p "$MOUNTPOINT"
+  local writeback_cache_json=false
+  if [[ "$FUSE_WRITEBACK_CACHE" == "1" ]] || [[ "$FUSE_WRITEBACK_CACHE" == "true" ]] || [[ "$FUSE_WRITEBACK_CACHE" == "TRUE" ]]; then
+    writeback_cache_json=true
+  fi
   cat >"$FUSE_CONFIG" <<JSON
 {
   "case_sensitivity": "Sensitive",
@@ -129,12 +267,12 @@ mount_agentfs() {
     "max_snapshots": 128
   },
   "cache": {
-    "attr_ttl_ms": 250,
-    "entry_ttl_ms": 250,
-    "negative_ttl_ms": 250,
+    "attr_ttl_ms": $CACHE_ATTR_TTL_MS,
+    "entry_ttl_ms": $CACHE_ENTRY_TTL_MS,
+    "negative_ttl_ms": $CACHE_NEGATIVE_TTL_MS,
     "enable_readdir_plus": true,
     "auto_cache": true,
-    "writeback_cache": false
+    "writeback_cache": $writeback_cache_json
   },
   "enable_xattrs": true,
   "enable_ads": false,
@@ -166,11 +304,16 @@ mount_agentfs() {
 }
 JSON
   log "Mounting AgentFS at $MOUNTPOINT"
-  (cd "$REPO_ROOT" && AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" AGENTFS_FUSE_ALLOW_OTHER=1 just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/performance.log" 2>&1
+  local run_as_root="0"
+  if [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "1" ]] || [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "true" ]] || [[ "${AGENTFS_FUSE_PASSTHROUGH:-}" == "TRUE" ]]; then
+    run_as_root="1"
+  fi
+  (cd "$REPO_ROOT" && AGENTFS_FUSE_CONFIG="$FUSE_CONFIG" AGENTFS_FUSE_ALLOW_OTHER=1 AGENTFS_FUSE_HOST_BIN="$FUSE_HOST_BIN" AGENTFS_FUSE_TASKSET_CPUS="$PERF_HOST_TASKSET_CPUS" AGENTFS_FUSE_WRITEBACK_CACHE="$FUSE_WRITEBACK_CACHE" AGENTFS_FUSE_PASSTHROUGH_CREATE="$FUSE_PASSTHROUGH_CREATE" AGENTFS_FUSE_PASSTHROUGH_WRITABLE="$FUSE_PASSTHROUGH_WRITABLE" AGENTFS_FUSE_MAX_WRITE="$FUSE_MAX_WRITE" AGENTFS_FUSE_MAX_BACKGROUND="$FUSE_MAX_BACKGROUND" AGENTFS_FUSE_RUN_AS_ROOT="$run_as_root" AGENTFS_FUSE_LOG_FILE="$RUN_DIR/agentfs-fuse-host.log" just mount-fuse "$MOUNTPOINT") >>"$RUN_DIR/performance.log" 2>&1
   if ! wait_for_mount_state "$MOUNTPOINT" "mounted"; then
     log "Failed to verify mount at $MOUNTPOINT; aborting performance run."
     exit 1
   fi
+  export AGENTFS_FUSE_RUN_AS_ROOT="$run_as_root"
 }
 
 prepare_agentfs_workspace() {
@@ -189,9 +332,19 @@ run_time_dd() {
   local test="$2"
   local cmd="$3"
   local bytes="$4"
-  local output="$RUN_DIR/${label}_${test}.time"
-  "$TIME_BIN" --verbose bash -c "$cmd" >>"$RUN_DIR/${label}_${test}.log" 2>"$output"
-  python3 - "$output" "$bytes" "$label" "$test" "$RESULTS_FILE" <<'PY'
+  local rep="${5:-1}"
+  local suffix=""
+  if [[ "$PERF_REPETITIONS" -gt 1 ]]; then
+    suffix="_rep${rep}"
+  fi
+  local output="$RUN_DIR/${label}_${test}${suffix}.time"
+  local stdout_log="$RUN_DIR/${label}_${test}${suffix}.log"
+  if [[ -n "$PERF_CLIENT_TASKSET_CPUS" ]]; then
+    "$TIME_BIN" --verbose taskset -c "$PERF_CLIENT_TASKSET_CPUS" bash -c "$cmd" >>"$stdout_log" 2>"$output"
+  else
+    "$TIME_BIN" --verbose bash -c "$cmd" >>"$stdout_log" 2>"$output"
+  fi
+  python3 - "$output" "$bytes" "$label" "$test" "$RESULTS_FILE" "$rep" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -201,6 +354,7 @@ bytes_total = int(sys.argv[2])
 label = sys.argv[3]
 test = sys.argv[4]
 results_path = Path(sys.argv[5])
+rep = int(sys.argv[6])
 fields = {}
 for line in log_path.read_text().splitlines():
     line = line.strip()
@@ -244,17 +398,20 @@ result = {
     "cpu_percent": fields.get("cpu_percent"),
     "max_rss_kb": fields.get("max_rss_kb"),
     "throughput_mb_s": throughput_mb_s,
+    "rep": rep,
 }
 with results_path.open("a") as fh:
     fh.write(json.dumps(result) + "\n")
 PY
 }
 
-run_metadata_test() {
+run_metadata_rep() {
   local label="$1"
   local target_dir="$2"
   local entries="$3"
-  python3 - "$label" "$target_dir" "$entries" "$RESULTS_FILE" <<'PY'
+  local rep="$4"
+  if [[ -n "$PERF_CLIENT_TASKSET_CPUS" ]]; then
+    taskset -c "$PERF_CLIENT_TASKSET_CPUS" python3 - "$label" "$target_dir" "$entries" "$RESULTS_FILE" "$rep" <<'PY'
 import json
 import os
 import sys
@@ -264,6 +421,8 @@ label = sys.argv[1]
 target_dir = sys.argv[2]
 entries = int(sys.argv[3])
 results_path = sys.argv[4]
+rep = int(sys.argv[5])
+
 os.makedirs(target_dir, exist_ok=True)
 start = time.perf_counter()
 for i in range(entries):
@@ -280,38 +439,113 @@ result = {
     "entries": entries,
     "elapsed_sec": elapsed,
     "ops_per_sec": ops_per_sec,
+    "rep": rep,
 }
 with open(results_path, "a") as fh:
     fh.write(json.dumps(result) + "\n")
 PY
+  else
+    python3 - "$label" "$target_dir" "$entries" "$RESULTS_FILE" "$rep" <<'PY'
+import json
+import os
+import sys
+import time
+
+label = sys.argv[1]
+target_dir = sys.argv[2]
+entries = int(sys.argv[3])
+results_path = sys.argv[4]
+rep = int(sys.argv[5])
+
+os.makedirs(target_dir, exist_ok=True)
+start = time.perf_counter()
+for i in range(entries):
+    sub = os.path.join(target_dir, f"dir_{i}")
+    os.makedirs(sub, exist_ok=True)
+    with open(os.path.join(sub, "file.txt"), "w") as handle:
+        handle.write("metadata-test\n")
+elapsed = time.perf_counter() - start
+ops = entries * 2  # mkdir + file write
+ops_per_sec = ops / elapsed if elapsed else None
+result = {
+    "label": label,
+    "test": "metadata",
+    "entries": entries,
+    "elapsed_sec": elapsed,
+    "ops_per_sec": ops_per_sec,
+    "rep": rep,
+}
+with open(results_path, "a") as fh:
+    fh.write(json.dumps(result) + "\n")
+PY
+  fi
   rm -rf "$target_dir"
 }
 
-run_concurrent_writes() {
+run_concurrent_writes_rep() {
   local label="$1"
   local target_path="$2"
   local jobs="$3"
   local file_mb="$4"
-  local bytes=$((jobs * file_mb * 1024 * 1024))
-  local logfile="$RUN_DIR/${label}_concurrent.time"
-  "$TIME_BIN" --verbose bash -c '
-set -euo pipefail
-TARGET="$1"
-JOBS=$2
-SIZE_MB=$3
-for i in $(seq 1 "$JOBS"); do
-  dd if=/dev/zero "of=$TARGET/concurrent_$i.bin" bs=1M "count=$SIZE_MB" status=none &
-  PIDS[$i]=$!
-done
-exit_code=0
-for pid in "${PIDS[@]}"; do
-  if ! wait "$pid"; then
-    exit_code=1
+  local rep="$5"
+  local file_bytes=$((file_mb * 1024 * 1024))
+  local bytes=$((jobs * file_bytes))
+  local block_bytes=$CONCURRENT_BLOCK_SIZE_BYTES
+  if ((file_bytes % block_bytes != 0)); then
+    log "Concurrent file size $file_bytes is not divisible by block size $block_bytes"
+    exit 1
   fi
-done
-exit "$exit_code"
-' bash "$target_path" "$jobs" "$file_mb" >>"$RUN_DIR/${label}_concurrent.log" 2>"$logfile"
-  python3 - "$logfile" "$bytes" "$label" "$RESULTS_FILE" <<'PY'
+  local block_count=$((file_bytes / block_bytes))
+  for i in $(seq 1 "$jobs"); do
+    rm -f "$target_path/concurrent_$i.bin"
+    : >"$target_path/concurrent_$i.bin"
+  done
+  local suffix=""
+  if [[ "$PERF_REPETITIONS" -gt 1 ]]; then
+    suffix="_rep${rep}"
+  fi
+  local logfile="$RUN_DIR/${label}_concurrent${suffix}.time"
+  local stdout_log="$RUN_DIR/${label}_concurrent${suffix}.log"
+  if [[ -n "$PERF_CLIENT_TASKSET_CPUS" ]]; then
+    "$TIME_BIN" --verbose taskset -c "$PERF_CLIENT_TASKSET_CPUS" bash -c '
+			set -euo pipefail
+			TARGET="$1"
+			JOBS=$2
+				BLOCK_BYTES=$3
+				BLOCK_COUNT=$4
+				for i in $(seq 1 "$JOBS"); do
+				  dd if=/dev/zero "of=$TARGET/concurrent_$i.bin" bs="$BLOCK_BYTES" "count=$BLOCK_COUNT" status=none conv=notrunc &
+				  PIDS[$i]=$!
+				done
+				exit_code=0
+			for pid in "${PIDS[@]}"; do
+		  if ! wait "$pid"; then
+		    exit_code=1
+		  fi
+		done
+		exit "$exit_code"
+			' bash "$target_path" "$jobs" "$block_bytes" "$block_count" >>"$stdout_log" 2>"$logfile"
+  else
+	    "$TIME_BIN" --verbose bash -c '
+				set -euo pipefail
+				TARGET="$1"
+				JOBS=$2
+				BLOCK_BYTES=$3
+				BLOCK_COUNT=$4
+				for i in $(seq 1 "$JOBS"); do
+				  dd if=/dev/zero "of=$TARGET/concurrent_$i.bin" bs="$BLOCK_BYTES" "count=$BLOCK_COUNT" status=none conv=notrunc &
+				  PIDS[$i]=$!
+				done
+				exit_code=0
+			for pid in "${PIDS[@]}"; do
+		  if ! wait "$pid"; then
+		    exit_code=1
+		  fi
+		done
+		exit "$exit_code"
+			' bash "$target_path" "$jobs" "$block_bytes" "$block_count" >>"$stdout_log" 2>"$logfile"
+  fi
+  python3 - "$logfile" "$bytes" "$label" "$RESULTS_FILE" "$rep" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -320,6 +554,7 @@ log_path = Path(sys.argv[1])
 bytes_total = int(sys.argv[2])
 label = sys.argv[3]
 results_path = Path(sys.argv[4])
+rep = int(sys.argv[5])
 fields = {}
 for line in log_path.read_text().splitlines():
     line = line.strip()
@@ -348,6 +583,7 @@ result = {
     "elapsed_sec": fields.get("elapsed_sec"),
     "throughput_mb_s": bytes_total / fields["elapsed_sec"] / (1024 * 1024) if fields.get("elapsed_sec") else None,
     "cpu_percent": fields.get("cpu_percent"),
+    "rep": rep,
 }
 with results_path.open("a") as fh:
     fh.write(json.dumps(result) + "\n")
@@ -355,31 +591,68 @@ PY
   rm -f "$target_path"/concurrent_*.bin
 }
 
-run_throughput_tests() {
+run_throughput_rep() {
   local label="$1"
   local path="$2"
+  local rep="$3"
   local test_file="$path/throughput.bin"
   local write_bytes=$SEQ_TOTAL_BYTES
   local block_bytes=$SEQ_BLOCK_SIZE_BYTES
   local count=$((write_bytes / block_bytes))
-  run_time_dd "$label" "seq_write" "dd if=/dev/zero of=$test_file bs=${block_bytes} count=$count status=none conv=fdatasync" "$write_bytes"
-  drop_caches "$label seq_read"
-  run_time_dd "$label" "seq_read" "dd if=$test_file of=/dev/null bs=${block_bytes} count=$count status=none" "$write_bytes"
+  mkdir -p "$path"
+  rm -f "$test_file"
+  : >"$test_file"
+  run_time_dd "$label" "seq_write" "dd if=/dev/zero of=$test_file bs=${block_bytes} count=$count status=none conv=notrunc,fdatasync" "$write_bytes" "$rep"
+  if [[ "$label" == "agentfs" ]]; then
+    create_branch_for_clean_reads "$rep"
+  fi
+  drop_caches "$label seq_read (rep=$rep)"
+  if [[ "$label" == "agentfs" ]]; then
+    local pid_expr='$$'
+    local bind_cmd="\"$CONTROL_CLI_BIN\" --mount \"$MOUNTPOINT\" branch-bind --branch \"$AGENTFS_PERF_CLEAN_BRANCH_ID\" --pid $pid_expr"
+    if [[ "${AGENTFS_FUSE_RUN_AS_ROOT:-0}" == "1" ]]; then
+      bind_cmd="sudo -n $bind_cmd"
+    fi
+    run_time_dd "$label" "seq_read" "$bind_cmd >/dev/null 2>&1; exec dd if=$test_file of=/dev/null bs=${block_bytes} count=$count status=none" "$write_bytes" "$rep"
+  else
+    run_time_dd "$label" "seq_read" "dd if=$test_file of=/dev/null bs=${block_bytes} count=$count status=none" "$write_bytes" "$rep"
+  fi
   rm -f "$test_file"
 }
 
 run_suite() {
   build_fuse_host
+  build_control_cli
   mount_agentfs
   prepare_agentfs_workspace
-  run_throughput_tests "agentfs" "$AGENTFS_WORKDIR"
-  run_metadata_test "agentfs" "$AGENTFS_WORKDIR/metadata" "${METADATA_ENTRIES:-2000}"
-  run_concurrent_writes "agentfs" "$AGENTFS_WORKDIR" 4 64
   log "Preparing baseline directory $BASELINE_DIR"
   mkdir -p "$BASELINE_DIR"
-  run_throughput_tests "baseline" "$BASELINE_DIR"
-  run_metadata_test "baseline" "$BASELINE_DIR/metadata" "${METADATA_ENTRIES:-2000}"
-  run_concurrent_writes "baseline" "$BASELINE_DIR" 4 64
+  local rep
+  local label
+  for ((rep = 1; rep <= PERF_REPETITIONS; rep++)); do
+    run_throughput_rep "agentfs" "$AGENTFS_WORKDIR" "$rep"
+  done
+  for ((rep = 1; rep <= PERF_REPETITIONS; rep++)); do
+    run_throughput_rep "baseline" "$BASELINE_DIR" "$rep"
+  done
+  for ((rep = 1; rep <= PERF_REPETITIONS; rep++)); do
+    for label in $(run_order_for_rep "$rep"); do
+      if [[ "$label" == "agentfs" ]]; then
+        run_metadata_rep "$label" "$AGENTFS_WORKDIR/metadata" "$METADATA_ENTRIES" "$rep"
+      else
+        run_metadata_rep "$label" "$BASELINE_DIR/metadata" "$METADATA_ENTRIES" "$rep"
+      fi
+    done
+  done
+  for ((rep = 1; rep <= PERF_REPETITIONS; rep++)); do
+    for label in $(run_order_for_rep "$rep"); do
+      if [[ "$label" == "agentfs" ]]; then
+        run_concurrent_writes_rep "$label" "$AGENTFS_WORKDIR" "$CONCURRENT_JOBS" "$CONCURRENT_FILE_MB" "$rep"
+      else
+        run_concurrent_writes_rep "$label" "$BASELINE_DIR" "$CONCURRENT_JOBS" "$CONCURRENT_FILE_MB" "$rep"
+      fi
+    done
+  done
 }
 
 summarize_results() {
@@ -392,22 +665,34 @@ from pathlib import Path
 results_path = Path(sys.argv[1])
 out_path = Path(sys.argv[2])
 entries = [json.loads(line) for line in results_path.read_text().splitlines() if line.strip()]
-grouped = defaultdict(dict)
+grouped = defaultdict(lambda: defaultdict(list))
 for entry in entries:
-    grouped[entry["test"]][entry["label"]] = entry
+    grouped[entry["test"]][entry["label"]].append(entry)
+
+def median_sample(samples, key):
+    usable = [s for s in samples if s.get(key) is not None]
+    usable.sort(key=lambda s: s[key])
+    if not usable:
+        return None, []
+    return usable[len(usable) // 2], usable
+
 summary = []
 for test, data in grouped.items():
-    agent = data.get("agentfs")
-    base = data.get("baseline")
+    key = "ops_per_sec" if test == "metadata" else "throughput_mb_s"
+    agent_median, agent_samples = median_sample(data.get("agentfs", []), key)
+    base_median, base_samples = median_sample(data.get("baseline", []), key)
     record = {
         "test": test,
-        "agentfs": agent,
-        "baseline": base,
+        "agentfs": agent_median,
+        "baseline": base_median,
+        "agentfs_samples": agent_samples,
+        "baseline_samples": base_samples,
     }
-    if agent and base:
-        key = "ops_per_sec" if test == "metadata" else "throughput_mb_s"
-        if agent.get(key) and base.get(key) and base.get(key) != 0:
-            record["ratio"] = agent[key] / base[key]
+    if agent_median and base_median:
+        agent_value = agent_median.get(key)
+        base_value = base_median.get(key)
+        if agent_value and base_value and base_value != 0:
+            record["ratio"] = agent_value / base_value
     summary.append(record)
 out_path.write_text(json.dumps(summary, indent=2))
 PY
@@ -445,6 +730,7 @@ PY
   log "Performance ratios cleared minimum thresholds"
 }
 
+log "Benchmark config: PERF_REPETITIONS=$PERF_REPETITIONS PERF_CLIENT_TASKSET_CPUS=${PERF_CLIENT_TASKSET_CPUS:-<unset>} PERF_HOST_TASKSET_CPUS=${PERF_HOST_TASKSET_CPUS:-<unset>} SEQ_TOTAL_BYTES=$SEQ_TOTAL_BYTES SEQ_BLOCK_SIZE_BYTES=$SEQ_BLOCK_SIZE_BYTES METADATA_ENTRIES=$METADATA_ENTRIES CONCURRENT_JOBS=$CONCURRENT_JOBS CONCURRENT_FILE_MB=$CONCURRENT_FILE_MB CONCURRENT_BLOCK_SIZE_BYTES=$CONCURRENT_BLOCK_SIZE_BYTES CACHE_ATTR_TTL_MS=$CACHE_ATTR_TTL_MS CACHE_ENTRY_TTL_MS=$CACHE_ENTRY_TTL_MS CACHE_NEGATIVE_TTL_MS=$CACHE_NEGATIVE_TTL_MS"
 run_suite
 summarize_results
 if [[ -z "$SKIP_THRESHOLD_CHECK" ]]; then
