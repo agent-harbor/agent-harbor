@@ -563,9 +563,10 @@ extension AgentFsVolume: FSVolume.Operations {
             result.blockSize = 4096
             result.ioSize = 4096
 
-            // Estimate total space based on memory usage and configuration
-            // For AgentFS, we consider total space as memory limit + some spill space
-            let memoryLimit: UInt64 = 1024 * 1024 * 1024  // 1GB default, should come from config
+            // Estimate total space based on memory usage and configuration.
+            // 20GB matches the BumpAllocator capacity used for test filesystems
+            // and the value set by configure_backstore_xattr in fskit.rs.
+            let memoryLimit: UInt64 = 20 * 1024 * 1024 * 1024
             let totalBytes = max(memoryLimit, bytesInMemory + bytesSpilled + 100 * 1024 * 1024) // At least 100MB
             result.totalBlocks = totalBytes / 4096
             result.availableBlocks = (totalBytes - bytesInMemory - bytesSpilled) / 4096

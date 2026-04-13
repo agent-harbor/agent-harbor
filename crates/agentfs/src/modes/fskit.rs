@@ -425,9 +425,10 @@ pub(crate) mod fskit_impl {
         _device_path: &str,
     ) -> Result<(), AgentFsError> {
         // Use capacity mode: Rust creates a temp file internally.
-        // 2GB capacity — the backing file is sparse so actual disk usage is much less.
-        // The bump allocator never reclaims space, so we need generous headroom.
-        let capacity_bytes: u64 = 2 * 1024 * 1024 * 1024;
+        // 20GB capacity — the backing file is sparse so actual disk usage is much less.
+        // The bump allocator never reclaims space (append-only), so we need generous
+        // headroom to survive a full test suite run without ENOSPC.
+        let capacity_bytes: u64 = 20 * 1024 * 1024 * 1024;
         let json = format!(r#"{{"capacity":{},"block_size":4096}}"#, capacity_bytes);
         debug!(
             "Setting backstore xattr on {}: {}",
