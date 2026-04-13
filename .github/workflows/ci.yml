@@ -485,6 +485,14 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
 
+      - name: Install JS dependencies (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "yarn install --immutable"
+
+      - name: Install Playwright browsers (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "node ./node_modules/playwright/cli.js install chromium firefox"
+
       - name: Ensure just is available (DIY env)
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"

@@ -644,17 +644,24 @@ fn test_multiplexer_comprehensive_workflow(
         cwd: config.custom_cwd.as_deref(),
         env: None,
     };
+    let keep_alive_command = if config.name == "tmux" {
+        None
+    } else if cfg!(windows) {
+        Some(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()) + " /K")
+    } else {
+        Some("bash".to_string())
+    };
 
     let mut pane_id_opt = None;
     if config.test_split_pane {
-        // Use a long-running command (bash) so the pane stays alive for further testing
-        // Using echo would cause the pane to close immediately after the command completes
+        // Use a long-running shell when the multiplexer needs one to keep the
+        // pane alive. tmux already starts panes inside its configured shell.
         let pane_result = helper_split_pane(
             &**mux,
             &window_id,
             SplitDirection::Vertical,
             Some(50),
-            Some("bash"),
+            keep_alive_command.as_deref(),
             &cmd_opts,
         );
 
@@ -700,13 +707,13 @@ fn test_multiplexer_comprehensive_workflow(
 
         // Test 9: Split horizontally (if supported)
         if config.test_split_pane {
-            // Use bash so the pane stays alive
+            // Use the same long-running shell when one is needed.
             let pane_h_result = helper_split_pane(
                 &**mux,
                 &window_id,
                 SplitDirection::Horizontal,
                 None,
-                Some("bash"),
+                keep_alive_command.as_deref(),
                 &cmd_opts,
             );
 
@@ -1218,11 +1225,6 @@ mod tests {
         #[serial_test::file_serial]
         fn test_tmux_comprehensive() {
             skip_in_ci!("tmux comprehensive tests require TTY environment not available in CI");
-            if cfg!(windows) {
-                ci_skip_tracker::skip_void!(
-                    "tmux comprehensive PTY attach is not supported on Windows yet"
-                );
-            }
             let log_file =
                 init_tracing_with_file("tmux_comprehensive").expect("Failed to initialize tracing");
             let result = run_tmux_comprehensive_test();

@@ -57,6 +57,7 @@ tempfile = "3.0"
 thiserror = "1.0"
 tokio = { workspace = true, features = ["process", "io-util"] }
 tracing = { workspace = true }
+wait-timeout = { workspace = true }
 
 [dev-dependencies]
 anyhow = "1.0"

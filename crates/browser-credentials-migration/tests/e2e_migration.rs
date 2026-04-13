@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use browser_credentials_migration::chromium::ChromiumCookieStore;
@@ -121,7 +122,62 @@ fn find_node_command() -> Command {
     }
 }
 
+fn playwright_cli_path() -> PathBuf {
+    repo_root().join("node_modules").join("playwright").join("cli.js")
+}
+
+#[cfg(windows)]
+fn default_playwright_browsers_path() -> PathBuf {
+    repo_root().join(".windows-diy").join("playwright-browsers")
+}
+
+#[cfg(windows)]
+fn ensure_playwright_browser_environment() {
+    let browsers_path = default_playwright_browsers_path();
+    std::fs::create_dir_all(&browsers_path).expect("create Windows Playwright browser cache");
+    if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none() {
+        std::env::set_var("PLAYWRIGHT_BROWSERS_PATH", &browsers_path);
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_playwright_browser_environment() {}
+
+fn install_playwright_browser(browser: &str) -> bool {
+    let cli = playwright_cli_path();
+    if !cli.exists() {
+        eprintln!(
+            "Playwright CLI not found at {}. Run `yarn install --immutable` first.",
+            cli.display()
+        );
+        return false;
+    }
+
+    let output = find_node_command()
+        .arg(&cli)
+        .args(["install", browser])
+        .current_dir(repo_root())
+        .output();
+
+    match output {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            eprintln!(
+                "Failed to install Playwright browser {browser}.\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!("Failed to run Playwright installer for {browser}: {err}");
+            false
+        }
+    }
+}
+
 fn playwright_browser_is_launchable(browser: &str) -> bool {
+    ensure_playwright_browser_environment();
     let script = match browser {
         "chromium" => r#"const { chromium } = require('playwright');
 const fs = require('fs');
@@ -191,8 +247,17 @@ const path = require('path');
 }
 
 fn require_playwright_browser(browser: &str) {
+    static PLAYWRIGHT_INSTALL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    let _guard = PLAYWRIGHT_INSTALL_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("Playwright browser install mutex poisoned");
+
     if !playwright_browser_is_launchable(browser) {
-        skip_void!("Playwright browser executable is not installed");
+        if !install_playwright_browser(browser) || !playwright_browser_is_launchable(browser) {
+            skip_void!("Playwright browser executable is not installed");
+        }
     }
 }
 
@@ -432,9 +497,6 @@ const SUBPATH_COOKIE: &str = "path_scoped";
 
 #[test]
 fn chromium_to_chromium_migration() {
-    if cfg!(windows) {
-        skip_void!("Playwright browser bundles are not provisioned in the Windows DIY environment");
-    }
     require_playwright_browser("chromium");
     let server = CookieTestServer::start();
 
@@ -526,9 +588,6 @@ fn chromium_to_chromium_migration() {
 
 #[test]
 fn firefox_to_chromium_migration() {
-    if cfg!(windows) {
-        skip_void!("Playwright browser bundles are not provisioned in the Windows DIY environment");
-    }
     require_playwright_browser("firefox");
     require_playwright_browser("chromium");
     let server = CookieTestServer::start();
@@ -613,9 +672,6 @@ fn firefox_to_chromium_migration() {
 #[test]
 fn migrate_cookies_function_e2e() {
     // Test the high-level migrate_cookies() function end-to-end
-    if cfg!(windows) {
-        skip_void!("Playwright browser bundles are not provisioned in the Windows DIY environment");
-    }
     require_playwright_browser("chromium");
     let server = CookieTestServer::start();
 

@@ -1534,6 +1534,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vt100",
+ "wait-timeout",
  "which 7.0.3",
 ]
 
