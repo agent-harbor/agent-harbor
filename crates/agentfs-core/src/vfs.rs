@@ -3,17 +3,21 @@
 
 //! Virtual filesystem implementation for AgentFS Core
 
-use std::collections::{HashMap, HashSet};
+use ahash::AHashMap as HashMap;
+use std::collections::HashSet;
 use std::fs::OpenOptions as StdOpenOptions;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{FsError, FsResult};
 use crate::platform;
-use crate::storage::StorageBackend;
+use crate::storage::{PassthroughBackingHandle, StorageBackend};
 use crate::{
     Attributes, BackstoreInfo, BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode,
     FileTimes, FsConfig, FsStats, HandleId, LockKind, LockRange, OpenOptions, ShareMode,
@@ -248,7 +252,7 @@ impl PID {
 pub(crate) struct User {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
-    pub(crate) groups: Vec<u32>,
+    pub(crate) groups: Arc<[u32]>,
 }
 
 /// Path category for access control and policy enforcement
@@ -268,6 +272,7 @@ pub(crate) enum PathCategory {
 pub struct FsCore {
     config: FsConfig,
     storage: Arc<dyn StorageBackend>,
+    empty_content_id: Option<ContentId>,
     backstore: Option<Box<dyn Backstore>>, // Backstore for overlay operations
     lower_fs: Option<Box<dyn LowerFs>>,    // Lower filesystem provider for overlay
     overlay_visible_subdir: Option<PathBuf>,
@@ -275,8 +280,8 @@ pub struct FsCore {
     pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
     pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
     handles: Mutex<HashMap<HandleId, Handle>>,
-    next_node_id: Mutex<u64>,
-    next_handle_id: Mutex<u64>,
+    next_node_id: AtomicU64,
+    next_handle_id: AtomicU64,
     #[cfg(feature = "events")]
     next_subscription_id: Mutex<u64>,
     pub(crate) process_branches: Mutex<HashMap<u32, BranchId>>, // Process ID -> Branch ID mapping
@@ -313,6 +318,8 @@ impl FsCore {
                 *block_size,
             )?),
         };
+        let empty_content_id =
+            (!config.overlay.enabled).then(|| storage.allocate(&[])).transpose()?;
 
         // Initialize backstore for overlay operations or standalone backstore modes
         let backstore = if config.overlay.enabled
@@ -340,14 +347,15 @@ impl FsCore {
         let mut core = Self {
             config,
             storage,
+            empty_content_id,
             backstore,
             lower_fs,
             nodes: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(3),
-            next_handle_id: Mutex::new(1),
+            next_node_id: AtomicU64::new(3),
+            next_handle_id: AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()), // No processes initially bound
@@ -397,6 +405,9 @@ impl FsCore {
     /// ```
     #[cfg(test)]
     pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
+        let empty_content_id =
+            (!config.overlay.enabled).then(|| storage.allocate(&[])).transpose()?;
+
         // Initialize backstore for overlay operations or standalone backstore modes
         let backstore = if config.overlay.enabled
             || matches!(
@@ -423,14 +434,15 @@ impl FsCore {
         let mut core = Self {
             config,
             storage,
+            empty_content_id,
             backstore,
             lower_fs,
             nodes: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             branches: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: Mutex::new(3),
-            next_handle_id: Mutex::new(1),
+            next_node_id: AtomicU64::new(3),
+            next_handle_id: AtomicU64::new(1),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()),
@@ -566,17 +578,11 @@ impl FsCore {
     }
 
     fn allocate_node_id(&self) -> NodeId {
-        let mut next_id = self.next_node_id.lock().unwrap();
-        let id = NodeId(*next_id);
-        *next_id += 1;
-        id
+        NodeId(self.next_node_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn allocate_handle_id(&self) -> HandleId {
-        let mut next_id = self.next_handle_id.lock().unwrap();
-        let id = HandleId::new(*next_id);
-        *next_id += 1;
-        id
+        HandleId::new(self.next_handle_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn current_timestamp() -> i64 {
@@ -1059,16 +1065,19 @@ impl FsCore {
     /// Insert or update the POSIX identity for `pid`.
     /// Returns `true` if the pid was already registered.
     fn upsert_process_identity(&self, pid: u32, uid: u32, gid: u32, groups: &[u32]) -> bool {
-        let normalized_groups = Self::normalize_groups(gid, groups);
+        let normalized_groups = Arc::from(Self::normalize_groups(gid, groups).into_boxed_slice());
         let user = User {
             uid,
             gid,
-            groups: normalized_groups.clone(),
+            groups: Arc::clone(&normalized_groups),
         };
 
         let mut identities = self.process_identities.lock().unwrap();
         if let Some(existing) = identities.get_mut(&pid) {
-            if existing.uid != uid || existing.gid != gid || existing.groups != normalized_groups {
+            if existing.uid != uid
+                || existing.gid != gid
+                || existing.groups.as_ref() != normalized_groups.as_ref()
+            {
                 existing.uid = uid;
                 existing.gid = gid;
                 existing.groups = normalized_groups;
@@ -1320,27 +1329,37 @@ impl FsCore {
         let Some(user) = self.user_for_process(pid) else {
             return Err(FsError::AccessDenied);
         };
-        let branch_id = self.branch_for_process(pid);
-        let groups_hash = Self::groups_identity_hash(&user.groups);
+        let should_log = self.permissions_log_enabled()
+            && tracing::enabled!(target: "agentfs::permissions", tracing::Level::DEBUG);
+        let (branch_id, groups_hash) = if should_log {
+            (
+                Some(self.branch_for_process(pid)),
+                Some(Self::groups_identity_hash(user.groups.as_ref())),
+            )
+        } else {
+            (None, None)
+        };
         let nodes = self.nodes.lock().unwrap();
         let dir_node = nodes.get(&dir_id).ok_or(FsError::NotFound)?;
-        let mode_str = format!("{:#o}", dir_node.mode);
-        debug!(
-            target: "agentfs::permissions",
-            event = "ensure_search_permission",
-            pid = pid.as_u32(),
-            branch = %branch_id,
-            dir_id = dir_id.0,
-            mode = %mode_str,
-            dir_uid = dir_node.uid,
-            dir_gid = dir_node.gid,
-            node_ctime = dir_node.times.ctime,
-            node_ctime_nsec = dir_node.times.ctime_nsec,
-            user_uid = user.uid,
-            user_gid = user.gid,
-            user_groups = ?user.groups,
-            user_groups_hash = format_args!("{:016x}", groups_hash)
-        );
+        if let (Some(branch_id), Some(groups_hash)) = (branch_id, groups_hash) {
+            let mode_str = format!("{:#o}", dir_node.mode);
+            debug!(
+                target: "agentfs::permissions",
+                event = "ensure_search_permission",
+                pid = pid.as_u32(),
+                branch = %branch_id,
+                dir_id = dir_id.0,
+                mode = %mode_str,
+                dir_uid = dir_node.uid,
+                dir_gid = dir_node.gid,
+                node_ctime = dir_node.times.ctime,
+                node_ctime_nsec = dir_node.times.ctime_nsec,
+                user_uid = user.uid,
+                user_gid = user.gid,
+                user_groups = ?user.groups,
+                user_groups_hash = format_args!("{:016x}", groups_hash)
+            );
+        }
         if self.allowed_for_user(dir_node, &user, false, false, true) {
             Ok(())
         } else {
@@ -1706,6 +1725,77 @@ impl FsCore {
         Ok(())
     }
 
+    #[inline]
+    fn allocate_empty_content_id(&self) -> FsResult<ContentId> {
+        self.empty_content_id.map(Ok).unwrap_or_else(|| self.storage.allocate(&[]))
+    }
+
+    #[inline]
+    fn allocate_empty_stream_state(&self) -> FsResult<StreamState> {
+        Ok(StreamState::new(self.allocate_empty_content_id()?, 0))
+    }
+
+    #[inline]
+    fn write_stream_bytes(
+        &self,
+        stream: &mut StreamState,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        if self.is_content_shared(stream) {
+            if stream.size == 0 && offset == 0 && !data.is_empty() {
+                let new_content_id = self.storage.allocate(data)?;
+                stream.content_id = new_content_id;
+                stream.mark_dirty();
+                return Ok(data.len());
+            }
+            let new_content_id = self.storage.clone_cow(stream.content_id)?;
+            stream.content_id = new_content_id;
+        }
+        stream.mark_dirty();
+        self.storage.write(stream.content_id, offset, data)
+    }
+
+    fn attributes_from_node(node: &Node) -> Attributes {
+        let (len, is_dir, is_symlink) = match &node.kind {
+            NodeKind::File { streams } => {
+                let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
+                (size, false, false)
+            }
+            NodeKind::Directory { .. } => (0, true, false),
+            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+        };
+
+        let perm_bits = node.mode & 0o777;
+
+        Attributes {
+            len,
+            times: node.times,
+            uid: node.uid,
+            gid: node.gid,
+            is_dir,
+            is_symlink,
+            special_kind: node.special_kind.clone(),
+            nlink: node.nlink,
+            mode_user: FileMode {
+                read: (perm_bits & 0o400) != 0,
+                write: (perm_bits & 0o200) != 0,
+                exec: (perm_bits & 0o100) != 0,
+            },
+            mode_group: FileMode {
+                read: (perm_bits & 0o040) != 0,
+                write: (perm_bits & 0o020) != 0,
+                exec: (perm_bits & 0o010) != 0,
+            },
+            mode_other: FileMode {
+                read: (perm_bits & 0o004) != 0,
+                write: (perm_bits & 0o002) != 0,
+                exec: (perm_bits & 0o001) != 0,
+            },
+            mode_bits: node.mode,
+        }
+    }
+
     /// Create a new file node
     fn create_file_node(&self, content_id: ContentId) -> FsResult<NodeId> {
         let node_id = self.allocate_node_id();
@@ -1926,6 +2016,13 @@ impl FsCore {
         s
     }
 
+    fn internal_name_from_bytes(name_bytes: &[u8]) -> String {
+        match std::str::from_utf8(name_bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => Self::percent_encode_name(name_bytes),
+        }
+    }
+
     /// Create a child under a parent directory by parent node id and raw name bytes.
     /// Returns created node id.
     pub fn create_child_by_id(
@@ -1940,10 +2037,7 @@ impl FsCore {
         let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
 
         // Determine internal name used for map lookup
-        let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
-        };
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
 
         // Ensure parent is a directory and the child doesn't exist
         match &mut parent_node.kind {
@@ -1960,8 +2054,7 @@ impl FsCore {
         let new_node_id = match item_type {
             0 => {
                 // file
-                let content_id = self.storage.allocate(&[])?;
-                self.create_file_node(content_id)?
+                self.create_file_node(self.allocate_empty_content_id()?)?
             }
             1 => {
                 // directory
@@ -1986,6 +2079,735 @@ impl FsCore {
         Ok(new_node_id.0)
     }
 
+    /// Create a regular file under a parent directory identified by node id.
+    ///
+    /// This avoids re-resolving the parent path from the root when the caller
+    /// already holds the parent node id from a FUSE inode lookup.
+    pub fn create_file_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        path: &Path,
+        opts: &OpenOptions,
+        mode: u32,
+    ) -> FsResult<(HandleId, u64)> {
+        if !self.is_overlay_enabled() && !self.config.track_events && path.as_os_str().is_empty() {
+            let parent_id = NodeId(parent_id_u64);
+            let internal_name = Self::internal_name_from_bytes(name_bytes);
+            let rawname = std::str::from_utf8(name_bytes).err().map(|_| name_bytes.to_vec());
+            let user_opt = self.user_for_process(pid);
+            let (now_sec, now_nsec) = Self::current_time_components();
+            let file_node_id = self.allocate_node_id();
+
+            {
+                let mut nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                if let Some(user_ref) = user_opt.as_ref() {
+                    if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+
+                let children = match &mut parent_node.kind {
+                    NodeKind::Directory { children } => children,
+                    _ => return Err(FsError::NotADirectory),
+                };
+                if children.contains_key(&internal_name) {
+                    return Err(FsError::AlreadyExists);
+                }
+
+                let mut streams = HashMap::with_capacity(1);
+                streams.insert("".to_string(), self.allocate_empty_stream_state()?);
+
+                let mut node = Node {
+                    id: file_node_id,
+                    kind: NodeKind::File { streams },
+                    times: FileTimes {
+                        atime: now_sec,
+                        atime_nsec: now_nsec,
+                        mtime: now_sec,
+                        mtime_nsec: now_nsec,
+                        ctime: now_sec,
+                        ctime_nsec: now_nsec,
+                        birthtime: now_sec,
+                        birthtime_nsec: now_nsec,
+                    },
+                    mode: mode & 0o7777,
+                    uid: self.config.security.default_uid,
+                    gid: self.config.security.default_gid,
+                    special_kind: None,
+                    xattrs: HashMap::new(),
+                    acls: HashMap::new(),
+                    flags: 0,
+                    nlink: 1,
+                };
+                if let Some(user) = user_opt.as_ref() {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+                if let Some(rawname) = rawname {
+                    node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+                }
+
+                children.insert(internal_name, file_node_id);
+                parent_node.times.mtime = now_sec;
+                parent_node.times.mtime_nsec = now_nsec;
+                parent_node.times.ctime = now_sec;
+                parent_node.times.ctime_nsec = now_nsec;
+                nodes.insert(file_node_id, node);
+            }
+
+            let handle_id = self.allocate_handle_id();
+            let handle = Handle {
+                id: handle_id,
+                node_id: file_node_id,
+                path: self.handle_path_for_events(path),
+                kind: HandleType::File {
+                    options: opts.clone(),
+                    deleted: false,
+                },
+            };
+            self.handles.lock().unwrap().insert(handle_id, handle);
+            return Ok((handle_id, file_node_id.0));
+        }
+
+        let parent_id = NodeId(parent_id_u64);
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        if self.is_overlay_enabled() {
+            self.ensure_overlay_copy_up(pid, parent_path)?;
+        }
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    if children.contains_key(&internal_name) {
+                        return Err(FsError::AlreadyExists);
+                    }
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        }
+
+        let file_node_id = self.create_file_node(self.allocate_empty_content_id()?)?;
+        let user_opt = self.user_for_process(pid);
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&file_node_id) {
+                node.mode = mode & 0o7777;
+                if let Some(user) = user_opt.as_ref() {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+            }
+        }
+
+        self.link_child_into_parent(parent_id, &internal_name, file_node_id)?;
+
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            node_id: file_node_id,
+            path: self.handle_path_for_events(path),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+        self.handles.lock().unwrap().insert(handle_id, handle);
+        self.clear_whiteout(pid, path);
+
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok((handle_id, file_node_id.0))
+    }
+
+    /// Create a regular file under a parent directory without allocating a core file handle.
+    pub fn create_file_child_by_id_name_no_handle(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<(u64, Attributes)> {
+        if !self.is_overlay_enabled() && path.as_os_str().is_empty() {
+            let parent_id = NodeId(parent_id_u64);
+            let internal_name = Self::internal_name_from_bytes(name_bytes);
+            let rawname = std::str::from_utf8(name_bytes).err().map(|_| name_bytes.to_vec());
+            let user_opt = self.user_for_process(pid);
+            let (now_sec, now_nsec) = Self::current_time_components();
+            let file_node_id = self.allocate_node_id();
+
+            {
+                let mut nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                if let Some(user_ref) = user_opt.as_ref() {
+                    if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+
+                let children = match &mut parent_node.kind {
+                    NodeKind::Directory { children } => children,
+                    _ => return Err(FsError::NotADirectory),
+                };
+                if children.contains_key(&internal_name) {
+                    return Err(FsError::AlreadyExists);
+                }
+
+                let mut streams = HashMap::with_capacity(1);
+                streams.insert("".to_string(), self.allocate_empty_stream_state()?);
+
+                let mut node = Node {
+                    id: file_node_id,
+                    kind: NodeKind::File { streams },
+                    times: FileTimes {
+                        atime: now_sec,
+                        atime_nsec: now_nsec,
+                        mtime: now_sec,
+                        mtime_nsec: now_nsec,
+                        ctime: now_sec,
+                        ctime_nsec: now_nsec,
+                        birthtime: now_sec,
+                        birthtime_nsec: now_nsec,
+                    },
+                    mode: mode & 0o7777,
+                    uid: self.config.security.default_uid,
+                    gid: self.config.security.default_gid,
+                    special_kind: None,
+                    xattrs: HashMap::new(),
+                    acls: HashMap::new(),
+                    flags: 0,
+                    nlink: 1,
+                };
+                if let Some(user) = user_opt.as_ref() {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+                if let Some(rawname) = rawname {
+                    node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+                }
+                let attr = Self::attributes_from_node(&node);
+
+                children.insert(internal_name, file_node_id);
+                parent_node.times.mtime = now_sec;
+                parent_node.times.mtime_nsec = now_nsec;
+                parent_node.times.ctime = now_sec;
+                parent_node.times.ctime_nsec = now_nsec;
+                nodes.insert(file_node_id, node);
+                return Ok((file_node_id.0, attr));
+            }
+        }
+
+        let parent_id = NodeId(parent_id_u64);
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        if self.is_overlay_enabled() {
+            self.ensure_overlay_copy_up(pid, parent_path)?;
+        }
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    if children.contains_key(&internal_name) {
+                        return Err(FsError::AlreadyExists);
+                    }
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        }
+
+        let file_node_id = self.create_file_node(self.allocate_empty_content_id()?)?;
+        let user_opt = self.user_for_process(pid);
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&file_node_id) {
+                node.mode = mode & 0o7777;
+                if let Some(user) = user_opt.as_ref() {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+            }
+        }
+
+        self.link_child_into_parent(parent_id, &internal_name, file_node_id)?;
+        self.clear_whiteout(pid, path);
+
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        let attr = self.get_node_attributes(file_node_id)?;
+        Ok((file_node_id.0, attr))
+    }
+
+    /// Create a regular file under a parent directory when the caller has
+    /// already validated search/write permissions in the kernel.
+    pub fn create_file_child_by_id_name_no_handle_prevalidated(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+        let rawname = std::str::from_utf8(name_bytes).err().map(|_| name_bytes.to_vec());
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let file_node_id = self.allocate_node_id();
+
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+
+            let children = match &mut parent_node.kind {
+                NodeKind::Directory { children } => children,
+                _ => return Err(FsError::NotADirectory),
+            };
+            if children.contains_key(&internal_name) {
+                return Err(FsError::AlreadyExists);
+            }
+
+            let mut streams = HashMap::with_capacity(1);
+            streams.insert("".to_string(), self.allocate_empty_stream_state()?);
+
+            let mut node = Node {
+                id: file_node_id,
+                kind: NodeKind::File { streams },
+                times: FileTimes {
+                    atime: now_sec,
+                    atime_nsec: now_nsec,
+                    mtime: now_sec,
+                    mtime_nsec: now_nsec,
+                    ctime: now_sec,
+                    ctime_nsec: now_nsec,
+                    birthtime: now_sec,
+                    birthtime_nsec: now_nsec,
+                },
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 1,
+            };
+            if let Some(rawname) = rawname {
+                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+            }
+            let attr = Self::attributes_from_node(&node);
+
+            children.insert(internal_name, file_node_id);
+            parent_node.times.mtime = now_sec;
+            parent_node.times.mtime_nsec = now_nsec;
+            parent_node.times.ctime = now_sec;
+            parent_node.times.ctime_nsec = now_nsec;
+            nodes.insert(file_node_id, node);
+            Ok((file_node_id.0, attr))
+        }
+    }
+
+    /// Create a regular file under a parent directory for immediate writable passthrough use.
+    ///
+    /// Unlike the generic no-handle create path, this eagerly allocates a unique empty backing
+    /// file so the caller can hand an already-materialized fd directly to the kernel passthrough
+    /// API without a second stream materialization pass.
+    pub fn create_passthrough_file_child_by_id_name_no_handle_prevalidated(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> FsResult<(u64, Attributes, PassthroughBackingHandle)> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+        let rawname = std::str::from_utf8(name_bytes).err().map(|_| name_bytes.to_vec());
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let file_node_id = self.allocate_node_id();
+
+        let (content_id, attr) = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+
+            let children = match &mut parent_node.kind {
+                NodeKind::Directory { children } => children,
+                _ => return Err(FsError::NotADirectory),
+            };
+            if children.contains_key(&internal_name) {
+                return Err(FsError::AlreadyExists);
+            }
+
+            let content_id = self.storage.allocate(&[])?;
+            let mut streams = HashMap::with_capacity(1);
+            streams.insert("".to_string(), StreamState::new(content_id, 0));
+
+            let mut node = Node {
+                id: file_node_id,
+                kind: NodeKind::File { streams },
+                times: FileTimes {
+                    atime: now_sec,
+                    atime_nsec: now_nsec,
+                    mtime: now_sec,
+                    mtime_nsec: now_nsec,
+                    ctime: now_sec,
+                    ctime_nsec: now_nsec,
+                    birthtime: now_sec,
+                    birthtime_nsec: now_nsec,
+                },
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 1,
+            };
+            if let Some(rawname) = rawname {
+                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+            }
+            let attr = Self::attributes_from_node(&node);
+
+            children.insert(internal_name, file_node_id);
+            parent_node.times.mtime = now_sec;
+            parent_node.times.mtime_nsec = now_nsec;
+            parent_node.times.ctime = now_sec;
+            parent_node.times.ctime_nsec = now_nsec;
+            nodes.insert(file_node_id, node);
+
+            (content_id, attr)
+        };
+
+        let backing_handle =
+            self.storage.open_backing_file_for_passthrough(content_id, true, false)?;
+
+        Ok((file_node_id.0, attr, backing_handle))
+    }
+
+    /// Create a directory under a parent directory identified by node id.
+    ///
+    /// This avoids re-resolving the parent path from the root when the caller
+    /// already holds the parent node id from a FUSE inode lookup.
+    pub fn mkdir_child_by_id_name_with_attr(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<(u64, Attributes)> {
+        if !self.is_overlay_enabled() && path.as_os_str().is_empty() {
+            let parent_id = NodeId(parent_id_u64);
+            let internal_name = Self::internal_name_from_bytes(name_bytes);
+            let rawname = std::str::from_utf8(name_bytes).err().map(|_| name_bytes.to_vec());
+            let user_opt = self.user_for_process(pid);
+            let (now_sec, now_nsec) = Self::current_time_components();
+            let dir_node_id = self.allocate_node_id();
+
+            let attr = {
+                let mut nodes = self.nodes.lock().unwrap();
+                let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+                if let Some(user_ref) = user_opt.as_ref() {
+                    if !self.allowed_for_user(parent_node, user_ref, false, true, true) {
+                        return Err(FsError::AccessDenied);
+                    }
+                }
+
+                let children = match &mut parent_node.kind {
+                    NodeKind::Directory { children } => children,
+                    _ => return Err(FsError::NotADirectory),
+                };
+                if children.contains_key(&internal_name) {
+                    return Err(FsError::AlreadyExists);
+                }
+
+                let mut node = Node {
+                    id: dir_node_id,
+                    kind: NodeKind::Directory {
+                        children: HashMap::new(),
+                    },
+                    times: FileTimes {
+                        atime: now_sec,
+                        atime_nsec: now_nsec,
+                        mtime: now_sec,
+                        mtime_nsec: now_nsec,
+                        ctime: now_sec,
+                        ctime_nsec: now_nsec,
+                        birthtime: now_sec,
+                        birthtime_nsec: now_nsec,
+                    },
+                    mode: mode & 0o7777,
+                    uid: self.config.security.default_uid,
+                    gid: self.config.security.default_gid,
+                    special_kind: None,
+                    xattrs: HashMap::new(),
+                    acls: HashMap::new(),
+                    flags: 0,
+                    nlink: 2,
+                };
+                if let Some(user) = user_opt.as_ref() {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+                if let Some(rawname) = rawname {
+                    node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+                }
+                let attr = Self::attributes_from_node(&node);
+
+                children.insert(internal_name, dir_node_id);
+                parent_node.times.mtime = now_sec;
+                parent_node.times.mtime_nsec = now_nsec;
+                parent_node.times.ctime = now_sec;
+                parent_node.times.ctime_nsec = now_nsec;
+                nodes.insert(dir_node_id, node);
+                attr
+            };
+
+            return Ok((dir_node_id.0, attr));
+        }
+
+        let parent_id = NodeId(parent_id_u64);
+        let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        if self.is_overlay_enabled() {
+            self.ensure_overlay_copy_up(pid, parent_path)?;
+        }
+        self.ensure_parent_dir_allows_creation(pid, parent_id)?;
+
+        {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    if children.contains_key(&internal_name) {
+                        return Err(FsError::AlreadyExists);
+                    }
+                }
+                _ => return Err(FsError::NotADirectory),
+            }
+        }
+
+        let dir_node_id = self.create_directory_node()?;
+        let user_opt = self.user_for_process(pid);
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&dir_node_id) {
+                node.mode = mode & 0o7777;
+                if let Some(user) = user_opt.as_ref() {
+                    node.uid = user.uid;
+                    node.gid = user.gid;
+                }
+            }
+        }
+
+        self.link_child_into_parent(parent_id, &internal_name, dir_node_id)?;
+
+        #[cfg(feature = "events")]
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        let node_id = dir_node_id.0;
+        let attr = self.get_node_attributes(NodeId(node_id))?;
+        Ok((node_id, attr))
+    }
+
+    /// Create a directory under a parent when the caller has already validated
+    /// search/write permissions in the kernel.
+    pub fn mkdir_child_by_id_name_with_attr_prevalidated(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+        let rawname = std::str::from_utf8(name_bytes).err().map(|_| name_bytes.to_vec());
+        let (now_sec, now_nsec) = Self::current_time_components();
+        let dir_node_id = self.allocate_node_id();
+
+        let attr = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+
+            let children = match &mut parent_node.kind {
+                NodeKind::Directory { children } => children,
+                _ => return Err(FsError::NotADirectory),
+            };
+            if children.contains_key(&internal_name) {
+                return Err(FsError::AlreadyExists);
+            }
+
+            let mut node = Node {
+                id: dir_node_id,
+                kind: NodeKind::Directory {
+                    children: HashMap::new(),
+                },
+                times: FileTimes {
+                    atime: now_sec,
+                    atime_nsec: now_nsec,
+                    mtime: now_sec,
+                    mtime_nsec: now_nsec,
+                    ctime: now_sec,
+                    ctime_nsec: now_nsec,
+                    birthtime: now_sec,
+                    birthtime_nsec: now_nsec,
+                },
+                mode: mode & 0o7777,
+                uid,
+                gid,
+                special_kind: None,
+                xattrs: HashMap::new(),
+                acls: HashMap::new(),
+                flags: 0,
+                nlink: 2,
+            };
+            if let Some(rawname) = rawname {
+                node.xattrs.insert("user.agentfs.rawname".to_string(), rawname);
+            }
+            let attr = Self::attributes_from_node(&node);
+
+            children.insert(internal_name, dir_node_id);
+            parent_node.times.mtime = now_sec;
+            parent_node.times.mtime_nsec = now_nsec;
+            parent_node.times.ctime = now_sec;
+            parent_node.times.ctime_nsec = now_nsec;
+            nodes.insert(dir_node_id, node);
+            attr
+        };
+
+        Ok((dir_node_id.0, attr))
+    }
+
+    pub fn mkdir_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+        path: &Path,
+        mode: u32,
+    ) -> FsResult<u64> {
+        self.mkdir_child_by_id_name_with_attr(pid, parent_id_u64, name_bytes, path, mode)
+            .map(|(node_id, _)| node_id)
+    }
+
+    /// Unlink a non-directory child under a known parent without resolving a full path.
+    pub fn unlink_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<()> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        let (node_id, node) = {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            let child_id = match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    children.get(&internal_name).copied().ok_or(FsError::NotFound)?
+                }
+                _ => return Err(FsError::NotADirectory),
+            };
+            let node = nodes.get(&child_id).cloned().ok_or(FsError::NotFound)?;
+            (child_id, node)
+        };
+
+        if let NodeKind::Directory { .. } = &node.kind {
+            return Err(FsError::IsADirectory);
+        }
+        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+
+        let mut handles = self.handles.lock().unwrap();
+        let has_open_handles = handles.values().any(|h| h.node_id == node_id);
+        let remaining_links = self.decrement_link_count(node_id);
+
+        if has_open_handles {
+            for handle in handles.values_mut() {
+                if handle.node_id == node_id {
+                    if let HandleType::File { deleted, .. } = &mut handle.kind {
+                        *deleted = true;
+                    }
+                }
+            }
+        }
+        drop(handles);
+
+        let (sec, nsec) = FsCore::current_time_components();
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            if let Some(node) = nodes.get_mut(&node_id) {
+                node.times.ctime = sec;
+                node.times.ctime_nsec = nsec;
+            }
+            if remaining_links == 0 && !has_open_handles {
+                nodes.remove(&node_id);
+            }
+        }
+
+        self.unlink_child_from_parent(parent_id, &internal_name);
+        Ok(())
+    }
+
+    /// Remove an empty directory child under a known parent without resolving a full path.
+    pub fn rmdir_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<()> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        let (node_id, node) = {
+            let nodes = self.nodes.lock().unwrap();
+            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            let child_id = match &parent_node.kind {
+                NodeKind::Directory { children } => {
+                    children.get(&internal_name).copied().ok_or(FsError::NotFound)?
+                }
+                _ => return Err(FsError::NotADirectory),
+            };
+            let node = nodes.get(&child_id).cloned().ok_or(FsError::NotFound)?;
+            (child_id, node)
+        };
+
+        match &node.kind {
+            NodeKind::Directory { children } => {
+                if !children.is_empty() {
+                    return Err(FsError::DirectoryNotEmpty);
+                }
+            }
+            _ => return Err(FsError::NotADirectory),
+        }
+
+        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.unlink_child_from_parent(parent_id, &internal_name);
+        self.nodes.lock().unwrap().remove(&node_id);
+        Ok(())
+    }
+
     /// Get attributes of a child under a parent directory by raw name bytes
     pub fn getattr_child_by_id_name(
         &self,
@@ -1993,10 +2815,7 @@ impl FsCore {
         name_bytes: &[u8],
     ) -> FsResult<Attributes> {
         let parent_id = NodeId(parent_id_u64);
-        let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
-        };
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
 
         let nodes = self.nodes.lock().unwrap();
         let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
@@ -2017,10 +2836,7 @@ impl FsCore {
         name_bytes: &[u8],
     ) -> FsResult<u64> {
         let parent_id = NodeId(parent_id_u64);
-        let internal_name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => Self::percent_encode_name(name_bytes),
-        };
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
 
         let nodes = self.nodes.lock().unwrap();
         let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
@@ -2031,6 +2847,72 @@ impl FsCore {
             _ => return Err(FsError::NotADirectory),
         };
         Ok(child_id.0)
+    }
+
+    /// Lookup a child by parent node id and raw name bytes, enforcing directory search permissions.
+    /// Returns the child's node id and attributes.
+    pub fn lookup_child_by_id_name(
+        &self,
+        pid: &PID,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+        self.ensure_search_permission(pid, parent_id)?;
+
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let child_id = match &parent.kind {
+            NodeKind::Directory { children } => {
+                children.get(&internal_name).ok_or(FsError::NotFound).copied()?
+            }
+            _ => return Err(FsError::NotADirectory),
+        };
+        let child = nodes.get(&child_id).ok_or(FsError::NotFound)?;
+        Ok((child_id.0, Self::attributes_from_node(child)))
+    }
+
+    /// Lookup a child under a known parent when search permission has already
+    /// been validated in the kernel.
+    pub fn lookup_child_by_id_name_prevalidated(
+        &self,
+        parent_id_u64: u64,
+        name_bytes: &[u8],
+    ) -> FsResult<(u64, Attributes)> {
+        let parent_id = NodeId(parent_id_u64);
+        let internal_name = Self::internal_name_from_bytes(name_bytes);
+
+        let nodes = self.nodes.lock().unwrap();
+        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let child_id = match &parent.kind {
+            NodeKind::Directory { children } => {
+                children.get(&internal_name).ok_or(FsError::NotFound).copied()?
+            }
+            _ => return Err(FsError::NotADirectory),
+        };
+        let child = nodes.get(&child_id).ok_or(FsError::NotFound)?;
+        Ok((child_id.0, Self::attributes_from_node(child)))
+    }
+
+    /// Get attributes for a node id without path resolution.
+    pub fn getattr_by_id(&self, node_id_u64: u64) -> FsResult<Attributes> {
+        self.get_node_attributes(NodeId(node_id_u64))
+    }
+
+    /// Get an extended attribute for a node id without path resolution.
+    pub fn xattr_get_by_id(&self, node_id_u64: u64, name: &str) -> FsResult<Vec<u8>> {
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&NodeId(node_id_u64)).ok_or(FsError::NotFound)?;
+        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+    }
+
+    /// List extended attributes for a node id without path resolution.
+    pub fn xattr_list_by_id(&self, node_id_u64: u64) -> FsResult<Vec<String>> {
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&NodeId(node_id_u64)).ok_or(FsError::NotFound)?;
+        Ok(node.xattrs.keys().cloned().collect())
     }
 
     /// Clone a node for copy-on-write (creates a new node with the same content)
@@ -2193,19 +3075,6 @@ impl FsCore {
         let nodes = self.nodes.lock().unwrap();
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
-        let (len, is_dir, is_symlink) = match &node.kind {
-            NodeKind::File { streams } => {
-                // Size is the size of the unnamed stream (default data stream)
-                let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
-                (size, false, false)
-            }
-            NodeKind::Directory { .. } => (0, true, false),
-            NodeKind::Symlink { target } => (target.len() as u64, false, true),
-        };
-
-        // Extract permission bits from mode (ignore file type bits in high bits)
-        let perm_bits = node.mode & 0o777;
-
         if let Some(kind) = &node.special_kind {
             debug!(
                 target: "agentfs::core.attr",
@@ -2215,32 +3084,7 @@ impl FsCore {
             );
         }
 
-        Ok(Attributes {
-            len,
-            times: node.times,
-            uid: node.uid,
-            gid: node.gid,
-            is_dir,
-            is_symlink,
-            special_kind: node.special_kind.clone(),
-            nlink: node.nlink,
-            mode_user: FileMode {
-                read: (perm_bits & 0o400) != 0,
-                write: (perm_bits & 0o200) != 0,
-                exec: (perm_bits & 0o100) != 0,
-            },
-            mode_group: FileMode {
-                read: (perm_bits & 0o040) != 0,
-                write: (perm_bits & 0o020) != 0,
-                exec: (perm_bits & 0o010) != 0,
-            },
-            mode_other: FileMode {
-                read: (perm_bits & 0o004) != 0,
-                write: (perm_bits & 0o002) != 0,
-                exec: (perm_bits & 0o001) != 0,
-            },
-            mode_bits: node.mode,
-        })
+        Ok(Self::attributes_from_node(node))
     }
 
     // Snapshot operations
@@ -3545,6 +4389,27 @@ impl FsCore {
         }
     }
 
+    #[cfg(feature = "events")]
+    fn emit_event_lazy<F>(&self, make_event: F)
+    where
+        F: FnOnce() -> EventKind,
+    {
+        if !self.config.track_events {
+            return;
+        }
+        self.emit_event(make_event());
+    }
+
+    fn handle_path_for_events(&self, path: &Path) -> PathBuf {
+        #[cfg(feature = "events")]
+        if self.config.track_events {
+            return path.to_path_buf();
+        }
+
+        let _ = path;
+        PathBuf::new()
+    }
+
     fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
@@ -3731,7 +4596,9 @@ impl FsCore {
         let parent_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
 
         // Copy-up parent directory from lower layer if needed
-        self.ensure_overlay_copy_up(pid, parent_path)?;
+        if self.is_overlay_enabled() {
+            self.ensure_overlay_copy_up(pid, parent_path)?;
+        }
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
@@ -3753,8 +4620,7 @@ impl FsCore {
         drop(nodes);
 
         // Allocate content for the file
-        let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
+        let file_node_id = self.create_file_node(self.allocate_empty_content_id()?)?;
 
         self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
 
@@ -3772,7 +4638,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             node_id: file_node_id,
-            path: path.to_path_buf(),
+            path: self.handle_path_for_events(path),
             kind: HandleType::File {
                 options: opts.clone(),
                 deleted: false,
@@ -3785,9 +4651,10 @@ impl FsCore {
         self.clear_whiteout(pid, path);
 
         // Emit event
-        let path_str = path.to_string_lossy().to_string();
         #[cfg(feature = "events")]
-        self.emit_event(EventKind::Created { path: path_str });
+        self.emit_event_lazy(|| EventKind::Created {
+            path: path.to_string_lossy().to_string(),
+        });
 
         Ok(handle_id)
     }
@@ -3830,8 +4697,7 @@ impl FsCore {
         drop(nodes);
 
         // Allocate content for the file
-        let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
+        let file_node_id = self.create_file_node(self.allocate_empty_content_id()?)?;
 
         self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
 
@@ -3890,55 +4756,70 @@ impl FsCore {
         }
     }
 
+    fn open_node_with_options(
+        &self,
+        pid: &PID,
+        node_id: NodeId,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        if self.config.security.enforce_posix_permissions {
+            let Some(user) = self.user_for_process(pid) else {
+                return Err(FsError::AccessDenied);
+            };
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
+            self.log_permission_event(
+                "open",
+                Some(path),
+                node,
+                &user,
+                opts.read,
+                opts.write,
+                false,
+                None,
+                None,
+                None,
+                allow,
+            );
+            if !allow {
+                return Err(FsError::AccessDenied);
+            }
+        }
+
+        if self.share_mode_conflicts(node_id, opts) {
+            return Err(FsError::AccessDenied);
+        }
+
+        let handle_id = self.allocate_handle_id();
+        let handle = Handle {
+            id: handle_id,
+            node_id,
+            path: self.handle_path_for_events(path),
+            kind: HandleType::File {
+                options: opts.clone(),
+                deleted: false,
+            },
+        };
+
+        self.handles.lock().unwrap().insert(handle_id, handle);
+        Ok(handle_id)
+    }
+
+    pub fn open_by_node_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        path: &Path,
+        opts: &OpenOptions,
+    ) -> FsResult<HandleId> {
+        self.open_node_with_options(pid, NodeId(node_id_u64), path, opts)
+    }
+
     pub fn open(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
         match self.resolve_path(pid, path) {
-            Ok((node_id, _)) => {
-                // Permission check
-                if self.config.security.enforce_posix_permissions {
-                    let Some(user) = self.user_for_process(pid) else {
-                        return Err(FsError::AccessDenied);
-                    };
-                    let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
-                    self.log_permission_event(
-                        "open",
-                        Some(path),
-                        node,
-                        &user,
-                        opts.read,
-                        opts.write,
-                        false,
-                        None,
-                        None,
-                        None,
-                        allow,
-                    );
-                    if !allow {
-                        return Err(FsError::AccessDenied);
-                    }
-                }
-
-                // Check share mode conflicts with existing handles
-                if self.share_mode_conflicts(node_id, opts) {
-                    return Err(FsError::AccessDenied);
-                }
-
-                // Create handle
-                let handle_id = self.allocate_handle_id();
-                let handle = Handle {
-                    id: handle_id,
-                    node_id,
-                    path: path.to_path_buf(),
-                    kind: HandleType::File {
-                        options: opts.clone(),
-                        deleted: false,
-                    },
-                };
-
-                self.handles.lock().unwrap().insert(handle_id, handle);
-                Ok(handle_id)
-            }
+            Ok((node_id, _)) => self.open_node_with_options(pid, node_id, path, opts),
             Err(FsError::NotFound) => {
                 // No upper entry — check lower filesystem in overlay mode.
                 if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
@@ -3969,53 +4850,7 @@ impl FsCore {
     ) -> FsResult<HandleId> {
         let user_opt = self.user_for_process(pid);
         match self.resolve_path_impl(branch, path, user_opt.clone()) {
-            Ok((node_id, _)) => {
-                // Permission check
-                if self.config.security.enforce_posix_permissions {
-                    let Some(user) = user_opt else {
-                        return Err(FsError::AccessDenied);
-                    };
-                    let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                    let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
-                    self.log_permission_event(
-                        "open",
-                        Some(path),
-                        node,
-                        &user,
-                        opts.read,
-                        opts.write,
-                        false,
-                        None,
-                        None,
-                        None,
-                        allow,
-                    );
-                    if !allow {
-                        return Err(FsError::AccessDenied);
-                    }
-                }
-
-                // Check share mode conflicts with existing handles
-                if self.share_mode_conflicts(node_id, opts) {
-                    return Err(FsError::AccessDenied);
-                }
-
-                // Create handle
-                let handle_id = self.allocate_handle_id();
-                let handle = Handle {
-                    id: handle_id,
-                    node_id,
-                    path: path.to_path_buf(),
-                    kind: HandleType::File {
-                        options: opts.clone(),
-                        deleted: false,
-                    },
-                };
-
-                self.handles.lock().unwrap().insert(handle_id, handle);
-                Ok(handle_id)
-            }
+            Ok((node_id, _)) => self.open_node_with_options(pid, node_id, path, opts),
             Err(FsError::NotFound) => Err(FsError::NotFound),
             Err(e) => Err(e),
         }
@@ -4044,7 +4879,7 @@ impl FsCore {
         if self.permissions_log_enabled() {
             let node_mode = format!("{:o}", node.mode);
             let branch_id = self.branch_for_process(pid);
-            let groups_hash = Self::groups_identity_hash(&user.groups);
+            let groups_hash = Self::groups_identity_hash(user.groups.as_ref());
             debug!(
                 target: "agentfs::permissions",
                 context = "check_path_access",
@@ -4714,31 +5549,23 @@ impl FsCore {
         let _branches = self.branches.lock().unwrap();
         let _branch = _branches.get(&current_branch_id).ok_or(FsError::NotFound)?;
 
-        let content_to_write = {
+        let written = {
             let mut nodes = self.nodes.lock().unwrap();
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
 
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
-
-                    if self.is_content_shared(entry) {
-                        let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
-                        entry.content_id = new_content_id;
+                    if !streams.contains_key(&stream_name) {
+                        let empty_stream = self.allocate_empty_stream_state()?;
+                        streams.insert(stream_name.clone(), empty_stream);
                     }
-                    entry.mark_dirty();
-
-                    entry.content_id
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
+                    self.write_stream_bytes(entry, offset, data)?
                 }
                 NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
                 NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
             }
         };
-
-        let written = self.storage.write(content_to_write, offset, data)?;
 
         {
             let mut nodes = self.nodes.lock().unwrap();
@@ -4773,6 +5600,100 @@ impl FsCore {
         let _ = &handle_path;
 
         Ok(written)
+    }
+
+    /// Fast-path write for the unnamed/default stream when caller already resolved `node_id`.
+    pub fn write_default_stream_by_node_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        let node_id = NodeId(node_id_u64);
+        let mut user = None;
+
+        let written = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    if !streams.contains_key("") {
+                        let empty_stream = self.allocate_empty_stream_state()?;
+                        streams.insert("".to_string(), empty_stream);
+                    }
+                    let stream = streams.get_mut("").ok_or(FsError::NotFound)?;
+                    let written = self.write_stream_bytes(stream, offset, data)?;
+                    let new_size = std::cmp::max(stream.size, offset + written as u64);
+                    stream.size = new_size;
+
+                    let (sec, nsec) = Self::current_time_components();
+                    node.times.mtime = sec;
+                    node.times.mtime_nsec = nsec;
+                    node.times.ctime = sec;
+                    node.times.ctime_nsec = nsec;
+                    if (node.mode & (platform::S_ISUID | platform::S_ISGID)) != 0 {
+                        if user.is_none() {
+                            user = self.user_for_process(pid);
+                        }
+                        if let Some(user_ref) = user.as_ref() {
+                            Self::clear_setid_bits_after_unprivileged_write(node, user_ref);
+                        }
+                    }
+                    written
+                }
+                NodeKind::Directory { .. } => return Err(FsError::IsADirectory),
+                NodeKind::Symlink { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        #[cfg(feature = "events")]
+        if written > 0 {
+            if let Some(path) = self.path_for_node(pid, node_id) {
+                self.emit_event(EventKind::Modified {
+                    path: path.to_string_lossy().to_string(),
+                });
+            }
+        }
+
+        Ok(written)
+    }
+
+    /// Fast-path write for callers that already validated permissions and do not
+    /// require event emission.
+    pub fn write_default_stream_by_node_id_prevalidated(
+        &self,
+        node_id_u64: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> FsResult<usize> {
+        let node_id = NodeId(node_id_u64);
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                if !streams.contains_key("") {
+                    let empty_stream = self.allocate_empty_stream_state()?;
+                    streams.insert("".to_string(), empty_stream);
+                }
+                let stream = streams.get_mut("").ok_or(FsError::NotFound)?;
+                let written = self.write_stream_bytes(stream, offset, data)?;
+                let new_size = std::cmp::max(stream.size, offset + written as u64);
+                stream.size = new_size;
+
+                let (sec, nsec) = Self::current_time_components();
+                node.times.mtime = sec;
+                node.times.mtime_nsec = nsec;
+                node.times.ctime = sec;
+                node.times.ctime_nsec = nsec;
+                Ok(written)
+            }
+            NodeKind::Directory { .. } => Err(FsError::IsADirectory),
+            NodeKind::Symlink { .. } => Err(FsError::InvalidArgument),
+        }
     }
 
     pub fn fallocate(
@@ -4823,10 +5744,11 @@ impl FsCore {
             let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
-                    let entry = streams.entry(stream_name.clone()).or_insert_with(|| {
-                        let new_content_id = self.storage.allocate(&[]).unwrap();
-                        StreamState::new(new_content_id, 0)
-                    });
+                    if !streams.contains_key(&stream_name) {
+                        let empty_stream = self.allocate_empty_stream_state()?;
+                        streams.insert(stream_name.clone(), empty_stream);
+                    }
+                    let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
                     if self.is_content_shared(entry) {
                         let new_content_id = self.storage.clone_cow(entry.content_id).unwrap();
                         entry.content_id = new_content_id;
@@ -5065,9 +5987,70 @@ impl FsCore {
         self.storage.sync(content_id, data_only)
     }
 
+    /// Sync the default stream for a file when caller already resolved `node_id`.
+    pub fn fsync_default_stream_by_node_id(
+        &self,
+        pid: &PID,
+        node_id_u64: u64,
+        data_only: bool,
+    ) -> FsResult<()> {
+        let node_id = NodeId(node_id_u64);
+        let user = if self.config.security.enforce_posix_permissions {
+            self.user_for_process(pid)
+        } else {
+            None
+        };
+
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+            if let Some(user_ref) = &user {
+                if !self.allowed_for_user(node, user_ref, false, true, false) {
+                    return Err(FsError::AccessDenied);
+                }
+            }
+
+            match &node.kind {
+                NodeKind::File { streams } => {
+                    streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        self.storage.sync(content_id, data_only)
+    }
+
+    /// Sync the default stream for callers that already validated permissions.
+    pub fn fsync_default_stream_by_node_id_prevalidated(
+        &self,
+        node_id_u64: u64,
+        data_only: bool,
+    ) -> FsResult<()> {
+        let node_id = NodeId(node_id_u64);
+
+        let content_id = {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+
+            match &node.kind {
+                NodeKind::File { streams } => {
+                    streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        self.storage.sync(content_id, data_only)
+    }
+
     /// Check if a stream is currently shared (clean) and requires CoW before writing.
     fn is_content_shared(&self, stream: &StreamState) -> bool {
         stream.is_clean()
+            || self
+                .empty_content_id
+                .is_some_and(|content_id| stream.content_id == content_id && stream.size == 0)
     }
 
     /// Check if two lock ranges overlap
@@ -5198,26 +6181,107 @@ impl FsCore {
         Ok((node_id, stream_name, content_id))
     }
 
+    fn node_stream_content_id(&self, node_id: NodeId, stream_name: &str) -> FsResult<ContentId> {
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        match &node.kind {
+            NodeKind::File { streams } => streams
+                .get(stream_name)
+                .map(|stream| stream.content_id)
+                .ok_or(FsError::NotFound),
+            _ => Err(FsError::InvalidArgument),
+        }
+    }
+
+    fn prepare_passthrough_stream_content(
+        &self,
+        node_id: NodeId,
+        stream_name: &str,
+        write_intent: bool,
+    ) -> FsResult<ContentId> {
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        match &mut node.kind {
+            NodeKind::File { streams } => {
+                let stream = streams.get_mut(stream_name).ok_or(FsError::NotFound)?;
+                if write_intent && self.is_content_shared(stream) {
+                    let new_content_id = if stream.size == 0 {
+                        self.storage.allocate(&[])?
+                    } else {
+                        self.storage.clone_cow(stream.content_id)?
+                    };
+                    stream.content_id = new_content_id;
+                    stream.mark_dirty();
+                }
+                Ok(stream.content_id)
+            }
+            _ => Err(FsError::InvalidArgument),
+        }
+    }
+
     /// Returns the filesystem path backing the default stream for a file handle, if any.
     pub fn handle_backing_path(&self, handle_id: HandleId) -> Option<PathBuf> {
         let (_, _, content_id) = self.handle_stream_info(handle_id).ok()?;
         self.storage.get_content_path(content_id)
     }
 
-    /// Refresh the stored length metadata for a file handle from the backing storage.
-    pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
+    /// Open a backing file handle suitable for kernel passthrough.
+    pub fn open_passthrough_backing_file(
+        &self,
+        handle_id: HandleId,
+        options: &OpenOptions,
+    ) -> FsResult<PassthroughBackingHandle> {
+        let write_intent = options.write || options.append || options.truncate;
         let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
-        let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
-        let metadata = fs::metadata(&path)?;
-        let len = metadata.len();
+        let content_id = if write_intent {
+            self.prepare_passthrough_stream_content(node_id, &stream_name, true)?
+        } else {
+            content_id
+        };
+        self.storage
+            .open_backing_file_for_passthrough(content_id, write_intent, options.append)
+    }
 
+    /// Open a backing file handle for a known node/stream pair without requiring a core handle.
+    pub fn open_passthrough_backing_file_for_node_stream(
+        &self,
+        node_id_u64: u64,
+        stream_name: &str,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<PassthroughBackingHandle> {
+        let content_id = self.prepare_passthrough_stream_content(
+            NodeId(node_id_u64),
+            stream_name,
+            write_intent,
+        )?;
+        self.storage.open_backing_file_for_passthrough(content_id, write_intent, append)
+    }
+
+    /// Check whether an open handle still targets shared clean streams.
+    pub fn is_handle_clean(&self, handle_id: HandleId) -> FsResult<bool> {
+        let (node_id, _, _) = self.handle_stream_info(handle_id)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        match &node.kind {
+            NodeKind::File { streams } => Ok(streams.values().all(|stream| stream.is_clean())),
+            NodeKind::Directory { .. } | NodeKind::Symlink { .. } => Ok(true),
+        }
+    }
+
+    fn apply_refreshed_backing_len(
+        &self,
+        node_id: NodeId,
+        stream_name: &str,
+        len: u64,
+    ) -> FsResult<()> {
         let (sec, nsec) = Self::current_time_components();
 
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
         match &mut node.kind {
             NodeKind::File { streams } => {
-                if let Some(stream) = streams.get_mut(&stream_name) {
+                if let Some(stream) = streams.get_mut(stream_name) {
                     stream.size = len;
                     stream.mark_dirty();
                 } else {
@@ -5233,6 +6297,43 @@ impl FsCore {
         node.times.ctime_nsec = nsec;
 
         Ok(())
+    }
+
+    /// Refresh the stored length metadata for a file handle from an already-open backing file.
+    pub fn refresh_backing_len_from_file(&self, handle_id: HandleId, file: &File) -> FsResult<()> {
+        let (node_id, stream_name, _) = self.handle_stream_info(handle_id)?;
+        let len = file.metadata()?.len();
+        self.apply_refreshed_backing_len(node_id, &stream_name, len)
+    }
+
+    /// Refresh the stored length metadata for a file handle from the backing storage.
+    pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
+        let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
+        let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
+        let metadata = fs::metadata(&path)?;
+        self.apply_refreshed_backing_len(node_id, &stream_name, metadata.len())
+    }
+
+    /// Refresh the stored length metadata for a known node/stream pair.
+    pub fn refresh_backing_len_for_node_stream(
+        &self,
+        node_id_u64: u64,
+        stream_name: &str,
+        len: u64,
+    ) -> FsResult<()> {
+        self.apply_refreshed_backing_len(NodeId(node_id_u64), stream_name, len)
+    }
+
+    /// Refresh the stored length metadata for a known node/stream pair from backing storage.
+    pub fn refresh_backing_len_for_node_stream_from_storage(
+        &self,
+        node_id_u64: u64,
+        stream_name: &str,
+    ) -> FsResult<()> {
+        let content_id = self.node_stream_content_id(NodeId(node_id_u64), stream_name)?;
+        let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
+        let metadata = fs::metadata(&path)?;
+        self.apply_refreshed_backing_len(NodeId(node_id_u64), stream_name, metadata.len())
     }
 
     pub fn close(&self, _pid: &PID, handle_id: HandleId) -> FsResult<()> {
@@ -5343,7 +6444,9 @@ impl FsCore {
         }
 
         // Copy-up parent directory from lower layer if needed
-        self.ensure_overlay_copy_up(pid, parent_path)?;
+        if self.is_overlay_enabled() {
+            self.ensure_overlay_copy_up(pid, parent_path)?;
+        }
 
         let (parent_id, _) = self.resolve_path(pid, parent_path)?;
 
@@ -5588,7 +6691,7 @@ impl FsCore {
     fn readdir_plus_upper_only(
         &self,
         children: &HashMap<String, NodeId>,
-        nodes: &std::collections::HashMap<NodeId, Node>,
+        nodes: &HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
         // Collect and sort child names for stable ordering
         let mut names: Vec<_> = children.keys().cloned().collect();
@@ -5653,9 +6756,9 @@ impl FsCore {
         pid: &PID,
         path: &Path,
         upper_children: &HashMap<String, NodeId>,
-        nodes: &std::collections::HashMap<NodeId, Node>,
+        nodes: &HashMap<NodeId, Node>,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
-        let mut entries = std::collections::HashMap::new();
+        let mut entries = HashMap::new();
 
         // Add lower entries first (if any), skipping whiteouts
         if let Some(lower_fs) = &self.lower_fs {
@@ -5932,9 +7035,7 @@ impl FsCore {
     // Extended attributes operations
     pub fn xattr_get(&self, pid: &PID, path: &Path, name: &str) -> FsResult<Vec<u8>> {
         let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+        self.xattr_get_by_id(node_id.0, name)
     }
 
     pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
@@ -5958,9 +7059,7 @@ impl FsCore {
 
     pub fn xattr_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<String>> {
         let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-        Ok(node.xattrs.keys().cloned().collect())
+        self.xattr_list_by_id(node_id.0)
     }
 
     pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
@@ -6004,9 +7103,7 @@ impl FsCore {
     // f* variants (fd-based)
     pub fn fgetxattr(&self, pid: &PID, handle_id: HandleId, name: &str) -> FsResult<Vec<u8>> {
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+        self.xattr_get_by_id(node_id.0, name)
     }
 
     pub fn fsetxattr(
@@ -6028,9 +7125,7 @@ impl FsCore {
 
     pub fn flistxattr(&self, pid: &PID, handle_id: HandleId) -> FsResult<Vec<String>> {
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-        Ok(node.xattrs.keys().cloned().collect())
+        self.xattr_list_by_id(node_id.0)
     }
 
     pub fn fremovexattr(&self, pid: &PID, handle_id: HandleId, name: &str) -> FsResult<()> {
@@ -6761,6 +7856,20 @@ impl FsCore {
         Ok((node_id.0, parent_id))
     }
 
+    /// Check whether a path currently resolves to shared clean streams.
+    ///
+    /// FUSE passthrough is only safe when reads can go directly to shared backing
+    /// content without bypassing overlay copy-up or branch-local mutations.
+    pub fn is_path_clean(&self, pid: &PID, path: &Path) -> FsResult<bool> {
+        let (node_id, _) = self.resolve_path(pid, path)?;
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        match &node.kind {
+            NodeKind::File { streams } => Ok(streams.values().all(|stream| stream.is_clean())),
+            NodeKind::Directory { .. } | NodeKind::Symlink { .. } => Ok(true),
+        }
+    }
+
     /// Public helper to resolve path within a specific branch (for FSKit /branches/<id>/path)
     pub fn resolve_path_in_branch_public(
         &self,
@@ -7409,8 +8518,7 @@ impl FsCore {
                     let content_id = self.storage.allocate(&[])?;
                     streams.insert("".to_string(), StreamState::new(content_id, length));
                 } else {
-                    let content_id = self.storage.allocate(&[])?;
-                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                    streams.insert("".to_string(), self.allocate_empty_stream_state()?);
                 }
             }
             _ => return Err(FsError::InvalidArgument),
@@ -7482,8 +8590,7 @@ impl FsCore {
                         streams.insert("".to_string(), StreamState::new(content_id, length));
                     } else {
                         // Empty file
-                        let content_id = self.storage.allocate(&[])?;
-                        streams.insert("".to_string(), StreamState::new(content_id, 0));
+                        streams.insert("".to_string(), self.allocate_empty_stream_state()?);
                     }
                 }
             }
@@ -8699,8 +9806,7 @@ impl FsCore {
                     let content_id = self.storage.allocate(&[])?;
                     streams.insert("".to_string(), StreamState::new(content_id, length));
                 } else {
-                    let content_id = self.storage.allocate(&[])?;
-                    streams.insert("".to_string(), StreamState::new(content_id, 0));
+                    streams.insert("".to_string(), self.allocate_empty_stream_state()?);
                 }
             }
             _ => return Err(FsError::InvalidArgument),
@@ -9003,6 +10109,41 @@ mod tests {
             interpose: crate::config::InterposeConfig::default(),
         };
         FsCore::new(config).unwrap()
+    }
+
+    fn create_hostfs_test_fs() -> (FsCore, tempfile::TempDir) {
+        let tempdir = tempfile::TempDir::new().expect("create hostfs tempdir");
+        let config = crate::FsConfig {
+            case_sensitivity: crate::CaseSensitivity::Sensitive,
+            memory: crate::MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: crate::FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: crate::CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: true,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: crate::config::BackstoreMode::HostFs {
+                root: tempdir.path().join("backstore"),
+                prefer_native_snapshots: false,
+            },
+            overlay: crate::config::OverlayConfig::default(),
+            interpose: crate::config::InterposeConfig::default(),
+        };
+        (FsCore::new(config).expect("create hostfs test fs"), tempdir)
     }
 
     fn create_test_pid(fs: &FsCore) -> PID {
@@ -9342,6 +10483,231 @@ mod tests {
         fs.close(&pid, handle).expect("Failed to close handle");
     }
 
+    /// Verifies parent-id child creation preserves requested mode and ownership.
+    #[test]
+    fn test_create_and_mkdir_child_by_id_name_preserve_metadata() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.mkdir(&pid, "/parent".as_ref(), 0o755).expect("mkdir parent");
+        let (parent_id, _) = fs.resolve_path(&pid, "/parent".as_ref()).expect("resolve parent");
+
+        let dir_node_id = fs
+            .mkdir_child_by_id_name(
+                &pid,
+                parent_id.0,
+                b"child-dir",
+                "/parent/child-dir".as_ref(),
+                0o700,
+            )
+            .expect("mkdir child by id");
+        let dir_attr = fs.getattr_by_id(dir_node_id).expect("getattr child dir by id");
+        assert!(dir_attr.is_dir);
+        assert_eq!(dir_attr.mode() & 0o7777, 0o700);
+        assert_eq!(dir_attr.uid, 1000);
+        assert_eq!(dir_attr.gid, 1000);
+
+        let (handle, file_node_id) = fs
+            .create_file_child_by_id_name(
+                &pid,
+                parent_id.0,
+                b"child.txt",
+                "/parent/child.txt".as_ref(),
+                &rw_create(),
+                0o600,
+            )
+            .expect("create child by id");
+        let file_attr = fs.getattr_by_id(file_node_id).expect("getattr child file by id");
+        assert!(!file_attr.is_dir);
+        assert_eq!(file_attr.mode() & 0o7777, 0o600);
+        assert_eq!(file_attr.uid, 1000);
+        assert_eq!(file_attr.gid, 1000);
+
+        let path_attr =
+            fs.getattr(&pid, "/parent/child.txt".as_ref()).expect("getattr child by path");
+        assert_eq!(path_attr.mode() & 0o7777, 0o600);
+
+        fs.close(&pid, handle).expect("close child handle");
+    }
+
+    /// Verifies the no-handle create path works with by-node write/fsync helpers.
+    #[test]
+    fn test_create_file_child_by_id_name_no_handle_supports_write_and_fsync() {
+        let (fs, _tempdir) = create_hostfs_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.mkdir(&pid, "/parent".as_ref(), 0o755).expect("mkdir parent");
+        let (parent_id, _) = fs.resolve_path(&pid, "/parent".as_ref()).expect("resolve parent");
+
+        let (file_node_id, attr) = fs
+            .create_file_child_by_id_name_no_handle(
+                &pid,
+                parent_id.0,
+                b"child.txt",
+                "/parent/child.txt".as_ref(),
+                0o600,
+            )
+            .expect("create child without handle");
+
+        assert_eq!(attr.mode() & 0o7777, 0o600);
+        assert!(fs.handles.lock().unwrap().is_empty());
+
+        let written = fs
+            .write_default_stream_by_node_id(&pid, file_node_id, 0, b"metadata")
+            .expect("write default stream by node id");
+        assert_eq!(written, 8);
+
+        fs.fsync_default_stream_by_node_id(&pid, file_node_id, false)
+            .expect("fsync default stream by node id");
+
+        let file_attr =
+            fs.getattr(&pid, "/parent/child.txt".as_ref()).expect("getattr child by path");
+        assert_eq!(file_attr.len, 8);
+        assert_eq!(file_attr.mode() & 0o7777, 0o600);
+    }
+
+    /// Verifies the prevalidated no-handle create path works with by-node write/fsync helpers.
+    #[test]
+    fn test_create_file_child_by_id_name_no_handle_prevalidated_supports_write_and_fsync() {
+        let (fs, _tempdir) = create_hostfs_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.mkdir(&pid, "/parent".as_ref(), 0o755).expect("mkdir parent");
+        let (parent_id, _) = fs.resolve_path(&pid, "/parent".as_ref()).expect("resolve parent");
+
+        let (file_node_id, attr) = fs
+            .create_file_child_by_id_name_no_handle_prevalidated(
+                parent_id.0,
+                b"child-prevalidated.txt",
+                0o600,
+                1000,
+                1000,
+            )
+            .expect("create child without handle");
+
+        assert_eq!(attr.mode() & 0o7777, 0o600);
+        assert!(fs.handles.lock().unwrap().is_empty());
+
+        let written = fs
+            .write_default_stream_by_node_id_prevalidated(file_node_id, 0, b"metadata")
+            .expect("write default stream by node id");
+        assert_eq!(written, 8);
+
+        fs.fsync_default_stream_by_node_id_prevalidated(file_node_id, false)
+            .expect("fsync default stream by node id");
+
+        let file_attr = fs
+            .getattr(&pid, "/parent/child-prevalidated.txt".as_ref())
+            .expect("getattr child by path");
+        assert_eq!(file_attr.len, 8);
+        assert_eq!(file_attr.mode() & 0o7777, 0o600);
+    }
+
+    /// Verifies the passthrough-oriented no-handle create path returns a writable unique backing.
+    #[test]
+    fn test_create_passthrough_file_child_by_id_name_no_handle_prevalidated_returns_backing() {
+        let (fs, _tempdir) = create_hostfs_test_fs();
+        let pid = create_test_pid(&fs);
+
+        fs.mkdir(&pid, "/parent".as_ref(), 0o755).expect("mkdir parent");
+        let (parent_id, _) = fs.resolve_path(&pid, "/parent".as_ref()).expect("resolve parent");
+
+        let (file_node_id, attr, backing_handle) = fs
+            .create_passthrough_file_child_by_id_name_no_handle_prevalidated(
+                parent_id.0,
+                b"child-passthrough.txt",
+                0o600,
+                1000,
+                1000,
+            )
+            .expect("create passthrough child without handle");
+
+        assert_eq!(attr.len, 0);
+        assert_eq!(attr.mode() & 0o7777, 0o600);
+        assert!(fs.handles.lock().unwrap().is_empty());
+
+        backing_handle
+            .with_file(|file| file.set_len(8))
+            .expect("extend passthrough backing");
+        let len = backing_handle.metadata_len().expect("passthrough backing length");
+        fs.refresh_backing_len_for_node_stream(file_node_id, "", len)
+            .expect("refresh passthrough backing length");
+
+        let file_attr = fs
+            .getattr(&pid, "/parent/child-passthrough.txt".as_ref())
+            .expect("getattr child by path");
+        assert_eq!(file_attr.len, 8);
+        assert_eq!(file_attr.mode() & 0o7777, 0o600);
+    }
+
+    /// Verifies direct backing-length refresh updates node metadata without a handle lookup.
+    #[test]
+    fn test_refresh_backing_len_for_node_stream_updates_size() {
+        let (fs, _tempdir) = create_hostfs_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let handle = fs.create(&pid, "/test.txt".as_ref(), &rw_create()).expect("create file");
+        let node_id = fs.describe_handle_node(handle).expect("describe handle node");
+        let backing_path = fs.handle_backing_path(handle).expect("backing path");
+
+        std::fs::write(&backing_path, b"refreshed via backing file").expect("write backing file");
+
+        let len = std::fs::metadata(&backing_path).expect("backing metadata").len();
+        fs.refresh_backing_len_for_node_stream(node_id, "", len)
+            .expect("refresh backing length");
+
+        let attrs = fs.getattr(&pid, "/test.txt".as_ref()).expect("getattr file");
+        assert_eq!(attrs.len, len);
+
+        fs.close(&pid, handle).expect("close file");
+    }
+
+    /// Verifies storage-backed length refresh can recover external writes by node id alone.
+    #[test]
+    fn test_refresh_backing_len_for_node_stream_from_storage_updates_size() {
+        let (fs, _tempdir) = create_hostfs_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let handle = fs.create(&pid, "/test-storage.txt".as_ref(), &rw_create()).expect("create");
+        let node_id = fs.describe_handle_node(handle).expect("describe handle node");
+        let backing_path = fs.handle_backing_path(handle).expect("backing path");
+
+        std::fs::write(&backing_path, b"refreshed from storage").expect("write backing file");
+
+        fs.refresh_backing_len_for_node_stream_from_storage(node_id, "")
+            .expect("refresh backing length from storage");
+
+        let attrs = fs.getattr(&pid, "/test-storage.txt".as_ref()).expect("getattr file");
+        assert_eq!(attrs.len, b"refreshed from storage".len() as u64);
+
+        fs.close(&pid, handle).expect("close file");
+    }
+
+    /// Verifies write-intent passthrough opens materialize a unique backing file for empty files.
+    #[test]
+    fn test_open_passthrough_backing_file_materializes_unique_empty_backing() {
+        let (fs, _tempdir) = create_hostfs_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let handle = fs
+            .create(&pid, "/passthrough-empty.txt".as_ref(), &rw_create())
+            .expect("create");
+        let initial_path = fs.handle_backing_path(handle).expect("initial backing path");
+
+        let options = OpenOptions {
+            write: true,
+            ..OpenOptions::default()
+        };
+        let _backing = fs
+            .open_passthrough_backing_file(handle, &options)
+            .expect("open passthrough backing");
+
+        let passthrough_path = fs.handle_backing_path(handle).expect("passthrough backing path");
+        assert_ne!(initial_path, passthrough_path);
+
+        fs.close(&pid, handle).expect("close file");
+    }
+
     /// Verifies metadata operations update ctime appropriately.
     #[test]
     fn test_metadata_operations_update_timestamps() {
@@ -9428,6 +10794,34 @@ mod tests {
 
         // Verify it's gone
         assert!(fs.xattr_get(&pid, "/test_xattr.txt".as_ref(), name).is_err());
+    }
+
+    /// Verifies xattr helpers can serve inode-based lookups without path resolution.
+    #[test]
+    fn test_xattr_operations_by_node_id() {
+        let fs = create_test_fs();
+        let pid = create_test_pid(&fs);
+
+        let handle = fs
+            .create(&pid, "/test_xattr_by_id.txt".as_ref(), &rw_create())
+            .expect("Failed to create file");
+        fs.close(&pid, handle).expect("Failed to close handle");
+
+        let name = "user.test_attr";
+        let value = b"test_value";
+        fs.xattr_set(&pid, "/test_xattr_by_id.txt".as_ref(), name, value)
+            .expect("xattr_set should succeed");
+
+        let (node_id, _) = fs
+            .resolve_path(&pid, "/test_xattr_by_id.txt".as_ref())
+            .expect("resolve_path should succeed");
+
+        let retrieved =
+            fs.xattr_get_by_id(node_id.0, name).expect("xattr_get_by_id should succeed");
+        assert_eq!(retrieved, value);
+
+        let attrs = fs.xattr_list_by_id(node_id.0).expect("xattr_list_by_id should succeed");
+        assert!(attrs.contains(&name.to_string()));
     }
 
     /// Tests file-descriptor based xattr operations.
