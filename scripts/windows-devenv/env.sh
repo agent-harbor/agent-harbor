@@ -307,6 +307,7 @@ activate_env() {
   fi
   local node_tools_dir="$worktree_env_dir/node-tools"
   local node_tools_bin="$node_tools_dir/node_modules/.bin"
+  local playwright_browsers_dir="$worktree_env_dir/playwright-browsers"
   if [[ ! -f "$node_tools_bin/cspell.cmd" || ! -f "$node_tools_bin/markdownlint-cli2.cmd" || ! -f "$node_tools_bin/prettier.cmd" ]]; then
     echo "Node hook tools not found under $node_tools_dir" >&2
     return 1
@@ -363,6 +364,8 @@ activate_env() {
     echo "${path_entries[*]}"
   )"
   export PATH="$path_prefix:$PATH"
+  mkdir -p "$playwright_browsers_dir"
+  export PLAYWRIGHT_BROWSERS_PATH="$playwright_browsers_dir"
   if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
     echo "Skipping windows-diy usage marker: PowerShell runtime unavailable" >&2
   fi

@@ -640,9 +640,12 @@ $pythonBin = Split-Path -Parent $pythonExe
 $llvmBin = Join-Path $clangDir.FullName "bin"
 $neovimBin = Split-Path -Parent $neovimExe.FullName
 $wtBin = Split-Path -Parent $wtExe.FullName
+$playwrightBrowsersDir = Join-Path $worktreeEnvDir "playwright-browsers"
 $pathDirs = @($customToolsDir, $nodeToolsBinDir, $cargoBin, $nodeDir, $pythonToolsBin, $pythonBin, $uvBin, $llvmBin, $jqDir, $prekDir, $neovimBin, $wtBin)
 if ($winfspBinDir) { $pathDirs += $winfspBinDir }
 $env:PATH = ($pathDirs -join ";") + ";" + $env:PATH
+New-Item -ItemType Directory -Force -Path $playwrightBrowsersDir | Out-Null
+$env:PLAYWRIGHT_BROWSERS_PATH = $playwrightBrowsersDir
 Ensure-MsvcSdkEnvironment -LlvmBinDir $llvmBin -MsvcToolsVersion $msvcToolsVersion -WindowsSdkVersion $windowsSdkVersion
 
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-mark-used.ps1") -InstallRoot $InstallRoot | Out-Null
