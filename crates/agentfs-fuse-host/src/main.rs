@@ -88,6 +88,21 @@ fn load_config(config_path: Option<PathBuf>) -> Result<FsConfig> {
     }
 }
 
+fn env_bool(name: &str) -> Option<bool> {
+    std::env::var(name).ok().map(|value| {
+        matches!(
+            value.as_str(),
+            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON"
+        )
+    })
+}
+
+fn use_default_permissions(config: &FsConfig) -> bool {
+    env_bool("AGENTFS_FUSE_DEFAULT_PERMISSIONS").unwrap_or(
+        config.security.root_bypass_permissions || !config.security.enforce_posix_permissions,
+    )
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -112,6 +127,10 @@ fn main() -> Result<()> {
         config.overlay.materialization
     );
 
+    let enable_passthrough = std::env::var("AGENTFS_FUSE_PASSTHROUGH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     info!("Configuration loaded: {:?}", config);
 
     #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
@@ -123,11 +142,15 @@ fn main() -> Result<()> {
         let mut mount_options = vec![
             fuser::MountOption::FSName("agentfs".to_string()),
             fuser::MountOption::Subtype("agentfs".to_string()),
-            fuser::MountOption::Suid,
         ];
+        if enable_passthrough {
+            info!("Passthrough enabled; mounting with nosuid");
+            mount_options.push(fuser::MountOption::NoSuid);
+        } else {
+            mount_options.push(fuser::MountOption::Suid);
+        }
 
-        let use_default_permissions =
-            config.security.root_bypass_permissions || !config.security.enforce_posix_permissions;
+        let use_default_permissions = use_default_permissions(&config);
         if use_default_permissions {
             info!(
                 "Enabling kernel default_permissions (root_bypass_permissions={})",
@@ -193,6 +216,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentfs_core::config::SecurityPolicy;
     use std::io::Write;
     use tempfile::NamedTempFile;
 
@@ -277,5 +301,40 @@ mod tests {
         let config = FsConfig::default();
         let adapter = adapter::AgentFsFuse::new(config);
         assert!(adapter.is_ok());
+    }
+
+    #[test]
+    fn test_use_default_permissions_follows_config_by_default() {
+        let config = FsConfig {
+            security: SecurityPolicy {
+                enforce_posix_permissions: true,
+                root_bypass_permissions: true,
+                ..Default::default()
+            },
+            ..FsConfig::default()
+        };
+
+        std::env::remove_var("AGENTFS_FUSE_DEFAULT_PERMISSIONS");
+        assert!(use_default_permissions(&config));
+    }
+
+    #[test]
+    fn test_use_default_permissions_env_override_wins() {
+        let config = FsConfig {
+            security: SecurityPolicy {
+                enforce_posix_permissions: true,
+                root_bypass_permissions: true,
+                ..Default::default()
+            },
+            ..FsConfig::default()
+        };
+
+        std::env::set_var("AGENTFS_FUSE_DEFAULT_PERMISSIONS", "0");
+        assert!(!use_default_permissions(&config));
+
+        std::env::set_var("AGENTFS_FUSE_DEFAULT_PERMISSIONS", "true");
+        assert!(use_default_permissions(&config));
+
+        std::env::remove_var("AGENTFS_FUSE_DEFAULT_PERMISSIONS");
     }
 }
