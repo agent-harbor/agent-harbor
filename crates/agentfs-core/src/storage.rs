@@ -5,11 +5,13 @@
 
 #[cfg(unix)]
 use libc;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error};
@@ -17,6 +19,32 @@ use tracing::{debug, error};
 use crate::config::BackstoreMode;
 use crate::error::FsResult;
 use crate::{Backstore, ContentId, FsError, types::FallocateMode};
+
+const DEFAULT_HOSTFS_HANDLE_CACHE_MAX: usize = 512;
+const DEFAULT_HOSTFS_INLINE_MAX_BYTES: usize = 4096;
+
+pub enum PassthroughBackingHandle {
+    Owned(File),
+    Shared(Arc<Mutex<File>>),
+}
+
+impl PassthroughBackingHandle {
+    pub fn with_file<T>(&self, f: impl FnOnce(&File) -> T) -> T {
+        match self {
+            Self::Owned(file) => f(file),
+            Self::Shared(handle) => {
+                let file = handle.lock().unwrap();
+                f(&file)
+            }
+        }
+    }
+
+    pub fn metadata_len(&self) -> FsResult<u64> {
+        self.with_file(|file| {
+            file.metadata().map(|metadata| metadata.len()).map_err(io_to_fs_error)
+        })
+    }
+}
 
 pub trait StorageBackend: Send + Sync {
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize>;
@@ -62,6 +90,25 @@ pub trait StorageBackend: Send + Sync {
     /// Default returns None. Backends with file-based storage override this.
     fn get_content_path(&self, _id: ContentId) -> Option<std::path::PathBuf> {
         None
+    }
+
+    /// Open a backing file handle suitable for FUSE passthrough.
+    fn open_backing_file_for_passthrough(
+        &self,
+        id: ContentId,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<PassthroughBackingHandle> {
+        let path = self.get_content_path(id).ok_or(FsError::Unsupported)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if write_intent {
+            options.write(true);
+        }
+        if append {
+            options.append(true);
+        }
+        options.open(path).map(PassthroughBackingHandle::Owned).map_err(Into::into)
     }
 
     /// Seal an entire content tree (recursive sealing for snapshots). Default no-op.
@@ -343,19 +390,98 @@ pub struct HostFsBackend {
     next_id: Mutex<u64>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
-    file_handles: Mutex<HashMap<ContentId, Arc<Mutex<File>>>>,
+    handle_cache: Mutex<HostFsHandleCache>,
+    handle_cache_max: usize,
+    inline_contents: Mutex<HashMap<ContentId, Vec<u8>>>,
+    inline_max_bytes: usize,
+}
+
+#[derive(Default)]
+struct HostFsHandleCache {
+    handles: HashMap<ContentId, Arc<Mutex<File>>>,
+    lru: VecDeque<ContentId>,
+}
+
+impl HostFsHandleCache {
+    fn touch(&mut self, id: ContentId) {
+        if self.lru.back().copied() == Some(id) {
+            return;
+        }
+        if let Some(pos) = self.lru.iter().position(|entry| *entry == id) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(id);
+    }
+
+    fn get(&mut self, id: ContentId) -> Option<Arc<Mutex<File>>> {
+        let handle = self.handles.get(&id).cloned();
+        if handle.is_some() {
+            self.touch(id);
+        }
+        handle
+    }
+
+    fn insert(&mut self, id: ContentId, handle: Arc<Mutex<File>>, max: usize) {
+        if max == 0 {
+            return;
+        }
+
+        let existed = self.handles.insert(id, handle).is_some();
+        if existed {
+            self.touch(id);
+        } else {
+            self.lru.push_back(id);
+        }
+        while self.handles.len() > max {
+            let Some(evicted) = self.lru.pop_front() else {
+                break;
+            };
+            self.handles.remove(&evicted);
+        }
+    }
 }
 
 impl HostFsBackend {
+    const INLINE_CREATE_PREALLOC_BYTES: usize = 64;
+
     pub fn new(root: std::path::PathBuf) -> FsResult<Self> {
+        Self::with_tuning(
+            root,
+            Self::default_handle_cache_max(),
+            Self::default_inline_max_bytes(),
+        )
+    }
+
+    fn with_tuning(
+        root: std::path::PathBuf,
+        handle_cache_max: usize,
+        inline_max_bytes: usize,
+    ) -> FsResult<Self> {
         fs::create_dir_all(&root)?;
         Ok(Self {
             root,
             next_id: Mutex::new(1),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
-            file_handles: Mutex::new(HashMap::new()),
+            handle_cache: Mutex::new(HostFsHandleCache::default()),
+            handle_cache_max,
+            inline_contents: Mutex::new(HashMap::new()),
+            inline_max_bytes,
         })
+    }
+
+    fn default_handle_cache_max() -> usize {
+        std::env::var("AGENTFS_HOSTFS_HANDLE_CACHE_MAX")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_HOSTFS_HANDLE_CACHE_MAX)
+    }
+
+    fn default_inline_max_bytes() -> usize {
+        std::env::var("AGENTFS_HOSTFS_INLINE_MAX_BYTES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_HOSTFS_INLINE_MAX_BYTES)
     }
 
     fn get_next_id(&self) -> ContentId {
@@ -369,18 +495,68 @@ impl HostFsBackend {
         self.root.join(format!("{:016x}", id.0))
     }
 
+    fn inline_enabled(&self) -> bool {
+        self.inline_max_bytes > 0
+    }
+
+    fn inline_len_fits(&self, len: u64) -> bool {
+        self.inline_enabled() && len <= self.inline_max_bytes as u64
+    }
+
+    fn clone_inline_content(&self, id: ContentId) -> Option<Vec<u8>> {
+        let inline = self.inline_contents.lock().unwrap();
+        inline.get(&id).cloned()
+    }
+
+    fn materialize_inline_content(&self, id: ContentId) -> FsResult<()> {
+        if !self.inline_enabled() {
+            return Ok(());
+        }
+
+        let content = {
+            let inline = self.inline_contents.lock().unwrap();
+            inline.get(&id).cloned()
+        };
+        let Some(content) = content else {
+            return Ok(());
+        };
+
+        let path = self.content_path(id);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(io_to_fs_error)?;
+        let handle = self.insert_handle(id, file);
+        if !content.is_empty() {
+            let mut guard = handle.lock().unwrap();
+            guard.write_all(&content).map_err(io_to_fs_error)?;
+        }
+        let mut inline = self.inline_contents.lock().unwrap();
+        if inline.get(&id).is_some_and(|current| current == &content) {
+            inline.remove(&id);
+        }
+        Ok(())
+    }
+
     fn insert_handle(&self, id: ContentId, file: File) -> Arc<Mutex<File>> {
-        let mut handles = self.file_handles.lock().unwrap();
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, arc.clone());
+        let mut cache = self.handle_cache.lock().unwrap();
+        cache.insert(id, arc.clone(), self.handle_cache_max);
         arc
     }
 
     fn get_or_open_handle(&self, id: ContentId) -> FsResult<Arc<Mutex<File>>> {
-        let mut handles = self.file_handles.lock().unwrap();
-        if let Some(handle) = handles.get(&id) {
-            return Ok(handle.clone());
+        {
+            let mut cache = self.handle_cache.lock().unwrap();
+            if let Some(handle) = cache.get(id) {
+                return Ok(handle);
+            }
         }
+
+        self.materialize_inline_content(id)?;
 
         let path = self.content_path(id);
         let file = OpenOptions::new()
@@ -389,8 +565,12 @@ impl HostFsBackend {
             .create(false)
             .open(&path)
             .map_err(io_to_fs_error)?;
+        let mut cache = self.handle_cache.lock().unwrap();
+        if let Some(existing) = cache.get(id) {
+            return Ok(existing);
+        }
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, arc.clone());
+        cache.insert(id, arc.clone(), self.handle_cache_max);
         Ok(arc)
     }
 
@@ -557,35 +737,144 @@ impl HostFsBackend {
 
 impl StorageBackend for HostFsBackend {
     fn get_content_path(&self, id: ContentId) -> Option<std::path::PathBuf> {
+        let _ = self.materialize_inline_content(id);
         Some(self.content_path(id))
     }
+
+    fn open_backing_file_for_passthrough(
+        &self,
+        id: ContentId,
+        write_intent: bool,
+        append: bool,
+    ) -> FsResult<PassthroughBackingHandle> {
+        self.materialize_inline_content(id)?;
+
+        if write_intent || append {
+            let path = self.content_path(id);
+            let mut options = OpenOptions::new();
+            options.read(true);
+            options.write(true);
+            if append {
+                options.append(true);
+            }
+            return options
+                .open(&path)
+                .map(PassthroughBackingHandle::Owned)
+                .map_err(io_to_fs_error);
+        }
+
+        self.get_or_open_handle(id).map(PassthroughBackingHandle::Shared)
+    }
+
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+        if self.inline_enabled() {
+            let inline = self.inline_contents.lock().unwrap();
+            if let Some(content) = inline.get(&id) {
+                let start = offset as usize;
+                if start >= content.len() {
+                    return Ok(0);
+                }
+                let end = std::cmp::min(start + buf.len(), content.len());
+                let bytes_to_copy = end - start;
+                buf[..bytes_to_copy].copy_from_slice(&content[start..end]);
+                return Ok(bytes_to_copy);
+            }
+        }
+
         let handle = self.get_or_open_handle(id)?;
-        let mut file = handle.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
-        let n = file.read(buf)?;
-        Ok(n)
+        #[cfg(unix)]
+        {
+            let file = handle.lock().unwrap();
+            Ok(file.read_at(buf, offset)?)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = handle.lock().unwrap();
+            file.seek(SeekFrom::Start(offset))?;
+            let n = file.read(buf)?;
+            Ok(n)
+        }
     }
 
     fn write(&self, id: ContentId, offset: u64, data: &[u8]) -> FsResult<usize> {
-        let handle = self.get_or_open_handle(id)?;
-        let mut file = handle.lock().unwrap();
-        file.seek(SeekFrom::Start(offset))?;
-        if let Err(err) = file.write_all(data) {
-            error!(
-                target: "agentfs::storage",
-                ?id,
-                offset,
-                size = data.len(),
-                %err,
-                "HostFsBackend write failed"
-            );
-            return Err(err.into());
+        let write_end = offset.checked_add(data.len() as u64).ok_or(FsError::InvalidArgument)?;
+
+        if self.inline_enabled() {
+            if self.inline_len_fits(write_end) {
+                let mut inline = self.inline_contents.lock().unwrap();
+                if let Some(content) = inline.get_mut(&id) {
+                    let start = offset as usize;
+                    let end = write_end as usize;
+                    if end > content.len() {
+                        content.resize(end, 0);
+                    }
+                    content[start..end].copy_from_slice(data);
+                    return Ok(data.len());
+                }
+            }
+
+            let has_inline = {
+                let inline = self.inline_contents.lock().unwrap();
+                inline.contains_key(&id)
+            };
+            if has_inline {
+                self.materialize_inline_content(id)?;
+            }
         }
-        Ok(data.len())
+
+        let handle = self.get_or_open_handle(id)?;
+        #[cfg(unix)]
+        {
+            let file = handle.lock().unwrap();
+            let mut written = 0usize;
+            while written < data.len() {
+                let n = file.write_at(&data[written..], offset.saturating_add(written as u64))?;
+                if n == 0 {
+                    let err = io::Error::new(io::ErrorKind::WriteZero, "pwrite returned 0 bytes");
+                    error!(
+                        target: "agentfs::storage",
+                        ?id,
+                        offset,
+                        size = data.len(),
+                        %err,
+                        "HostFsBackend write failed"
+                    );
+                    return Err(FsError::from(err));
+                }
+                written += n;
+            }
+            Ok(written)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = handle.lock().unwrap();
+            file.seek(SeekFrom::Start(offset))?;
+            if let Err(err) = file.write_all(data) {
+                error!(
+                    target: "agentfs::storage",
+                    ?id,
+                    offset,
+                    size = data.len(),
+                    %err,
+                    "HostFsBackend write failed"
+                );
+                return Err(err.into());
+            }
+            Ok(data.len())
+        }
     }
 
     fn sync(&self, id: ContentId, data_only: bool) -> FsResult<()> {
+        if self.inline_enabled() {
+            let has_inline = {
+                let inline = self.inline_contents.lock().unwrap();
+                inline.contains_key(&id)
+            };
+            if has_inline {
+                self.materialize_inline_content(id)?;
+            }
+        }
+
         let handle = self.get_or_open_handle(id)?;
         let file = handle.lock().unwrap();
         if data_only {
@@ -597,6 +886,24 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn truncate(&self, id: ContentId, new_len: u64) -> FsResult<()> {
+        if self.inline_enabled() {
+            if self.inline_len_fits(new_len) {
+                let mut inline = self.inline_contents.lock().unwrap();
+                if let Some(content) = inline.get_mut(&id) {
+                    content.resize(new_len as usize, 0);
+                    return Ok(());
+                }
+            }
+
+            let has_inline = {
+                let inline = self.inline_contents.lock().unwrap();
+                inline.contains_key(&id)
+            };
+            if has_inline {
+                self.materialize_inline_content(id)?;
+            }
+        }
+
         let handle = self.get_or_open_handle(id)?;
         let file = handle.lock().unwrap();
         file.set_len(new_len)?;
@@ -605,20 +912,27 @@ impl StorageBackend for HostFsBackend {
 
     fn allocate(&self, initial: &[u8]) -> FsResult<ContentId> {
         let id = self.get_next_id();
-        let path = self.content_path(id);
+        if self.inline_enabled() && initial.len() <= self.inline_max_bytes {
+            let mut inline = self.inline_contents.lock().unwrap();
+            let mut content =
+                Vec::with_capacity(initial.len().max(Self::INLINE_CREATE_PREALLOC_BYTES));
+            content.extend_from_slice(initial);
+            inline.insert(id, content);
+        } else {
+            let path = self.content_path(id);
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(io_to_fs_error)?;
-        let handle = self.insert_handle(id, file);
-        {
-            let mut guard = handle.lock().unwrap();
-            guard.write_all(initial)?;
-            guard.flush()?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .map_err(io_to_fs_error)?;
+            let handle = self.insert_handle(id, file);
+            if !initial.is_empty() {
+                let mut guard = handle.lock().unwrap();
+                guard.write_all(initial)?;
+            }
         }
 
         // Initialize refcount
@@ -629,7 +943,18 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn clone_cow(&self, base: ContentId) -> FsResult<ContentId> {
+        if let Some(content) = self.clone_inline_content(base) {
+            let new_id = self.get_next_id();
+            let mut inline = self.inline_contents.lock().unwrap();
+            inline.insert(new_id, content);
+
+            let mut refcounts = self.refcounts.lock().unwrap();
+            refcounts.insert(new_id, 1);
+            return Ok(new_id);
+        }
+
         // For copy-on-write, we can use reflink if available, otherwise copy
+        self.materialize_inline_content(base)?;
         let base_path = self.content_path(base);
         let new_id = self.get_next_id();
         let new_path = self.content_path(new_id);
@@ -647,6 +972,36 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn fallocate(&self, id: ContentId, mode: FallocateMode, offset: u64, len: u64) -> FsResult<()> {
+        if self.inline_enabled() {
+            let mut inline = self.inline_contents.lock().unwrap();
+            if let Some(content) = inline.get_mut(&id) {
+                match mode {
+                    FallocateMode::Allocate => {
+                        let target = offset.checked_add(len).ok_or(FsError::InvalidArgument)?;
+                        if target <= self.inline_max_bytes as u64 {
+                            if target as usize > content.len() {
+                                content.resize(target as usize, 0);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    FallocateMode::PunchHole => {
+                        if len == 0 {
+                            return Ok(());
+                        }
+                        let start = std::cmp::min(offset, content.len() as u64) as usize;
+                        let end = std::cmp::min(offset.saturating_add(len), content.len() as u64)
+                            as usize;
+                        if start < end {
+                            content[start..end].fill(0);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        self.materialize_inline_content(id)?;
         let handle = self.get_or_open_handle(id)?;
         let mut file = handle.lock().unwrap();
         match mode {
@@ -675,6 +1030,10 @@ impl StorageBackend for HostFsBackend {
         if len == 0 {
             return Ok(0);
         }
+
+        self.materialize_inline_content(src)?;
+        self.materialize_inline_content(dst)?;
+
         if src == dst {
             let handle = self.get_or_open_handle(src)?;
             let mut file = handle.lock().unwrap();
@@ -1028,6 +1387,7 @@ pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     /// Tests InMemoryBackend allocate, read, write, and truncate operations.
     #[test]
@@ -1117,5 +1477,108 @@ mod tests {
         let mut buf = [0u8; 10];
         let n = backend.read(id, 10, &mut buf).unwrap();
         assert_eq!(n, 0); // Should return 0 bytes when reading beyond EOF
+    }
+
+    #[test]
+    fn test_hostfs_backend_handle_cache_is_bounded() {
+        let tempdir = tempdir().unwrap();
+        let backend =
+            HostFsBackend::with_tuning(tempdir.path().to_path_buf(), 4, 0).expect("hostfs backend");
+        let mut ids = Vec::new();
+
+        for index in 0u8..10 {
+            let id = backend.allocate(&[index]).expect("allocate content");
+            let mut buf = [0u8; 1];
+            backend.read(id, 0, &mut buf).expect("read cached content");
+            assert_eq!(buf[0], index);
+            ids.push(id);
+        }
+
+        assert!(
+            backend.handle_cache.lock().unwrap().handles.len() <= 4,
+            "cached file descriptors should stay bounded"
+        );
+
+        for (index, id) in ids.into_iter().enumerate() {
+            let mut buf = [0u8; 1];
+            backend.read(id, 0, &mut buf).expect("reopen evicted content");
+            assert_eq!(buf[0], index as u8);
+        }
+    }
+
+    #[test]
+    fn test_hostfs_backend_small_content_stays_inline_until_materialized() {
+        let tempdir = tempdir().unwrap();
+        let backend = HostFsBackend::with_tuning(tempdir.path().to_path_buf(), 4, 16)
+            .expect("hostfs backend");
+
+        let id = backend.allocate(b"hi").expect("allocate inline content");
+        let path = backend.content_path(id);
+
+        assert!(
+            !path.exists(),
+            "small inline allocations should not create hostfs backing files eagerly"
+        );
+        assert_eq!(
+            backend.clone_inline_content(id).as_deref(),
+            Some(&b"hi"[..])
+        );
+
+        backend.write(id, 2, b"!").expect("extend inline content");
+        assert!(
+            !path.exists(),
+            "writes that stay within the inline limit should stay in memory"
+        );
+        assert_eq!(
+            backend.clone_inline_content(id).as_deref(),
+            Some(&b"hi!"[..])
+        );
+
+        backend.sync(id, false).expect("sync should materialize inline content");
+
+        assert!(
+            path.exists(),
+            "sync should materialize inline content to disk"
+        );
+        assert!(
+            backend.clone_inline_content(id).is_none(),
+            "materialized content should be removed from the inline map"
+        );
+
+        let mut buf = [0u8; 3];
+        let n = backend.read(id, 0, &mut buf).expect("read materialized content");
+        assert_eq!(n, 3);
+        assert_eq!(&buf, b"hi!");
+    }
+
+    #[test]
+    fn test_hostfs_backend_inline_growth_materializes_and_preserves_content() {
+        let tempdir = tempdir().unwrap();
+        let backend =
+            HostFsBackend::with_tuning(tempdir.path().to_path_buf(), 4, 8).expect("hostfs backend");
+
+        let id = backend.allocate(b"").expect("allocate empty inline content");
+        backend.write(id, 0, b"12345678").expect("fill inline content");
+        assert!(
+            backend.clone_inline_content(id).is_some(),
+            "content at the inline limit should stay inline"
+        );
+
+        backend.write(id, 8, b"9").expect("grow beyond inline limit");
+
+        let path = backend.content_path(id);
+        assert!(
+            path.exists(),
+            "growing past the inline limit should materialize the backing file"
+        );
+        assert!(
+            backend.clone_inline_content(id).is_none(),
+            "growing past the inline limit should remove inline state"
+        );
+
+        let mut buf = [0u8; 9];
+        let n = backend.read(id, 0, &mut buf).expect("read materialized content");
+        assert_eq!(n, 9);
+        assert_eq!(&buf, b"123456789");
     }
 }

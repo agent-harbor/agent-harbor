@@ -12,6 +12,7 @@ fi
 mountpoint="$1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RUN_AS_ROOT="${AGENTFS_FUSE_RUN_AS_ROOT:-0}"
 
 is_mounted() {
   mountpoint -q "$mountpoint" 2>/dev/null
@@ -21,8 +22,10 @@ if is_mounted; then
   echo "Existing AgentFS mount detected at $mountpoint; attempting to unmount first..."
   if command -v fusermount >/dev/null 2>&1; then
     if ! fusermount -u "$mountpoint" 2>/dev/null; then
-      echo "Error: Unable to auto-unmount $mountpoint. Run 'just umount-fuse $mountpoint' and retry."
-      exit 1
+      if ! sudo fusermount -u "$mountpoint" 2>/dev/null; then
+        echo "Error: Unable to auto-unmount $mountpoint. Run 'just umount-fuse $mountpoint' and retry."
+        exit 1
+      fi
     fi
   else
     echo "Error: $mountpoint is already mounted and fusermount is unavailable. Unmount manually and retry."
@@ -77,6 +80,18 @@ CONFIG_PATH="${AGENTFS_FUSE_CONFIG:-$CONFIG_PATH_DEFAULT}"
 CONFIG_ARGS=()
 ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-1}"
 FALLBACK_ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER_FALLBACK:-1}"
+MOUNT_WAIT_ATTEMPTS="${AGENTFS_FUSE_MOUNT_WAIT_ATTEMPTS:-100}"
+DEBUG_FOREGROUND="${AGENTFS_FUSE_DEBUG_FOREGROUND:-0}"
+TASKSET_CPUS="${AGENTFS_FUSE_TASKSET_CPUS:-}"
+
+HOST_PREFIX=()
+if [ -n "$TASKSET_CPUS" ]; then
+  if ! command -v taskset >/dev/null 2>&1; then
+    echo "Error: AGENTFS_FUSE_TASKSET_CPUS is set but taskset is unavailable" >&2
+    exit 1
+  fi
+  HOST_PREFIX=(taskset -c "$TASKSET_CPUS")
+fi
 
 if [ -n "${AGENTFS_FUSE_CONFIG:-}" ]; then
   if [ ! -f "$CONFIG_PATH" ]; then
@@ -145,24 +160,81 @@ attempt_mount() {
   if [ ${#CONFIG_ARGS[@]} -gt 0 ]; then
     echo "Config args: ${CONFIG_ARGS[*]}"
   fi
+  if [ "$RUN_AS_ROOT" = "1" ]; then
+    echo "Note: Running FUSE host as root (AGENTFS_FUSE_RUN_AS_ROOT=1)"
+  fi
   echo "Note: This will run in the background. To unmount later: fusermount -u $mountpoint"
   echo ""
+
+  if [ "$DEBUG_FOREGROUND" = "1" ]; then
+    echo "Running FUSE host in foreground for debugging"
+    if [ "$RUN_AS_ROOT" = "1" ]; then
+      PRESERVE_ENV_VARS=()
+      for var in AGENTFS_FUSE_PASSTHROUGH AGENTFS_FUSE_PASSTHROUGH_WRITABLE AGENTFS_FUSE_PASSTHROUGH_CREATE AGENTFS_FUSE_WRITEBACK_CACHE AGENTFS_FUSE_DEFAULT_PERMISSIONS AGENTFS_FUSE_MAX_WRITE AGENTFS_FUSE_MAX_BACKGROUND AGENTFS_FUSE_WRITE_THREADS AGENTFS_FUSE_ASYNC_WRITES AGENTFS_FUSE_SHARED_TTL_MS AGENTFS_FUSE_TRACE_WRITES AGENTFS_FUSE_PROFILE_OPS_FILE AGENTFS_HOSTFS_INLINE_MAX_BYTES AGENTFS_HOSTFS_HANDLE_CACHE_MAX RUST_LOG RUST_BACKTRACE; do
+        if [ -n "${!var:-}" ]; then
+          PRESERVE_ENV_VARS+=("$var")
+        fi
+      done
+      if [ ${#PRESERVE_ENV_VARS[@]} -gt 0 ]; then
+        sudo --preserve-env="$(
+          IFS=,
+          echo "${PRESERVE_ENV_VARS[*]}"
+        )" "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint"
+      else
+        sudo "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint"
+      fi
+    else
+      "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint"
+    fi
+    return $?
+  fi
 
   if [ -n "${AGENTFS_FUSE_LOG_FILE:-}" ]; then
     mkdir -p "$(dirname "$AGENTFS_FUSE_LOG_FILE")"
     echo "Logging FUSE host output to $AGENTFS_FUSE_LOG_FILE"
-    "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" >>"$AGENTFS_FUSE_LOG_FILE" 2>&1 &
+    if [ "$RUN_AS_ROOT" = "1" ]; then
+      PRESERVE_ENV_VARS=()
+      for var in AGENTFS_FUSE_PASSTHROUGH AGENTFS_FUSE_PASSTHROUGH_WRITABLE AGENTFS_FUSE_PASSTHROUGH_CREATE AGENTFS_FUSE_WRITEBACK_CACHE AGENTFS_FUSE_DEFAULT_PERMISSIONS AGENTFS_FUSE_MAX_WRITE AGENTFS_FUSE_MAX_BACKGROUND AGENTFS_FUSE_WRITE_THREADS AGENTFS_FUSE_ASYNC_WRITES AGENTFS_FUSE_SHARED_TTL_MS AGENTFS_FUSE_TRACE_WRITES AGENTFS_FUSE_PROFILE_OPS_FILE AGENTFS_HOSTFS_INLINE_MAX_BYTES AGENTFS_HOSTFS_HANDLE_CACHE_MAX RUST_LOG RUST_BACKTRACE; do
+        if [ -n "${!var:-}" ]; then
+          PRESERVE_ENV_VARS+=("$var")
+        fi
+      done
+      if [ ${#PRESERVE_ENV_VARS[@]} -gt 0 ]; then
+        sudo --preserve-env="$(
+          IFS=,
+          echo "${PRESERVE_ENV_VARS[*]}"
+        )" "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" >>"$AGENTFS_FUSE_LOG_FILE" 2>&1 &
+      else
+        sudo "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" >>"$AGENTFS_FUSE_LOG_FILE" 2>&1 &
+      fi
+    else
+      "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" >>"$AGENTFS_FUSE_LOG_FILE" 2>&1 &
+    fi
   else
-    "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" &
+    if [ "$RUN_AS_ROOT" = "1" ]; then
+      PRESERVE_ENV_VARS=()
+      for var in AGENTFS_FUSE_PASSTHROUGH AGENTFS_FUSE_PASSTHROUGH_WRITABLE AGENTFS_FUSE_PASSTHROUGH_CREATE AGENTFS_FUSE_WRITEBACK_CACHE AGENTFS_FUSE_DEFAULT_PERMISSIONS AGENTFS_FUSE_MAX_WRITE AGENTFS_FUSE_MAX_BACKGROUND AGENTFS_FUSE_WRITE_THREADS AGENTFS_FUSE_ASYNC_WRITES AGENTFS_FUSE_SHARED_TTL_MS AGENTFS_FUSE_TRACE_WRITES AGENTFS_FUSE_PROFILE_OPS_FILE AGENTFS_HOSTFS_INLINE_MAX_BYTES AGENTFS_HOSTFS_HANDLE_CACHE_MAX RUST_LOG RUST_BACKTRACE; do
+        if [ -n "${!var:-}" ]; then
+          PRESERVE_ENV_VARS+=("$var")
+        fi
+      done
+      if [ ${#PRESERVE_ENV_VARS[@]} -gt 0 ]; then
+        sudo --preserve-env="$(
+          IFS=,
+          echo "${PRESERVE_ENV_VARS[*]}"
+        )" "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" &
+      else
+        sudo "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" &
+      fi
+    else
+      "${HOST_PREFIX[@]}" "$HOST_BIN" "${CONFIG_ARGS[@]}" "${fuse_flags[@]}" "$mountpoint" &
+    fi
   fi
   local pid=$!
-  for _ in {1..30}; do
+  for _ in $(seq 1 "$MOUNT_WAIT_ATTEMPTS"); do
     if mountpoint -q "$mountpoint" 2>/dev/null; then
       echo "AgentFS FUSE filesystem mounted. PID: $pid"
       return 0
-    fi
-    if ! ps -p "$pid" >/dev/null 2>&1; then
-      break
     fi
     sleep 0.1
   done
@@ -175,11 +247,27 @@ attempt_mount() {
 
 if ! attempt_mount "$ALLOW_OTHER"; then
   if [ "$ALLOW_OTHER" = "1" ] && [ "$FALLBACK_ALLOW_OTHER" = "1" ]; then
-    echo "Retrying mount without --allow-other (user_allow_other likely missing on this runner)..." >&2
-    attempt_mount "0" || {
-      echo "Mount failed even without --allow-other" >&2
-      exit 1
-    }
+    if [ "$RUN_AS_ROOT" != "1" ] && command -v sudo >/dev/null 2>&1; then
+      if sudo -n true 2>/dev/null; then
+        echo "Retrying mount as root with --allow-other (to bypass missing user_allow_other)..." >&2
+        prev_run_as_root="$RUN_AS_ROOT"
+        RUN_AS_ROOT="1"
+        if attempt_mount "$ALLOW_OTHER"; then
+          prev_run_as_root="$RUN_AS_ROOT"
+        else
+          RUN_AS_ROOT="$prev_run_as_root"
+        fi
+      fi
+    fi
+    if mountpoint -q "$mountpoint" 2>/dev/null; then
+      :
+    else
+      echo "Retrying mount without --allow-other (user_allow_other likely missing on this runner)..." >&2
+      attempt_mount "0" || {
+        echo "Mount failed even without --allow-other" >&2
+        exit 1
+      }
+    fi
   else
     echo "Mount failed and fallback is disabled" >&2
     exit 1

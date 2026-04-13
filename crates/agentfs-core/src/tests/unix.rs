@@ -1181,6 +1181,29 @@ fn test_fd_open_write_copyup_from_lower() {
     );
 }
 
+/// Verifies lower-only overlay files are clean until a write triggers copy-up.
+#[test]
+fn test_is_path_clean_flips_after_overlay_write() {
+    let (core, pid) = test_core_posix();
+    let path = "/shared.txt".as_ref();
+
+    let handle = core.create(&pid, path, &rw_create()).unwrap();
+    core.write(&pid, handle, 0, b"shared base").unwrap();
+    core.close(&pid, handle).unwrap();
+
+    let snapshot = core.snapshot_create_for_pid(&pid, Some("shared-base")).unwrap();
+    let branch = core.branch_create_from_snapshot(snapshot, Some("workspace")).unwrap();
+    core.bind_process_to_branch_for_interpose_with_pid(branch, pid.0).unwrap();
+
+    assert!(core.is_path_clean(&pid, path).unwrap());
+
+    let handle = core.open(&pid, path, &rw()).unwrap();
+    core.write(&pid, handle, 0, b"upper").unwrap();
+    core.close(&pid, handle).unwrap();
+
+    assert!(!core.is_path_clean(&pid, path).unwrap());
+}
+
 /// Test fd_open create new file with write access
 #[test]
 fn test_fd_open_create_new_file_with_write() {
@@ -1259,6 +1282,18 @@ fn test_fd_open_create_new_file_with_write() {
         read_content, content,
         "Content should match what was written"
     );
+}
+
+/// Verifies newly created upper-layer files are not treated as shared clean streams.
+#[test]
+fn test_is_path_clean_is_false_for_new_upper_file() {
+    let (core, pid) = test_core_posix();
+    let path = "/brand_new.txt".as_ref();
+
+    let handle = core.create(&pid, path, &rw_create()).unwrap();
+    core.close(&pid, handle).unwrap();
+
+    assert!(!core.is_path_clean(&pid, path).unwrap());
 }
 
 /// Test fd_open write to read-only passthrough path is denied
