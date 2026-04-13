@@ -37,17 +37,17 @@ test.describe('API Key Rotation', () => {
     await page.goto(`/admin/tenants/${tenantId}/api-keys`, { waitUntil: 'domcontentloaded' });
     await page.waitForLoadState('load');
     await expect(page.getByRole('heading', { name: 'API Keys' })).toBeVisible();
+    await expect(page.locator('text=Loading API keys...')).toBeHidden({ timeout: 30000 });
   }
 
   async function openCreateKeyModal(page: Page) {
-    const emptyStateButton = page.getByRole('button', { name: /^Create API Key$/ });
-    if (await emptyStateButton.isVisible().catch(() => false)) {
-      await emptyStateButton.click();
-    } else {
-      await page.getByRole('button', { name: /^Create Key$/ }).click();
-    }
+    const headerButton = page.getByRole('button', { name: /^Create Key$/ }).first();
+    await expect(headerButton).toBeVisible();
+    await expect(headerButton).toBeEnabled();
+    await headerButton.click();
 
     await expect(page.getByRole('heading', { name: 'Create New API Key' })).toBeVisible();
+    await expect(page.getByPlaceholder(/Production API/)).toBeVisible();
   }
 
   test('should display API key manager', async ({ page }) => {
