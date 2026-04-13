@@ -11,11 +11,26 @@ need() {
   fi
 }
 
+instance_index_from_tmpdir() {
+  local tmp="${TMPDIR:-${TMP:-${TEMP:-}}}"
+  if [ -z "$tmp" ]; then
+    return 1
+  fi
+  local base
+  base="$(basename "$tmp")"
+  if [[ "$base" =~ ^instance-([0-9]+)$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
 AH_BIN="${WSBENCH_AH_BIN:-ah}"
 LLM_AGENT="${WSBENCH_LLM_AGENT:-claude}"
 LLM_MODEL="${WSBENCH_LLM_MODEL:-haiku}"
 CACHE_FILES="${WSBENCH_CACHE_FILES:-1024}"
 CACHE_FILE_SIZE_KIB="${WSBENCH_CACHE_FILE_SIZE_KIB:-128}"
+INSTANCE_INDEX="${WSBENCH_INSTANCE_INDEX:-}"
 
 need python3
 
@@ -37,7 +52,17 @@ if ! [[ "$CACHE_FILE_SIZE_KIB" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
-PROJECT_ROOT=".wsbench_real_agent_project"
+if [ -z "$INSTANCE_INDEX" ]; then
+  if ! INSTANCE_INDEX="$(instance_index_from_tmpdir)"; then
+    INSTANCE_INDEX=0
+  fi
+fi
+if ! [[ "$INSTANCE_INDEX" =~ ^[0-9]+$ ]]; then
+  echo "WSBENCH_INSTANCE_INDEX must be a non-negative integer, got: $INSTANCE_INDEX" >&2
+  exit 1
+fi
+
+PROJECT_ROOT=".wsbench_real_agent_project/i${INSTANCE_INDEX}"
 mkdir -p "$PROJECT_ROOT/src" "$PROJECT_ROOT/tests" "$PROJECT_ROOT/.agent-cache"
 
 cat >"$PROJECT_ROOT/README.md" <<'EOF'
@@ -123,21 +148,24 @@ PY
 
 sync
 
+echo "workload_meta instance_index=$INSTANCE_INDEX agent=$LLM_AGENT project_root=$PROJECT_ROOT"
+
 PROMPT=$(
   cat <<'EOF'
 You are running inside a benchmark workspace.
 
-Apply a minimal fix in `.wsbench_real_agent_project` only:
+Apply a minimal fix in `__PROJECT_ROOT__` only:
 1. Update `src/calculator.py` so `divide(a, b)` raises `ValueError("Cannot divide by zero")` when `b == 0`.
-2. Run `python -m unittest discover -s tests -p 'test_*.py' -q` in `.wsbench_real_agent_project`.
-3. Run `python -m compileall -q src tests` in `.wsbench_real_agent_project`.
-4. Write `.wsbench_real_agent_project/.agent-cache/report.json` with JSON object:
+2. Run `python -m unittest discover -s tests -p 'test_*.py' -q` in `__PROJECT_ROOT__`.
+3. Run `python -m compileall -q src tests` in `__PROJECT_ROOT__`.
+4. Write `__PROJECT_ROOT__/.agent-cache/report.json` with JSON object:
    {"status":"ok","task":"divide-by-zero"}
 
-Do not edit files outside `.wsbench_real_agent_project`.
+Do not edit files outside `__PROJECT_ROOT__`.
 Reply with exactly: DONE
 EOF
 )
+PROMPT="${PROMPT//__PROJECT_ROOT__/$PROJECT_ROOT}"
 
 MODEL_ARGS=()
 case "$LLM_AGENT" in
@@ -202,11 +230,12 @@ PY
 (cd "$PROJECT_ROOT" && python3 -m compileall -q src tests)
 
 grep -q 'raise ValueError("Cannot divide by zero")' "$PROJECT_ROOT/src/calculator.py"
-python3 - <<'PY'
+python3 - "$PROJECT_ROOT/.agent-cache/report.json" <<'PY'
 import json
+import sys
 from pathlib import Path
 
-report = Path(".wsbench_real_agent_project/.agent-cache/report.json")
+report = Path(sys.argv[1])
 data = json.loads(report.read_text(encoding="utf-8"))
 if data.get("status") != "ok":
     raise SystemExit(f"unexpected report status: {data}")

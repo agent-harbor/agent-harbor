@@ -1937,6 +1937,10 @@ async fn run_command_in_workspace(
         cmd.env("TMPDIR", temp_dir).env("TMP", temp_dir).env("TEMP", temp_dir);
     }
 
+    if let Some(index) = instance_index {
+        cmd.env("WSBENCH_INSTANCE_INDEX", index.to_string());
+    }
+
     configure_git_identity_env(&mut cmd);
     configure_spawned_process(&mut cmd);
 
@@ -2620,6 +2624,7 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::path::PathBuf;
+    use tempfile::tempdir;
 
     fn write_log(test_name: &str) -> PathBuf {
         let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
@@ -2660,6 +2665,45 @@ mod tests {
             .await
             .expect("run");
         assert_eq!(result, CommandTimeoutResult::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn run_command_in_workspace_sets_instance_index_env() {
+        let _log_path = write_log("run_command_in_workspace_sets_instance_index_env");
+        let scratch = tempdir().expect("tempdir");
+        let cwd = scratch.path();
+        let temp_dir = cwd.join("instance-7");
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let log_path = cwd.join("command.log");
+
+        let ctx = RunnerCtx {
+            running_process_groups: Arc::new(Mutex::new(HashSet::new())),
+            progress: Arc::new(Mutex::new(vec![InstanceRuntimeProgress::default(); 8])),
+            cleanup_tokens: Arc::new(Mutex::new(vec![None; 8])),
+            tmp_root: cwd.to_path_buf(),
+            agentfs_spawn_lock: None,
+        };
+
+        let command = vec![
+            "bash".to_string(),
+            "-lc".to_string(),
+            "test \"$WSBENCH_INSTANCE_INDEX\" = \"7\" && test \"$(basename \"$TMPDIR\")\" = \"instance-7\""
+                .to_string(),
+        ];
+
+        let result = run_command_in_workspace(
+            &command,
+            cwd,
+            &log_path,
+            Instant::now(),
+            Some(&temp_dir),
+            &ctx,
+            Some(7),
+        )
+        .await
+        .expect("command should run");
+
+        assert!(result.success, "command should observe instance-scoped env");
     }
 
     #[test]

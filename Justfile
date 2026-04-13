@@ -1777,6 +1777,17 @@ bench-agentfs-coding *args:
 wsbench-zfs-rust-cow:
     bench/workspacebench/repro_zfs_cow_vs_git_worktree.sh
 
+# Workspace benchmark using a Rust-test-dominated workload on AgentFS.
+# On this Linux host the wrapper defaults to `agentfs-interpose`, using a normal
+# external repo clone as the benchmark base.
+# Environment knobs:
+#   WSBENCH_INSTANCES=5
+#   WSBENCH_PRIME_FRACTION=0.5
+#   WSBENCH_AGENTFS_PROVIDER=agentfs-interpose
+#   WSBENCH_OUT_ROOT=/tmp/wsbench-agentfs-rust-<ts>
+wsbench-agentfs-rust:
+    bench/workspacebench/repro_agentfs_rust_vs_git_worktree.sh
+
 # Workspace benchmark using a non-Rust, agent-style mock workload on ZFS.
 # Compares AH (zfs+cow-overlay) against manual git worktrees.
 # Environment knobs:
@@ -1796,6 +1807,18 @@ wsbench-zfs-mock-agent:
 #   WSBENCH_OUT_ROOT=/AH_test_zfs/test_dataset/wsbench-real-llm-agent-<ts>
 wsbench-zfs-real-llm-agent:
     bench/workspacebench/repro_zfs_real_llm_agent_vs_git_worktree.sh
+
+# Workspace benchmark using real LLM-backed agents on AgentFS.
+# On this Linux host the wrapper defaults to `agentfs-interpose`, using a normal
+# external repo clone as the benchmark base.
+# Environment knobs:
+#   WSBENCH_INSTANCES=10
+#   WSBENCH_AGENTFS_PROVIDER=agentfs-interpose
+#   WSBENCH_LLM_AGENT=claude
+#   WSBENCH_LLM_MODEL=haiku
+#   WSBENCH_OUT_ROOT=/tmp/wsbench-agentfs-real-llm-agent-<ts>
+wsbench-agentfs-real-llm-agent:
+    bench/workspacebench/repro_agentfs_real_llm_agent_vs_git_worktree.sh
 
 # Workspace benchmark using mixed real LLM-backed agents on ZFS.
 # Runs 20 instances by default:
