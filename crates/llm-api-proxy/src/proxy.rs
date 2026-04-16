@@ -562,12 +562,34 @@ impl LlmApiProxy {
         }
     }
 
+    /// Send request through browser backend (Electron automation).
+    async fn send_browser_backend_request(
+        &self,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+    ) -> Result<ProviderResponse> {
+        let browser_config =
+            provider.browser_backend.as_ref().ok_or_else(|| Error::BrowserBackend {
+                message: "BrowserBackend provider missing browser_backend configuration"
+                    .to_string(),
+            })?;
+
+        let dispatcher =
+            crate::browser_backend::BrowserBackendDispatcher::new(browser_config.clone());
+        dispatcher.dispatch(&request, provider.api_format).await
+    }
+
     /// Send request to the provider
     async fn send_provider_request(
         &self,
         provider: &ProviderInfo,
         request: serde_json::Value,
     ) -> Result<ProviderResponse> {
+        // Handle browser backend mode
+        if provider.auth_mode == AuthMode::BrowserBackend {
+            return self.send_browser_backend_request(provider, request).await;
+        }
+
         // Special handling for OpenRouter provider
         if provider.name == "openrouter" {
             return self.send_openrouter_request(provider, request).await;
@@ -1056,6 +1078,8 @@ pub struct ProviderInfo {
     /// When set to `OAuthSubscription`, enables subscription credential proxying
     /// with special header injection, User-Agent spoofing, and endpoint routing.
     pub auth_mode: AuthMode,
+    /// Browser backend configuration (when auth_mode is BrowserBackend).
+    pub browser_backend: Option<BrowserBackendConfig>,
 }
 
 /// Response from a provider

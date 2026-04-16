@@ -450,6 +450,124 @@ fn test_browser_backend_config_validation() {
     );
 }
 
+/// Tests browser backend dispatch with a mock RPC process returning a canned response.
+#[tokio::test]
+async fn test_browser_backend_dispatch_mock_rpc() {
+    use llm_api_proxy::BrowserBackendDispatcher;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    // Mock process: reads one line from stdin, then echoes a canned JSON-RPC response
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        r#"read line; echo '{"jsonrpc":"2.0","result":{"content":"Hello from browser","model":"mock-model"},"id":1}'"#.to_string(),
+    ];
+
+    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+
+    let payload = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "What is 2+2?"}]
+    });
+
+    let response = dispatcher.dispatch(&payload, ApiFormat::OpenAI).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    // Verify OpenAI chat completion format
+    assert_eq!(response.body["object"], "chat.completion");
+    assert_eq!(response.body["model"], "mock-model");
+
+    let choices = response.body["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["message"]["role"], "assistant");
+    assert_eq!(choices[0]["message"]["content"], "Hello from browser");
+    assert_eq!(choices[0]["finish_reason"], "stop");
+}
+
+/// Tests browser backend dispatch with Anthropic format response.
+#[tokio::test]
+async fn test_browser_backend_dispatch_anthropic_format() {
+    use llm_api_proxy::BrowserBackendDispatcher;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        r#"read line; echo '{"jsonrpc":"2.0","result":{"content":"Hello from browser","model":"claude-3"},"id":1}'"#.to_string(),
+    ];
+
+    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+
+    let payload = serde_json::json!({
+        "model": "claude-3-5-sonnet",
+        "messages": [{"role": "user", "content": "What is 2+2?"}]
+    });
+
+    let response = dispatcher.dispatch(&payload, ApiFormat::Anthropic).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    // Verify Anthropic message format
+    assert_eq!(response.body["type"], "message");
+    assert_eq!(response.body["role"], "assistant");
+    assert_eq!(response.body["model"], "claude-3");
+    assert_eq!(response.body["stop_reason"], "end_turn");
+
+    let content = response.body["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "Hello from browser");
+}
+
+/// Tests browser backend dispatch error handling when the mock process returns an RPC error.
+#[tokio::test]
+async fn test_browser_backend_dispatch_error_handling() {
+    use llm_api_proxy::BrowserBackendDispatcher;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        r#"read line; echo '{"jsonrpc":"2.0","error":{"code":-32001,"message":"Authentication failed"},"id":1}'"#.to_string(),
+    ];
+
+    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+
+    let payload = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "What is 2+2?"}]
+    });
+
+    let result = dispatcher.dispatch(&payload, ApiFormat::OpenAI).await;
+    assert!(result.is_err());
+
+    let err_msg = format!("{}", result.unwrap_err());
+    assert!(
+        err_msg.contains("Authentication failed"),
+        "Expected error to contain 'Authentication failed', got: {}",
+        err_msg
+    );
+}
+
 /// Tests that a session prepared with BrowserBackend provider stores the config correctly.
 #[tokio::test]
 async fn test_browser_backend_provider_in_session() {

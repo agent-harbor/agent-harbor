@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — create BrowserBackendDispatcher with Electron JSON-RPC communication
+  :next_steps: Implement M2 — extend BrowserBackendDispatcher to yield streaming SSE chunks from researchBriefEvent notifications
   :last_updated: 2026-04-16
-  :current_milestone: M1
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -77,35 +77,54 @@
 
 ** M1: Browser Backend Dispatcher
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Create =browser_backend.rs= module in =llm-api-proxy/src/=
-    - [ ] Implement =BrowserBackendDispatcher= struct that spawns an Electron process and communicates via JSON-RPC over stdio
-    - [ ] Implement =dispatch_request= method that translates a =ProxyRequest= payload into a =submitResearchBrief= RPC call
-    - [ ] Implement response collection — accumulate =text_delta= events into a complete response body
-    - [ ] Return a =ProviderResponse= with the accumulated content formatted as an OpenAI or Anthropic chat completion response
-    - [ ] Integrate into =handle_live_request= — when =auth_mode == BrowserBackend=, route through the new dispatcher instead of HTTP
-    - [ ] Add unit tests with a mock Electron process (simple stdin/stdout JSON-RPC echo)
+    - [x] Create =browser_backend.rs= module in =llm-api-proxy/src/=
+    - [x] Implement =BrowserBackendDispatcher= struct that spawns an Electron process and communicates via JSON-RPC over stdio
+    - [x] Implement =dispatch_request= method that translates a =ProxyRequest= payload into a =submitResearchBrief= RPC call
+    - [x] Implement response collection — accumulate =text_delta= events into a complete response body
+    - [x] Return a =ProviderResponse= with the accumulated content formatted as an OpenAI or Anthropic chat completion response
+    - [x] Integrate into =handle_live_request= — when =auth_mode == BrowserBackend=, route through the new dispatcher instead of HTTP
+    - [x] Add unit tests with a mock Electron process (simple stdin/stdout JSON-RPC echo)
 
 *** Verification
     - test_name: test_browser_backend_dispatch_mock_rpc
       description: Dispatch a request through a mock Electron process that returns a canned JSON-RPC response; verify the proxy returns a correctly formatted OpenAI chat completion
-      status: pending
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
 
     - test_name: test_browser_backend_dispatch_anthropic_format
       description: Same as above but verify Anthropic-format response when client_format is Anthropic
-      status: pending
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
 
     - test_name: test_browser_backend_dispatch_error_handling
-      description: Mock Electron returns a JSON-RPC error; verify the proxy returns an appropriate Error::Provider
-      status: pending
+      description: Mock Electron returns a JSON-RPC error; verify the proxy returns an appropriate Error::BrowserBackend
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
 
 *** Implementation Details
+    The =BrowserBackendDispatcher= spawns an Electron (or mock) child process with
+    stdin/stdout piped. It sends a single =submitResearchBrief= JSON-RPC 2.0 request
+    as NDJSON over stdin, then reads lines from stdout. Lines are parsed as either
+    JSON-RPC notifications (streaming events: =textDelta=, =started=, =failed=) or a
+    final JSON-RPC response (with =id= field). Text deltas are accumulated; the final
+    response is used for content/model if no deltas were received. A configurable
+    timeout kills the child process if it exceeds the deadline. The accumulated content
+    is formatted into either OpenAI chat completion or Anthropic message format via
+    =build_response_body()=. The dispatcher is integrated into =send_provider_request()=
+    which checks =auth_mode == BrowserBackend= before HTTP dispatch.
 
 *** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — BrowserBackendDispatcher, JSON-RPC types, prompt extraction, response formatting
+    - =crates/llm-api-proxy/src/proxy.rs= — send_browser_backend_request(), dispatch routing in send_provider_request()
+    - =crates/llm-api-proxy/src/routing/mod.rs= — provider_config_to_info copies browser_backend field
+    - =crates/llm-api-proxy/src/error.rs= — Error::BrowserBackend variant
+    - =crates/llm-api-proxy/src/lib.rs= — Module registration and BrowserBackendDispatcher re-export
+    - =crates/llm-api-proxy/tests/basic_test.rs= — M1 verification tests
 
 *** Outstanding Tasks
 
