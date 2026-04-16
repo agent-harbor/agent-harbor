@@ -322,7 +322,469 @@ impl BrowserBackendDispatcher {
             status: 200,
             body: response_body,
             headers: Default::default(),
+            sse_data: None,
         })
+    }
+
+    /// Dispatch a streaming request through the browser backend.
+    ///
+    /// Like `dispatch`, but also builds SSE data for streaming responses.
+    /// Returns a ProviderResponse with `sse_data` populated for the HTTP handler
+    /// to return as `text/event-stream`.
+    pub async fn dispatch_streaming(
+        &self,
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+    ) -> Result<ProviderResponse> {
+        let prompt = Self::extract_prompt(payload, client_format)?;
+        let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+
+        // Build the submitResearchBrief RPC request
+        let rpc_params = serde_json::json!({
+            "provider": self.config.provider_type,
+            "profilePath": self.config.browser_profile_path,
+            "researchBrief": prompt,
+            "options": {
+                "timeout": self.config.timeout_seconds,
+                "stream": true,
+                "model": model,
+                "browserExecutable": self.config.browser_executable,
+            }
+        });
+
+        let rpc_request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: "submitResearchBrief".to_string(),
+            params: rpc_params,
+            id: 1,
+        };
+
+        // Spawn the Electron process
+        let mut child = self.spawn_process()?;
+        let stdin = child.stdin.take().ok_or_else(|| Error::BrowserBackend {
+            message: "Failed to open stdin for browser backend process".to_string(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::BrowserBackend {
+            message: "Failed to open stdout for browser backend process".to_string(),
+        })?;
+
+        let mut writer = stdin;
+        let mut reader = BufReader::new(stdout);
+
+        // Send the RPC request (NDJSON -- newline-delimited JSON)
+        let request_json =
+            serde_json::to_string(&rpc_request).map_err(|e| Error::BrowserBackend {
+                message: format!("Failed to serialize RPC request: {}", e),
+            })?;
+        writer
+            .write_all(request_json.as_bytes())
+            .await
+            .map_err(|e| Error::BrowserBackend {
+                message: format!("Failed to write to browser backend process: {}", e),
+            })?;
+        writer.write_all(b"\n").await.map_err(|e| Error::BrowserBackend {
+            message: format!("Failed to write newline: {}", e),
+        })?;
+        writer.flush().await.map_err(|e| Error::BrowserBackend {
+            message: format!("Failed to flush: {}", e),
+        })?;
+
+        // Read responses -- collect streaming events and build SSE data
+        let mut accumulated_content = String::new();
+        let mut response_model: Option<String> = None;
+        let mut sse_parts: Vec<String> = Vec::new();
+        let stream_id = format!(
+            "chatcmpl-browser-{}",
+            uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("0")
+        );
+        let created = chrono::Utc::now().timestamp();
+
+        // For Anthropic format, track content block index for thinking vs text blocks
+        let mut anthropic_block_index: usize = 0;
+        let mut in_thinking_block = false;
+        let mut emitted_message_start = false;
+
+        let timeout = tokio::time::Duration::from_secs(self.config.timeout_seconds);
+        let result = tokio::time::timeout(timeout, async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let bytes_read =
+                    reader.read_line(&mut line).await.map_err(|e| Error::BrowserBackend {
+                        message: format!("Failed to read from browser backend: {}", e),
+                    })?;
+                if bytes_read == 0 {
+                    break; // EOF
+                }
+
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                // Try to parse as a JSON-RPC response (has id field)
+                if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
+                    if let Some(error) = response.error {
+                        return Err(Error::BrowserBackend {
+                            message: format!(
+                                "Browser backend RPC error {}: {}",
+                                error.code, error.message
+                            ),
+                        });
+                    }
+                    if let Some(result) = response.result {
+                        // Final response -- extract content
+                        if let Some(content) = result.get("content").and_then(|c| c.as_str()) {
+                            if accumulated_content.is_empty() {
+                                accumulated_content = content.to_string();
+                            }
+                        }
+                        if let Some(m) = result.get("model").and_then(|m| m.as_str()) {
+                            response_model = Some(m.to_string());
+                        }
+                    }
+                    break; // Final response received
+                }
+
+                // Try to parse as a notification (streaming event)
+                if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(trimmed) {
+                    if notification.method == "researchBriefEvent" {
+                        if let Some(params) = &notification.params {
+                            if let Some(event) = params.get("event") {
+                                let event_type =
+                                    event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                let model_str = response_model
+                                    .as_deref()
+                                    .or(model.as_deref())
+                                    .unwrap_or("browser-backend");
+
+                                match event_type {
+                                    "textDelta" => {
+                                        if let Some(delta) =
+                                            event.get("delta").and_then(|d| d.as_str())
+                                        {
+                                            accumulated_content.push_str(delta);
+
+                                            match client_format {
+                                                ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+                                                    sse_parts.push(Self::build_openai_sse_chunk(
+                                                        &stream_id,
+                                                        created,
+                                                        model_str,
+                                                        Some(delta),
+                                                        None,
+                                                    ));
+                                                }
+                                                ApiFormat::Anthropic => {
+                                                    // Emit message_start and content_block_start on first delta
+                                                    if !emitted_message_start {
+                                                        sse_parts.push(
+                                                            Self::build_anthropic_message_start(
+                                                                model_str,
+                                                            ),
+                                                        );
+                                                        emitted_message_start = true;
+                                                    }
+                                                    // If we were in a thinking block, close it and start a text block
+                                                    if in_thinking_block {
+                                                        sse_parts.push(
+                                                            Self::build_anthropic_content_block_stop(
+                                                                anthropic_block_index,
+                                                            ),
+                                                        );
+                                                        anthropic_block_index += 1;
+                                                        in_thinking_block = false;
+                                                    }
+                                                    // Start a text block if this is the first text delta at this index
+                                                    if !in_thinking_block
+                                                        && (anthropic_block_index == 0
+                                                            || sse_parts.iter().all(|p| {
+                                                                !p.contains(&format!(
+                                                                    "\"index\":{}",
+                                                                    anthropic_block_index
+                                                                )) || !p.contains("\"type\":\"text\"")
+                                                            }))
+                                                    {
+                                                        // Check if we already started a text block at this index
+                                                        let already_started = sse_parts.iter().any(|p| {
+                                                            p.contains("content_block_start")
+                                                                && p.contains(&format!(
+                                                                    "\"index\":{}",
+                                                                    anthropic_block_index
+                                                                ))
+                                                                && p.contains("\"type\":\"text\"")
+                                                        });
+                                                        if !already_started {
+                                                            sse_parts.push(
+                                                                Self::build_anthropic_content_block_start(
+                                                                    anthropic_block_index,
+                                                                    "text",
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    sse_parts.push(
+                                                        Self::build_anthropic_text_delta(
+                                                            anthropic_block_index,
+                                                            delta,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "thinkingDelta" => {
+                                        if let Some(delta) =
+                                            event.get("delta").and_then(|d| d.as_str())
+                                        {
+                                            match client_format {
+                                                ApiFormat::Anthropic => {
+                                                    if !emitted_message_start {
+                                                        sse_parts.push(
+                                                            Self::build_anthropic_message_start(
+                                                                model_str,
+                                                            ),
+                                                        );
+                                                        emitted_message_start = true;
+                                                    }
+                                                    if !in_thinking_block {
+                                                        sse_parts.push(
+                                                            Self::build_anthropic_content_block_start(
+                                                                anthropic_block_index,
+                                                                "thinking",
+                                                            ),
+                                                        );
+                                                        in_thinking_block = true;
+                                                    }
+                                                    sse_parts.push(
+                                                        Self::build_anthropic_thinking_delta(
+                                                            anthropic_block_index,
+                                                            delta,
+                                                        ),
+                                                    );
+                                                }
+                                                ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+                                                    // OpenAI format doesn't have a standard thinking stream,
+                                                    // so we skip thinking deltas for OpenAI clients
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "started" => {
+                                        if let Some(m) = event.get("model").and_then(|m| m.as_str())
+                                        {
+                                            response_model = Some(m.to_string());
+                                        }
+                                    }
+                                    "failed" => {
+                                        let error_msg = event
+                                            .get("error")
+                                            .and_then(|e| e.as_str())
+                                            .unwrap_or("Unknown error");
+                                        return Err(Error::BrowserBackend {
+                                            message: format!(
+                                                "Browser backend streaming failed: {}",
+                                                error_msg
+                                            ),
+                                        });
+                                    }
+                                    _ => {} // Ignore other events
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await;
+
+        // Handle timeout
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(Error::BrowserBackend {
+                    message: format!(
+                        "Browser backend timed out after {}s",
+                        self.config.timeout_seconds
+                    ),
+                });
+            }
+        }
+
+        // Wait for the child process to exit
+        let _ = child.wait().await;
+
+        let final_model = response_model.as_deref().unwrap_or("browser-backend");
+
+        // Build the final SSE termination events
+        match client_format {
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+                sse_parts.push(Self::build_openai_sse_chunk(
+                    &stream_id,
+                    created,
+                    final_model,
+                    None,
+                    Some("stop"),
+                ));
+                sse_parts.push("data: [DONE]\n\n".to_string());
+            }
+            ApiFormat::Anthropic => {
+                // Close the last content block if any content was streamed
+                if emitted_message_start {
+                    if in_thinking_block {
+                        sse_parts.push(Self::build_anthropic_content_block_stop(
+                            anthropic_block_index,
+                        ));
+                        // Don't increment — there may not be a text block
+                    } else {
+                        sse_parts.push(Self::build_anthropic_content_block_stop(
+                            anthropic_block_index,
+                        ));
+                    }
+                    sse_parts.push(Self::build_anthropic_message_delta());
+                    sse_parts.push(
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
+                    );
+                }
+            }
+        }
+
+        let sse_data = sse_parts.join("");
+
+        // Build the response body (same as non-streaming)
+        let response_body =
+            Self::build_response_body(&accumulated_content, final_model, client_format);
+
+        Ok(ProviderResponse {
+            status: 200,
+            body: response_body,
+            headers: Default::default(),
+            sse_data: Some(sse_data),
+        })
+    }
+
+    // =========================================================================
+    // SSE chunk builders
+    // =========================================================================
+
+    /// Build an OpenAI-format SSE chunk for streaming.
+    fn build_openai_sse_chunk(
+        id: &str,
+        created: i64,
+        model: &str,
+        content_delta: Option<&str>,
+        finish_reason: Option<&str>,
+    ) -> String {
+        let delta = if let Some(content) = content_delta {
+            serde_json::json!({"content": content})
+        } else {
+            serde_json::json!({})
+        };
+
+        let chunk = serde_json::json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }]
+        });
+
+        format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap())
+    }
+
+    /// Build the Anthropic `message_start` SSE event.
+    fn build_anthropic_message_start(model: &str) -> String {
+        let msg = serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": format!("msg_browser_{}", uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("0")),
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": model,
+                "stop_reason": null,
+                "usage": {"input_tokens": 0, "output_tokens": 0}
+            }
+        });
+        format!(
+            "event: message_start\ndata: {}\n\n",
+            serde_json::to_string(&msg).unwrap()
+        )
+    }
+
+    /// Build an Anthropic `content_block_start` SSE event.
+    fn build_anthropic_content_block_start(index: usize, block_type: &str) -> String {
+        let content_block = match block_type {
+            "thinking" => serde_json::json!({"type": "thinking", "thinking": ""}),
+            _ => serde_json::json!({"type": "text", "text": ""}),
+        };
+        let event = serde_json::json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": content_block,
+        });
+        format!(
+            "event: content_block_start\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    /// Build an Anthropic `content_block_delta` SSE event for text.
+    fn build_anthropic_text_delta(index: usize, text: &str) -> String {
+        let event = serde_json::json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "text_delta", "text": text}
+        });
+        format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    /// Build an Anthropic `content_block_delta` SSE event for thinking.
+    fn build_anthropic_thinking_delta(index: usize, thinking: &str) -> String {
+        let event = serde_json::json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "thinking_delta", "thinking": thinking}
+        });
+        format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    /// Build an Anthropic `content_block_stop` SSE event.
+    fn build_anthropic_content_block_stop(index: usize) -> String {
+        let event = serde_json::json!({
+            "type": "content_block_stop",
+            "index": index,
+        });
+        format!(
+            "event: content_block_stop\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap()
+        )
+    }
+
+    /// Build the Anthropic `message_delta` SSE event (before message_stop).
+    fn build_anthropic_message_delta() -> String {
+        let event = serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 0}
+        });
+        format!(
+            "event: message_delta\ndata: {}\n\n",
+            serde_json::to_string(&event).unwrap()
+        )
     }
 
     fn spawn_process(&self) -> Result<Child> {

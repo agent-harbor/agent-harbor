@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2 — extend BrowserBackendDispatcher to yield streaming SSE chunks from researchBriefEvent notifications
+  :next_steps: Implement M3 — create BrowserBackendPool for session lifecycle management with lazy spawn, request queuing, and idle cleanup
   :last_updated: 2026-04-16
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -130,33 +130,54 @@
 
 ** M2: Streaming Support
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Extend =BrowserBackendDispatcher= to yield streaming SSE chunks as =researchBriefEvent= notifications arrive
-    - [ ] Translate =text_delta= events to OpenAI streaming chunk format (=delta.content=) or Anthropic streaming format (=content_block_delta=)
-    - [ ] Translate =thinking_delta= events to extended thinking chunks (Anthropic format)
-    - [ ] Return =ProxyResponse= with populated =sse_data= field for streaming requests
-    - [ ] Add integration test with a mock Electron that emits a sequence of streaming events
+    - [x] Extend =BrowserBackendDispatcher= to yield streaming SSE chunks as =researchBriefEvent= notifications arrive
+    - [x] Translate =text_delta= events to OpenAI streaming chunk format (=delta.content=) or Anthropic streaming format (=content_block_delta=)
+    - [x] Translate =thinking_delta= events to extended thinking chunks (Anthropic format)
+    - [x] Return =ProxyResponse= with populated =sse_data= field for streaming requests
+    - [x] Add integration test with a mock Electron that emits a sequence of streaming events
 
 *** Verification
     - test_name: test_browser_backend_streaming_openai_format
       description: Mock Electron emits text_delta events; verify proxy produces correctly formatted OpenAI SSE chunks with delta.content
-      status: pending
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
 
     - test_name: test_browser_backend_streaming_anthropic_format
       description: Mock Electron emits text_delta events; verify proxy produces Anthropic content_block_delta SSE events
-      status: pending
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
 
     - test_name: test_browser_backend_streaming_thinking_events
       description: Mock Electron emits thinking_delta then text_delta events; verify correct Anthropic extended thinking streaming format
-      status: pending
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
 
 *** Implementation Details
+    The =dispatch_streaming= method on =BrowserBackendDispatcher= mirrors the
+    non-streaming =dispatch= but additionally builds an SSE string from streaming
+    events. For OpenAI format, each =textDelta= notification becomes a
+    =chat.completion.chunk= SSE data line with =delta.content=; the stream ends
+    with a =finish_reason: "stop"= chunk and =data: [DONE]=. For Anthropic format,
+    the method emits the full event sequence: =message_start=,
+    =content_block_start=, =content_block_delta= (with =text_delta= or
+    =thinking_delta= payloads), =content_block_stop=, =message_delta=, and
+    =message_stop=. Thinking blocks (=thinkingDelta= events) are emitted as a
+    separate content block at index 0 with type =thinking=, automatically closed
+    before the text content block begins. The =send_browser_backend_request=
+    method in =proxy.rs= checks for =stream: true= in the request payload and
+    dispatches to =dispatch_streaming= accordingly. The =ProviderResponse= struct
+    carries an =sse_data: Option<String>= field that is propagated through
+    =convert_response_for_client= into the =ProxyResponse=.
 
 *** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — dispatch_streaming(), SSE chunk builders (build_openai_sse_chunk, build_anthropic_message_start, build_anthropic_text_delta, build_anthropic_thinking_delta, etc.)
+    - =crates/llm-api-proxy/src/proxy.rs= — ProviderResponse.sse_data field, send_browser_backend_request() stream detection, convert_response_for_client() SSE propagation
+    - =crates/llm-api-proxy/tests/basic_test.rs= — M2 verification tests
 
 *** Outstanding Tasks
 

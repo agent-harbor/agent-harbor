@@ -576,7 +576,15 @@ impl LlmApiProxy {
 
         let dispatcher =
             crate::browser_backend::BrowserBackendDispatcher::new(browser_config.clone());
-        dispatcher.dispatch(&request, provider.api_format).await
+
+        // Check if the client requested streaming
+        let streaming = request.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if streaming {
+            dispatcher.dispatch_streaming(&request, provider.api_format).await
+        } else {
+            dispatcher.dispatch(&request, provider.api_format).await
+        }
     }
 
     /// Send request to the provider
@@ -649,6 +657,7 @@ impl LlmApiProxy {
             status: status.as_u16(),
             body: serde_json::from_str(&body)?,
             headers: Default::default(), // TODO: capture headers
+            sse_data: None,
         })
     }
 
@@ -714,6 +723,7 @@ impl LlmApiProxy {
                     status: status.as_u16(),
                     body: serde_json::from_str(&body)?,
                     headers: Default::default(),
+                    sse_data: None,
                 })
             }
             ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
@@ -768,6 +778,7 @@ impl LlmApiProxy {
                     status: status.as_u16(),
                     body: serde_json::from_str(&body)?,
                     headers: Default::default(),
+                    sse_data: None,
                 })
             }
         }
@@ -812,6 +823,7 @@ impl LlmApiProxy {
             status: status.as_u16(),
             body: serde_json::from_str(&body)?,
             headers: Default::default(),
+            sse_data: None,
         })
     }
 
@@ -831,7 +843,7 @@ impl LlmApiProxy {
                     status: response.status,
                     payload: response.body,
                     headers: response.headers,
-                    sse_data: None,
+                    sse_data: response.sse_data,
                 })
             }
             ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
@@ -840,7 +852,7 @@ impl LlmApiProxy {
                     status: response.status,
                     payload: response.body,
                     headers: response.headers,
-                    sse_data: None,
+                    sse_data: response.sse_data,
                 })
             }
         }
@@ -1091,6 +1103,8 @@ pub struct ProviderResponse {
     pub body: serde_json::Value,
     /// Response headers
     pub headers: std::collections::HashMap<String, String>,
+    /// SSE data for streaming responses (browser backend only)
+    pub sse_data: Option<String>,
 }
 
 // ============================================================================

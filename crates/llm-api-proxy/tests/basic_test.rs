@@ -568,6 +568,279 @@ async fn test_browser_backend_dispatch_error_handling() {
     );
 }
 
+/// Tests browser backend streaming dispatch with OpenAI format SSE output.
+#[tokio::test]
+async fn test_browser_backend_streaming_openai_format() {
+    use llm_api_proxy::BrowserBackendDispatcher;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    // Mock process: reads one line, then emits streaming notifications followed by a final response
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        concat!(
+            r#"read line; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"event":{"type":"textDelta","delta":"Hello "}}}'; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"event":{"type":"textDelta","delta":"world"}}}'; "#,
+            r#"echo '{"jsonrpc":"2.0","result":{"content":"Hello world","model":"test-model"},"id":1}'"#,
+        )
+        .to_string(),
+    ];
+
+    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+
+    let payload = serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "stream": true
+    });
+
+    let response = dispatcher.dispatch_streaming(&payload, ApiFormat::OpenAI).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    // Verify the body still has the complete response
+    assert_eq!(response.body["object"], "chat.completion");
+    assert_eq!(
+        response.body["choices"][0]["message"]["content"],
+        "Hello world"
+    );
+
+    // Verify SSE data is present
+    let sse_data = response.sse_data.as_ref().expect("sse_data should be Some");
+
+    // Parse SSE data lines
+    let data_lines: Vec<&str> = sse_data
+        .lines()
+        .filter(|l| l.starts_with("data: ") && *l != "data: [DONE]")
+        .collect();
+
+    // Should have at least 3 data lines: 2 deltas + 1 finish
+    assert!(
+        data_lines.len() >= 3,
+        "Expected at least 3 data lines, got {}: {:?}",
+        data_lines.len(),
+        data_lines
+    );
+
+    // First chunk should have delta.content = "Hello "
+    let chunk1: serde_json::Value =
+        serde_json::from_str(data_lines[0].strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(chunk1["object"], "chat.completion.chunk");
+    assert_eq!(chunk1["choices"][0]["delta"]["content"], "Hello ");
+    assert!(chunk1["choices"][0]["finish_reason"].is_null());
+
+    // Second chunk should have delta.content = "world"
+    let chunk2: serde_json::Value =
+        serde_json::from_str(data_lines[1].strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(chunk2["choices"][0]["delta"]["content"], "world");
+
+    // Last data chunk should have finish_reason = "stop"
+    let last_chunk: serde_json::Value =
+        serde_json::from_str(data_lines.last().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(last_chunk["choices"][0]["finish_reason"], "stop");
+
+    // Should end with [DONE]
+    assert!(
+        sse_data.contains("data: [DONE]\n\n"),
+        "SSE data should end with [DONE]"
+    );
+}
+
+/// Tests browser backend streaming dispatch with Anthropic format SSE output.
+#[tokio::test]
+async fn test_browser_backend_streaming_anthropic_format() {
+    use llm_api_proxy::BrowserBackendDispatcher;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        concat!(
+            r#"read line; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"event":{"type":"textDelta","delta":"Hello "}}}'; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"event":{"type":"textDelta","delta":"world"}}}'; "#,
+            r#"echo '{"jsonrpc":"2.0","result":{"content":"Hello world","model":"claude-3"},"id":1}'"#,
+        )
+        .to_string(),
+    ];
+
+    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+
+    let payload = serde_json::json!({
+        "model": "claude-3-5-sonnet",
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "stream": true
+    });
+
+    let response = dispatcher.dispatch_streaming(&payload, ApiFormat::Anthropic).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    // Verify the body still has the complete Anthropic response
+    assert_eq!(response.body["type"], "message");
+    assert_eq!(response.body["content"][0]["text"], "Hello world");
+
+    let sse_data = response.sse_data.as_ref().expect("sse_data should be Some");
+
+    // Verify Anthropic SSE event sequence
+    assert!(
+        sse_data.contains("event: message_start\n"),
+        "Should contain message_start event"
+    );
+    assert!(
+        sse_data.contains("event: content_block_start\n"),
+        "Should contain content_block_start event"
+    );
+    assert!(
+        sse_data.contains("event: content_block_delta\n"),
+        "Should contain content_block_delta events"
+    );
+    assert!(
+        sse_data.contains("\"type\":\"text_delta\""),
+        "Should contain text_delta type"
+    );
+    assert!(
+        sse_data.contains("event: content_block_stop\n"),
+        "Should contain content_block_stop event"
+    );
+    assert!(
+        sse_data.contains("event: message_delta\n"),
+        "Should contain message_delta event"
+    );
+    assert!(
+        sse_data.contains("event: message_stop\n"),
+        "Should contain message_stop event"
+    );
+
+    // Verify the text deltas contain the right content
+    assert!(
+        sse_data.contains("\"text\":\"Hello \""),
+        "Should contain first text delta"
+    );
+    assert!(
+        sse_data.contains("\"text\":\"world\""),
+        "Should contain second text delta"
+    );
+
+    // Verify ordering: message_start comes before content_block_delta
+    let msg_start_pos = sse_data.find("event: message_start").unwrap();
+    let first_delta_pos = sse_data.find("event: content_block_delta").unwrap();
+    let msg_stop_pos = sse_data.find("event: message_stop").unwrap();
+    assert!(
+        msg_start_pos < first_delta_pos,
+        "message_start should come before deltas"
+    );
+    assert!(
+        first_delta_pos < msg_stop_pos,
+        "deltas should come before message_stop"
+    );
+}
+
+/// Tests browser backend streaming with thinking events in Anthropic format.
+#[tokio::test]
+async fn test_browser_backend_streaming_thinking_events() {
+    use llm_api_proxy::BrowserBackendDispatcher;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        concat!(
+            r#"read line; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"event":{"type":"thinkingDelta","delta":"Let me think..."}}}'; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"event":{"type":"textDelta","delta":"Answer"}}}'; "#,
+            r#"echo '{"jsonrpc":"2.0","result":{"content":"Answer","model":"claude-3"},"id":1}'"#,
+        )
+        .to_string(),
+    ];
+
+    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+
+    let payload = serde_json::json!({
+        "model": "claude-3-5-sonnet",
+        "messages": [{"role": "user", "content": "Think and answer"}],
+        "stream": true
+    });
+
+    let response = dispatcher.dispatch_streaming(&payload, ApiFormat::Anthropic).await.unwrap();
+
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body["content"][0]["text"], "Answer");
+
+    let sse_data = response.sse_data.as_ref().expect("sse_data should be Some");
+
+    // Verify thinking delta is present
+    assert!(
+        sse_data.contains("\"type\":\"thinking_delta\""),
+        "Should contain thinking_delta type"
+    );
+    assert!(
+        sse_data.contains("\"thinking\":\"Let me think...\""),
+        "Should contain thinking content"
+    );
+
+    // Verify text delta is present after thinking
+    assert!(
+        sse_data.contains("\"type\":\"text_delta\""),
+        "Should contain text_delta type"
+    );
+    assert!(
+        sse_data.contains("\"text\":\"Answer\""),
+        "Should contain text content"
+    );
+
+    // Verify thinking comes before text
+    let thinking_pos = sse_data.find("thinking_delta").unwrap();
+    let text_pos = sse_data.find("text_delta").unwrap();
+    assert!(
+        thinking_pos < text_pos,
+        "thinking_delta should come before text_delta"
+    );
+
+    // Verify there are two content_block_start events (one for thinking, one for text)
+    // Search for "event: content_block_start" to avoid matching in data lines
+    let block_start_events: Vec<_> =
+        sse_data.match_indices("event: content_block_start\n").collect();
+    assert!(
+        block_start_events.len() >= 2,
+        "Should have at least 2 content_block_start events (thinking + text), got {}",
+        block_start_events.len()
+    );
+
+    // First block should be thinking type
+    let first_block_start = &sse_data[block_start_events[0].0..];
+    let first_block_line = first_block_start.lines().find(|l| l.starts_with("data: ")).unwrap();
+    let first_block: serde_json::Value =
+        serde_json::from_str(first_block_line.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(first_block["content_block"]["type"], "thinking");
+
+    // Second block should be text type
+    let second_block_start = &sse_data[block_start_events[1].0..];
+    let second_block_line = second_block_start.lines().find(|l| l.starts_with("data: ")).unwrap();
+    let second_block: serde_json::Value =
+        serde_json::from_str(second_block_line.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(second_block["content_block"]["type"], "text");
+}
+
 /// Tests that a session prepared with BrowserBackend provider stores the config correctly.
 #[tokio::test]
 async fn test_browser_backend_provider_in_session() {
