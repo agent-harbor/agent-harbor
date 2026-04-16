@@ -247,6 +247,31 @@ export interface SubmitResearchBriefRequest {
      * Note: Deep research takes significantly longer than normal queries.
      */
     deepResearch?: boolean;
+    /**
+     * Keep the browser session alive after the response completes.
+     * When true, the session is NOT closed, allowing follow-up prompts
+     * via `continueResearchBrief`. The session ID is returned and can
+     * be used for continuation. Default: false (session is closed).
+     */
+    keepAlive?: boolean;
+  };
+}
+
+/**
+ * Request parameters for continuing an existing research brief session.
+ * Sends a follow-up prompt to an already-open browser conversation.
+ */
+export interface ContinueResearchBriefRequest {
+  /** Session ID from a previous submitResearchBrief with keepAlive=true. */
+  sessionId: string;
+  /** The follow-up prompt to submit. */
+  prompt: string;
+  /** Additional options. */
+  options?: {
+    /** Timeout in seconds (default: 300). */
+    timeout?: number;
+    /** Whether to stream events (default: true). */
+    stream?: boolean;
   };
 }
 
@@ -335,6 +360,7 @@ export class AutomationRpcServer {
       ['listSessions', this.handleListSessions.bind(this)],
       ['shutdown', this.handleShutdown.bind(this)],
       ['submitResearchBrief', this.handleSubmitResearchBrief.bind(this)],
+      ['continueResearchBrief', this.handleContinueResearchBrief.bind(this)],
     ]);
   }
 
@@ -1166,8 +1192,11 @@ export class AutomationRpcServer {
         });
       }
 
-      // Clean up the session
-      await this.closeSessionById(sessionId);
+      // Clean up the session unless keepAlive is requested
+      const keepAlive = request.options?.keepAlive === true;
+      if (!keepAlive) {
+        await this.closeSessionById(sessionId);
+      }
 
       return {
         sessionId,
@@ -1208,6 +1237,172 @@ export class AutomationRpcServer {
         throw error;
       }
 
+      throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
+    }
+  }
+
+  /**
+   * Handle a continuation of an existing research brief session.
+   *
+   * This sends a follow-up prompt to an already-open browser conversation
+   * (created by a prior submitResearchBrief with keepAlive=true). The browser
+   * tab stays on the same conversation page, so the cloud LLM already has
+   * the full context — only the new message needs to be sent.
+   *
+   * @param params - ContinueResearchBriefRequest
+   * @returns SubmitResearchBriefResponse
+   */
+  private async handleContinueResearchBrief(params: unknown): Promise<SubmitResearchBriefResponse> {
+    // Validate parameters
+    if (typeof params !== 'object' || params === null) {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
+    }
+    const obj = params as Record<string, unknown>;
+
+    if (typeof obj.sessionId !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'sessionId must be a string');
+    }
+    if (typeof obj.prompt !== 'string') {
+      throw new RpcError(JsonRpcErrorCode.InvalidParams, 'prompt must be a string');
+    }
+
+    const sessionId = obj.sessionId as string;
+    const prompt = obj.prompt as string;
+    const options = (obj.options ?? {}) as Record<string, unknown>;
+    const timeoutMs = ((options.timeout as number) ?? 300) * 1000;
+    const shouldStream = options.stream !== false;
+    const keepAlive = options.keepAlive !== false; // default true for continuations
+
+    // Look up the existing session
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new RpcError(
+        JsonRpcErrorCode.SessionError,
+        `Session ${sessionId} not found. It may have been closed or timed out.`,
+      );
+    }
+
+    if (session.state !== 'ready') {
+      throw new RpcError(
+        JsonRpcErrorCode.SessionError,
+        `Session ${sessionId} is not ready (state: ${session.state}). Cannot continue.`,
+      );
+    }
+
+    if (!session.adapter || !session.frame) {
+      throw new RpcError(
+        JsonRpcErrorCode.SessionError,
+        `Session ${sessionId} has no adapter or frame. It may not have been created via submitResearchBrief.`,
+      );
+    }
+
+    // Reset timeout
+    if (session.timeoutHandle) {
+      clearTimeout(session.timeoutHandle);
+    }
+    session.timeoutHandle = setTimeout(() => {
+      this.handleResearchTimeout(sessionId);
+    }, timeoutMs);
+
+    // Mark as busy
+    session.state = 'busy';
+
+    try {
+      if (shouldStream) {
+        this.sendNotification('researchBriefStarting', {
+          sessionId,
+          provider: session.provider,
+        });
+      }
+
+      // Submit the follow-up prompt to the same page/conversation
+      let content = '';
+      let model: string | undefined;
+      let durationMs: number | undefined;
+      const startTime = Date.now();
+
+      const eventGenerator = session.adapter.submitPrompt(session.frame, prompt, {
+        timeout: timeoutMs,
+      });
+
+      for await (const event of eventGenerator) {
+        if (shouldStream) {
+          this.sendNotification('researchBriefEvent', {
+            sessionId,
+            event: chatStreamEventToJson(event),
+          });
+        }
+
+        switch (event.event) {
+          case 'started':
+            model = event.model;
+            break;
+          case 'text_delta':
+            content += event.content;
+            break;
+          case 'completed':
+            durationMs = event.durationMs;
+            break;
+          case 'failed':
+            throw new RpcError(
+              JsonRpcErrorCode.StreamingError,
+              `Streaming failed: ${event.error}`,
+              { errorCode: event.errorCode, recoverable: event.recoverable },
+            );
+        }
+      }
+
+      if (durationMs === undefined) {
+        durationMs = Date.now() - startTime;
+      }
+
+      session.state = 'ready';
+
+      if (session.timeoutHandle) {
+        clearTimeout(session.timeoutHandle);
+        session.timeoutHandle = undefined;
+      }
+
+      if (shouldStream) {
+        this.sendNotification('researchBriefCompleted', {
+          sessionId,
+          durationMs,
+        });
+      }
+
+      // Close session unless keepAlive
+      if (!keepAlive) {
+        await this.closeSessionById(sessionId);
+      }
+
+      return { sessionId, content, model, durationMs };
+    } catch (error) {
+      session.state = 'error';
+      session.error = error instanceof Error ? error.message : 'Unknown error during continuation';
+
+      if (session.timeoutHandle) {
+        clearTimeout(session.timeoutHandle);
+        session.timeoutHandle = undefined;
+      }
+
+      if (shouldStream) {
+        this.sendNotification('researchBriefError', {
+          sessionId,
+          error: session.error,
+          code: error instanceof RpcError ? error.code : JsonRpcErrorCode.InternalError,
+        });
+      }
+
+      // Clean up on error
+      try {
+        await this.closeSessionById(sessionId);
+      } catch (cleanupError) {
+        console.error('[AutomationRpcServer] Error during session cleanup:', cleanupError);
+      }
+
+      if (error instanceof RpcError) {
+        throw error;
+      }
       throw new RpcError(JsonRpcErrorCode.SessionError, session.error);
     }
   }

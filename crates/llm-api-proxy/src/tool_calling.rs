@@ -174,7 +174,7 @@ fn extract_conversation_messages(payload: &Value, format: ApiFormat) -> Vec<Conv
                 return None;
             }
 
-            let content = extract_message_content(msg, format);
+            let content = extract_single_message_content(msg, format);
             if content.is_empty() {
                 return None;
             }
@@ -189,7 +189,9 @@ fn extract_conversation_messages(payload: &Value, format: ApiFormat) -> Vec<Conv
 
 /// Extract text content from a single message, handling both string content
 /// and content block arrays. Also handles tool_use and tool_result messages.
-fn extract_message_content(msg: &Value, format: ApiFormat) -> String {
+///
+/// Public for use by the browser backend's delta computation.
+pub fn extract_single_message_content(msg: &Value, format: ApiFormat) -> String {
     let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
 
     match format {

@@ -471,7 +471,7 @@ async fn test_browser_backend_dispatch_mock_rpc() {
         r#"read line; echo '{"jsonrpc":"2.0","result":{"content":"Hello from browser","model":"mock-model"},"id":1}'"#.to_string(),
     ];
 
-    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+    let mut dispatcher = BrowserBackendDispatcher::with_command(config, command);
 
     let payload = serde_json::json!({
         "model": "test-model",
@@ -511,7 +511,7 @@ async fn test_browser_backend_dispatch_anthropic_format() {
         r#"read line; echo '{"jsonrpc":"2.0","result":{"content":"Hello from browser","model":"claude-3"},"id":1}'"#.to_string(),
     ];
 
-    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+    let mut dispatcher = BrowserBackendDispatcher::with_command(config, command);
 
     let payload = serde_json::json!({
         "model": "claude-3-5-sonnet",
@@ -552,7 +552,7 @@ async fn test_browser_backend_dispatch_error_handling() {
         r#"read line; echo '{"jsonrpc":"2.0","error":{"code":-32001,"message":"Authentication failed"},"id":1}'"#.to_string(),
     ];
 
-    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+    let mut dispatcher = BrowserBackendDispatcher::with_command(config, command);
 
     let payload = serde_json::json!({
         "model": "test-model",
@@ -595,7 +595,7 @@ async fn test_browser_backend_streaming_openai_format() {
         .to_string(),
     ];
 
-    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+    let mut dispatcher = BrowserBackendDispatcher::with_command(config, command);
 
     let payload = serde_json::json!({
         "model": "test-model",
@@ -679,7 +679,7 @@ async fn test_browser_backend_streaming_anthropic_format() {
         .to_string(),
     ];
 
-    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+    let mut dispatcher = BrowserBackendDispatcher::with_command(config, command);
 
     let payload = serde_json::json!({
         "model": "claude-3-5-sonnet",
@@ -775,7 +775,7 @@ async fn test_browser_backend_streaming_thinking_events() {
         .to_string(),
     ];
 
-    let dispatcher = BrowserBackendDispatcher::with_command(config, command);
+    let mut dispatcher = BrowserBackendDispatcher::with_command(config, command);
 
     let payload = serde_json::json!({
         "model": "claude-3-5-sonnet",

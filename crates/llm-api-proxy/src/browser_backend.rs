@@ -62,15 +62,44 @@ struct JsonRpcNotification {
     params: Option<serde_json::Value>,
 }
 
+/// Tracks the state of an ongoing browser conversation session.
+///
+/// When `keepAlive` is used, the Electron process keeps the browser tab open
+/// on the same conversation. This struct records what has been sent so that
+/// follow-up requests only send the delta (new messages).
+struct ConversationState {
+    /// The browser session ID returned by submitResearchBrief.
+    browser_session_id: String,
+    /// Number of messages that have already been sent to the browser conversation.
+    /// We compare this against the incoming request's messages array to compute
+    /// the delta. Only the messages at indices >= `sent_message_count` are new.
+    sent_message_count: usize,
+    /// The Electron child process (kept alive between calls).
+    child: Child,
+    /// Writer to the child's stdin.
+    writer: tokio::process::ChildStdin,
+    /// Reader from the child's stdout.
+    reader: BufReader<tokio::process::ChildStdout>,
+    /// RPC request counter for JSON-RPC id field.
+    rpc_id: u64,
+}
+
 /// Dispatches a single LLM request through the browser backend.
 ///
 /// This spawns an Electron process (or mock process for testing),
 /// sends a `submitResearchBrief` JSON-RPC call, collects streamed
 /// events, and returns the accumulated response.
+///
+/// Supports conversation continuity: when the same dispatcher is reused
+/// (via the pool), it tracks which messages have been sent and uses
+/// `continueResearchBrief` for follow-up prompts, sending only the
+/// delta to the cloud LLM.
 pub struct BrowserBackendDispatcher {
     config: BrowserBackendConfig,
     /// Override for the Electron executable path (for testing with mocks).
     electron_command: Option<Vec<String>>,
+    /// Active conversation state (None = no active session).
+    conversation: Option<ConversationState>,
 }
 
 impl BrowserBackendDispatcher {
@@ -78,6 +107,7 @@ impl BrowserBackendDispatcher {
         Self {
             config,
             electron_command: None,
+            conversation: None,
         }
     }
 
@@ -86,6 +116,74 @@ impl BrowserBackendDispatcher {
         Self {
             config,
             electron_command: Some(command),
+            conversation: None,
+        }
+    }
+
+    /// Reset the conversation state (e.g., after an error or session close).
+    async fn reset_conversation(&mut self) {
+        if let Some(mut conv) = self.conversation.take() {
+            let _ = conv.child.kill().await;
+        }
+    }
+
+    /// Get the current message count from the payload.
+    fn message_count(payload: &serde_json::Value) -> usize {
+        payload.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0)
+    }
+
+    /// Determine if this is a follow-up to an existing conversation.
+    /// Returns `true` if we have an active session and the message count has grown.
+    fn is_continuation(&self, payload: &serde_json::Value) -> bool {
+        match &self.conversation {
+            Some(conv) => Self::message_count(payload) > conv.sent_message_count,
+            None => false,
+        }
+    }
+
+    /// Extract only the new messages as a prompt string for continuation.
+    fn extract_delta(&self, payload: &serde_json::Value, client_format: ApiFormat) -> String {
+        let prev_count = self.conversation.as_ref().map(|c| c.sent_message_count).unwrap_or(0);
+
+        let messages =
+            payload.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+
+        let new_messages = &messages[prev_count..];
+        let mut delta_parts = Vec::new();
+
+        for msg in new_messages {
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+            let content = crate::tool_calling::extract_single_message_content(msg, client_format);
+            if !content.is_empty() {
+                let role_label = match role {
+                    "user" => "Human",
+                    "assistant" => "Assistant",
+                    "tool" => "Tool Result",
+                    "system" | "developer" => "System",
+                    _ => role,
+                };
+                delta_parts.push(format!("[{role_label}]\n{content}"));
+            }
+        }
+
+        delta_parts.join("\n\n")
+    }
+
+    /// Build the initial prompt (for new conversations).
+    fn build_initial_prompt(
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+        has_tools: bool,
+    ) -> Result<String> {
+        if has_tools {
+            Ok(
+                crate::tool_calling::build_tool_augmented_prompt(payload, client_format)
+                    .unwrap_or_else(|| {
+                        Self::extract_prompt(payload, client_format).unwrap_or_default()
+                    }),
+            )
+        } else {
+            Self::extract_prompt(payload, client_format)
         }
     }
 
@@ -143,65 +241,13 @@ impl BrowserBackendDispatcher {
         }
     }
 
-    /// Dispatch a request through the browser backend.
-    ///
-    /// Returns a ProviderResponse with the browser's response formatted
-    /// as a chat completion in the requested API format.
-    ///
-    /// When the request contains tool definitions, the prompt is augmented
-    /// with structured XML instructions and the response is parsed for
-    /// tool call XML blocks. See [`crate::tool_calling`] for details.
-    pub async fn dispatch(
-        &self,
-        payload: &serde_json::Value,
-        client_format: ApiFormat,
-    ) -> Result<ProviderResponse> {
-        // Check if this request has tools — if so, use the tool-augmented prompt
-        let has_tools =
-            payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
-        let prompt = if has_tools {
-            crate::tool_calling::build_tool_augmented_prompt(payload, client_format)
-                .unwrap_or_else(|| Self::extract_prompt(payload, client_format).unwrap_or_default())
-        } else {
-            Self::extract_prompt(payload, client_format)?
-        };
-        let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
-
-        // Build the submitResearchBrief RPC request
-        let rpc_params = serde_json::json!({
-            "provider": self.config.provider_type,
-            "profilePath": self.config.browser_profile_path,
-            "researchBrief": prompt,
-            "options": {
-                "timeout": self.config.timeout_seconds,
-                "stream": true,
-                "model": model,
-                "browserExecutable": self.config.browser_executable,
-            }
-        });
-
-        let rpc_request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            method: "submitResearchBrief".to_string(),
-            params: rpc_params,
-            id: 1,
-        };
-
-        // Spawn the Electron process
-        let mut child = self.spawn_process()?;
-        let stdin = child.stdin.take().ok_or_else(|| Error::BrowserBackend {
-            message: "Failed to open stdin for browser backend process".to_string(),
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| Error::BrowserBackend {
-            message: "Failed to open stdout for browser backend process".to_string(),
-        })?;
-
-        let mut writer = stdin;
-        let mut reader = BufReader::new(stdout);
-
-        // Send the RPC request (NDJSON -- newline-delimited JSON)
+    /// Send a JSON-RPC request to the child process's stdin.
+    async fn send_rpc_request(
+        writer: &mut tokio::process::ChildStdin,
+        rpc_request: &JsonRpcRequest,
+    ) -> Result<()> {
         let request_json =
-            serde_json::to_string(&rpc_request).map_err(|e| Error::BrowserBackend {
+            serde_json::to_string(rpc_request).map_err(|e| Error::BrowserBackend {
                 message: format!("Failed to serialize RPC request: {}", e),
             })?;
         writer
@@ -216,12 +262,21 @@ impl BrowserBackendDispatcher {
         writer.flush().await.map_err(|e| Error::BrowserBackend {
             message: format!("Failed to flush: {}", e),
         })?;
+        Ok(())
+    }
 
-        // Read responses -- collect text_delta events and the final response
+    /// Read streaming events and the final JSON-RPC response from the child's stdout.
+    ///
+    /// Returns `(accumulated_content, response_model, session_id)`.
+    async fn read_rpc_response(
+        reader: &mut BufReader<tokio::process::ChildStdout>,
+        timeout_secs: u64,
+    ) -> Result<(String, Option<String>, Option<String>)> {
         let mut accumulated_content = String::new();
         let mut response_model: Option<String> = None;
+        let mut session_id: Option<String> = None;
 
-        let timeout = tokio::time::Duration::from_secs(self.config.timeout_seconds);
+        let timeout = tokio::time::Duration::from_secs(timeout_secs);
         let result = tokio::time::timeout(timeout, async {
             let mut line = String::new();
             loop {
@@ -258,6 +313,9 @@ impl BrowserBackendDispatcher {
                         }
                         if let Some(m) = result.get("model").and_then(|m| m.as_str()) {
                             response_model = Some(m.to_string());
+                        }
+                        if let Some(sid) = result.get("sessionId").and_then(|s| s.as_str()) {
+                            session_id = Some(sid.to_string());
                         }
                     }
                     break; // Final response received
@@ -307,24 +365,186 @@ impl BrowserBackendDispatcher {
         })
         .await;
 
-        // Handle timeout
         match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                // Kill the process on timeout
-                let _ = child.kill().await;
-                return Err(Error::BrowserBackend {
-                    message: format!(
-                        "Browser backend timed out after {}s",
-                        self.config.timeout_seconds
-                    ),
-                });
+            Ok(Ok(())) => Ok((accumulated_content, response_model, session_id)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::BrowserBackend {
+                message: format!("Browser backend timed out after {}s", timeout_secs),
+            }),
+        }
+    }
+
+    /// Build a `submitResearchBrief` RPC request with `keepAlive: true`.
+    fn build_submit_rpc(
+        &self,
+        prompt: &str,
+        model: &Option<String>,
+        rpc_id: u64,
+    ) -> JsonRpcRequest {
+        let rpc_params = serde_json::json!({
+            "provider": self.config.provider_type,
+            "profilePath": self.config.browser_profile_path,
+            "researchBrief": prompt,
+            "options": {
+                "timeout": self.config.timeout_seconds,
+                "stream": true,
+                "model": model,
+                "browserExecutable": self.config.browser_executable,
+                "keepAlive": true,
             }
+        });
+
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: "submitResearchBrief".to_string(),
+            params: rpc_params,
+            id: rpc_id,
+        }
+    }
+
+    /// Build a `continueResearchBrief` RPC request.
+    fn build_continue_rpc(&self, session_id: &str, prompt: &str, rpc_id: u64) -> JsonRpcRequest {
+        let rpc_params = serde_json::json!({
+            "sessionId": session_id,
+            "prompt": prompt,
+            "options": {
+                "timeout": self.config.timeout_seconds,
+                "stream": true,
+            }
+        });
+
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            method: "continueResearchBrief".to_string(),
+            params: rpc_params,
+            id: rpc_id,
+        }
+    }
+
+    /// Dispatch a new conversation: spawn process, send `submitResearchBrief`,
+    /// read response, and store conversation state.
+    ///
+    /// Returns `(accumulated_content, response_model)`.
+    async fn dispatch_new_conversation(
+        &mut self,
+        prompt: &str,
+        model: &Option<String>,
+        payload: &serde_json::Value,
+    ) -> Result<(String, Option<String>)> {
+        // Kill any existing conversation
+        self.reset_conversation().await;
+
+        // Spawn the Electron process
+        let mut child = self.spawn_process()?;
+        let stdin = child.stdin.take().ok_or_else(|| Error::BrowserBackend {
+            message: "Failed to open stdin for browser backend process".to_string(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::BrowserBackend {
+            message: "Failed to open stdout for browser backend process".to_string(),
+        })?;
+
+        let mut writer = stdin;
+        let mut reader = BufReader::new(stdout);
+
+        let rpc_request = self.build_submit_rpc(prompt, model, 1);
+        Self::send_rpc_request(&mut writer, &rpc_request).await?;
+
+        let (content, response_model, session_id) =
+            match Self::read_rpc_response(&mut reader, self.config.timeout_seconds).await {
+                Ok(result) => result,
+                Err(e) => {
+                    let _ = child.kill().await;
+                    return Err(e);
+                }
+            };
+
+        // If we got a session_id, store the conversation state for reuse.
+        // Otherwise (process exited, no keepAlive support), just clean up.
+        if let Some(sid) = session_id {
+            self.conversation = Some(ConversationState {
+                browser_session_id: sid,
+                sent_message_count: Self::message_count(payload),
+                child,
+                writer,
+                reader,
+                rpc_id: 1,
+            });
+        } else {
+            // Process will exit on its own (e.g., mock scripts)
+            let _ = child.wait().await;
         }
 
-        // Wait for the child process to exit
-        let _ = child.wait().await;
+        Ok((content, response_model))
+    }
+
+    /// Dispatch a continuation to an existing conversation.
+    ///
+    /// Returns `(accumulated_content, response_model)` on success, or an error
+    /// if the process has died or communication failed.
+    async fn dispatch_continuation(
+        &mut self,
+        delta_prompt: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(String, Option<String>)> {
+        let conv = self.conversation.as_mut().ok_or_else(|| Error::BrowserBackend {
+            message: "No active conversation for continuation".to_string(),
+        })?;
+
+        let next_rpc_id = conv.rpc_id + 1;
+        let session_id = conv.browser_session_id.clone();
+        let timeout_secs = self.config.timeout_seconds;
+
+        let rpc_request = self.build_continue_rpc(&session_id, delta_prompt, next_rpc_id);
+
+        // Borrow conversation mutably for the send/read
+        let conv = self.conversation.as_mut().unwrap();
+        Self::send_rpc_request(&mut conv.writer, &rpc_request).await?;
+
+        let (content, response_model, _session_id) =
+            Self::read_rpc_response(&mut conv.reader, timeout_secs).await?;
+
+        // Update conversation state
+        conv.rpc_id = next_rpc_id;
+        conv.sent_message_count = Self::message_count(payload);
+
+        Ok((content, response_model))
+    }
+
+    /// Dispatch a request through the browser backend.
+    ///
+    /// Returns a ProviderResponse with the browser's response formatted
+    /// as a chat completion in the requested API format.
+    ///
+    /// When the request contains tool definitions, the prompt is augmented
+    /// with structured XML instructions and the response is parsed for
+    /// tool call XML blocks. See [`crate::tool_calling`] for details.
+    pub async fn dispatch(
+        &mut self,
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+    ) -> Result<ProviderResponse> {
+        // Check if this request has tools — if so, use the tool-augmented prompt
+        let has_tools =
+            payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
+        let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+
+        let (accumulated_content, response_model) = if self.is_continuation(payload) {
+            // Follow-up: send only the delta via continueResearchBrief
+            let delta = self.extract_delta(payload, client_format);
+            match self.dispatch_continuation(&delta, payload).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Continuation failed (process died, etc.) — retry as new conversation
+                    self.reset_conversation().await;
+                    let prompt = Self::build_initial_prompt(payload, client_format, has_tools)?;
+                    self.dispatch_new_conversation(&prompt, &model, payload).await?
+                }
+            }
+        } else {
+            // New conversation
+            let prompt = Self::build_initial_prompt(payload, client_format, has_tools)?;
+            self.dispatch_new_conversation(&prompt, &model, payload).await?
+        };
 
         // Build the response — check for tool calls if the request had tools
         let model_name = response_model.as_deref().unwrap_or("browser-backend");
@@ -356,93 +576,29 @@ impl BrowserBackendDispatcher {
         })
     }
 
-    /// Dispatch a streaming request through the browser backend.
+    /// Read streaming events and the final JSON-RPC response, building SSE data.
     ///
-    /// Like `dispatch`, but also builds SSE data for streaming responses.
-    /// Returns a ProviderResponse with `sse_data` populated for the HTTP handler
-    /// to return as `text/event-stream`.
-    pub async fn dispatch_streaming(
-        &self,
-        payload: &serde_json::Value,
+    /// Returns `(accumulated_content, response_model, session_id, sse_parts)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_rpc_response_streaming(
+        reader: &mut BufReader<tokio::process::ChildStdout>,
+        timeout_secs: u64,
         client_format: ApiFormat,
-    ) -> Result<ProviderResponse> {
-        // Check if this request has tools — if so, use the tool-augmented prompt
-        let has_tools =
-            payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
-        let prompt = if has_tools {
-            crate::tool_calling::build_tool_augmented_prompt(payload, client_format)
-                .unwrap_or_else(|| Self::extract_prompt(payload, client_format).unwrap_or_default())
-        } else {
-            Self::extract_prompt(payload, client_format)?
-        };
-        let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
-
-        // Build the submitResearchBrief RPC request
-        let rpc_params = serde_json::json!({
-            "provider": self.config.provider_type,
-            "profilePath": self.config.browser_profile_path,
-            "researchBrief": prompt,
-            "options": {
-                "timeout": self.config.timeout_seconds,
-                "stream": true,
-                "model": model,
-                "browserExecutable": self.config.browser_executable,
-            }
-        });
-
-        let rpc_request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            method: "submitResearchBrief".to_string(),
-            params: rpc_params,
-            id: 1,
-        };
-
-        // Spawn the Electron process
-        let mut child = self.spawn_process()?;
-        let stdin = child.stdin.take().ok_or_else(|| Error::BrowserBackend {
-            message: "Failed to open stdin for browser backend process".to_string(),
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| Error::BrowserBackend {
-            message: "Failed to open stdout for browser backend process".to_string(),
-        })?;
-
-        let mut writer = stdin;
-        let mut reader = BufReader::new(stdout);
-
-        // Send the RPC request (NDJSON -- newline-delimited JSON)
-        let request_json =
-            serde_json::to_string(&rpc_request).map_err(|e| Error::BrowserBackend {
-                message: format!("Failed to serialize RPC request: {}", e),
-            })?;
-        writer
-            .write_all(request_json.as_bytes())
-            .await
-            .map_err(|e| Error::BrowserBackend {
-                message: format!("Failed to write to browser backend process: {}", e),
-            })?;
-        writer.write_all(b"\n").await.map_err(|e| Error::BrowserBackend {
-            message: format!("Failed to write newline: {}", e),
-        })?;
-        writer.flush().await.map_err(|e| Error::BrowserBackend {
-            message: format!("Failed to flush: {}", e),
-        })?;
-
-        // Read responses -- collect streaming events and build SSE data
+        model_hint: &Option<String>,
+        stream_id: &str,
+        created: i64,
+    ) -> Result<(String, Option<String>, Option<String>, Vec<String>)> {
         let mut accumulated_content = String::new();
         let mut response_model: Option<String> = None;
+        let mut session_id: Option<String> = None;
         let mut sse_parts: Vec<String> = Vec::new();
-        let stream_id = format!(
-            "chatcmpl-browser-{}",
-            uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("0")
-        );
-        let created = chrono::Utc::now().timestamp();
 
         // For Anthropic format, track content block index for thinking vs text blocks
         let mut anthropic_block_index: usize = 0;
         let mut in_thinking_block = false;
         let mut emitted_message_start = false;
 
-        let timeout = tokio::time::Duration::from_secs(self.config.timeout_seconds);
+        let timeout = tokio::time::Duration::from_secs(timeout_secs);
         let result = tokio::time::timeout(timeout, async {
             let mut line = String::new();
             loop {
@@ -480,6 +636,9 @@ impl BrowserBackendDispatcher {
                         if let Some(m) = result.get("model").and_then(|m| m.as_str()) {
                             response_model = Some(m.to_string());
                         }
+                        if let Some(sid) = result.get("sessionId").and_then(|s| s.as_str()) {
+                            session_id = Some(sid.to_string());
+                        }
                     }
                     break; // Final response received
                 }
@@ -493,7 +652,7 @@ impl BrowserBackendDispatcher {
                                     event.get("type").and_then(|t| t.as_str()).unwrap_or("");
                                 let model_str = response_model
                                     .as_deref()
-                                    .or(model.as_deref())
+                                    .or(model_hint.as_deref())
                                     .unwrap_or("browser-backend");
 
                                 match event_type {
@@ -506,7 +665,7 @@ impl BrowserBackendDispatcher {
                                             match client_format {
                                                 ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
                                                     sse_parts.push(Self::build_openai_sse_chunk(
-                                                        &stream_id,
+                                                        stream_id,
                                                         created,
                                                         model_str,
                                                         Some(delta),
@@ -637,23 +796,188 @@ impl BrowserBackendDispatcher {
         })
         .await;
 
-        // Handle timeout
         match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                let _ = child.kill().await;
-                return Err(Error::BrowserBackend {
-                    message: format!(
-                        "Browser backend timed out after {}s",
-                        self.config.timeout_seconds
-                    ),
-                });
-            }
+            Ok(Ok(())) => Ok((accumulated_content, response_model, session_id, sse_parts)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::BrowserBackend {
+                message: format!("Browser backend timed out after {}s", timeout_secs),
+            }),
+        }
+    }
+
+    /// Dispatch a new streaming conversation: spawn process, send `submitResearchBrief`,
+    /// read response with SSE data, and store conversation state.
+    ///
+    /// Returns `(accumulated_content, response_model, sse_parts)`.
+    async fn dispatch_new_conversation_streaming(
+        &mut self,
+        prompt: &str,
+        model: &Option<String>,
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+        stream_id: &str,
+        created: i64,
+    ) -> Result<(String, Option<String>, Vec<String>)> {
+        // Kill any existing conversation
+        self.reset_conversation().await;
+
+        // Spawn the Electron process
+        let mut child = self.spawn_process()?;
+        let stdin = child.stdin.take().ok_or_else(|| Error::BrowserBackend {
+            message: "Failed to open stdin for browser backend process".to_string(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::BrowserBackend {
+            message: "Failed to open stdout for browser backend process".to_string(),
+        })?;
+
+        let mut writer = stdin;
+        let mut reader = BufReader::new(stdout);
+
+        let rpc_request = self.build_submit_rpc(prompt, model, 1);
+        Self::send_rpc_request(&mut writer, &rpc_request).await?;
+
+        let (content, response_model, session_id, sse_parts) =
+            match Self::read_rpc_response_streaming(
+                &mut reader,
+                self.config.timeout_seconds,
+                client_format,
+                model,
+                stream_id,
+                created,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    let _ = child.kill().await;
+                    return Err(e);
+                }
+            };
+
+        // If we got a session_id, store the conversation state for reuse.
+        if let Some(sid) = session_id {
+            self.conversation = Some(ConversationState {
+                browser_session_id: sid,
+                sent_message_count: Self::message_count(payload),
+                child,
+                writer,
+                reader,
+                rpc_id: 1,
+            });
+        } else {
+            let _ = child.wait().await;
         }
 
-        // Wait for the child process to exit
-        let _ = child.wait().await;
+        Ok((content, response_model, sse_parts))
+    }
+
+    /// Dispatch a streaming continuation to an existing conversation.
+    ///
+    /// Returns `(accumulated_content, response_model, sse_parts)` on success.
+    async fn dispatch_continuation_streaming(
+        &mut self,
+        delta_prompt: &str,
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+        model_hint: &Option<String>,
+        stream_id: &str,
+        created: i64,
+    ) -> Result<(String, Option<String>, Vec<String>)> {
+        let conv = self.conversation.as_mut().ok_or_else(|| Error::BrowserBackend {
+            message: "No active conversation for continuation".to_string(),
+        })?;
+
+        let next_rpc_id = conv.rpc_id + 1;
+        let session_id = conv.browser_session_id.clone();
+        let timeout_secs = self.config.timeout_seconds;
+
+        let rpc_request = self.build_continue_rpc(&session_id, delta_prompt, next_rpc_id);
+
+        let conv = self.conversation.as_mut().unwrap();
+        Self::send_rpc_request(&mut conv.writer, &rpc_request).await?;
+
+        let (content, response_model, _session_id, sse_parts) = Self::read_rpc_response_streaming(
+            &mut conv.reader,
+            timeout_secs,
+            client_format,
+            model_hint,
+            stream_id,
+            created,
+        )
+        .await?;
+
+        // Update conversation state
+        conv.rpc_id = next_rpc_id;
+        conv.sent_message_count = Self::message_count(payload);
+
+        Ok((content, response_model, sse_parts))
+    }
+
+    /// Dispatch a streaming request through the browser backend.
+    ///
+    /// Like `dispatch`, but also builds SSE data for streaming responses.
+    /// Returns a ProviderResponse with `sse_data` populated for the HTTP handler
+    /// to return as `text/event-stream`.
+    pub async fn dispatch_streaming(
+        &mut self,
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+    ) -> Result<ProviderResponse> {
+        // Check if this request has tools — if so, use the tool-augmented prompt
+        let has_tools =
+            payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
+        let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
+
+        let stream_id = format!(
+            "chatcmpl-browser-{}",
+            uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("0")
+        );
+        let created = chrono::Utc::now().timestamp();
+
+        let (accumulated_content, response_model, mut sse_parts) = if self.is_continuation(payload)
+        {
+            // Follow-up: send only the delta via continueResearchBrief
+            let delta = self.extract_delta(payload, client_format);
+            match self
+                .dispatch_continuation_streaming(
+                    &delta,
+                    payload,
+                    client_format,
+                    &model,
+                    &stream_id,
+                    created,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    // Continuation failed — retry as new conversation
+                    self.reset_conversation().await;
+                    let prompt = Self::build_initial_prompt(payload, client_format, has_tools)?;
+                    self.dispatch_new_conversation_streaming(
+                        &prompt,
+                        &model,
+                        payload,
+                        client_format,
+                        &stream_id,
+                        created,
+                    )
+                    .await?
+                }
+            }
+        } else {
+            // New conversation
+            let prompt = Self::build_initial_prompt(payload, client_format, has_tools)?;
+            self.dispatch_new_conversation_streaming(
+                &prompt,
+                &model,
+                payload,
+                client_format,
+                &stream_id,
+                created,
+            )
+            .await?
+        };
 
         let final_model = response_model.as_deref().unwrap_or("browser-backend");
 
@@ -671,21 +995,27 @@ impl BrowserBackendDispatcher {
             }
             ApiFormat::Anthropic => {
                 // Close the last content block if any content was streamed
-                if emitted_message_start {
-                    if in_thinking_block {
-                        sse_parts.push(Self::build_anthropic_content_block_stop(
-                            anthropic_block_index,
-                        ));
-                        // Don't increment — there may not be a text block
-                    } else {
-                        sse_parts.push(Self::build_anthropic_content_block_stop(
-                            anthropic_block_index,
-                        ));
+                if !sse_parts.is_empty() {
+                    // Find the last content block index by checking what was emitted
+                    let has_message_start = sse_parts.iter().any(|p| p.contains("message_start"));
+                    if has_message_start {
+                        // Count content blocks started
+                        let block_count =
+                            sse_parts.iter().filter(|p| p.contains("content_block_start")).count();
+                        let blocks_stopped =
+                            sse_parts.iter().filter(|p| p.contains("content_block_stop")).count();
+                        let current_index = if block_count > 0 { block_count - 1 } else { 0 };
+
+                        // Close the last block if not already closed
+                        if block_count > blocks_stopped {
+                            sse_parts.push(Self::build_anthropic_content_block_stop(current_index));
+                        }
+                        sse_parts.push(Self::build_anthropic_message_delta());
+                        sse_parts.push(
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                                .to_string(),
+                        );
                     }
-                    sse_parts.push(Self::build_anthropic_message_delta());
-                    sse_parts.push(
-                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
-                    );
                 }
             }
         }

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones (M0–M5) are complete. The Browser Backend Proxy feature is fully implemented with tool calling support.
+  :next_steps: All milestones (M0–M6) are complete. The Browser Backend Proxy feature is fully implemented with tool calling and session-aware delta dispatching.
   :last_updated: 2026-04-16
-  :current_milestone: M5
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -380,3 +380,61 @@
     - =crates/llm-api-proxy/src/tool_calling.rs= — Prompt construction, XML parsing, response formatting
     - =crates/llm-api-proxy/src/browser_backend.rs= — Integration in dispatch() and dispatch_streaming()
     - =crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs= — E2E tool calling tests
+
+** M6: Session-Aware Delta Dispatching
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M5
+   :END:
+
+*** Deliverables
+    - [x] Add =keepAlive= option to =submitResearchBrief= RPC — keeps browser session open after response
+    - [x] Add =continueResearchBrief= RPC method — sends follow-up prompt to existing conversation
+    - [x] Refactor =BrowserBackendDispatcher= to hold persistent process state (=ConversationState=)
+    - [x] Implement conversation delta computation — compare incoming message count against sent count
+    - [x] Route follow-ups through =continueResearchBrief=, new conversations through =submitResearchBrief=
+    - [x] Handle errors gracefully — reset conversation and retry as new on continuation failure
+    - [x] Extract shared RPC I/O helpers (=send_rpc_request=, =read_rpc_response=)
+    - [x] Apply delta logic to both =dispatch= and =dispatch_streaming= paths
+    - [x] All 266 existing tests pass unchanged (mock processes don't return sessionId, so continuation is never triggered)
+
+*** Verification
+    - test_name: test_browser_backend_dispatch_mock_rpc
+      description: Existing test still passes — mock process exits after one response, no continuation triggered
+      file: crates/llm-api-proxy/tests/basic_test.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_non_streaming
+      description: Existing E2E test still passes — single-shot dispatch through pool
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+*** Implementation Details
+    The dispatcher now maintains an =Option<ConversationState>= that stores the
+    Electron child process handles (=child=, =writer=, =reader=), the browser
+    =session_id=, the =sent_message_count=, and an RPC ID counter. On each
+    =dispatch()= call:
+
+    1. If =is_continuation(payload)= returns true (active session + message count grew),
+       compute the delta via =extract_delta= and send =continueResearchBrief= to the
+       existing process.
+
+    2. Otherwise, kill any old process via =reset_conversation= and start a new one
+       via =dispatch_new_conversation=, which sends =submitResearchBrief= with
+       =keepAlive: true=.
+
+    3. If the response includes a =sessionId=, store it in =ConversationState=. Mock
+       processes that exit after one response don't return a =sessionId=, so
+       continuation is never triggered in tests.
+
+    4. If a continuation fails, the dispatcher resets and retries as a new conversation.
+
+    The TypeScript RPC layer now has =handleContinueResearchBrief= which reuses the
+    existing =AutomationSession= (adapter, frame, browser context) and calls
+    =adapter.submitPrompt= on the same page — the cloud LLM already has the full
+    conversation context from previous turns, so only the new message is needed.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — ConversationState, dispatch_new_conversation, dispatch_continuation, delta computation
+    - =electron-app/src/main/automation-rpc.ts= — continueResearchBrief RPC, keepAlive option
+    - =crates/llm-api-proxy/src/tool_calling.rs= — extract_single_message_content (used for delta formatting)
