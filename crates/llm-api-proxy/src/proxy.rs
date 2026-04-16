@@ -7,6 +7,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::{
+    browser_backend::BrowserBackendPool,
     config::{AuthMode, BrowserBackendConfig, ProviderConfig, ProxyConfig},
     converters::ApiFormat,
     error::{Error, Result},
@@ -357,6 +358,7 @@ pub struct LlmApiProxy {
     scenario_player: Option<Arc<RwLock<ScenarioPlayer>>>,
     session_manager: Arc<SessionManager>,
     http_client: reqwest::Client,
+    browser_backend_pool: Arc<BrowserBackendPool>,
 }
 
 impl LlmApiProxy {
@@ -382,6 +384,8 @@ impl LlmApiProxy {
             .timeout(std::time::Duration::from_secs(300))
             .build()?;
 
+        let browser_backend_pool = Arc::new(BrowserBackendPool::new());
+
         Ok(Self {
             config,
             router,
@@ -389,6 +393,7 @@ impl LlmApiProxy {
             scenario_player,
             session_manager,
             http_client,
+            browser_backend_pool,
         })
     }
 
@@ -563,6 +568,10 @@ impl LlmApiProxy {
     }
 
     /// Send request through browser backend (Electron automation).
+    ///
+    /// Uses the browser backend pool to reuse dispatchers across requests.
+    /// Each unique (provider_type, profile_path) combination gets at most one
+    /// dispatcher; concurrent requests to the same combination are serialized.
     async fn send_browser_backend_request(
         &self,
         provider: &ProviderInfo,
@@ -574,17 +583,11 @@ impl LlmApiProxy {
                     .to_string(),
             })?;
 
-        let dispatcher =
-            crate::browser_backend::BrowserBackendDispatcher::new(browser_config.clone());
-
-        // Check if the client requested streaming
         let streaming = request.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        if streaming {
-            dispatcher.dispatch_streaming(&request, provider.api_format).await
-        } else {
-            dispatcher.dispatch(&request, provider.api_format).await
-        }
+        self.browser_backend_pool
+            .dispatch(browser_config, &request, provider.api_format, streaming)
+            .await
     }
 
     /// Send request to the provider

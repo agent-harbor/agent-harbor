@@ -31,7 +31,7 @@ pub use subscription_mode::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use ah_scenario_format::Scenario;
-pub use browser_backend::BrowserBackendDispatcher;
+pub use browser_backend::{BrowserBackendDispatcher, BrowserBackendPool};
 pub use config::{BrowserBackendConfig, ProviderConfig};
 /// Re-export commonly used types
 pub use converters::{ApiFormat, ConversionRequest, ConversionResponse};

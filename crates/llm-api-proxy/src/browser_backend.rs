@@ -13,9 +13,12 @@ use crate::error::{Error, Result};
 use crate::proxy::ProviderResponse;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, RwLock};
 
 /// JSON-RPC 2.0 request
 #[derive(Debug, Serialize)]
@@ -861,5 +864,175 @@ impl BrowserBackendDispatcher {
                 })
             }
         }
+    }
+}
+
+// =============================================================================
+// Browser Backend Pool
+// =============================================================================
+
+/// Key for pool entries: (provider_type, profile_path)
+type PoolKey = (String, String);
+
+/// Pool entry wrapping a dispatcher with state tracking
+struct PoolEntry {
+    dispatcher: BrowserBackendDispatcher,
+    last_used: std::time::Instant,
+    /// Whether this dispatcher is currently handling a request
+    busy: bool,
+}
+
+/// Manages a pool of browser backend dispatchers.
+///
+/// Each unique (provider_type, profile_path) combination gets at most one
+/// dispatcher. Concurrent requests to the same combination are serialized
+/// via a per-entry mutex. Idle dispatchers are cleaned up after a configurable
+/// timeout.
+pub struct BrowserBackendPool {
+    /// Pool entries keyed by (provider_type, profile_path)
+    entries: Arc<RwLock<HashMap<PoolKey, Arc<Mutex<PoolEntry>>>>>,
+    /// Idle timeout in seconds (default: 300 = 5 minutes)
+    idle_timeout_secs: u64,
+    /// Command override for testing (passed to created dispatchers)
+    command_override: Option<Vec<String>>,
+}
+
+impl BrowserBackendPool {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            idle_timeout_secs: 300,
+            command_override: None,
+        }
+    }
+
+    pub fn with_idle_timeout(idle_timeout_secs: u64) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            idle_timeout_secs,
+            command_override: None,
+        }
+    }
+
+    /// Create a pool with a custom command override for testing.
+    pub fn with_command_override(command: Vec<String>) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            idle_timeout_secs: 300,
+            command_override: Some(command),
+        }
+    }
+
+    /// Set the idle timeout (builder pattern). Returns self for chaining.
+    pub fn set_idle_timeout(&mut self, secs: u64) -> &mut Self {
+        self.idle_timeout_secs = secs;
+        self
+    }
+
+    /// Dispatch a request through a pooled browser backend.
+    ///
+    /// If no dispatcher exists for this provider/profile combination,
+    /// one is created lazily. Concurrent requests to the same combination
+    /// are serialized (the second caller waits for the first to complete).
+    pub async fn dispatch(
+        &self,
+        config: &BrowserBackendConfig,
+        payload: &serde_json::Value,
+        client_format: ApiFormat,
+        streaming: bool,
+    ) -> Result<ProviderResponse> {
+        let key = (
+            config.provider_type.clone(),
+            config.browser_profile_path.clone(),
+        );
+
+        // Get or create the pool entry
+        let entry = {
+            let mut entries = self.entries.write().await;
+            entries
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let dispatcher = if let Some(cmd) = &self.command_override {
+                        BrowserBackendDispatcher::with_command(config.clone(), cmd.clone())
+                    } else {
+                        BrowserBackendDispatcher::new(config.clone())
+                    };
+                    Arc::new(Mutex::new(PoolEntry {
+                        dispatcher,
+                        last_used: std::time::Instant::now(),
+                        busy: false,
+                    }))
+                })
+                .clone()
+        };
+
+        // Acquire the entry mutex -- this serializes concurrent requests
+        let mut entry_guard = entry.lock().await;
+        entry_guard.busy = true;
+        entry_guard.last_used = std::time::Instant::now();
+
+        let result = if streaming {
+            entry_guard.dispatcher.dispatch_streaming(payload, client_format).await
+        } else {
+            entry_guard.dispatcher.dispatch(payload, client_format).await
+        };
+
+        entry_guard.busy = false;
+        entry_guard.last_used = std::time::Instant::now();
+
+        // If the dispatch failed, remove the entry so a fresh one is created next time
+        if result.is_err() {
+            let mut entries = self.entries.write().await;
+            entries.remove(&key);
+        }
+
+        result
+    }
+
+    /// Remove idle dispatchers that haven't been used within the idle timeout.
+    /// Returns the number of entries removed.
+    pub async fn cleanup_idle(&self) -> usize {
+        let mut entries = self.entries.write().await;
+        let timeout = std::time::Duration::from_secs(self.idle_timeout_secs);
+        let before = entries.len();
+
+        entries.retain(|_key, entry| {
+            // Try to check if idle -- if we can't lock (it's busy), keep it
+            match entry.try_lock() {
+                Ok(guard) => {
+                    if guard.busy {
+                        true // Keep busy entries
+                    } else {
+                        guard.last_used.elapsed() < timeout
+                    }
+                }
+                Err(_) => true, // Entry is locked (busy), keep it
+            }
+        });
+
+        before - entries.len()
+    }
+
+    /// Get the number of entries in the pool (for testing/monitoring).
+    pub async fn len(&self) -> usize {
+        self.entries.read().await.len()
+    }
+
+    /// Check if the pool is empty (for testing/monitoring).
+    pub async fn is_empty(&self) -> bool {
+        self.entries.read().await.is_empty()
+    }
+
+    /// Remove a specific entry from the pool (e.g., when its process has died).
+    pub async fn remove(&self, provider_type: &str, profile_path: &str) {
+        let key = (provider_type.to_string(), profile_path.to_string());
+        let mut entries = self.entries.write().await;
+        entries.remove(&key);
+    }
+}
+
+impl Default for BrowserBackendPool {
+    fn default() -> Self {
+        Self::new()
     }
 }

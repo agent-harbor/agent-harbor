@@ -5,7 +5,9 @@
 
 use llm_api_proxy::config::{AuthMode, BrowserBackendConfig};
 use llm_api_proxy::proxy::{ProviderDefinition, ProxyMode, ProxyRequest};
-use llm_api_proxy::{LlmApiProxy, ProxyConfig, converters::ApiFormat, routing::DynamicRouter};
+use llm_api_proxy::{
+    BrowserBackendPool, LlmApiProxy, ProxyConfig, converters::ApiFormat, routing::DynamicRouter,
+};
 
 /// Tests LlmApiProxy instantiates successfully with default configuration.
 #[tokio::test]
@@ -885,4 +887,143 @@ async fn test_browser_backend_provider_in_session() {
         Some("/usr/bin/google-chrome")
     );
     assert_eq!(bb.timeout_seconds, 120);
+}
+
+// =============================================================================
+// Browser Backend Pool Tests (M3)
+// =============================================================================
+
+/// Helper: create a BrowserBackendConfig for pool tests.
+fn pool_test_config() -> BrowserBackendConfig {
+    BrowserBackendConfig {
+        browser_profile_path: "/tmp/test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    }
+}
+
+/// Helper: create an OpenAI-format payload for pool tests.
+fn pool_test_payload() -> serde_json::Value {
+    serde_json::json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "What is 2+2?"}]
+    })
+}
+
+/// Helper: mock command that reads one line and returns a canned JSON-RPC response.
+fn mock_rpc_command() -> Vec<String> {
+    vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        r#"read line; echo '{"jsonrpc":"2.0","result":{"content":"Hello from pool","model":"mock-model"},"id":1}'"#.to_string(),
+    ]
+}
+
+/// Tests that the pool starts empty and lazily creates dispatchers on first request.
+#[tokio::test]
+async fn test_browser_backend_pool_lazy_spawn() {
+    let pool = BrowserBackendPool::with_command_override(mock_rpc_command());
+
+    // Pool should start empty
+    assert!(pool.is_empty().await);
+    assert_eq!(pool.len().await, 0);
+
+    let config = pool_test_config();
+    let payload = pool_test_payload();
+
+    // First dispatch should create an entry
+    let response = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.body["choices"][0]["message"]["content"],
+        "Hello from pool"
+    );
+    assert_eq!(pool.len().await, 1);
+
+    // Second dispatch with the same config should reuse the entry (pool still has 1)
+    let response2 = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+    assert_eq!(response2.status, 200);
+    assert_eq!(pool.len().await, 1);
+}
+
+/// Tests that concurrent requests to the same provider/profile are serialized (queued).
+#[tokio::test]
+async fn test_browser_backend_pool_request_queuing() {
+    // Use a mock command with a small delay to make concurrency observable
+    let command = vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        r#"read line; sleep 0.1; echo '{"jsonrpc":"2.0","result":{"content":"queued response","model":"mock"},"id":1}'"#.to_string(),
+    ];
+
+    let pool = std::sync::Arc::new(BrowserBackendPool::with_command_override(command));
+    let config = pool_test_config();
+    let payload = pool_test_payload();
+
+    // Spawn two concurrent requests to the same provider/profile
+    let pool1 = pool.clone();
+    let config1 = config.clone();
+    let payload1 = payload.clone();
+    let handle1 =
+        tokio::spawn(
+            async move { pool1.dispatch(&config1, &payload1, ApiFormat::OpenAI, false).await },
+        );
+
+    let pool2 = pool.clone();
+    let config2 = config.clone();
+    let payload2 = payload.clone();
+    let handle2 =
+        tokio::spawn(
+            async move { pool2.dispatch(&config2, &payload2, ApiFormat::OpenAI, false).await },
+        );
+
+    let (result1, result2) = tokio::join!(handle1, handle2);
+    assert!(result1.unwrap().is_ok());
+    assert!(result2.unwrap().is_ok());
+
+    // Pool should still have exactly 1 entry (same config reused)
+    assert_eq!(pool.len().await, 1);
+}
+
+/// Tests that idle cleanup removes expired entries.
+#[tokio::test]
+async fn test_browser_backend_pool_idle_cleanup() {
+    let mut pool = BrowserBackendPool::with_command_override(mock_rpc_command());
+    pool.set_idle_timeout(0); // Immediate expiry
+
+    let config = pool_test_config();
+    let payload = pool_test_payload();
+
+    // Dispatch to create an entry
+    let response = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(pool.len().await, 1);
+
+    // Cleanup should remove the idle entry (timeout is 0 seconds)
+    let removed = pool.cleanup_idle().await;
+    assert_eq!(removed, 1);
+    assert!(pool.is_empty().await);
+}
+
+/// Tests that manually removing an entry and re-dispatching creates a fresh one.
+#[tokio::test]
+async fn test_browser_backend_pool_dead_process_recovery() {
+    let pool = BrowserBackendPool::with_command_override(mock_rpc_command());
+    let config = pool_test_config();
+    let payload = pool_test_payload();
+
+    // First dispatch creates an entry
+    let response = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(pool.len().await, 1);
+
+    // Simulate dead process: remove the entry
+    pool.remove(&config.provider_type, &config.browser_profile_path).await;
+    assert!(pool.is_empty().await);
+
+    // Dispatching again should create a fresh entry
+    let response2 = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+    assert_eq!(response2.status, 200);
+    assert_eq!(pool.len().await, 1);
 }
