@@ -51,3 +51,7 @@ export {
   type LlmMessage,
   type LoopEvent,
 } from './agent-loop.js';
+
+// ACP integration
+export { AcpLlmAdapter, type AcpLlmAdapterConfig } from './acp-llm-adapter.js';
+export { AcpServerEmitter, type AcpServerConfig } from './acp-server.js';
