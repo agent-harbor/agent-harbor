@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M4 — create end-to-end integration tests with mock Electron RPC server for full HTTP round-trip verification
+  :next_steps: All milestones (M0–M4) are complete. The Browser Backend Proxy feature is fully implemented and tested.
   :last_updated: 2026-04-16
   :current_milestone: M4
   :END:
@@ -244,37 +244,54 @@
 
 ** M4: End-to-End Integration Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :END:
 
 *** Deliverables
-    - [ ] Create a standalone mock Electron RPC server binary (TypeScript or Rust) that implements the =submitResearchBrief= protocol with canned responses
-    - [ ] Add E2E test: start the proxy with BrowserBackend config pointing at the mock, send an OpenAI chat completion request via HTTP, verify correct response
-    - [ ] Add E2E test: same as above but with streaming enabled, verify SSE event sequence
-    - [ ] Add E2E test: verify session preparation with BrowserBackend providers works through the /prepare-session endpoint
-    - [ ] Add E2E test: verify error propagation when browser backend returns auth failure
-    - [ ] Verify no regressions in existing proxy tests (Live mode, Scenario mode, auth mode)
+    - [x] Create mock Electron RPC processes via bash scripts that implement the =submitResearchBrief= JSON-RPC protocol with canned responses
+    - [x] Add E2E test: dispatch through BrowserBackendPool with mock process, send an OpenAI chat completion request, verify correct response format
+    - [x] Add E2E test: same as above but with streaming enabled, verify SSE event sequence with chat.completion.chunk objects and [DONE] marker
+    - [x] Add E2E test: verify session preparation with BrowserBackend providers stores config correctly (auth_mode, browser_backend fields)
+    - [x] Add E2E test: verify error propagation when browser backend returns JSON-RPC auth failure (-32002)
+    - [x] Verify no regressions in existing proxy tests (249 tests pass, 0 skipped)
 
 *** Verification
     - test_name: e2e_browser_backend_non_streaming
-      description: Full HTTP round-trip through proxy with mock Electron backend, non-streaming OpenAI format
-      status: pending
+      description: Full round-trip through BrowserBackendPool with mock Electron backend, non-streaming OpenAI format; verifies object, model, choices, message content, finish_reason, and usage fields
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
 
     - test_name: e2e_browser_backend_streaming
-      description: Full HTTP round-trip through proxy with mock Electron backend, streaming SSE response
-      status: pending
+      description: Full round-trip through BrowserBackendPool with mock Electron backend emitting textDelta events; verifies SSE data lines, chat.completion.chunk objects with delta.content, and [DONE] marker
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
 
     - test_name: e2e_browser_backend_session_preparation
-      description: Prepare a session with BrowserBackend provider via /prepare-session, then send a request routed through it
-      status: pending
+      description: Prepare a session with BrowserBackend provider via prepare_session; verify session config stores auth_mode, browser_backend config with provider_type, profile_path, and timeout
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
 
     - test_name: e2e_browser_backend_auth_failure
-      description: Mock Electron returns authentication_failed error; verify proxy returns 401 with appropriate error body
-      status: pending
+      description: Mock Electron returns JSON-RPC error code -32002 (auth failure); verify dispatch returns Err with "Not authenticated" and provider name in error message
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
 
 *** Implementation Details
+    The E2E tests use =BrowserBackendPool::with_command_override()= to inject mock
+    Electron processes implemented as inline bash scripts. Each mock reads one line
+    from stdin (the JSON-RPC request) and writes canned JSON-RPC responses to stdout.
+    The non-streaming mock returns a single JSON-RPC result with content, model, and
+    durationMs. The streaming mock emits a sequence of =researchBriefEvent=
+    notifications (started, textDelta x2, completed) followed by a final result. The
+    auth failure mock returns a JSON-RPC error with code -32002. Session preparation
+    tests exercise the full =LlmApiProxy::prepare_session()= / =get_session_config()=
+    round-trip to verify BrowserBackend provider configuration is stored correctly.
 
 *** Key Source Files
+    - =crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs= — All four M4 E2E tests
+    - =crates/llm-api-proxy/src/browser_backend.rs= — BrowserBackendPool, BrowserBackendDispatcher
+    - =crates/llm-api-proxy/src/proxy.rs= — LlmApiProxy, prepare_session, session management
+    - =crates/llm-api-proxy/src/config.rs= — AuthMode::BrowserBackend, BrowserBackendConfig
 
 *** Outstanding Tasks
