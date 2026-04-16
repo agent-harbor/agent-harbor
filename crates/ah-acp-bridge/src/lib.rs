@@ -86,6 +86,22 @@ pub fn session_event_to_notification(
             let path = evt.mount_path.as_ref().map(|p| bytes_to_string(p)).unwrap_or_default();
             agent_chunk(&format!("WORKSPACE: {} ({})", status, path))
         }
+        ApiSessionEvent::SubAgent(evt) => agent_chunk(&format!(
+            "[sub-agent {}] {}: {}",
+            bytes_to_string(&evt.sub_agent_id),
+            bytes_to_string(&evt.kind),
+            evt.message.as_ref().map(|m| bytes_to_string(m)).unwrap_or_default()
+        )),
+        ApiSessionEvent::Delegation(evt) => agent_chunk(&format!(
+            "[delegation] {}: {}",
+            bytes_to_string(&evt.kind),
+            evt.description.as_ref().map(|d| bytes_to_string(d)).unwrap_or_default()
+        )),
+        ApiSessionEvent::Orchestration(evt) => agent_chunk(&format!(
+            "[orchestration] {}: {}",
+            bytes_to_string(&evt.kind),
+            evt.description.as_ref().map(|d| bytes_to_string(d)).unwrap_or_default()
+        )),
     };
 
     SessionNotification {
@@ -294,6 +310,53 @@ pub fn task_event_to_notification(
                     })).collect::<Vec<_>>()
                 }),
                 "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        CoreSessionEvent::SubAgent {
+            sub_agent_id,
+            kind,
+            message,
+            ..
+        } => (
+            agent_chunk(&format!(
+                "[sub-agent {}] {}: {}",
+                sub_agent_id,
+                kind,
+                message.as_deref().unwrap_or("")
+            )),
+            json!({
+                "type": "sub_agent",
+                "subAgentId": sub_agent_id,
+                "kind": kind,
+                "message": message,
+            }),
+        ),
+        CoreSessionEvent::Delegation {
+            kind, description, ..
+        } => (
+            agent_chunk(&format!(
+                "[delegation] {}: {}",
+                kind,
+                description.as_deref().unwrap_or("")
+            )),
+            json!({
+                "type": "delegation",
+                "kind": kind,
+                "description": description,
+            }),
+        ),
+        CoreSessionEvent::Orchestration {
+            kind, description, ..
+        } => (
+            agent_chunk(&format!(
+                "[orchestration] {}: {}",
+                kind,
+                description.as_deref().unwrap_or("")
+            )),
+            json!({
+                "type": "orchestration",
+                "kind": kind,
+                "description": description,
             }),
         ),
         CoreSessionEvent::RawAcpMessage {
@@ -866,6 +929,33 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
                 "timestamp": evt.timestamp,
             })
         }
+        ApiSessionEvent::SubAgent(evt) => json!({
+            "type": "sub_agent",
+            "subAgentId": bytes_to_string(&evt.sub_agent_id),
+            "parentSessionId": bytes_to_string(&evt.parent_session_id),
+            "kind": bytes_to_string(&evt.kind),
+            "task": evt.task.as_ref().map(|t| bytes_to_string(t)),
+            "message": evt.message.as_ref().map(|m| bytes_to_string(m)),
+            "payload": evt.payload.as_ref().map(|p| bytes_to_string(p)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::Delegation(evt) => json!({
+            "type": "delegation",
+            "kind": bytes_to_string(&evt.kind),
+            "description": evt.description.as_ref().map(|d| bytes_to_string(d)),
+            "activeSubAgents": evt.active_sub_agents,
+            "totalSubAgents": evt.total_sub_agents,
+            "payload": evt.payload.as_ref().map(|p| bytes_to_string(p)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::Orchestration(evt) => json!({
+            "type": "orchestration",
+            "kind": bytes_to_string(&evt.kind),
+            "targetSessionId": evt.target_session_id.as_ref().map(|t| bytes_to_string(t)),
+            "description": evt.description.as_ref().map(|d| bytes_to_string(d)),
+            "payload": evt.payload.as_ref().map(|p| bytes_to_string(p)),
+            "timestamp": evt.timestamp,
+        }),
     }
 }
 

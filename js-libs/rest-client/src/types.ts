@@ -441,6 +441,39 @@ export interface SessionErrorEvent {
   ts: string;
 }
 
+/** Sub-agent lifecycle event (delegating harness) */
+export interface SubAgentEvent {
+  type: 'sub_agent';
+  subAgentId: string;
+  parentSessionId: string;
+  kind: 'spawned' | 'progress' | 'completed' | 'failed' | 'report_received';
+  task?: string;
+  message?: string;
+  payload?: Record<string, unknown>;
+  timestamp: number;
+}
+
+/** Delegation lifecycle event */
+export interface DelegationEvent {
+  type: 'delegation';
+  kind: 'started' | 'step' | 'completed';
+  description?: string;
+  activeSubAgents: number;
+  totalSubAgents: number;
+  payload?: Record<string, unknown>;
+  timestamp: number;
+}
+
+/** Manager orchestration event */
+export interface OrchestrationEvent {
+  type: 'orchestration';
+  kind: 'milestone_updated' | 'session_orchestrated' | 'review_requested';
+  targetSessionId?: string;
+  description?: string;
+  payload?: Record<string, unknown>;
+  timestamp: number;
+}
+
 /**
  * Discriminated union for all session event types.
  *
@@ -460,7 +493,10 @@ export type SessionEvent =
   | SessionPlanEvent
   | SessionTurnCompleteEvent
   | SessionDiffEvent
-  | SessionErrorEvent;
+  | SessionErrorEvent
+  | SubAgentEvent
+  | DelegationEvent
+  | OrchestrationEvent;
 
 /**
  * Event indicating a session status change.
@@ -808,6 +844,22 @@ export const isDiffEvent = (e: SessionEvent): e is SessionDiffEvent => e.type ==
  * Type guard for SessionErrorEvent.
  */
 export const isErrorEvent = (e: SessionEvent): e is SessionErrorEvent => e.type === 'error';
+
+/**
+ * Type guard for SubAgentEvent.
+ */
+export const isSubAgentEvent = (e: SessionEvent): e is SubAgentEvent => e.type === 'sub_agent';
+
+/**
+ * Type guard for DelegationEvent.
+ */
+export const isDelegationEvent = (e: SessionEvent): e is DelegationEvent => e.type === 'delegation';
+
+/**
+ * Type guard for OrchestrationEvent.
+ */
+export const isOrchestrationEvent = (e: SessionEvent): e is OrchestrationEvent =>
+  e.type === 'orchestration';
 
 // =============================================================================
 // Log Types

@@ -2100,6 +2100,11 @@ pub fn process_activity_event(
             // WorkspacePrepared is an internal event for tracking working directory
             // It doesn't need to be shown in the activity log
         }
+        SessionEvent::SubAgent { .. }
+        | SessionEvent::Delegation { .. }
+        | SessionEvent::Orchestration { .. } => {
+            // Harness events — TODO: render as activity rows in future milestone (M6)
+        }
         SessionEvent::CommandStart {
             execution_id,
             executable,

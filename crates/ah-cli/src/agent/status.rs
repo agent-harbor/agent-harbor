@@ -345,6 +345,40 @@ impl AgentStatusArgs {
                     .unwrap_or_else(|| "N/A".to_string());
                 println!("[{}] WORKSPACE: {} ({:?})", timestamp, mount_path, e.status);
             }
+            SessionEvent::SubAgent(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let kind = String::from_utf8_lossy(&e.kind);
+                let sub_id = String::from_utf8_lossy(&e.sub_agent_id);
+                let msg = e
+                    .message
+                    .as_ref()
+                    .map(|m| String::from_utf8_lossy(m).to_string())
+                    .unwrap_or_default();
+                println!("[{}] SUB-AGENT [{}] {}: {}", timestamp, sub_id, kind, msg);
+            }
+            SessionEvent::Delegation(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let kind = String::from_utf8_lossy(&e.kind);
+                let desc = e
+                    .description
+                    .as_ref()
+                    .map(|d| String::from_utf8_lossy(d).to_string())
+                    .unwrap_or_default();
+                println!(
+                    "[{}] DELEGATION {}: {} ({}/{})",
+                    timestamp, kind, desc, e.active_sub_agents, e.total_sub_agents
+                );
+            }
+            SessionEvent::Orchestration(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let kind = String::from_utf8_lossy(&e.kind);
+                let desc = e
+                    .description
+                    .as_ref()
+                    .map(|d| String::from_utf8_lossy(d).to_string())
+                    .unwrap_or_default();
+                println!("[{}] ORCHESTRATION {}: {}", timestamp, kind, desc);
+            }
         }
     }
 }

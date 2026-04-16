@@ -307,6 +307,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Plan(_) => "Plan",
         SessionEvent::TurnComplete(_) => "TurnComplete",
         SessionEvent::Workspace(_) => "Workspace",
+        SessionEvent::SubAgent(_) => "SubAgent",
+        SessionEvent::Delegation(_) => "Delegation",
+        SessionEvent::Orchestration(_) => "Orchestration",
     }
 }
 

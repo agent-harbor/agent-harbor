@@ -1164,6 +1164,78 @@ pub struct SessionDiffEvent {
     pub timestamp: u64,
 }
 
+/// Sub-agent lifecycle event (for delegating harness)
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionSubAgentEvent {
+    /// Sub-agent session ID
+    #[serde(rename = "subAgentId")]
+    pub sub_agent_id: Vec<u8>,
+    /// Parent session ID
+    #[serde(rename = "parentSessionId")]
+    pub parent_session_id: Vec<u8>,
+    /// Event kind: "spawned", "progress", "completed", "failed", "report_received"
+    pub kind: Vec<u8>,
+    /// Sub-agent task description
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<Vec<u8>>,
+    /// Status message or summary
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<Vec<u8>>,
+    /// Structured payload (JSON-encoded)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// Delegation lifecycle event
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionDelegationEvent {
+    /// Kind: "started", "step", "completed"
+    pub kind: Vec<u8>,
+    /// Description of the delegation action
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Vec<u8>>,
+    /// Number of active sub-agents
+    #[serde(rename = "activeSubAgents")]
+    pub active_sub_agents: u32,
+    /// Total sub-agents spawned
+    #[serde(rename = "totalSubAgents")]
+    pub total_sub_agents: u32,
+    /// Structured payload (JSON-encoded)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+/// Manager orchestration event
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionOrchestrationEvent {
+    /// Kind: "milestone_updated", "session_orchestrated", "review_requested"
+    pub kind: Vec<u8>,
+    /// Orchestrated session ID (if applicable)
+    #[serde(rename = "targetSessionId", skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<Vec<u8>>,
+    /// Description
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Vec<u8>>,
+    /// Structured payload (JSON-encoded)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -1197,6 +1269,12 @@ pub enum SessionEvent {
     TurnComplete(SessionTurnCompleteEvent),
     /// Workspace lifecycle event (provisioning, ready, error)
     Workspace(SessionWorkspaceEvent),
+    /// Sub-agent lifecycle event (delegating harness)
+    SubAgent(SessionSubAgentEvent),
+    /// Delegation lifecycle event
+    Delegation(SessionDelegationEvent),
+    /// Manager orchestration event
+    Orchestration(SessionOrchestrationEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -1230,6 +1308,9 @@ impl SessionEvent {
             SessionEvent::Plan(event) => event.timestamp,
             SessionEvent::TurnComplete(event) => event.timestamp,
             SessionEvent::Workspace(event) => event.timestamp,
+            SessionEvent::SubAgent(event) => event.timestamp,
+            SessionEvent::Delegation(event) => event.timestamp,
+            SessionEvent::Orchestration(event) => event.timestamp,
         }
     }
 
@@ -1498,6 +1579,63 @@ impl SessionEvent {
             working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
             provider: provider.map(|s| s.as_bytes().to_vec()),
             error: Some(error.as_bytes().to_vec()),
+            timestamp,
+        })
+    }
+
+    /// Create a sub-agent lifecycle event.
+    pub fn sub_agent(
+        sub_agent_id: String,
+        parent_session_id: String,
+        kind: String,
+        task: Option<String>,
+        message: Option<String>,
+        payload: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::SubAgent(SessionSubAgentEvent {
+            sub_agent_id: sub_agent_id.into_bytes(),
+            parent_session_id: parent_session_id.into_bytes(),
+            kind: kind.into_bytes(),
+            task: task.map(|s| s.into_bytes()),
+            message: message.map(|s| s.into_bytes()),
+            payload: payload.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a delegation lifecycle event.
+    pub fn delegation(
+        kind: String,
+        description: Option<String>,
+        active_sub_agents: u32,
+        total_sub_agents: u32,
+        payload: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::Delegation(SessionDelegationEvent {
+            kind: kind.into_bytes(),
+            description: description.map(|s| s.into_bytes()),
+            active_sub_agents,
+            total_sub_agents,
+            payload: payload.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a manager orchestration event.
+    pub fn orchestration(
+        kind: String,
+        target_session_id: Option<String>,
+        description: Option<String>,
+        payload: Option<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::Orchestration(SessionOrchestrationEvent {
+            kind: kind.into_bytes(),
+            target_session_id: target_session_id.map(|s| s.into_bytes()),
+            description: description.map(|s| s.into_bytes()),
+            payload: payload.map(|s| s.into_bytes()),
             timestamp,
         })
     }
@@ -3151,4 +3289,108 @@ pub struct TaskDiffResponse {
     pub lines_removed: usize,
     /// List of untracked files not yet staged.
     pub untracked_files: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-trip test for SubAgent event: serialize to JSON and deserialize back.
+    #[test]
+    fn sub_agent_event_roundtrip() {
+        let event = SessionEvent::sub_agent(
+            "sub-1".to_string(),
+            "parent-1".to_string(),
+            "spawned".to_string(),
+            Some("Implement feature X".to_string()),
+            Some("Starting sub-agent".to_string()),
+            Some(r#"{"key":"value"}"#.to_string()),
+            1700000000000,
+        );
+
+        let json = serde_json::to_string(&event).expect("serialize");
+        let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event, deserialized);
+
+        // Verify the type tag
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse JSON");
+        assert_eq!(
+            value.get("type").and_then(|v| v.as_str()),
+            Some("sub_agent")
+        );
+        assert_eq!(event.timestamp(), 1700000000000);
+    }
+
+    /// Round-trip test for Delegation event: serialize to JSON and deserialize back.
+    #[test]
+    fn delegation_event_roundtrip() {
+        let event = SessionEvent::delegation(
+            "started".to_string(),
+            Some("Delegating to 3 sub-agents".to_string()),
+            2,
+            3,
+            None,
+            1700000000001,
+        );
+
+        let json = serde_json::to_string(&event).expect("serialize");
+        let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event, deserialized);
+
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse JSON");
+        assert_eq!(
+            value.get("type").and_then(|v| v.as_str()),
+            Some("delegation")
+        );
+        assert_eq!(
+            value.get("activeSubAgents").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            value.get("totalSubAgents").and_then(|v| v.as_u64()),
+            Some(3)
+        );
+        assert_eq!(event.timestamp(), 1700000000001);
+    }
+
+    /// Round-trip test for Orchestration event: serialize to JSON and deserialize back.
+    #[test]
+    fn orchestration_event_roundtrip() {
+        let event = SessionEvent::orchestration(
+            "milestone_updated".to_string(),
+            Some("sess-42".to_string()),
+            Some("M1 completed".to_string()),
+            Some(r#"{"milestone":"M1"}"#.to_string()),
+            1700000000002,
+        );
+
+        let json = serde_json::to_string(&event).expect("serialize");
+        let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event, deserialized);
+
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse JSON");
+        assert_eq!(
+            value.get("type").and_then(|v| v.as_str()),
+            Some("orchestration")
+        );
+        assert_eq!(event.timestamp(), 1700000000002);
+    }
+
+    /// Verify SubAgent event with all optional fields set to None round-trips.
+    #[test]
+    fn sub_agent_event_minimal_roundtrip() {
+        let event = SessionEvent::sub_agent(
+            "sub-2".to_string(),
+            "parent-2".to_string(),
+            "completed".to_string(),
+            None,
+            None,
+            None,
+            1700000000003,
+        );
+
+        let json = serde_json::to_string(&event).expect("serialize");
+        let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event, deserialized);
+    }
 }

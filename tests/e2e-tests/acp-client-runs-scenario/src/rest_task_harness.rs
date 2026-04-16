@@ -890,6 +890,9 @@ impl RestTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
+            SessionEvent::SubAgent { .. }
+            | SessionEvent::Delegation { .. }
+            | SessionEvent::Orchestration { .. } => None,
 
             // Workspace lifecycle events - convert to TestEvent::Workspace
             // The core SessionEvent has WorkspacePrepared which represents a "ready" state.

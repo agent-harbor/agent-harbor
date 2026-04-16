@@ -2251,6 +2251,54 @@ fn convert_core_event_to_api_event(
                 ts.timestamp_millis() as u64,
             ))
         }
+        // Convert SubAgent events to REST API format.
+        CoreEvent::SubAgent {
+            sub_agent_id,
+            parent_session_id,
+            kind,
+            task,
+            message,
+            payload,
+            ts,
+        } => Some(SessionEvent::sub_agent(
+            sub_agent_id.clone(),
+            parent_session_id.clone(),
+            kind.clone(),
+            task.clone(),
+            message.clone(),
+            payload.as_ref().map(|v| v.to_string()),
+            ts.timestamp_millis() as u64,
+        )),
+        // Convert Delegation events to REST API format.
+        CoreEvent::Delegation {
+            kind,
+            description,
+            active_sub_agents,
+            total_sub_agents,
+            payload,
+            ts,
+        } => Some(SessionEvent::delegation(
+            kind.clone(),
+            description.clone(),
+            *active_sub_agents,
+            *total_sub_agents,
+            payload.as_ref().map(|v| v.to_string()),
+            ts.timestamp_millis() as u64,
+        )),
+        // Convert Orchestration events to REST API format.
+        CoreEvent::Orchestration {
+            kind,
+            target_session_id,
+            description,
+            payload,
+            ts,
+        } => Some(SessionEvent::orchestration(
+            kind.clone(),
+            target_session_id.clone(),
+            description.clone(),
+            payload.as_ref().map(|v| v.to_string()),
+            ts.timestamp_millis() as u64,
+        )),
         // Other core events are not relevant for command tracing or don't have
         // a direct REST API counterpart (e.g., SandboxCommandStarted/Completed
         // are handled through ToolUse/ToolResult events).

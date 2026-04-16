@@ -518,6 +518,9 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::AgentMessage { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::Plan { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::TurnComplete { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::SubAgent { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::Delegation { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::Orchestration { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -858,6 +861,51 @@ impl ah_core::RestApiClient for MockRestClient {
                             &stop_reason,
                             input_tokens,
                             output_tokens,
+                            timestamp,
+                        ),
+                        ah_core::SessionEvent::SubAgent {
+                            sub_agent_id,
+                            parent_session_id,
+                            kind,
+                            task,
+                            message,
+                            payload,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::sub_agent(
+                            sub_agent_id,
+                            parent_session_id,
+                            kind,
+                            task,
+                            message,
+                            payload.map(|v| v.to_string()),
+                            timestamp,
+                        ),
+                        ah_core::SessionEvent::Delegation {
+                            kind,
+                            description,
+                            active_sub_agents,
+                            total_sub_agents,
+                            payload,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::delegation(
+                            kind,
+                            description,
+                            active_sub_agents,
+                            total_sub_agents,
+                            payload.map(|v| v.to_string()),
+                            timestamp,
+                        ),
+                        ah_core::SessionEvent::Orchestration {
+                            kind,
+                            target_session_id,
+                            description,
+                            payload,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::orchestration(
+                            kind,
+                            target_session_id,
+                            description,
+                            payload.map(|v| v.to_string()),
                             timestamp,
                         ),
                     };

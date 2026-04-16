@@ -1060,6 +1060,48 @@ pub enum SessionEvent {
         pipeline_status: Option<Vec<PipelineSegmentStatus>>,
         ts: DateTime<Utc>,
     },
+    /// Sub-agent lifecycle event (for delegating harness)
+    SubAgent {
+        /// Sub-agent session ID
+        sub_agent_id: String,
+        /// Parent session ID
+        parent_session_id: String,
+        /// Event kind: "spawned", "progress", "completed", "failed", "report_received"
+        kind: String,
+        /// Sub-agent task description (present on "spawned")
+        task: Option<String>,
+        /// Status message or summary
+        message: Option<String>,
+        /// Structured payload (JSON)
+        payload: Option<serde_json::Value>,
+        ts: DateTime<Utc>,
+    },
+    /// Delegation lifecycle event
+    Delegation {
+        /// Kind: "started", "step", "completed"
+        kind: String,
+        /// Description of the delegation action
+        description: Option<String>,
+        /// Number of active sub-agents
+        active_sub_agents: u32,
+        /// Total sub-agents spawned
+        total_sub_agents: u32,
+        /// Structured payload (JSON)
+        payload: Option<serde_json::Value>,
+        ts: DateTime<Utc>,
+    },
+    /// Manager orchestration event
+    Orchestration {
+        /// Kind: "milestone_updated", "session_orchestrated", "review_requested"
+        kind: String,
+        /// Orchestrated session ID (if applicable)
+        target_session_id: Option<String>,
+        /// Description
+        description: Option<String>,
+        /// Structured payload (JSON)
+        payload: Option<serde_json::Value>,
+        ts: DateTime<Utc>,
+    },
     /// Raw ACP message for passthrough in access point mode
     ///
     /// Preserves original JSON for zero-loss forwarding to downstream clients.

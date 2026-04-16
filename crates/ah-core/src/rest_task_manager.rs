@@ -371,6 +371,56 @@ where
                     }
                 }
             }
+            ah_rest_api_contract::SessionEvent::SubAgent(event) => {
+                let sub_agent_id = String::from_utf8_lossy(&event.sub_agent_id).to_string();
+                let parent_session_id =
+                    String::from_utf8_lossy(&event.parent_session_id).to_string();
+                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let task = event.task.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+                let message =
+                    event.message.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+                SessionEvent::SubAgent {
+                    sub_agent_id,
+                    parent_session_id,
+                    kind,
+                    task,
+                    message,
+                    payload,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::Delegation(event) => {
+                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let description =
+                    event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+                SessionEvent::Delegation {
+                    kind,
+                    description,
+                    active_sub_agents: event.active_sub_agents,
+                    total_sub_agents: event.total_sub_agents,
+                    payload,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::Orchestration(event) => {
+                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let target_session_id = event
+                    .target_session_id
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).to_string());
+                let description =
+                    event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+                SessionEvent::Orchestration {
+                    kind,
+                    target_session_id,
+                    description,
+                    payload,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }
