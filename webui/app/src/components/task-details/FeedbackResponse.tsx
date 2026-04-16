@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Component, Show, createSignal } from 'solid-js';
+import { Component, Show, For, createSignal } from 'solid-js';
 
 interface FeedbackResponseProps {
   feedbackId: string;
@@ -33,22 +33,15 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
   };
 
   return (
-    <div
-      style={{
-        padding: '12px',
-        border: '1px solid #ffc107',
-        'border-radius': '8px',
-        'background-color': '#fffdf5',
-      }}
-    >
-      <p style={{ 'font-weight': '600', 'margin-top': '0' }}>{props.question}</p>
+    <div class="bg-gray-900 border border-amber-500/30 rounded-lg p-4">
+      <p class="text-gray-200 font-semibold mt-0">{props.question}</p>
 
       <Show when={props.contentUrl}>
         <a
           href={props.contentUrl}
           target="_blank"
           rel="noopener noreferrer"
-          style={{ 'font-size': '12px', color: '#007bff' }}
+          class="text-cyan-400 text-xs hover:text-cyan-300"
         >
           View detailed content →
         </a>
@@ -56,30 +49,16 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
       {/* Confirmation: Approve / Reject */}
       <Show when={props.feedbackType === 'confirmation'}>
-        <div style={{ display: 'flex', gap: '8px', 'margin-top': '8px' }}>
+        <div class="flex gap-2 mt-2">
           <button
             onClick={() => handleConfirm(true)}
-            style={{
-              padding: '6px 16px',
-              'background-color': '#28a745',
-              color: 'white',
-              border: 'none',
-              'border-radius': '4px',
-              cursor: 'pointer',
-            }}
+            class="bg-green-600 hover:bg-green-500 text-white rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
           >
             Approve
           </button>
           <button
             onClick={() => handleConfirm(false)}
-            style={{
-              padding: '6px 16px',
-              'background-color': '#dc3545',
-              color: 'white',
-              border: 'none',
-              'border-radius': '4px',
-              cursor: 'pointer',
-            }}
+            class="bg-red-600 hover:bg-red-500 text-white rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
           >
             Reject
           </button>
@@ -88,36 +67,25 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
       {/* Options: Radio buttons */}
       <Show when={props.feedbackType === 'options' && props.options}>
-        <div style={{ 'margin-top': '8px' }}>
-          {props.options?.map(opt => (
-            <label
-              style={{
-                display: 'block',
-                padding: '4px 0',
-                cursor: 'pointer',
-              }}
-            >
-              <input
-                type="radio"
-                name={`feedback-${props.feedbackId}`}
-                value={opt.id}
-                onChange={() => setSelectedOption(opt.id)}
-              />{' '}
-              {opt.label}
-            </label>
-          ))}
+        <div class="mt-2">
+          <For each={props.options}>
+            {opt => (
+              <label class="block py-1 text-gray-300 text-sm cursor-pointer">
+                <input
+                  type="radio"
+                  name={`feedback-${props.feedbackId}`}
+                  value={opt.id}
+                  onChange={() => setSelectedOption(opt.id)}
+                  class="mr-1"
+                />{' '}
+                {opt.label}
+              </label>
+            )}
+          </For>
           <button
             onClick={handleOptionSelect}
             disabled={!selectedOption()}
-            style={{
-              'margin-top': '8px',
-              padding: '6px 16px',
-              'background-color': '#007bff',
-              color: 'white',
-              border: 'none',
-              'border-radius': '4px',
-              cursor: 'pointer',
-            }}
+            class="mt-2 bg-cyan-500 hover:bg-cyan-400 text-gray-950 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
           >
             Submit
           </button>
@@ -126,32 +94,17 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
       {/* Question: Text area */}
       <Show when={props.feedbackType === 'question'}>
-        <div style={{ 'margin-top': '8px' }}>
+        <div class="mt-2">
           <textarea
             value={textResponse()}
             onInput={e => setTextResponse(e.currentTarget.value)}
             placeholder="Type your response..."
-            style={{
-              width: '100%',
-              'min-height': '80px',
-              padding: '8px',
-              border: '1px solid #ced4da',
-              'border-radius': '4px',
-              'font-family': 'inherit',
-            }}
+            class="bg-gray-800 border border-gray-700 text-gray-200 rounded p-2 text-sm w-full min-h-[80px] font-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           />
           <button
             onClick={handleTextSubmit}
             disabled={!textResponse()}
-            style={{
-              'margin-top': '4px',
-              padding: '6px 16px',
-              'background-color': '#007bff',
-              color: 'white',
-              border: 'none',
-              'border-radius': '4px',
-              cursor: 'pointer',
-            }}
+            class="mt-1 bg-cyan-500 hover:bg-cyan-400 text-gray-950 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
           >
             Submit
           </button>
@@ -162,15 +115,7 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
       <Show when={props.feedbackType === 'information'}>
         <button
           onClick={() => props.onRespond(props.feedbackId, { acknowledged: true })}
-          style={{
-            'margin-top': '8px',
-            padding: '6px 16px',
-            'background-color': '#6c757d',
-            color: 'white',
-            border: 'none',
-            'border-radius': '4px',
-            cursor: 'pointer',
-          }}
+          class="mt-2 bg-gray-700 hover:bg-gray-600 text-gray-300 rounded px-4 py-1.5 text-sm cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
         >
           Acknowledged
         </button>

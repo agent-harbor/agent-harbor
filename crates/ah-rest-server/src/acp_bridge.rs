@@ -1419,6 +1419,7 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
         };

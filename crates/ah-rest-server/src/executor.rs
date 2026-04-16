@@ -2427,6 +2427,7 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
         };
@@ -2517,6 +2518,7 @@ mod tests {
             webhooks: Vec::new(),
             fleet: None,
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
         }
@@ -4002,6 +4004,7 @@ mod tests {
             labels: HashMap::new(),
             webhooks: vec![],
             from_snapshot: None,
+            context_files: None,
             fleet: None,
             with_desktop: None,
             allow_desktop_sharing: false,

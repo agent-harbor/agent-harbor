@@ -211,6 +211,19 @@ describe('M6: SSR Content Validation', () => {
       removeDraft: vi.fn(),
       isSelected: () => false,
       saveStatus: () => 'saved' as const,
+      specSuggestionsProps: () => ({
+        items: [],
+        status: 'idle' as const,
+        error: '',
+        hasManualOverrides: false,
+        isPanelVisible: false,
+        isCollapsed: true,
+        selectedCount: 0,
+        totalCount: 0,
+        onToggleCollapse: vi.fn(),
+        onCycleFileState: vi.fn(),
+        onClearOverrides: vi.fn(),
+      }),
     };
 
     return {

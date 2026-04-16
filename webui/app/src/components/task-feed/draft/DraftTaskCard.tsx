@@ -69,6 +69,7 @@ const DraftTaskCardContent = () => {
       onRemove: () => {
         void state.removeDraft();
       },
+      specSuggestions: state.specSuggestionsProps(),
     });
     return vm.viewProps;
   });

@@ -18,6 +18,17 @@ import {
   type RepositoryItem,
   type AgentType,
   type RuntimeType,
+  type ExecutorSummaryResponse,
+  type FleetAvailabilityQuery,
+  type FleetAvailabilityResponse,
+  type MilestoneProgressResponse,
+  type FeedbackListResponse,
+  type RespondToFeedbackRequest,
+  type RespondToFeedbackResponse,
+  type SemanticSearchStatusResponse,
+  type SemanticSearchRequest,
+  type SemanticSearchResponse,
+  type TaskDiffResponse,
 } from '~/lib/api';
 
 /**
@@ -142,6 +153,85 @@ export interface ApiClient {
   readonly listDrafts: () => Effect.Effect<{ items: DraftTask[] }, Error>;
 
   /**
+   * Gets executor summary for dashboard badge.
+   *
+   * @returns Effect that yields executor summary
+   */
+  readonly getExecutorSummary: () => Effect.Effect<ExecutorSummaryResponse, Error>;
+
+  /**
+   * Gets current executor fleet availability.
+   *
+   * @param params - Optional filter parameters
+   * @returns Effect that yields fleet availability
+   */
+  readonly getFleetAvailability: (
+    params?: FleetAvailabilityQuery,
+  ) => Effect.Effect<FleetAvailabilityResponse, Error>;
+
+  /**
+   * Gets milestone progress for a task.
+   *
+   * @param taskId - Task ID
+   * @returns Effect that yields milestone progress
+   */
+  readonly getTaskMilestones: (taskId: string) => Effect.Effect<MilestoneProgressResponse, Error>;
+
+  /**
+   * Lists feedback requests for a task.
+   *
+   * @param taskId - Task ID
+   * @param params - Optional filter parameters
+   * @returns Effect that yields feedback list
+   */
+  readonly listFeedback: (
+    taskId: string,
+    params?: { status?: string; type?: string; limit?: number; offset?: number },
+  ) => Effect.Effect<FeedbackListResponse, Error>;
+
+  /**
+   * Responds to a feedback request.
+   *
+   * @param taskId - Task ID
+   * @param feedbackId - Feedback request ID
+   * @param request - Response data
+   * @returns Effect that yields response confirmation
+   */
+  readonly respondToFeedback: (
+    taskId: string,
+    feedbackId: string,
+    request: RespondToFeedbackRequest,
+  ) => Effect.Effect<RespondToFeedbackResponse, Error>;
+
+  /**
+   * Gets the status of a workspace's semantic index.
+   *
+   * @param workspacePath - Path to the workspace directory
+   * @returns Effect that yields semantic search status
+   */
+  readonly getSemanticSearchStatus: (
+    workspacePath: string,
+  ) => Effect.Effect<SemanticSearchStatusResponse, Error>;
+
+  /**
+   * Performs a semantic search against a workspace's index.
+   *
+   * @param request - Search request
+   * @returns Effect that yields search results
+   */
+  readonly semanticSearch: (
+    request: SemanticSearchRequest,
+  ) => Effect.Effect<SemanticSearchResponse, Error>;
+
+  /**
+   * Gets the accumulated git diff for a task.
+   *
+   * @param taskId - Task ID
+   * @returns Effect that yields task diff
+   */
+  readonly getTaskDiff: (taskId: string) => Effect.Effect<TaskDiffResponse, Error>;
+
+  /**
    * Gets the underlying REST client (for advanced use cases).
    *
    * @returns Effect that yields the raw REST client
@@ -249,6 +339,57 @@ export function createApiClientService(client: typeof defaultApiClient) {
     listDrafts: () =>
       Effect.tryPromise({
         try: () => client.listDrafts(),
+        catch: error => error as Error,
+      }),
+
+    getExecutorSummary: () =>
+      Effect.tryPromise({
+        try: () => client.getExecutorSummary(),
+        catch: error => error as Error,
+      }),
+
+    getFleetAvailability: (params?: FleetAvailabilityQuery) =>
+      Effect.tryPromise({
+        try: () => client.getFleetAvailability(params),
+        catch: error => error as Error,
+      }),
+
+    getTaskMilestones: (taskId: string) =>
+      Effect.tryPromise({
+        try: () => client.getTaskMilestones(taskId),
+        catch: error => error as Error,
+      }),
+
+    listFeedback: (
+      taskId: string,
+      params?: { status?: string; type?: string; limit?: number; offset?: number },
+    ) =>
+      Effect.tryPromise({
+        try: () => client.listFeedback(taskId, params),
+        catch: error => error as Error,
+      }),
+
+    respondToFeedback: (taskId: string, feedbackId: string, request: RespondToFeedbackRequest) =>
+      Effect.tryPromise({
+        try: () => client.respondToFeedback(taskId, feedbackId, request),
+        catch: error => error as Error,
+      }),
+
+    getSemanticSearchStatus: (workspacePath: string) =>
+      Effect.tryPromise({
+        try: () => client.getSemanticSearchStatus(workspacePath),
+        catch: error => error as Error,
+      }),
+
+    semanticSearch: (request: SemanticSearchRequest) =>
+      Effect.tryPromise({
+        try: () => client.semanticSearch(request),
+        catch: error => error as Error,
+      }),
+
+    getTaskDiff: (taskId: string) =>
+      Effect.tryPromise({
+        try: () => client.getTaskDiff(taskId),
         catch: error => error as Error,
       }),
 

@@ -62,6 +62,19 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     onAgentSelectionsChange: overrides?.onAgentSelectionsChange ?? (() => {}),
     onSubmit: overrides?.onSubmit ?? (() => {}),
     onRemove: overrides?.onRemove ?? (() => {}),
+    specSuggestions: overrides?.specSuggestions ?? {
+      items: [],
+      status: 'idle' as const,
+      error: '',
+      hasManualOverrides: false,
+      isPanelVisible: false,
+      isCollapsed: true,
+      selectedCount: 0,
+      totalCount: 0,
+      onToggleCollapse: () => {},
+      onCycleFileState: () => {},
+      onClearOverrides: () => {},
+    },
   };
 };
 

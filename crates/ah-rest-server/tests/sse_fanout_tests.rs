@@ -147,6 +147,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         webhooks: Vec::new(),
         fleet: None,
         from_snapshot: None,
+        context_files: None,
         with_desktop: None,
         allow_desktop_sharing: false,
     }

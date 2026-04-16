@@ -206,6 +206,7 @@ async fn create_task(
         webhooks: vec![],
         fleet: None,
         from_snapshot: None,
+        context_files: None,
     };
 
     let response = rest_client
@@ -577,6 +578,7 @@ async fn create_agent_harbor_task(
         webhooks: vec![],
         fleet: None,
         from_snapshot: None,
+        context_files: None,
     };
 
     let response = rest_client

@@ -11,7 +11,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { DraftTaskCardView } from './DraftTaskCardView';
-import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm';
+import type { DraftCardViewProps, SpecSuggestionsProps } from '../../../viewmodel/draft-card-vm';
 import { truncateDraftPrompt } from '../../../viewmodel/draft-card-vm';
 import type { SaveStatusType } from './SaveStatus';
 import { StorybookProviders } from '../../../stories/MockProviders';
@@ -19,6 +19,20 @@ import { StorybookProviders } from '../../../stories/MockProviders';
 // =============================================================================
 // Helper to build view props from a minimal description
 // =============================================================================
+
+const defaultSpecSuggestions: SpecSuggestionsProps = {
+  items: [],
+  status: 'idle',
+  error: '',
+  hasManualOverrides: false,
+  isPanelVisible: false,
+  isCollapsed: true,
+  selectedCount: 0,
+  totalCount: 0,
+  onToggleCollapse: () => {},
+  onCycleFileState: () => {},
+  onClearOverrides: () => {},
+};
 
 const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardViewProps => {
   const draftId = overrides?.draftId ?? 'draft-story-1';
@@ -57,6 +71,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     onAgentSelectionsChange: overrides?.onAgentSelectionsChange ?? (() => {}),
     onSubmit: overrides?.onSubmit ?? (() => {}),
     onRemove: overrides?.onRemove ?? (() => {}),
+    specSuggestions: overrides?.specSuggestions ?? defaultSpecSuggestions,
   };
 };
 

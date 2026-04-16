@@ -331,6 +331,7 @@ impl RestClient {
             webhooks: vec![],
             fleet: None, // No fleet configuration for drafts
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
         };

@@ -594,6 +594,15 @@ pub struct CreateTaskRequest {
     )]
     pub from_snapshot: Option<String>,
 
+    /// Client-selected context files to inject into the manager agent's context.
+    /// Workspace-relative paths. Merged with server-side semantic search results.
+    #[serde(
+        rename = "contextFiles",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_files: Option<Vec<String>>,
+
     /// Desktop session allocation: "auto" for auto-allocation, a name/ID for
     /// targeting, or None for no desktop session.
     #[serde(rename = "withDesktop", skip_serializing_if = "Option::is_none")]

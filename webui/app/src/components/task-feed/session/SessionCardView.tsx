@@ -19,6 +19,8 @@ import { A } from '@solidjs/router';
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm';
 import { getStatusDisplay } from './SessionStatusDisplay';
 import { Icon } from '../../common/Icon';
+import { MilestoneProgressBar } from '../../task-details/MilestoneProgress';
+import { FeedbackBadge } from '../../task-details/FeedbackBadge';
 
 /**
  * Pure presentational view for a session card.
@@ -145,6 +147,17 @@ export const SessionCardView = (props: SessionCardViewProps) => {
             <span class="text-gray-600">•</span>
             <span class="text-brand text-[10px] font-bold animate-pulse">● Needs input</span>
           </Show>
+
+          {/* Pending feedback badge */}
+          <Show when={(props.pendingFeedbackCount ?? 0) > 0}>
+            <span class="text-gray-600">•</span>
+            <FeedbackBadge
+              pendingCount={props.pendingFeedbackCount!}
+              onClick={() => {
+                if (props.onFeedbackClick) props.onFeedbackClick();
+              }}
+            />
+          </Show>
         </div>
 
         {/* Action buttons */}
@@ -187,6 +200,18 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           </Show>
         </div>
       </div>
+
+      {/* Milestone progress bar (for running/completed sessions with milestone data) */}
+      <Show
+        when={
+          props.milestoneProgress &&
+          (props.sessionStatus === 'running' || props.sessionStatus === 'completed')
+        }
+      >
+        <div class="mb-2 px-1">
+          <MilestoneProgressBar data={props.milestoneProgress ?? null} />
+        </div>
+      </Show>
 
       {/* Activity lines with icons */}
       <Show when={props.showActivity}>

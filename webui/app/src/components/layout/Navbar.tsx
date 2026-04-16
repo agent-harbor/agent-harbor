@@ -7,6 +7,7 @@ import { A, useLocation } from '@solidjs/router';
 
 import agentHarborLogo from '../../assets/agent-harbor-logo.svg';
 import { Breadcrumbs } from './Breadcrumbs';
+import { ExecutorSummary } from './ExecutorSummary';
 
 export const Navbar = () => {
   const location = useLocation();
@@ -27,7 +28,8 @@ export const Navbar = () => {
           <h1 class="font-mono text-lg font-bold tracking-tight text-white">Agent Harbor</h1>
         </div>
         <Breadcrumbs />
-        <nav class="flex space-x-1" aria-label="Primary">
+        <nav class="flex items-center space-x-1" aria-label="Primary">
+          <ExecutorSummary />
           <A
             href="/settings"
             class={`
