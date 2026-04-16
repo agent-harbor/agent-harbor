@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones (M0–M4) are complete. The Browser Backend Proxy feature is fully implemented and tested.
+  :next_steps: All milestones (M0–M5) are complete. The Browser Backend Proxy feature is fully implemented with tool calling support.
   :last_updated: 2026-04-16
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -294,4 +294,89 @@
     - =crates/llm-api-proxy/src/proxy.rs= — LlmApiProxy, prepare_session, session management
     - =crates/llm-api-proxy/src/config.rs= — AuthMode::BrowserBackend, BrowserBackendConfig
 
-*** Outstanding Tasks
+** M5: Prompt-Engineered Tool Calling
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [x] Create =tool_calling.rs= module with prompt construction, XML parsing, and response formatting
+    - [x] Inject tool definitions as structured XML into browser prompts with clear calling instructions
+    - [x] Parse XML =<tool_call>= blocks from model responses with defensive handling of malformed output
+    - [x] Support fallback parsing for =<function_call>= variant and bare JSON tool calls
+    - [x] Handle markdown code block wrapping, malformed JSON arguments, trailing commas, single quotes
+    - [x] Format parsed tool calls into OpenAI =tool_calls= and Anthropic =tool_use= response formats
+    - [x] Reconstruct conversation history including prior tool calls and results in XML format
+    - [x] Integrate with both =dispatch= and =dispatch_streaming= methods
+    - [x] Add unit tests for parsing, formatting, and prompt construction
+    - [x] Add E2E tests for tool calling through the full dispatcher pipeline
+
+*** Verification
+    - test_name: test_parse_clean_tool_call
+      description: Parse a well-formed XML tool call block with JSON arguments
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_multiple_tool_calls
+      description: Parse multiple tool call blocks from a single response
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_malformed_json_arguments
+      description: Parse tool calls with malformed JSON (single quotes, trailing commas)
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_markdown_wrapped_tool_call
+      description: Parse tool calls wrapped in markdown code fences
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_fallback_function_call_format
+      description: Parse the alternative function_call XML format
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_build_tool_call_response_openai
+      description: Build OpenAI-format tool_calls response from parsed calls
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_build_tool_call_response_anthropic
+      description: Build Anthropic-format tool_use response from parsed calls
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_openai
+      description: Full E2E tool call through dispatcher with OpenAI format
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_anthropic
+      description: Full E2E tool call with Anthropic format
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_text_fallback
+      description: Normal text response when model doesn't use tools
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_with_history
+      description: Multi-turn tool calling with prior tool results in history
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+*** Implementation Details
+    Tool calling through the browser backend uses a prompt-engineering approach since
+    web UIs have no native function-calling API. The =tool_calling= module injects tool
+    definitions as structured XML within =<available_tools>= tags, instructs the model to
+    respond with =<tool_call>= XML blocks, defensively parses tool calls from the response
+    text (handling markdown wrapping, malformed JSON, alternative XML formats), and formats
+    them into proper OpenAI =tool_calls= or Anthropic =tool_use= API responses.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/tool_calling.rs= — Prompt construction, XML parsing, response formatting
+    - =crates/llm-api-proxy/src/browser_backend.rs= — Integration in dispatch() and dispatch_streaming()
+    - =crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs= — E2E tool calling tests

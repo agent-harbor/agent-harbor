@@ -275,3 +275,256 @@ echo '{"jsonrpc":"2.0","error":{"code":-32002,"message":"Not authenticated with 
         error_msg
     );
 }
+
+// ============================================================================
+// Tool Calling E2E Tests
+// ============================================================================
+
+/// Tests that a request with tool definitions produces a tool-augmented prompt
+/// and the model's XML tool call response is correctly parsed into OpenAI format.
+#[tokio::test]
+async fn e2e_browser_backend_tool_call_openai() {
+    // Mock Electron that echoes a tool call response in XML format
+    // (simulating what the LLM would produce when given tool definitions)
+    let mock_script = r#"
+read line
+echo '{"jsonrpc":"2.0","method":"researchBriefEvent","params":{"sessionId":"s1","event":{"type":"textDelta","delta":"<tool_call>\n<tool_name>get_weather</tool_name>\n<call_id>call_1</call_id>\n<arguments>{\"location\": \"NYC\", \"units\": \"celsius\"}</arguments>\n</tool_call>"}}}'
+echo '{"jsonrpc":"2.0","result":{"sessionId":"s1","content":"<tool_call>\n<tool_name>get_weather</tool_name>\n<call_id>call_1</call_id>\n<arguments>{\"location\": \"NYC\", \"units\": \"celsius\"}</arguments>\n</tool_call>","model":"claude-3-sonnet"},"id":1}'
+"#;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/e2e-test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let pool = BrowserBackendPool::with_command_override(vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        mock_script.trim().to_string(),
+    ]);
+
+    // Request with tool definitions
+    let payload = serde_json::json!({
+        "model": "claude-3-sonnet",
+        "messages": [
+            {"role": "user", "content": "What's the weather in NYC?"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get current weather for a location",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "units": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["location"]
+                }
+            }
+        }]
+    });
+
+    let response = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    let body = &response.body;
+    // Should be a tool_calls response, not a normal text response
+    assert_eq!(
+        body["choices"][0]["finish_reason"], "tool_calls",
+        "Expected finish_reason 'tool_calls', got: {}",
+        body["choices"][0]["finish_reason"]
+    );
+
+    let tool_calls = body["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("Expected tool_calls array");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
+    assert_eq!(tool_calls[0]["id"], "call_1");
+
+    // Verify arguments are a JSON string
+    let args_str = tool_calls[0]["function"]["arguments"]
+        .as_str()
+        .expect("Expected arguments as string");
+    let args: serde_json::Value =
+        serde_json::from_str(args_str).expect("Arguments should be valid JSON");
+    assert_eq!(args["location"], "NYC");
+    assert_eq!(args["units"], "celsius");
+}
+
+/// Tests tool calling with Anthropic API format — verifies the response uses
+/// Anthropic's tool_use content blocks and stop_reason.
+#[tokio::test]
+async fn e2e_browser_backend_tool_call_anthropic() {
+    let mock_script = r#"
+read line
+echo '{"jsonrpc":"2.0","result":{"content":"<tool_call>\n<tool_name>search</tool_name>\n<call_id>toolu_123</call_id>\n<arguments>{\"query\": \"rust async\"}</arguments>\n</tool_call>","model":"claude-3-sonnet"},"id":1}'
+"#;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/e2e-test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let pool = BrowserBackendPool::with_command_override(vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        mock_script.trim().to_string(),
+    ]);
+
+    let payload = serde_json::json!({
+        "model": "claude-3-sonnet",
+        "messages": [{"role": "user", "content": "Search for rust async"}],
+        "tools": [{
+            "name": "search",
+            "description": "Search the web",
+            "input_schema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            }
+        }]
+    });
+
+    let response = pool.dispatch(&config, &payload, ApiFormat::Anthropic, false).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    let body = &response.body;
+    assert_eq!(body["stop_reason"], "tool_use");
+    assert_eq!(body["type"], "message");
+
+    let content = body["content"].as_array().expect("Expected content array");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["type"], "tool_use");
+    assert_eq!(content[0]["name"], "search");
+    assert_eq!(content[0]["id"], "toolu_123");
+    assert_eq!(content[0]["input"]["query"], "rust async");
+}
+
+/// Tests that a response without tool call XML is returned as normal text
+/// even when the request contains tool definitions.
+#[tokio::test]
+async fn e2e_browser_backend_tool_call_text_fallback() {
+    // Mock returns plain text (no XML tool calls) even though tools were provided
+    let mock_script = r#"
+read line
+echo '{"jsonrpc":"2.0","result":{"content":"I don'\''t need any tools for this. The answer is 42.","model":"claude-3-sonnet"},"id":1}'
+"#;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/e2e-test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let pool = BrowserBackendPool::with_command_override(vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        mock_script.trim().to_string(),
+    ]);
+
+    let payload = serde_json::json!({
+        "model": "claude-3-sonnet",
+        "messages": [{"role": "user", "content": "What is 6 * 7?"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "calculator",
+                "description": "Do math",
+                "parameters": {"type": "object", "properties": {"expression": {"type": "string"}}}
+            }
+        }]
+    });
+
+    let response = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+
+    assert_eq!(response.status, 200);
+
+    // Should be a normal text response, not a tool call
+    assert_eq!(
+        response.body["choices"][0]["finish_reason"], "stop",
+        "Expected finish_reason 'stop' for text response"
+    );
+    let content = response.body["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("Expected text content");
+    assert!(
+        content.contains("42"),
+        "Expected content to contain '42', got: {}",
+        content
+    );
+}
+
+/// Tests tool calling with conversation history including prior tool results.
+/// Verifies the prompt construction includes tool result context.
+#[tokio::test]
+async fn e2e_browser_backend_tool_call_with_history() {
+    // Mock returns a second tool call after seeing the result of the first
+    let mock_script = r#"
+read line
+echo '{"jsonrpc":"2.0","result":{"content":"<tool_call>\n<tool_name>get_weather</tool_name>\n<call_id>call_2</call_id>\n<arguments>{\"location\": \"London\"}</arguments>\n</tool_call>","model":"claude-3-sonnet"},"id":1}'
+"#;
+
+    let config = BrowserBackendConfig {
+        browser_profile_path: "/tmp/e2e-test-profile".to_string(),
+        provider_type: "claude".to_string(),
+        browser_executable: None,
+        timeout_seconds: 30,
+    };
+
+    let pool = BrowserBackendPool::with_command_override(vec![
+        "bash".to_string(),
+        "-c".to_string(),
+        mock_script.trim().to_string(),
+    ]);
+
+    // Multi-turn conversation with prior tool call and result
+    let payload = serde_json::json!({
+        "model": "claude-3-sonnet",
+        "messages": [
+            {"role": "user", "content": "What's the weather in NYC and London?"},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": "{\"location\": \"NYC\"}"
+                }
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "72°F and sunny in NYC"},
+            {"role": "user", "content": "Great, now check London too"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}
+            }
+        }]
+    });
+
+    let response = pool.dispatch(&config, &payload, ApiFormat::OpenAI, false).await.unwrap();
+
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body["choices"][0]["finish_reason"], "tool_calls");
+
+    let tool_calls = response.body["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("Expected tool_calls");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
+
+    let args_str = tool_calls[0]["function"]["arguments"].as_str().unwrap();
+    let args: serde_json::Value = serde_json::from_str(args_str).unwrap();
+    assert_eq!(args["location"], "London");
+}

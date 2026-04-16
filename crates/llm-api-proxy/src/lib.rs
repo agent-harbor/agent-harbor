@@ -14,6 +14,7 @@ pub mod proxy;
 pub mod routing;
 pub mod scenario;
 pub mod subscription_mode;
+pub(crate) mod tool_calling;
 pub mod translation_common;
 
 pub use config::{AuthMode, ProxyConfig};

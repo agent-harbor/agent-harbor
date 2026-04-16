@@ -147,12 +147,24 @@ impl BrowserBackendDispatcher {
     ///
     /// Returns a ProviderResponse with the browser's response formatted
     /// as a chat completion in the requested API format.
+    ///
+    /// When the request contains tool definitions, the prompt is augmented
+    /// with structured XML instructions and the response is parsed for
+    /// tool call XML blocks. See [`crate::tool_calling`] for details.
     pub async fn dispatch(
         &self,
         payload: &serde_json::Value,
         client_format: ApiFormat,
     ) -> Result<ProviderResponse> {
-        let prompt = Self::extract_prompt(payload, client_format)?;
+        // Check if this request has tools — if so, use the tool-augmented prompt
+        let has_tools =
+            payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
+        let prompt = if has_tools {
+            crate::tool_calling::build_tool_augmented_prompt(payload, client_format)
+                .unwrap_or_else(|| Self::extract_prompt(payload, client_format).unwrap_or_default())
+        } else {
+            Self::extract_prompt(payload, client_format)?
+        };
         let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
 
         // Build the submitResearchBrief RPC request
@@ -314,12 +326,27 @@ impl BrowserBackendDispatcher {
         // Wait for the child process to exit
         let _ = child.wait().await;
 
-        // Build the response in the requested format
-        let response_body = Self::build_response_body(
-            &accumulated_content,
-            response_model.as_deref().unwrap_or("browser-backend"),
-            client_format,
-        );
+        // Build the response — check for tool calls if the request had tools
+        let model_name = response_model.as_deref().unwrap_or("browser-backend");
+        let response_body = if has_tools {
+            // Parse the response for tool call XML blocks
+            match crate::tool_calling::parse_response(&accumulated_content) {
+                crate::tool_calling::ParsedResponse::ToolCalls { calls, preamble } => {
+                    crate::tool_calling::build_tool_call_response(
+                        &calls,
+                        &preamble,
+                        model_name,
+                        client_format,
+                    )
+                }
+                crate::tool_calling::ParsedResponse::Text(_) => {
+                    // No tool calls found — return as normal text response
+                    Self::build_response_body(&accumulated_content, model_name, client_format)
+                }
+            }
+        } else {
+            Self::build_response_body(&accumulated_content, model_name, client_format)
+        };
 
         Ok(ProviderResponse {
             status: 200,
@@ -339,7 +366,15 @@ impl BrowserBackendDispatcher {
         payload: &serde_json::Value,
         client_format: ApiFormat,
     ) -> Result<ProviderResponse> {
-        let prompt = Self::extract_prompt(payload, client_format)?;
+        // Check if this request has tools — if so, use the tool-augmented prompt
+        let has_tools =
+            payload.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty());
+        let prompt = if has_tools {
+            crate::tool_calling::build_tool_augmented_prompt(payload, client_format)
+                .unwrap_or_else(|| Self::extract_prompt(payload, client_format).unwrap_or_default())
+        } else {
+            Self::extract_prompt(payload, client_format)?
+        };
         let model = payload.get("model").and_then(|m| m.as_str()).map(|s| s.to_string());
 
         // Build the submitResearchBrief RPC request
@@ -651,6 +686,35 @@ impl BrowserBackendDispatcher {
                     sse_parts.push(
                         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string(),
                     );
+                }
+            }
+        }
+
+        // If the request had tools, check if the accumulated response contains
+        // tool call XML. If so, we replace the streaming SSE with a tool call
+        // response (we can't stream tool calls incrementally because we need to
+        // see the complete XML to parse it).
+        if has_tools {
+            match crate::tool_calling::parse_response(&accumulated_content) {
+                crate::tool_calling::ParsedResponse::ToolCalls { calls, preamble } => {
+                    let response_body = crate::tool_calling::build_tool_call_response(
+                        &calls,
+                        &preamble,
+                        final_model,
+                        client_format,
+                    );
+                    // For tool call responses, we return the body without SSE data.
+                    // The proxy will return this as a JSON response, which is correct
+                    // because tool call responses aren't streamed in the standard APIs either.
+                    return Ok(ProviderResponse {
+                        status: 200,
+                        body: response_body,
+                        headers: Default::default(),
+                        sse_data: None,
+                    });
+                }
+                crate::tool_calling::ParsedResponse::Text(_) => {
+                    // No tool calls — fall through to normal streaming response
                 }
             }
         }
