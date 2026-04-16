@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::{AuthMode, ProviderConfig, ProxyConfig},
+    config::{AuthMode, BrowserBackendConfig, ProviderConfig, ProxyConfig},
     converters::ApiFormat,
     error::{Error, Result},
     metrics::MetricsCollector,
@@ -34,6 +34,9 @@ pub struct ProviderDefinition {
     /// with special header injection and endpoint routing.
     #[serde(default)]
     pub auth_mode: AuthMode,
+    /// Browser backend configuration (required when auth_mode is BrowserBackend).
+    #[serde(default)]
+    pub browser_backend: Option<BrowserBackendConfig>,
 }
 
 /// Credential set for a specific account.
@@ -198,6 +201,7 @@ impl SessionManager {
                 rate_limit_rpm: None,
                 timeout_seconds: None,
                 auth_mode: provider_def.auth_mode,
+                browser_backend: provider_def.browser_backend,
             };
 
             // Store alternate credentials if any
@@ -1304,6 +1308,7 @@ mod tests {
                 h
             },
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         };
 
         let alternate1 = CredentialSet {

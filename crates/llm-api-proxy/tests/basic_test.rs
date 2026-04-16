@@ -3,7 +3,8 @@
 
 //! Basic integration tests for the LLM API proxy
 
-use llm_api_proxy::proxy::{ProxyMode, ProxyRequest};
+use llm_api_proxy::config::{AuthMode, BrowserBackendConfig};
+use llm_api_proxy::proxy::{ProviderDefinition, ProxyMode, ProxyRequest};
 use llm_api_proxy::{LlmApiProxy, ProxyConfig, converters::ApiFormat, routing::DynamicRouter};
 
 /// Tests LlmApiProxy instantiates successfully with default configuration.
@@ -315,4 +316,182 @@ async fn test_metrics_collection() {
     assert_eq!(final_metrics.total_requests, 1);
     assert_eq!(final_metrics.failed_requests, 1);
     assert!(final_metrics.average_response_time_ms > 0.0);
+}
+
+/// Tests BrowserBackendConfig serialization round-trip through JSON.
+#[test]
+fn test_browser_backend_config_roundtrip() {
+    use llm_api_proxy::config::ProviderConfig;
+
+    // Build a ProxyConfig with a BrowserBackend provider
+    let mut config = ProxyConfig::default();
+    config.providers.insert(
+        "claude-browser".to_string(),
+        ProviderConfig {
+            name: "claude-browser".to_string(),
+            base_url: "http://localhost:9222".to_string(),
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            models: vec!["claude-3-5-sonnet".to_string()],
+            weight: 1,
+            rate_limit_rpm: None,
+            timeout_seconds: None,
+            auth_mode: AuthMode::BrowserBackend,
+            browser_backend: Some(BrowserBackendConfig {
+                browser_profile_path: "/tmp/chrome-profile".to_string(),
+                provider_type: "claude".to_string(),
+                browser_executable: Some("/usr/bin/chromium".to_string()),
+                timeout_seconds: 600,
+            }),
+        },
+    );
+
+    // Serialize to JSON
+    let json = serde_json::to_string(&config).unwrap();
+
+    // Deserialize back
+    let restored: ProxyConfig = serde_json::from_str(&json).unwrap();
+
+    let provider = restored.providers.get("claude-browser").unwrap();
+    assert_eq!(provider.auth_mode, AuthMode::BrowserBackend);
+
+    let bb = provider.browser_backend.as_ref().unwrap();
+    assert_eq!(bb.browser_profile_path, "/tmp/chrome-profile");
+    assert_eq!(bb.provider_type, "claude");
+    assert_eq!(bb.browser_executable.as_deref(), Some("/usr/bin/chromium"));
+    assert_eq!(bb.timeout_seconds, 600);
+}
+
+/// Tests BrowserBackend config validation catches missing and invalid configs.
+#[test]
+fn test_browser_backend_config_validation() {
+    use llm_api_proxy::config::ProviderConfig;
+
+    // --- Case 1: BrowserBackend mode but missing browser_backend config ---
+    let mut config = ProxyConfig::default();
+    config.providers.insert(
+        "claude-browser".to_string(),
+        ProviderConfig {
+            name: "claude-browser".to_string(),
+            base_url: "http://localhost:9222".to_string(),
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            models: vec!["claude-3-5-sonnet".to_string()],
+            weight: 1,
+            rate_limit_rpm: None,
+            timeout_seconds: None,
+            auth_mode: AuthMode::BrowserBackend,
+            browser_backend: None,
+        },
+    );
+    let err = config.validate().unwrap_err();
+    let msg = format!("{}", err);
+    assert!(
+        msg.contains("no browser_backend config"),
+        "Expected 'no browser_backend config' error, got: {}",
+        msg
+    );
+
+    // --- Case 2: BrowserBackend mode with invalid provider_type ---
+    let mut config2 = ProxyConfig::default();
+    config2.providers.insert(
+        "bad-browser".to_string(),
+        ProviderConfig {
+            name: "bad-browser".to_string(),
+            base_url: "http://localhost:9222".to_string(),
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            models: vec!["some-model".to_string()],
+            weight: 1,
+            rate_limit_rpm: None,
+            timeout_seconds: None,
+            auth_mode: AuthMode::BrowserBackend,
+            browser_backend: Some(BrowserBackendConfig {
+                browser_profile_path: "/tmp/profile".to_string(),
+                provider_type: "invalid-provider".to_string(),
+                browser_executable: None,
+                timeout_seconds: 300,
+            }),
+        },
+    );
+    let err2 = config2.validate().unwrap_err();
+    let msg2 = format!("{}", err2);
+    assert!(
+        msg2.contains("invalid browser_backend provider_type"),
+        "Expected 'invalid browser_backend provider_type' error, got: {}",
+        msg2
+    );
+
+    // --- Case 3: BrowserBackend mode with valid config succeeds ---
+    let mut config3 = ProxyConfig::default();
+    config3.providers.insert(
+        "claude-browser".to_string(),
+        ProviderConfig {
+            name: "claude-browser".to_string(),
+            base_url: "http://localhost:9222".to_string(),
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            models: vec!["claude-3-5-sonnet".to_string()],
+            weight: 1,
+            rate_limit_rpm: None,
+            timeout_seconds: None,
+            auth_mode: AuthMode::BrowserBackend,
+            browser_backend: Some(BrowserBackendConfig {
+                browser_profile_path: "/tmp/chrome-profile".to_string(),
+                provider_type: "claude".to_string(),
+                browser_executable: None,
+                timeout_seconds: 300,
+            }),
+        },
+    );
+    assert!(
+        config3.validate().is_ok(),
+        "Valid BrowserBackend config should pass validation"
+    );
+}
+
+/// Tests that a session prepared with BrowserBackend provider stores the config correctly.
+#[tokio::test]
+async fn test_browser_backend_provider_in_session() {
+    let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+
+    let provider_def = ProviderDefinition {
+        name: "claude-browser".to_string(),
+        base_url: "http://localhost:9222".to_string(),
+        headers: std::collections::HashMap::new(),
+        auth_mode: AuthMode::BrowserBackend,
+        browser_backend: Some(BrowserBackendConfig {
+            browser_profile_path: "/home/user/.browser-profiles/claude".to_string(),
+            provider_type: "claude".to_string(),
+            browser_executable: Some("/usr/bin/google-chrome".to_string()),
+            timeout_seconds: 120,
+        }),
+    };
+
+    let _session_id = proxy
+        .prepare_session(
+            "browser-test-key".to_string(),
+            vec![provider_def],
+            vec![],
+            "claude-browser".to_string(),
+        )
+        .await
+        .unwrap();
+
+    let session_config = proxy.get_session_config("browser-test-key").await.unwrap();
+    let provider = session_config.providers.get("claude-browser").unwrap();
+
+    assert_eq!(provider.auth_mode, AuthMode::BrowserBackend);
+
+    let bb = provider.browser_backend.as_ref().unwrap();
+    assert_eq!(
+        bb.browser_profile_path,
+        "/home/user/.browser-profiles/claude"
+    );
+    assert_eq!(bb.provider_type, "claude");
+    assert_eq!(
+        bb.browser_executable.as_deref(),
+        Some("/usr/bin/google-chrome")
+    );
+    assert_eq!(bb.timeout_seconds, 120);
 }

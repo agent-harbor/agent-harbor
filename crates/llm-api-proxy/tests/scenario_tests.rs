@@ -1554,6 +1554,7 @@ async fn test_session_preparation_and_retrieval() {
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
         auth_mode: AuthMode::default(),
+        browser_backend: None,
     }];
 
     // Create test model mappings
@@ -1596,6 +1597,7 @@ async fn test_session_config_deduplication() {
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
         auth_mode: AuthMode::default(),
+        browser_backend: None,
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -1642,6 +1644,7 @@ async fn test_session_end() {
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
         auth_mode: AuthMode::default(),
+        browser_backend: None,
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -1681,6 +1684,7 @@ async fn test_session_model_routing_substring_matching() {
             base_url: "https://api.anthropic.com".to_string(),
             headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         },
         ProviderDefinition {
             name: "openai".to_string(),
@@ -1690,6 +1694,7 @@ async fn test_session_model_routing_substring_matching() {
                 "Bearer openai-key".to_string(),
             )]),
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         },
     ];
 
@@ -1729,6 +1734,7 @@ async fn test_session_model_routing_substring_matching() {
                     rate_limit_rpm: None,
                     timeout_seconds: None,
                     auth_mode: AuthMode::default(),
+                    browser_backend: None,
                 },
             ),
             (
@@ -1746,6 +1752,7 @@ async fn test_session_model_routing_substring_matching() {
                     rate_limit_rpm: None,
                     timeout_seconds: None,
                     auth_mode: AuthMode::default(),
+                    browser_backend: None,
                 },
             ),
         ]),
@@ -1800,6 +1807,7 @@ async fn test_session_model_routing_priority() {
             base_url: "https://api.anthropic.com".to_string(),
             headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         },
         ProviderDefinition {
             name: "special".to_string(),
@@ -1809,6 +1817,7 @@ async fn test_session_model_routing_priority() {
                 "Bearer special-key".to_string(),
             )]),
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         },
     ];
 
@@ -1839,6 +1848,7 @@ async fn test_session_model_routing_priority() {
                     rate_limit_rpm: None,
                     timeout_seconds: None,
                     auth_mode: AuthMode::default(),
+                    browser_backend: None,
                 },
             ),
             (
@@ -1853,6 +1863,7 @@ async fn test_session_model_routing_priority() {
                     rate_limit_rpm: None,
                     timeout_seconds: None,
                     auth_mode: AuthMode::default(),
+                    browser_backend: None,
                 },
             ),
         ]),
@@ -1903,6 +1914,7 @@ async fn test_session_model_routing_default_fallback() {
             base_url: "https://api.anthropic.com".to_string(),
             headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         },
         ProviderDefinition {
             name: "openai".to_string(),
@@ -1912,6 +1924,7 @@ async fn test_session_model_routing_default_fallback() {
                 "Bearer openai-key".to_string(),
             )]),
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         },
     ];
 
@@ -1935,6 +1948,7 @@ async fn test_session_model_routing_default_fallback() {
                     rate_limit_rpm: None,
                     timeout_seconds: None,
                     auth_mode: AuthMode::default(),
+                    browser_backend: None,
                 },
             ),
             (
@@ -1949,6 +1963,7 @@ async fn test_session_model_routing_default_fallback() {
                     rate_limit_rpm: None,
                     timeout_seconds: None,
                     auth_mode: AuthMode::default(),
+                    browser_backend: None,
                 },
             ),
         ]),

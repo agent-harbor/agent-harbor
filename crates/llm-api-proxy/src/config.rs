@@ -50,6 +50,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: Some(50), // Anthropic rate limit
                 timeout_seconds: Some(300),
                 auth_mode: AuthMode::default(),
+                browser_backend: None,
             },
         );
 
@@ -71,6 +72,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: Some(10000), // OpenAI rate limit
                 timeout_seconds: Some(60),
                 auth_mode: AuthMode::default(),
+                browser_backend: None,
             },
         );
 
@@ -92,6 +94,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: Some(1000), // OpenRouter rate limit
                 timeout_seconds: Some(60),
                 auth_mode: AuthMode::default(),
+                browser_backend: None,
             },
         );
 
@@ -108,6 +111,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: None,
                 timeout_seconds: None,
                 auth_mode: AuthMode::default(),
+                browser_backend: None,
             },
         );
 
@@ -182,6 +186,38 @@ pub enum AuthMode {
     /// For Anthropic (Claude Code OAuth): uses `Authorization: Bearer` with special beta headers.
     /// For OpenAI (ChatGPT subscription): routes to `chatgpt.com/backend-api/codex/responses`.
     OAuthSubscription,
+
+    /// Browser-backend mode: routes requests through the Electron browser
+    /// automation infrastructure (Playwright chat service adapters) instead
+    /// of direct HTTP API calls. Used for web-UI subscriptions (Claude Pro,
+    /// ChatGPT Plus, etc.) that have no API key.
+    BrowserBackend,
+}
+
+/// Configuration for browser-backend providers.
+///
+/// When `auth_mode` is `BrowserBackend`, this config is required and
+/// tells the proxy how to connect to the Electron automation process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserBackendConfig {
+    /// Path to the browser profile directory for session isolation.
+    /// This directory contains cookies, local storage, etc.
+    pub browser_profile_path: String,
+
+    /// Cloud provider type for the browser adapter (e.g., "claude", "chatgpt", "gemini", "grok").
+    pub provider_type: String,
+
+    /// Optional path to an alternative browser executable (Chromium, Chrome, or Edge).
+    /// When specified, bypasses Electron and uses Playwright directly.
+    pub browser_executable: Option<String>,
+
+    /// Timeout in seconds for browser operations (default: 300).
+    #[serde(default = "default_browser_timeout")]
+    pub timeout_seconds: u64,
+}
+
+fn default_browser_timeout() -> u64 {
+    300
 }
 
 /// Provider configuration
@@ -217,6 +253,10 @@ pub struct ProviderConfig {
     /// with provider-specific header injection and endpoint routing.
     #[serde(default)]
     pub auth_mode: AuthMode,
+
+    /// Browser backend configuration (required when auth_mode is BrowserBackend).
+    #[serde(default)]
+    pub browser_backend: Option<BrowserBackendConfig>,
 }
 
 /// Routing configuration
@@ -451,10 +491,38 @@ impl ProxyConfig {
                 });
             }
 
-            // For the default provider, require API key when not in scenario mode (except for mock provider)
+            // Validate BrowserBackend configuration
+            if provider.auth_mode == AuthMode::BrowserBackend {
+                match &provider.browser_backend {
+                    None => {
+                        return Err(Error::Config {
+                            message: format!(
+                                "Provider '{}' uses BrowserBackend auth_mode but has no browser_backend config",
+                                name
+                            ),
+                        });
+                    }
+                    Some(bb) => {
+                        let valid_types = ["claude", "chatgpt", "gemini", "grok"];
+                        if !valid_types.contains(&bb.provider_type.as_str()) {
+                            return Err(Error::Config {
+                                message: format!(
+                                    "Provider '{}' has invalid browser_backend provider_type '{}'. \
+                                     Valid values: {:?}",
+                                    name, bb.provider_type, valid_types
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // For the default provider, require API key when not in scenario mode (except for mock provider
+            // and BrowserBackend providers which don't use API keys)
             if name == &self.routing.default_provider
                 && name != "mock"
                 && !self.scenario.enabled
+                && provider.auth_mode != AuthMode::BrowserBackend
                 && provider.api_key.is_none()
             {
                 return Err(Error::Config {
