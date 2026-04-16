@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — add new SessionEvent variants for sub-agent, delegation, and orchestration events
+  :next_steps: Implement M6 (WebUI integration) and M7 (E2E tests) when infrastructure is available. Document ah chat command in CLI.md.
   :last_updated: 2026-04-17
-  :current_milestone: M0
+  :current_milestone: M6
   :END:
 
 * Introduction
@@ -31,20 +31,20 @@
 
 ** M0: Event Type Foundation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Add =SessionSubAgentEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
-    - [ ] Add =SessionDelegationEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
-    - [ ] Add =SessionOrchestrationEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
-    - [ ] Add =SubAgent=, =Delegation=, =Orchestration= variants to =SessionEvent= enum
-    - [ ] Add factory methods and =timestamp()= match arms for all three
-    - [ ] Add TypeScript event interfaces to =js-libs/rest-client/src/types.ts=
-    - [ ] Update =ah-acp-bridge= translation for =harbor/sub_agent_*=, =harbor/delegation_*=, =harbor/orchestration_*= custom notifications
-    - [ ] Add serialization round-trip tests for all three new event types
-    - [ ] Add ACP bridge translation tests
+    - [x] Add =SessionSubAgentEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
+    - [x] Add =SessionDelegationEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
+    - [x] Add =SessionOrchestrationEvent= struct to =crates/ah-rest-api-contract/src/types.rs=
+    - [x] Add =SubAgent=, =Delegation=, =Orchestration= variants to =SessionEvent= enum
+    - [x] Add factory methods and =timestamp()= match arms for all three
+    - [x] Add TypeScript event interfaces to =js-libs/rest-client/src/types.ts=
+    - [x] Update =ah-acp-bridge= translation for =harbor/sub_agent_*=, =harbor/delegation_*=, =harbor/orchestration_*= custom notifications
+    - [x] Add serialization round-trip tests for all three new event types
+    - [x] Add ACP bridge translation tests
 
 *** Verification
     - test_name: test_sub_agent_event_serialization_roundtrip
@@ -71,15 +71,15 @@
 
 ** M1: ACP LLM Adapter
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Create =packages/cloud-harness/src/acp-llm-adapter.ts= — wrap cloud LLM as minimal ACP server (initialize, session/new, session/prompt)
-    - [ ] Create =packages/cloud-harness/src/acp-server.ts= — ACP stdout emission mode for the coding harness agent-loop
-    - [ ] Support stdio transport (JSON-RPC 2.0 over stdin/stdout)
-    - [ ] Emit =session/update= notifications with =AgentMessageChunk= content blocks
+    - [x] Create =packages/cloud-harness/src/acp-llm-adapter.ts= — wrap cloud LLM as minimal ACP server (initialize, session/new, session/prompt)
+    - [x] Create =packages/cloud-harness/src/acp-server.ts= — ACP stdout emission mode for the coding harness agent-loop
+    - [x] Support stdio transport (JSON-RPC 2.0 over stdin/stdout)
+    - [x] Emit =session/update= notifications with =AgentMessageChunk= content blocks
 
 *** Verification
     - test_name: test_acp_llm_adapter_initialize_handshake
@@ -98,17 +98,17 @@
 
 ** M2: Delegating Harness — Types & Core
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Create =packages/delegating-harness/= package with tsconfig, package.json
-    - [ ] Define =DelegatingHarness= interface with =spawnAgent=, =waitForAgent=, =waitForAll=, =waitForAny=, =getAgentStatus=, =cancelAgent=
-    - [ ] Define =SubAgentConfig=, =SubAgentHandle=, =SubAgentResult=, =SubAgentProgress=, =ReportFunctionDef= types
-    - [ ] Implement =DelegatingHarnessImpl= using REST API for session creation and SSE for event subscription
-    - [ ] Implement report function injection into sub-agent system prompts
-    - [ ] Build system prompt for the =d.*= API
+    - [x] Create =packages/delegating-harness/= package with tsconfig, package.json
+    - [x] Define =DelegatingHarness= interface with =spawnAgent=, =waitForAgent=, =waitForAll=, =waitForAny=, =getAgentStatus=, =cancelAgent=
+    - [x] Define =SubAgentConfig=, =SubAgentHandle=, =SubAgentResult=, =SubAgentProgress=, =ReportFunctionDef= types
+    - [x] Implement =DelegatingHarnessImpl= using REST API for session creation and SSE for event subscription
+    - [x] Implement report function injection into sub-agent system prompts
+    - [x] Build system prompt for the =d.*= API
 
 *** Verification
     - test_name: test_delegating_harness_spawn_agent
@@ -131,16 +131,16 @@
 
 ** M3: Delegating Harness — Agent Loop & Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Implement delegating agent loop (LLM generates code calling =d.*= API)
-    - [ ] Implement sub-agent event propagation (SSE -> parent -> ACP stdout)
-    - [ ] Emit =harbor/sub_agent_spawned=, =harbor/sub_agent_progress=, =harbor/sub_agent_completed= notifications
-    - [ ] Emit =harbor/delegation_started=, =harbor/delegation_step=, =harbor/delegation_completed= notifications
-    - [ ] Handle error cases: sub-agent failure, timeout, cancellation
+    - [x] Implement delegating agent loop (LLM generates code calling =d.*= API)
+    - [x] Implement sub-agent event propagation (SSE -> parent -> ACP stdout)
+    - [x] Emit =harbor/sub_agent_spawned=, =harbor/sub_agent_progress=, =harbor/sub_agent_completed= notifications
+    - [x] Emit =harbor/delegation_started=, =harbor/delegation_step=, =harbor/delegation_completed= notifications
+    - [x] Handle error cases: sub-agent failure, timeout, cancellation
 
 *** Verification
     - test_name: test_delegation_loop_spawns_and_waits
@@ -159,18 +159,18 @@
 
 ** M4: Manager Harness — Types & Core
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Create =packages/manager-harness/= package with tsconfig, package.json
-    - [ ] Define =ManagerHarness= interface wrapping REST client + SSE client + status-file
-    - [ ] Implement session lifecycle methods (createTask, createSession, subscribeToSession, sendPrompt, listSessions, getSession, cancelSession)
-    - [ ] Implement workspace operations (createSnapshot, createBranch)
-    - [ ] Implement status file operations using =@agent-harbor/status-file=
-    - [ ] Implement semantic search and memory file access
-    - [ ] Build system prompt with strategy documentation + REST API spec
+    - [x] Create =packages/manager-harness/= package with tsconfig, package.json
+    - [x] Define =ManagerHarness= interface wrapping REST client + SSE client + status-file
+    - [x] Implement session lifecycle methods (createTask, createSession, subscribeToSession, sendPrompt, listSessions, getSession, cancelSession)
+    - [x] Implement workspace operations (createSnapshot, createBranch)
+    - [x] Implement status file operations using =@agent-harbor/status-file=
+    - [x] Implement semantic search and memory file access
+    - [x] Build system prompt with strategy documentation + REST API spec
 
 *** Verification
     - test_name: test_manager_harness_create_session
@@ -193,15 +193,15 @@
 
 ** M5: Manager Harness — Agent Loop & Orchestration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] Implement manager agent loop (LLM generates code calling =m.*= API)
-    - [ ] Emit =harbor/orchestration_*= notifications (milestone_updated, session_orchestrated, review_requested)
-    - [ ] Integrate strategy documentation from =manager_agent.rs= into system prompt
-    - [ ] Integrate repository context scanning (reuse from loop-driver =StartupAgent=)
+    - [x] Implement manager agent loop (LLM generates code calling =m.*= API)
+    - [x] Emit =harbor/orchestration_*= notifications (milestone_updated, session_orchestrated, review_requested)
+    - [x] Integrate strategy documentation from =manager_agent.rs= into system prompt
+    - [x] Integrate repository context scanning (reuse from loop-driver =StartupAgent=)
 
 *** Verification
     - test_name: test_manager_loop_creates_and_monitors_session
