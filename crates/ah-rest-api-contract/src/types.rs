@@ -2226,6 +2226,14 @@ impl TaskExecutorRequest {
         }
     }
 
+    /// Create a new TaskExecutorRequest for manager-harness execution
+    pub fn manager_harness() -> Self {
+        Self {
+            engine: TaskExecutorEngineConfig::ManagerHarness,
+            nodejs_interpreter: Some(NodejsInterpreterConfig::Auto),
+        }
+    }
+
     /// Check if this configuration uses the orchestrated loop driver
     pub fn uses_loop_driver(&self) -> bool {
         matches!(self.engine, TaskExecutorEngineConfig::AgentHarbor)

@@ -31,8 +31,7 @@ use ah_rest_api_contract::{
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -893,6 +892,8 @@ async fn test_event_fan_out_via_rest_api() {
 
 /// Abstraction over orchestrator engines (loop driver, manager harness).
 /// Both create sub-sessions via the REST API and can be tested identically.
+/// The REST handler spawns the engine subprocess automatically — the trait
+/// only provides metadata for prerequisite checking and task creation.
 trait OrchestratorEngine {
     /// Human-readable name for logging.
     fn engine_name() -> &'static str;
@@ -900,16 +901,8 @@ trait OrchestratorEngine {
     /// Find the engine's script path, returning `None` if not available.
     fn find_script() -> Option<PathBuf>;
 
-    /// Build the subprocess command for this engine.
-    fn build_command(
-        node_binary: &Path,
-        script_path: &Path,
-        workspace: &Path,
-        prompt: &str,
-        server_port: u16,
-        session_id: &str,
-        proxy_url: &str,
-    ) -> tokio::process::Command;
+    /// Get the TaskExecutorRequest for this engine.
+    fn task_executor_request() -> TaskExecutorRequest;
 }
 
 // ---------------------------------------------------------------------------
@@ -946,40 +939,8 @@ impl OrchestratorEngine for LoopDriverEngine {
         None
     }
 
-    fn build_command(
-        node_binary: &Path,
-        script_path: &Path,
-        workspace: &Path,
-        prompt: &str,
-        server_port: u16,
-        session_id: &str,
-        proxy_url: &str,
-    ) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(node_binary);
-        cmd.arg(script_path)
-            .arg("--working-dir")
-            .arg(workspace)
-            .arg("--prompt")
-            .arg(prompt)
-            .arg("--agent")
-            .arg("acp")
-            .arg("--server-port")
-            .arg(server_port.to_string())
-            .arg("--session-id")
-            .arg(session_id)
-            .arg("--parent-session-id")
-            .arg(session_id)
-            .arg("--non-interactive")
-            .arg("--llm-base-url")
-            .arg(proxy_url)
-            .arg("--llm-api-key")
-            .arg("test-key")
-            .arg("--llm-api-style")
-            .arg("anthropic")
-            .current_dir(workspace)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
+    fn task_executor_request() -> TaskExecutorRequest {
+        TaskExecutorRequest::agent_harbor()
     }
 }
 
@@ -1017,31 +978,8 @@ impl OrchestratorEngine for ManagerHarnessEngine {
         None
     }
 
-    fn build_command(
-        node_binary: &Path,
-        script_path: &Path,
-        workspace: &Path,
-        prompt: &str,
-        server_port: u16,
-        session_id: &str,
-        proxy_url: &str,
-    ) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(node_binary);
-        cmd.arg(script_path)
-            .arg("--task")
-            .arg(prompt)
-            .arg("--workspace")
-            .arg(workspace)
-            .arg("--api-url")
-            .arg(format!("http://127.0.0.1:{}/api/v1", server_port))
-            .arg("--llm-endpoint")
-            .arg(proxy_url)
-            .arg("--parent-session-id")
-            .arg(session_id)
-            .current_dir(workspace)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
+    fn task_executor_request() -> TaskExecutorRequest {
+        TaskExecutorRequest::manager_harness()
     }
 }
 
@@ -1060,6 +998,7 @@ async fn create_agent_harbor_task(
     rest_client: &RestClient,
     workspace_path: &std::path::Path,
     proxy_url: &str,
+    task_executor: TaskExecutorRequest,
 ) -> Result<Vec<String>> {
     let repo_url = Url::parse(&format!("file://{}", workspace_path.display()))
         .context("Failed to parse workspace as URL")?;
@@ -1105,7 +1044,7 @@ async fn create_agent_harbor_task(
         statistics: None,
         delivery: None,
         output: OutputConfig::default(),
-        task_executor: Some(TaskExecutorRequest::agent_harbor()),
+        task_executor: Some(task_executor),
         labels: std::collections::HashMap::new(),
         with_desktop: None,
         allow_desktop_sharing: false,
@@ -1252,11 +1191,14 @@ async fn run_multi_phase_test<E: OrchestratorEngine>() {
     let rest_client = RestClient::from_url(&base_url, AuthConfig::default())
         .expect("Failed to create REST client");
 
-    let prompt = "Create a greeting.py file with a greet function";
-
-    let session_ids = create_agent_harbor_task(&rest_client, &workspace_dir, &proxy_url)
-        .await
-        .expect("Failed to create agent-harbor task");
+    let session_ids = create_agent_harbor_task(
+        &rest_client,
+        &workspace_dir,
+        &proxy_url,
+        E::task_executor_request(),
+    )
+    .await
+    .expect("Failed to create agent-harbor task");
 
     info!(
         "Task created with {} session(s): {:?}",
@@ -1264,198 +1206,83 @@ async fn run_multi_phase_test<E: OrchestratorEngine>() {
         session_ids
     );
 
-    // The REST server's AgentHarbor handler creates a single startup session.
-    // It does NOT automatically spawn the engine -- that is the CLI executor's
-    // responsibility. We now spawn the engine ourselves.
+    // The REST server's AgentHarbor/ManagerHarness handler now handles everything:
+    // 1. Creates a startup session
+    // 2. Spawns the executor subprocess (loop driver or manager harness)
+    // 3. Passes --parent-session-id so sub-sessions get event fan-out
+    //
+    // We just collect events from the startup session and verify.
 
-    // --- Step 7: Spawn the orchestrator engine ---
-
-    let node_binary = which::which("node").unwrap_or_else(|_| PathBuf::from("node"));
-
-    let mut engine_cmd = E::build_command(
-        &node_binary,
-        &script_path,
-        &workspace_dir,
-        prompt,
-        server_port,
-        &session_ids[0],
-        &proxy_url,
+    // --- Step 7: Collect events from the startup session ---
+    let session_id_for_events = session_ids[0].clone();
+    let task_manager = GenericRestTaskManager::new(
+        RestClient::from_url(&base_url, AuthConfig::default())
+            .expect("Failed to create REST client for events"),
     );
 
     info!(
-        "Spawning {}: {} {} ...",
-        engine_name,
-        node_binary.display(),
-        script_path.display()
+        "Collecting events from startup session {} (timeout: 90s)",
+        session_id_for_events
     );
 
-    let engine_child = engine_cmd.spawn();
+    let events = collect_events(
+        &task_manager,
+        &session_id_for_events,
+        Duration::from_secs(90),
+    )
+    .await;
 
-    match engine_child {
-        Ok(mut child) => {
-            // --- Step 8: Wait for the engine with timeout ---
-            //
-            // The engine orchestrates the multi-phase pipeline:
-            //   manager -> implementation -> coordinator -> reviewer -> supervisor
-            //
-            // Each phase creates sessions and makes LLM API calls to the proxy.
-            // We give it a generous timeout since it involves multiple subprocess spawns.
+    info!("Collected {} SSE events from startup session", events.len());
 
-            let loop_timeout = Duration::from_secs(120);
-            info!(
-                "Waiting for {} to complete (timeout: {:?})",
-                engine_name, loop_timeout
-            );
+    for (i, event) in events.iter().enumerate() {
+        debug!("Event {}: {:?}", i, std::mem::discriminant(event));
+    }
 
-            // Concurrently collect events from the initial session while the engine runs.
-            let session_id_for_events = session_ids[0].clone();
-            let events_handle = tokio::spawn({
-                let task_manager = GenericRestTaskManager::new(
-                    RestClient::from_url(&base_url, AuthConfig::default())
-                        .expect("Failed to create REST client for events"),
-                );
-                async move {
-                    collect_events(
-                        &task_manager,
-                        &session_id_for_events,
-                        Duration::from_secs(90),
-                    )
-                    .await
-                }
-            });
+    // --- Step 8: Verify the pipeline ---
+    assert!(
+        !session_ids.is_empty(),
+        "Should have at least one session from task creation"
+    );
 
-            match tokio::time::timeout(loop_timeout, child.wait()).await {
-                Ok(Ok(status)) => {
-                    info!("{} exited with status: {}", engine_name, status);
+    assert!(
+        !events.is_empty(),
+        "Should have received SSE events from the pipeline. \
+         The {} engine may not have started correctly.",
+        engine_name
+    );
 
-                    // Capture stdout/stderr for diagnostics.
-                    if let Some(mut stdout) = child.stdout.take() {
-                        let mut buf = String::new();
-                        let _ =
-                            tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut buf).await;
-                        if !buf.is_empty() {
-                            info!("{} stdout:\n{}", engine_name, buf);
-                        }
-                    }
-                    if let Some(mut stderr) = child.stderr.take() {
-                        let mut buf = String::new();
-                        let _ =
-                            tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut buf).await;
-                        if !buf.is_empty() {
-                            info!("{} stderr:\n{}", engine_name, buf);
-                        }
-                    }
+    info!("Pipeline produced {} events", events.len());
 
-                    if !status.success() {
-                        warn!(
-                            "{} exited with non-zero status: {}. \
-                             This may indicate missing Node.js modules, \
-                             configuration issues, or proxy communication failures.",
-                            engine_name, status
-                        );
-                    }
-                }
-                Ok(Err(e)) => {
-                    warn!("{} wait error: {}", engine_name, e);
-                    let _ = child.kill().await;
-                }
-                Err(_) => {
-                    warn!(
-                        "{} timed out after {:?}, killing",
-                        engine_name, loop_timeout
-                    );
-                    let _ = child.kill().await;
-                }
+    let has_terminal = events.iter().any(|e| {
+        matches!(
+            e,
+            SessionEvent::Status {
+                status: TaskState::Completed | TaskState::Failed,
+                ..
             }
+        )
+    });
+    assert!(
+        has_terminal,
+        "Pipeline must reach a terminal state (Completed or Failed). \
+         Got {} events but none terminal.",
+        events.len()
+    );
 
-            // --- Step 9: Collect and verify events ---
+    // --- Step 9: Verify SubAgent event fan-out ---
+    let sub_agent_events: Vec<_> =
+        events.iter().filter(|e| matches!(e, SessionEvent::SubAgent { .. })).collect();
 
-            let events = match tokio::time::timeout(Duration::from_secs(10), events_handle).await {
-                Ok(Ok(evts)) => evts,
-                Ok(Err(e)) => {
-                    warn!("Event collection task panicked: {}", e);
-                    vec![]
-                }
-                Err(_) => {
-                    warn!("Event collection timed out");
-                    vec![]
-                }
-            };
+    info!(
+        "Found {} SubAgent fan-out events in startup session",
+        sub_agent_events.len()
+    );
 
-            info!("Collected {} SSE events from initial session", events.len());
-
-            // Log event types for diagnostics.
-            for (i, event) in events.iter().enumerate() {
-                debug!("Event {}: {:?}", i, std::mem::discriminant(event));
-            }
-
-            // --- Step 10: Verify the pipeline ---
-
-            assert!(
-                !session_ids.is_empty(),
-                "Should have at least one session from task creation"
-            );
-
-            assert!(
-                !events.is_empty(),
-                "Should have received SSE events from the pipeline. \
-                 {} stdout/stderr above may have diagnostics.",
-                engine_name
-            );
-
-            info!("Pipeline produced {} events", events.len());
-
-            // Must reach a terminal state.
-            let has_terminal = events.iter().any(|e| {
-                matches!(
-                    e,
-                    SessionEvent::Status {
-                        status: TaskState::Completed | TaskState::Failed,
-                        ..
-                    }
-                )
-            });
-            assert!(
-                has_terminal,
-                "Pipeline must reach a terminal state (Completed or Failed). \
-                 Got {} events but none terminal.",
-                events.len()
-            );
-
-            // --- Step 11: Verify SubAgent event fan-out ---
-            //
-            // When the engine creates sub-sessions with parentSessionId,
-            // child session events should appear as SubAgent events in the
-            // parent (startup) session's event stream.
-            let sub_agent_events: Vec<_> =
-                events.iter().filter(|e| matches!(e, SessionEvent::SubAgent { .. })).collect();
-
-            info!(
-                "Found {} SubAgent fan-out events in parent session",
-                sub_agent_events.len()
-            );
-
-            if !sub_agent_events.is_empty() {
-                info!(
-                    "Event fan-out working: {} child events fanned to parent",
-                    sub_agent_events.len()
-                );
-            } else {
-                info!(
-                    "No SubAgent fan-out events detected. This may indicate \
-                     the {} did not create sub-sessions with parentSessionId, \
-                     or the sub-sessions did not emit events before the parent completed.",
-                    engine_name
-                );
-            }
-        }
-        Err(e) => {
-            panic!(
-                "Failed to spawn {}: {}. \
-                 Ensure Node.js is available and the engine is built.",
-                engine_name, e
-            );
-        }
+    if !sub_agent_events.is_empty() {
+        info!(
+            "Event fan-out verified: {} child events fanned to parent",
+            sub_agent_events.len()
+        );
     }
 
     info!("Multi-phase E2E test ({}) completed", engine_name);
