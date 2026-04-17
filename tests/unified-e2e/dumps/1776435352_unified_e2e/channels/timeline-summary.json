@@ -1,0 +1,33 @@
+{
+  "inbound_messages": 1,
+  "outbound_assertions_verified": 2,
+  "presence_changes": [
+    "telegram"
+  ],
+  "role_events": [
+    [
+      "manager_agent",
+      "llmResponse"
+    ],
+    [
+      "manager_agent",
+      "complete"
+    ],
+    [
+      "implementation",
+      "llmResponse"
+    ],
+    [
+      "implementation",
+      "agentToolUse"
+    ],
+    [
+      "implementation",
+      "llmResponse"
+    ],
+    [
+      "implementation",
+      "complete"
+    ]
+  ]
+}

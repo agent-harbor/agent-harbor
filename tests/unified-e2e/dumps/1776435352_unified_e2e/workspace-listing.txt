@@ -1,0 +1,14 @@
+/tmp/.tmppQeVCT/workspace/mutagen.yml.lock
+/tmp/.tmppQeVCT/workspace/mutagen.yml
+/tmp/.tmppQeVCT/workspace/.agents/config.toml
+/tmp/.tmppQeVCT/workspace/specs/Public/Feature-Spec.md
+/tmp/.tmppQeVCT/workspace/src/farewell.py
+/tmp/.tmppQeVCT/workspace/src/greeting.py
+/tmp/.tmppQeVCT/workspace/src/.gitkeep
+/tmp/.tmppQeVCT/workspace/.ah/semantic-index.db
+/tmp/.tmppQeVCT/workspace/.ah/memory/preferences.md
+/tmp/.tmppQeVCT/workspace/.ah/memory/decisions.md
+/tmp/.tmppQeVCT/workspace/Feature.milestones.org
+/tmp/.tmppQeVCT/workspace/tests/test_farewell.py
+/tmp/.tmppQeVCT/workspace/tests/test_greeting.py
+/tmp/.tmppQeVCT/workspace/tests/.gitkeep

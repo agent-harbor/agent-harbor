@@ -1,0 +1,7 @@
+[
+  {
+    "chat_id": "12345",
+    "parse_mode": "HTML",
+    "text": "<b>ℹ️ Task unified-e2e-task completed</b>\nRole implementation completed"
+  }
+]

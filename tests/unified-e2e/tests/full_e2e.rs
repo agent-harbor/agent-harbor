@@ -963,7 +963,7 @@ impl OrchestratorEngine for ManagerHarnessEngine {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
 
-        let candidate = repo_root.join("packages/manager-harness/dist/cli.js");
+        let candidate = repo_root.join("packages/workspace-manager-harness/dist/cli.js");
         if candidate.exists() {
             return Some(candidate);
         }
@@ -1313,7 +1313,7 @@ async fn test_full_multi_phase_loop_driver() {
 ///
 /// # Prerequisites
 /// - `llm-api-proxy` binary must be built and available
-/// - `packages/manager-harness/dist/cli.js` must be built (or `AH_MANAGER_HARNESS_SCRIPT` set)
+/// - `packages/workspace-manager-harness/dist/cli.js` must be built (or `AH_MANAGER_HARNESS_SCRIPT` set)
 /// - Node.js must be available in the environment
 #[tokio::test(flavor = "multi_thread")]
 async fn test_full_multi_phase_manager_harness() {

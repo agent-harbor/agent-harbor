@@ -1,0 +1,17 @@
+[
+  {
+    "attachments": [
+      {
+        "color": "#28a745",
+        "fields": [
+          {
+            "short": true,
+            "title": "Urgency",
+            "value": "Normal"
+          }
+        ]
+      }
+    ],
+    "text": "*Task Progress*\nM0 implementation started"
+  }
+]

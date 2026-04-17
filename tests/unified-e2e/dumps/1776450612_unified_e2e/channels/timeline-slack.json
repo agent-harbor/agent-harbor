@@ -1,0 +1,32 @@
+[
+  {
+    "attachments": [
+      {
+        "color": "#6c757d",
+        "fields": [
+          {
+            "short": true,
+            "title": "Urgency",
+            "value": "Low"
+          }
+        ]
+      }
+    ],
+    "text": "*Working on task unified-e2e-task*\nProcessing: Implement a greet() function in hello.py"
+  },
+  {
+    "attachments": [
+      {
+        "color": "#28a745",
+        "fields": [
+          {
+            "short": true,
+            "title": "Urgency",
+            "value": "Normal"
+          }
+        ]
+      }
+    ],
+    "text": "*Task unified-e2e-task completed*\nRole manager_agent completed"
+  }
+]

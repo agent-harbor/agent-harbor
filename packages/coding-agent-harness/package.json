@@ -1,0 +1,37 @@
+{
+  "name": "@agent-harbor/coding-agent-harness",
+  "version": "0.2.0",
+  "description": "Minimal coding agent harness powered by cloud LLM web UIs",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": "dist/cli.js",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "keywords": [
+    "agent-harbor",
+    "coding-agent-harness",
+    "coding-agent",
+    "browser-backend"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "vm2": "^3.9.19"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.0",
+    "@types/node": "^20.0.0"
+  }
+}

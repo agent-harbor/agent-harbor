@@ -852,7 +852,7 @@ impl TaskExecutor for AgentHarborExecutor {
 // =============================================================================
 
 /// Path to the manager harness CLI script relative to the installation root.
-const MANAGER_HARNESS_SCRIPT: &str = "packages/manager-harness/dist/cli.js";
+const MANAGER_HARNESS_SCRIPT: &str = "packages/workspace-manager-harness/dist/cli.js";
 
 /// Executor that runs the TypeScript manager harness.
 ///
@@ -915,7 +915,7 @@ impl ManagerHarnessExecutor {
     ///
     /// Resolution order:
     /// 1. `AH_MANAGER_HARNESS_SCRIPT` environment variable (for dev/test overrides)
-    /// 2. Default path `packages/manager-harness/dist/cli.js` (development)
+    /// 2. Default path `packages/workspace-manager-harness/dist/cli.js` (development)
     fn resolve_harness_script_path(&self) -> ExecutorResult<PathBuf> {
         if let Ok(path) = std::env::var("AH_MANAGER_HARNESS_SCRIPT") {
             let path = PathBuf::from(path);

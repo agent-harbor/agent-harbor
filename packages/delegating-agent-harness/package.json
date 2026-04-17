@@ -1,0 +1,36 @@
+{
+  "name": "@agent-harbor/delegating-agent-harness",
+  "version": "0.2.0",
+  "description": "Delegating agent harness for coordinating multiple sub-agents",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "keywords": [
+    "agent-harbor",
+    "delegating-agent-harness",
+    "sub-agents",
+    "orchestration"
+  ],
+  "author": "Schelling Point Labs Inc",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "@agent-harbor/coding-agent-harness": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.0",
+    "@types/node": "^20.0.0"
+  }
+}
