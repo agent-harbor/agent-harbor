@@ -6,6 +6,9 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(unix)]
+pub mod dirfd_tests;
+
 use ssz::{Decode, Encode};
 
 // Common functions available on all platforms
@@ -2467,6 +2470,7 @@ mod tests {
 
     /// Verifies that FSEvents streams are correctly interposed via CFMessagePort and receive filesystem change events.
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_milestone_6_fsevents_interposition() {
         use std::process::{Command, Stdio};
         use std::sync::mpsc;
@@ -3647,6 +3651,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     fn get_process_stack_trace(pid: u32) -> String {
         tracing::info!("🔍 Getting stack trace for PID {}", pid);
 
