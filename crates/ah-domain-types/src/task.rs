@@ -614,6 +614,11 @@ pub enum TaskExecutorEngine {
     /// Default for GUI applications.
     #[cfg_attr(feature = "clap", clap(name = "agent-harbor", alias = "ah"))]
     AgentHarbor,
+    /// Orchestrated execution via the manager harness.
+    /// Uses LLM-generated code to orchestrate sessions via the REST API.
+    /// Alternative to AgentHarbor — both coexist.
+    #[cfg_attr(feature = "clap", clap(name = "manager-harness", alias = "mh"))]
+    ManagerHarness,
 }
 
 impl std::fmt::Display for TaskExecutorEngine {
@@ -621,6 +626,7 @@ impl std::fmt::Display for TaskExecutorEngine {
         match self {
             TaskExecutorEngine::Native => write!(f, "native"),
             TaskExecutorEngine::AgentHarbor => write!(f, "agent-harbor"),
+            TaskExecutorEngine::ManagerHarness => write!(f, "manager-harness"),
         }
     }
 }
@@ -632,8 +638,9 @@ impl std::str::FromStr for TaskExecutorEngine {
         match s.to_lowercase().replace(' ', "-").as_str() {
             "native" => Ok(TaskExecutorEngine::Native),
             "agent-harbor" | "ah" => Ok(TaskExecutorEngine::AgentHarbor),
+            "manager-harness" | "mh" => Ok(TaskExecutorEngine::ManagerHarness),
             _ => Err(format!(
-                "Unknown task executor: {}. Expected 'native', 'agent-harbor', or 'ah'",
+                "Unknown task executor: {}. Expected 'native', 'agent-harbor', 'ah', 'manager-harness', or 'mh'",
                 s
             )),
         }
@@ -651,12 +658,21 @@ impl TaskExecutorEngine {
         match self {
             TaskExecutorEngine::Native => "Native",
             TaskExecutorEngine::AgentHarbor => "Agent Harbor",
+            TaskExecutorEngine::ManagerHarness => "Manager Harness",
         }
     }
 
     /// Check if this executor uses the orchestrated loop driver
     pub const fn uses_loop_driver(&self) -> bool {
         matches!(self, TaskExecutorEngine::AgentHarbor)
+    }
+
+    /// Check if this executor uses Node.js (loop driver or manager harness)
+    pub const fn uses_nodejs(&self) -> bool {
+        matches!(
+            self,
+            TaskExecutorEngine::AgentHarbor | TaskExecutorEngine::ManagerHarness
+        )
     }
 }
 

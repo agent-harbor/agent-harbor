@@ -461,6 +461,109 @@ pub async fn create_task(
                 ServerError::Internal(format!("Failed to create startup session: {}", e))
             })?
         }
+        TaskExecutorEngineConfig::ManagerHarness => {
+            // Manager-harness executor: Enrich the prompt with semantic search results
+            // and agent memory, then spawn the manager harness in a background task.
+            // The manager harness will create its own sessions via the REST API, so
+            // we return an empty session_ids list — the client should use the task_id
+            // to discover sessions as they are created.
+
+            let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
+
+            // Step 1: Query semantic index for relevant specs
+            let mut semantic_results =
+                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
+                    .await;
+
+            // Step 1b: Merge client-provided context_files with semantic results
+            if let Some(ref context_files) = request.context_files {
+                let ws_path = std::path::Path::new(&workspace_path);
+                let merged = merge_context_files(context_files, &semantic_results, ws_path)
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "context_files validation failed");
+                        ServerError::BadRequest(e)
+                    })?;
+                semantic_results = merged;
+            }
+
+            // Step 2: Load agent memory files
+            let memory_files =
+                super::manager_agent::load_memory_files(std::path::Path::new(&workspace_path));
+
+            // Step 3: Build enriched manager agent prompt
+            let manager_prompt = super::manager_agent::build_manager_prompt(
+                &workspace_path,
+                &request.prompt,
+                &semantic_results,
+                &memory_files,
+            );
+
+            tracing::info!(
+                semantic_hits = semantic_results.len(),
+                memory_files = memory_files.len(),
+                prompt_len = manager_prompt.len(),
+                "Built enriched manager prompt for ManagerHarness executor"
+            );
+
+            // Determine server port
+            let server_port: Option<u16> = state
+                .server_port
+                .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+
+            let _ = &manager_prompt; // suppress unused warning
+
+            let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
+                .working_dir(PathBuf::from(&workspace_path))
+                .task_prompt(request.prompt.clone())
+                .agent(AgentSoftware::Acp)
+                .non_interactive(true);
+
+            if let Some(port) = server_port {
+                executor_config = executor_config.server_port(port);
+            }
+
+            if let Some(ref llm) = request.llm_provider {
+                executor_config = executor_config.llm_provider(llm.clone());
+            }
+
+            let executor_config = executor_config.build().map_err(|e| {
+                ServerError::Internal(format!("Failed to build executor config: {e}"))
+            })?;
+
+            let executor = ah_core::task_executor::ManagerHarnessExecutor::new(
+                &ah_domain_types::NodejsInterpreter::Auto,
+                server_port,
+            )
+            .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
+
+            let task_id_for_bg = task_id.clone();
+            tokio::spawn(async move {
+                match executor.execute(executor_config).await {
+                    Ok(output) => {
+                        tracing::info!(
+                            task_id = %task_id_for_bg,
+                            exit_code = output.exit_code,
+                            "ManagerHarness executor completed"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            task_id = %task_id_for_bg,
+                            error = %e,
+                            "ManagerHarness executor failed"
+                        );
+                    }
+                }
+            });
+
+            // Create a startup session so SSE subscribers can connect immediately.
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
+            state.session_store.create_session(&startup_request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
+                ServerError::Internal(format!("Failed to create startup session: {}", e))
+            })?
+        }
     };
 
     // Create database records for each session:

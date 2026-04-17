@@ -2093,6 +2093,11 @@ pub enum TaskExecutorEngineConfig {
     /// Uses a Start-Up Agent for planning and coordinates implementation/review cycles.
     #[serde(alias = "ah")]
     AgentHarbor,
+    /// Orchestrated execution via the manager harness.
+    /// Uses LLM-generated code to orchestrate sessions via the REST API.
+    /// Alternative to AgentHarbor — both coexist.
+    #[serde(alias = "mh")]
+    ManagerHarness,
 }
 
 impl std::fmt::Display for TaskExecutorEngineConfig {
@@ -2100,6 +2105,7 @@ impl std::fmt::Display for TaskExecutorEngineConfig {
         match self {
             TaskExecutorEngineConfig::Native => write!(f, "native"),
             TaskExecutorEngineConfig::AgentHarbor => write!(f, "agent-harbor"),
+            TaskExecutorEngineConfig::ManagerHarness => write!(f, "manager-harness"),
         }
     }
 }
@@ -2111,8 +2117,9 @@ impl std::str::FromStr for TaskExecutorEngineConfig {
         match s.to_lowercase().replace(' ', "-").as_str() {
             "native" => Ok(TaskExecutorEngineConfig::Native),
             "agent-harbor" | "ah" => Ok(TaskExecutorEngineConfig::AgentHarbor),
+            "manager-harness" | "mh" => Ok(TaskExecutorEngineConfig::ManagerHarness),
             _ => Err(format!(
-                "Unknown task executor: {}. Expected 'native', 'agent-harbor', or 'ah'",
+                "Unknown task executor: {}. Expected 'native', 'agent-harbor', 'ah', 'manager-harness', or 'mh'",
                 s
             )),
         }
