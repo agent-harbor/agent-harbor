@@ -169,6 +169,28 @@ pub async fn create_session(
         ServerError::Internal(format!("Failed to create task launch params: {}", e))
     })?;
 
+    // Register parent-child relationship for event fan-out if parent_session_id is provided
+    if let Some(ref parent_id) = request.parent_session_id {
+        state
+            .session_store
+            .register_parent_session(&session_id, parent_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    session_id = %session_id,
+                    parent_id = %parent_id,
+                    "Failed to register parent session"
+                );
+                ServerError::Internal(format!("Failed to register parent session: {}", e))
+            })?;
+        tracing::info!(
+            session_id = %session_id,
+            parent_session_id = %parent_id,
+            "Registered parent-child session relationship for event fan-out"
+        );
+    }
+
     tracing::info!(
         session_id = %session_id,
         prompt_len = request.prompt.len(),

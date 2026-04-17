@@ -534,6 +534,31 @@ pub async fn create_task(
             })?;
     }
 
+    // Register parent-child relationship for event fan-out if parent_session_id is provided
+    if let Some(ref parent_id) = request.parent_session_id {
+        for session_id in &session_ids {
+            state
+                .session_store
+                .register_parent_session(session_id, parent_id)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        error = %e,
+                        session_id = %session_id,
+                        parent_id = %parent_id,
+                        "Failed to register parent session"
+                    );
+                    ServerError::Internal(format!("Failed to register parent session: {}", e))
+                })?;
+        }
+        tracing::info!(
+            task_id = %task_id,
+            parent_session_id = %parent_id,
+            session_count = session_ids.len(),
+            "Registered parent-child session relationships for event fan-out"
+        );
+    }
+
     let first_session_id = session_ids.first().cloned().unwrap_or_default();
 
     tracing::info!(

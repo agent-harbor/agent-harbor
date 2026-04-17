@@ -1650,6 +1650,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         context_files: None,
         with_desktop: None,
         allow_desktop_sharing: false,
+        parent_session_id: None,
     })
 }
 

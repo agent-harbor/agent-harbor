@@ -605,6 +605,7 @@ impl RestTaskHarness {
             context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            parent_session_id: None,
         };
 
         // Create task via REST API

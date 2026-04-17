@@ -96,12 +96,26 @@ pub trait SessionStore: Send + Sync {
         let _ = (session_id, timeline);
         Ok(())
     }
+
+    /// Register a parent-child session relationship.
+    /// When the child session emits events, they will be automatically
+    /// wrapped in SubAgent events and broadcast to the parent session.
+    async fn register_parent_session(
+        &self,
+        child_session_id: &str,
+        parent_session_id: &str,
+    ) -> anyhow::Result<()> {
+        let _ = (child_session_id, parent_session_id);
+        Ok(())
+    }
 }
 
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    /// Maps child_session_id -> parent_session_id for event fan-out
+    parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
 }
 
 impl InMemorySessionStore {
@@ -109,6 +123,7 @@ impl InMemorySessionStore {
         Self {
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
+            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 }
@@ -366,10 +381,23 @@ impl SessionStore for InMemorySessionStore {
         }
         Ok(())
     }
+
+    async fn register_parent_session(
+        &self,
+        child_session_id: &str,
+        parent_session_id: &str,
+    ) -> anyhow::Result<()> {
+        self.parent_registry
+            .write()
+            .await
+            .insert(child_session_id.to_string(), parent_session_id.to_string());
+        Ok(())
+    }
 }
 
 impl InMemorySessionStore {
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // Store event in child session
         let mut sessions = self.sessions.write().await;
         if let Some(session) = sessions.get_mut(session_id) {
             session.events.push(event.clone());
@@ -377,10 +405,38 @@ impl InMemorySessionStore {
         }
         drop(sessions);
 
+        // Broadcast to child session subscribers
         if let Some(tx) = self.broadcasters.try_read().ok().and_then(|m| m.get(session_id).cloned())
         {
-            let _ = tx.send(event);
+            let _ = tx.send(event.clone());
         }
+
+        // Fan-out to parent session (if registered)
+        // Don't fan out SubAgent events to avoid infinite recursion
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
+                let wrapped = SessionEvent::sub_agent(
+                    session_id.to_string(),
+                    parent_id.clone(),
+                    serde_json::to_string(&event).unwrap_or_default(),
+                    event.timestamp(),
+                );
+                // Store in parent's event list
+                let mut sessions = self.sessions.write().await;
+                if let Some(parent) = sessions.get_mut(&parent_id) {
+                    parent.events.push(wrapped.clone());
+                    parent.updated_at = Utc::now();
+                }
+                drop(sessions);
+                // Broadcast to parent's subscribers
+                if let Some(tx) =
+                    self.broadcasters.try_read().ok().and_then(|m| m.get(&parent_id).cloned())
+                {
+                    let _ = tx.send(wrapped);
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -410,6 +466,8 @@ pub struct DatabaseSessionStore {
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
+    /// Maps child_session_id -> parent_session_id for event fan-out
+    parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
 }
 
 impl DatabaseSessionStore {
@@ -420,6 +478,7 @@ impl DatabaseSessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
+            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -924,6 +983,28 @@ impl SessionStore for DatabaseSessionStore {
             );
         }
 
+        // Fan-out to parent session (if registered)
+        // Don't fan out SubAgent events to avoid infinite recursion
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
+                let wrapped = SessionEvent::sub_agent(
+                    session_id.to_string(),
+                    parent_id.clone(),
+                    serde_json::to_string(&event).unwrap_or_default(),
+                    event.timestamp(),
+                );
+                // Store in parent's event list
+                {
+                    let mut events = self.events.write().await;
+                    events.entry(parent_id.clone()).or_default().push(wrapped.clone());
+                }
+                // Broadcast to parent's subscribers
+                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                    let _ = sender.send(wrapped);
+                }
+            }
+        }
+
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
         // from reading more events. This is critical because snapshot creation can be slow
         // and would otherwise cause events to be dropped when the task completes before
@@ -995,6 +1076,18 @@ impl SessionStore for DatabaseSessionStore {
     ) -> anyhow::Result<()> {
         let mut timelines = self.observed_timelines.write().await;
         timelines.insert(session_id.to_string(), timeline);
+        Ok(())
+    }
+
+    async fn register_parent_session(
+        &self,
+        child_session_id: &str,
+        parent_session_id: &str,
+    ) -> anyhow::Result<()> {
+        self.parent_registry
+            .write()
+            .await
+            .insert(child_session_id.to_string(), parent_session_id.to_string());
         Ok(())
     }
 }

@@ -611,6 +611,16 @@ pub struct CreateTaskRequest {
     /// Whether to allow sharing the desktop session with other agents.
     #[serde(rename = "allowDesktopSharing", default)]
     pub allow_desktop_sharing: bool,
+
+    /// Parent session ID for event fan-out.
+    /// When set, events from sessions created for this task are automatically
+    /// wrapped in SubAgent events and broadcast to the parent session.
+    #[serde(
+        rename = "parentSessionId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub parent_session_id: Option<String>,
 }
 
 impl CreateTaskRequest {
@@ -2651,6 +2661,16 @@ pub struct CreateSessionRequest {
     /// Whether to allow sharing the desktop session with other agents.
     #[serde(rename = "allowDesktopSharing", default)]
     pub allow_desktop_sharing: bool,
+
+    /// Parent session ID for event fan-out.
+    /// When set, events from this session are automatically wrapped in SubAgent
+    /// events and broadcast to the parent session.
+    #[serde(
+        rename = "parentSessionId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub parent_session_id: Option<String>,
 }
 
 /// Response body for session creation.
