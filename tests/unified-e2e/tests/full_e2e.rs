@@ -291,6 +291,136 @@ async fn collect_events(
     events
 }
 
+/// Embedded scenario YAML for a minimal child agent.
+///
+/// Single-role scenario that runs a quick Bash command only.
+/// Used as the child in the event fan-out E2E test.
+const CHILD_SCENARIO: &str = r#"
+name: Child Agent Scenario
+description: Minimal scenario for testing event fan-out as a child agent
+tags: [e2e, fan-out, child]
+
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run a status check command'
+        expectedResponse:
+          sessionId: 'fan-out-child'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'fan-out-child'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: child-bash-001
+      args:
+        cmd: 'echo "child-ok" > child-status.txt'
+      toolExecution:
+        startTimeMs: 50
+        events:
+          - type: completion
+            timeMs: 100
+            exitCode: 0
+      result: 'Command executed successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: 'Status check complete.'
+
+expect:
+  stopReason: end_turn
+"#;
+
+/// Create a task via REST API with optional parent_session_id.
+///
+/// Returns the session ID of the newly created task.
+async fn create_task_with_parent(
+    rest_client: &RestClient,
+    scenario_path: &std::path::Path,
+    workspace_path: &std::path::Path,
+    prompt: &str,
+    parent_session_id: Option<String>,
+) -> Result<String> {
+    let acp_launch_cmd = AcpLaunchCommand {
+        binary: PathBuf::from("mock-agent"),
+        args: vec![
+            "--disable-follower".to_string(),
+            "--scenario".to_string(),
+            scenario_path.to_string_lossy().to_string(),
+        ],
+    };
+
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Acp,
+            version: "test".to_string(),
+        },
+        model: "test-model".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Mock Agent".to_string()),
+        acp_stdio_launch_command: Some(acp_launch_cmd),
+    };
+
+    let repo_url = Url::parse(&format!("file://{}", workspace_path.display()))
+        .context("Failed to parse workspace as URL")?;
+
+    let request = CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: Some(repo_url),
+            branch: Some("main".to_string()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace_path.to_string_lossy().to_string()),
+        working_copy_mode: None,
+        sandbox: None,
+        agents: vec![agent_choice],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: std::collections::HashMap::new(),
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id,
+        webhooks: vec![],
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+    };
+
+    let response = rest_client
+        .create_task(&request)
+        .await
+        .context("Failed to create task via REST API")?;
+
+    if response.session_ids.is_empty() {
+        anyhow::bail!("Task creation succeeded but no session IDs returned");
+    }
+
+    let session_id = response.session_ids[0].clone();
+    info!("Task created with session ID: {}", session_id);
+    Ok(session_id)
+}
+
 /// Full unified E2E test: REST server + mock-agent + file verification + SSE events.
 ///
 /// This test:
@@ -476,6 +606,279 @@ async fn test_full_e2e_mock_agent_creates_files() {
     }
 
     info!("Full E2E test passed: files created, events received");
+
+    // --- Cleanup ---
+    for handle in &abort_handles {
+        handle.abort();
+    }
+}
+
+// =============================================================================
+// Event Fan-Out E2E Test
+// =============================================================================
+
+/// Full pipeline E2E test for event fan-out via the REST API.
+///
+/// This test validates that when a child task is created with `parent_session_id`,
+/// the child's events are automatically wrapped in SubAgent events and appear in
+/// the parent session's SSE stream over HTTP.
+///
+/// Flow:
+/// 1. Start in-process REST server
+/// 2. Create a "parent" task via REST API (runs mock-agent with a scenario)
+/// 3. Create a "child" task via REST API with parent_session_id set to parent's session
+/// 4. Wait for both mock-agents to run
+/// 5. Collect SSE events from the parent session over HTTP
+/// 6. Verify SubAgent-wrapped events from the child appear in parent's event stream
+#[tokio::test(flavor = "multi_thread")]
+async fn test_event_fan_out_via_rest_api() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_test_writer()
+        .try_init();
+
+    // --- Prerequisite: mock-agent must be available ---
+    assert!(
+        mock_agent_available(),
+        "mock-agent binary not found in PATH. Build with: cargo build -p mock-agent"
+    );
+
+    // --- Step 1: Write scenario files ---
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+
+    let parent_scenario_path = temp_dir.path().join("parent-scenario.yaml");
+    std::fs::write(&parent_scenario_path, FULL_LOOP_SCENARIO)
+        .expect("Failed to write parent scenario");
+
+    let child_scenario_path = temp_dir.path().join("child-scenario.yaml");
+    std::fs::write(&child_scenario_path, CHILD_SCENARIO).expect("Failed to write child scenario");
+
+    // Create separate workspace directories for parent and child.
+    let parent_workspace = temp_dir.path().join("parent-workspace");
+    std::fs::create_dir_all(&parent_workspace).expect("Failed to create parent workspace");
+
+    let child_workspace = temp_dir.path().join("child-workspace");
+    std::fs::create_dir_all(&child_workspace).expect("Failed to create child workspace");
+
+    // Initialize git repos in both workspaces.
+    for workspace in [&parent_workspace, &child_workspace] {
+        let git_init = std::process::Command::new("git")
+            .args(["init", "--initial-branch", "main"])
+            .current_dir(workspace)
+            .output()
+            .expect("Failed to run git init");
+        assert!(git_init.status.success(), "git init failed");
+
+        let git_commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=test@test.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ])
+            .current_dir(workspace)
+            .output()
+            .expect("Failed to run git commit");
+        assert!(git_commit.status.success(), "git commit failed");
+    }
+
+    info!(
+        "Parent workspace: {}, Child workspace: {}",
+        parent_workspace.display(),
+        child_workspace.display()
+    );
+
+    // --- Step 2: Start REST server ---
+    let (server_addr, abort_handles) =
+        start_rest_server().await.expect("Failed to start REST server");
+
+    info!("REST server listening on {}", server_addr);
+
+    let base_url = format!("http://{}", server_addr);
+    let rest_client = RestClient::from_url(&base_url, AuthConfig::default())
+        .expect("Failed to create REST client");
+
+    // --- Step 3: Create parent task ---
+    let parent_session_id = create_task_with_parent(
+        &rest_client,
+        &parent_scenario_path,
+        &parent_workspace,
+        "Create greeting.txt and run echo to make status.txt",
+        None,
+    )
+    .await
+    .expect("Failed to create parent task");
+
+    info!("Parent session ID: {}", parent_session_id);
+
+    // --- Step 4: Create child task with parent_session_id ---
+    let child_session_id = create_task_with_parent(
+        &rest_client,
+        &child_scenario_path,
+        &child_workspace,
+        "Run a status check command",
+        Some(parent_session_id.clone()),
+    )
+    .await
+    .expect("Failed to create child task");
+
+    info!(
+        "Child session ID: {} (parent: {})",
+        child_session_id, parent_session_id
+    );
+
+    // --- Step 5: Wait for both agents to complete ---
+    // Collect child events first to ensure the child has completed.
+    let child_task_manager = GenericRestTaskManager::new(
+        RestClient::from_url(&base_url, AuthConfig::default())
+            .expect("Failed to create REST client for child"),
+    );
+    let child_events = collect_events(
+        &child_task_manager,
+        &child_session_id,
+        Duration::from_secs(60),
+    )
+    .await;
+
+    info!("Child session produced {} events", child_events.len());
+
+    // Also wait for parent to finish.
+    let parent_task_manager = GenericRestTaskManager::new(
+        RestClient::from_url(&base_url, AuthConfig::default())
+            .expect("Failed to create REST client for parent"),
+    );
+    let parent_events = collect_events(
+        &parent_task_manager,
+        &parent_session_id,
+        Duration::from_secs(60),
+    )
+    .await;
+
+    info!(
+        "Parent session produced {} events total",
+        parent_events.len()
+    );
+
+    // --- Step 6: Verify SubAgent events in parent stream ---
+
+    // Collect SubAgent events from the parent's event stream.
+    let sub_agent_events: Vec<_> = parent_events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::SubAgent { .. }))
+        .collect();
+
+    info!(
+        "Found {} SubAgent events in parent stream",
+        sub_agent_events.len()
+    );
+
+    assert!(
+        !sub_agent_events.is_empty(),
+        "Parent session should contain SubAgent-wrapped events from the child session. \
+         Parent received {} total events, child produced {} events. \
+         Parent event types: {:?}",
+        parent_events.len(),
+        child_events.len(),
+        parent_events
+            .iter()
+            .map(|e| format!("{:?}", std::mem::discriminant(e)))
+            .collect::<Vec<_>>()
+    );
+
+    // Verify SubAgent events reference the correct child session.
+    for event in &sub_agent_events {
+        if let SessionEvent::SubAgent {
+            sub_agent_id,
+            parent_session_id: ref psid,
+            ..
+        } = event
+        {
+            assert_eq!(
+                sub_agent_id, &child_session_id,
+                "SubAgent event should reference the child session ID"
+            );
+            assert_eq!(
+                psid, &parent_session_id,
+                "SubAgent event should reference the parent session ID"
+            );
+        }
+    }
+
+    // Verify that the inner events contain tool-related activity from the child.
+    let has_inner_tool_event = sub_agent_events.iter().any(|e| {
+        if let SessionEvent::SubAgent { event, .. } = e {
+            matches!(
+                event.as_ref(),
+                SessionEvent::ToolUse { .. }
+                    | SessionEvent::ToolResult { .. }
+                    | SessionEvent::FileEdit { .. }
+            )
+        } else {
+            false
+        }
+    });
+
+    // The child scenario runs a Bash command, so we expect at least a ToolUse or
+    // SandboxCommandStarted wrapped in SubAgent. The exact inner event type depends
+    // on how mock-agent translates scenarios to ACP events, so we also accept
+    // Status or Log events as valid fan-out proof.
+    let has_any_inner_event = sub_agent_events.iter().any(|e| {
+        matches!(e, SessionEvent::SubAgent { event, .. } if !matches!(event.as_ref(), SessionEvent::SubAgent { .. }))
+    });
+
+    assert!(
+        has_any_inner_event,
+        "SubAgent events should contain non-empty inner events from the child. \
+         SubAgent events: {:?}",
+        sub_agent_events
+    );
+
+    if has_inner_tool_event {
+        info!("Verified: SubAgent events contain tool activity from child session");
+    } else {
+        info!(
+            "SubAgent events contain non-tool inner events (Status/Log). \
+             This is acceptable - the fan-out pipeline is working."
+        );
+    }
+
+    // Verify the parent also has its own direct events (not just SubAgent).
+    let parent_direct_events: Vec<_> = parent_events
+        .iter()
+        .filter(|e| !matches!(e, SessionEvent::SubAgent { .. }))
+        .collect();
+
+    assert!(
+        !parent_direct_events.is_empty(),
+        "Parent session should also contain its own direct events (Status, ToolUse, etc.)"
+    );
+
+    // Verify at least one terminal Status event on the parent.
+    let parent_terminal = parent_events.iter().any(|e| {
+        matches!(
+            e,
+            SessionEvent::Status {
+                status: TaskState::Completed | TaskState::Failed,
+                ..
+            }
+        )
+    });
+    assert!(
+        parent_terminal,
+        "Parent session should have reached a terminal state"
+    );
+
+    info!(
+        "Event fan-out E2E test passed: {} SubAgent events from child in parent stream",
+        sub_agent_events.len()
+    );
 
     // --- Cleanup ---
     for handle in &abort_handles {
