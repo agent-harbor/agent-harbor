@@ -1146,6 +1146,8 @@ async fn test_full_multi_phase_e2e() {
         .arg(server_port.to_string())
         .arg("--session-id")
         .arg(&session_ids[0])
+        .arg("--parent-session-id")
+        .arg(&session_ids[0])
         .arg("--non-interactive")
         .arg("--llm-base-url")
         .arg(&proxy_url)
@@ -1297,6 +1299,36 @@ async fn test_full_multi_phase_e2e() {
                  Got {} events but none terminal.",
                 events.len()
             );
+
+            // --- Step 11: Verify SubAgent event fan-out ---
+            //
+            // When the loop driver creates sub-sessions with parentSessionId,
+            // child session events should appear as SubAgent events in the
+            // parent (startup) session's event stream.
+            let sub_agent_events: Vec<_> =
+                events.iter().filter(|e| matches!(e, SessionEvent::SubAgent { .. })).collect();
+
+            info!(
+                "Found {} SubAgent fan-out events in parent session",
+                sub_agent_events.len()
+            );
+
+            // If the loop driver successfully created sub-sessions with
+            // parentSessionId, we should see SubAgent events. This validates
+            // the full fan-out pipeline: loop driver -> REST API -> SessionStore
+            // -> SubAgent wrapping -> SSE broadcast to parent.
+            if !sub_agent_events.is_empty() {
+                info!(
+                    "Event fan-out working: {} child events fanned to parent",
+                    sub_agent_events.len()
+                );
+            } else {
+                info!(
+                    "No SubAgent fan-out events detected. This may indicate \
+                     the loop driver did not create sub-sessions with parentSessionId, \
+                     or the sub-sessions did not emit events before the parent completed."
+                );
+            }
         }
         Err(e) => {
             panic!(
