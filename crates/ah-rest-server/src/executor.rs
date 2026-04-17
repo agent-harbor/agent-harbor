@@ -2252,23 +2252,21 @@ fn convert_core_event_to_api_event(
             ))
         }
         // Convert SubAgent events to REST API format.
+        // Serialize the inner Box<SessionEvent> to JSON for the wire type.
         CoreEvent::SubAgent {
             sub_agent_id,
             parent_session_id,
-            kind,
-            task,
-            message,
-            payload,
+            event,
             ts,
-        } => Some(SessionEvent::sub_agent(
-            sub_agent_id.clone(),
-            parent_session_id.clone(),
-            kind.clone(),
-            task.clone(),
-            message.clone(),
-            payload.as_ref().map(|v| v.to_string()),
-            ts.timestamp_millis() as u64,
-        )),
+        } => {
+            let inner_json = serde_json::to_string(event.as_ref()).unwrap_or_default();
+            Some(SessionEvent::sub_agent(
+                sub_agent_id.clone(),
+                parent_session_id.clone(),
+                inner_json,
+                ts.timestamp_millis() as u64,
+            ))
+        }
         // Convert Delegation events to REST API format.
         CoreEvent::Delegation {
             kind,
@@ -2278,7 +2276,7 @@ fn convert_core_event_to_api_event(
             payload,
             ts,
         } => Some(SessionEvent::delegation(
-            kind.clone(),
+            kind.to_string(),
             description.clone(),
             *active_sub_agents,
             *total_sub_agents,
@@ -2293,7 +2291,7 @@ fn convert_core_event_to_api_event(
             payload,
             ts,
         } => Some(SessionEvent::orchestration(
-            kind.clone(),
+            kind.to_string(),
             target_session_id.clone(),
             description.clone(),
             payload.as_ref().map(|v| v.to_string()),

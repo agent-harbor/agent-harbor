@@ -353,15 +353,9 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         }
         CoreSessionEvent::SubAgent {
             sub_agent_id,
-            kind,
-            message,
+            event,
             ..
-        } => Some(format!(
-            "[sub-agent {}] {}: {}",
-            sub_agent_id,
-            kind,
-            message.as_deref().unwrap_or("")
-        )),
+        } => Some(format!("[sub-agent {}] event: {:?}", sub_agent_id, event,)),
         CoreSessionEvent::Delegation {
             kind, description, ..
         } => Some(format!(

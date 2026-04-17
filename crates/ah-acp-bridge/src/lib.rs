@@ -87,10 +87,9 @@ pub fn session_event_to_notification(
             agent_chunk(&format!("WORKSPACE: {} ({})", status, path))
         }
         ApiSessionEvent::SubAgent(evt) => agent_chunk(&format!(
-            "[sub-agent {}] {}: {}",
+            "[sub-agent {}] inner: {}",
             bytes_to_string(&evt.sub_agent_id),
-            bytes_to_string(&evt.kind),
-            evt.message.as_ref().map(|m| bytes_to_string(m)).unwrap_or_default()
+            bytes_to_string(&evt.inner_event),
         )),
         ApiSessionEvent::Delegation(evt) => agent_chunk(&format!(
             "[delegation] {}: {}",
@@ -314,21 +313,14 @@ pub fn task_event_to_notification(
         ),
         CoreSessionEvent::SubAgent {
             sub_agent_id,
-            kind,
-            message,
+            event,
             ..
         } => (
-            agent_chunk(&format!(
-                "[sub-agent {}] {}: {}",
-                sub_agent_id,
-                kind,
-                message.as_deref().unwrap_or("")
-            )),
+            agent_chunk(&format!("[sub-agent {}] event: {:?}", sub_agent_id, event,)),
             json!({
                 "type": "sub_agent",
                 "subAgentId": sub_agent_id,
-                "kind": kind,
-                "message": message,
+                "innerEvent": serde_json::to_value(event.as_ref()).unwrap_or_default(),
             }),
         ),
         CoreSessionEvent::Delegation {
@@ -341,7 +333,7 @@ pub fn task_event_to_notification(
             )),
             json!({
                 "type": "delegation",
-                "kind": kind,
+                "kind": kind.to_string(),
                 "description": description,
             }),
         ),
@@ -355,7 +347,7 @@ pub fn task_event_to_notification(
             )),
             json!({
                 "type": "orchestration",
-                "kind": kind,
+                "kind": kind.to_string(),
                 "description": description,
             }),
         ),
@@ -933,10 +925,7 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "sub_agent",
             "subAgentId": bytes_to_string(&evt.sub_agent_id),
             "parentSessionId": bytes_to_string(&evt.parent_session_id),
-            "kind": bytes_to_string(&evt.kind),
-            "task": evt.task.as_ref().map(|t| bytes_to_string(t)),
-            "message": evt.message.as_ref().map(|m| bytes_to_string(m)),
-            "payload": evt.payload.as_ref().map(|p| bytes_to_string(p)),
+            "innerEvent": bytes_to_string(&evt.inner_event),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::Delegation(evt) => json!({

@@ -441,15 +441,13 @@ export interface SessionErrorEvent {
   ts: string;
 }
 
-/** Sub-agent lifecycle event (delegating harness) */
+/** Sub-agent event wrapping a regular SessionEvent with sub-agent identity */
 export interface SubAgentEvent {
   type: 'sub_agent';
   subAgentId: string;
   parentSessionId: string;
-  kind: 'spawned' | 'progress' | 'completed' | 'failed' | 'report_received';
-  task?: string;
-  message?: string;
-  payload?: Record<string, unknown>;
+  /** The inner event from the sub-agent, same type as any SessionEvent */
+  innerEvent: SessionEvent;
   timestamp: number;
 }
 
@@ -464,10 +462,23 @@ export interface DelegationEvent {
   timestamp: number;
 }
 
-/** Manager orchestration event */
+/**
+ * Manager orchestration event.
+ * Each `kind` maps to a specific REST API action the manager harness took.
+ */
 export interface OrchestrationEvent {
   type: 'orchestration';
-  kind: 'milestone_updated' | 'session_orchestrated' | 'review_requested';
+  kind:
+    | 'task_created'
+    | 'session_created'
+    | 'prompt_sent'
+    | 'session_cancelled'
+    | 'snapshot_created'
+    | 'branch_created'
+    | 'milestone_updated'
+    | 'review_requested'
+    | 'memory_updated'
+    | 'specs_searched';
   targetSessionId?: string;
   description?: string;
   payload?: Record<string, unknown>;

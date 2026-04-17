@@ -113,22 +113,41 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let task = params.get("task").and_then(|v| v.as_str()).map(|s| s.to_string());
                     let message =
                         params.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let payload = params.get("payload").cloned();
+                    // Build an inner event: map sub_agent notification kinds to appropriate
+                    // SessionEvents. For spawned/completed, use Status; for others, use Log.
+                    let now = Utc::now();
+                    let inner_event: SessionEvent = match kind {
+                        "spawned" => SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Running,
+                            ts: now,
+                        },
+                        "completed" => SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Completed,
+                            ts: now,
+                        },
+                        "failed" => SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Failed,
+                            ts: now,
+                        },
+                        _ => SessionEvent::Log {
+                            level: ah_domain_types::LogLevel::Info,
+                            message: message.clone().unwrap_or_else(|| kind.to_string()),
+                            tool_execution_id: None,
+                            ts: now,
+                        },
+                    };
                     events.push(SessionEvent::SubAgent {
                         sub_agent_id,
                         parent_session_id,
-                        kind: kind.to_string(),
-                        task,
-                        message,
-                        payload,
-                        ts: Utc::now(),
+                        event: Box::new(inner_event),
+                        ts: now,
                     });
                 }
                 m if m.starts_with("harbor/delegation_") => {
-                    let kind = m.strip_prefix("harbor/delegation_").unwrap_or("unknown");
+                    let kind_str = m.strip_prefix("harbor/delegation_").unwrap_or("unknown");
+                    let kind = ah_core::DelegationKind::from_str_lossy(kind_str);
                     let description =
                         params.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
                     let active =
@@ -137,7 +156,7 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                         params.get("totalSubAgents").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                     let payload = params.get("payload").cloned();
                     events.push(SessionEvent::Delegation {
-                        kind: kind.to_string(),
+                        kind,
                         description,
                         active_sub_agents: active,
                         total_sub_agents: total,
@@ -146,7 +165,8 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                     });
                 }
                 m if m.starts_with("harbor/orchestration_") => {
-                    let kind = m.strip_prefix("harbor/orchestration_").unwrap_or("unknown");
+                    let kind_str = m.strip_prefix("harbor/orchestration_").unwrap_or("unknown");
+                    let kind = ah_core::OrchestrationKind::from_str_lossy(kind_str);
                     let target_session_id = params
                         .get("targetSessionId")
                         .and_then(|v| v.as_str())
@@ -155,7 +175,7 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                         params.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
                     let payload = params.get("payload").cloned();
                     events.push(SessionEvent::Orchestration {
-                        kind: kind.to_string(),
+                        kind,
                         target_session_id,
                         description,
                         payload,
@@ -850,19 +870,18 @@ mod tests {
             SessionEvent::SubAgent {
                 sub_agent_id,
                 parent_session_id,
-                kind,
-                task,
-                message,
+                event,
                 ..
             } => {
                 assert_eq!(sub_agent_id, "sub-agent-1");
                 assert_eq!(parent_session_id, "parent-sess-1");
-                assert_eq!(kind, "spawned");
-                assert_eq!(task, &Some("Implement feature X".to_string()));
-                assert_eq!(
-                    message,
-                    &Some("Spawning sub-agent for feature X".to_string())
-                );
+                // "spawned" maps to a Status(Running) inner event
+                match event.as_ref() {
+                    SessionEvent::Status { status, .. } => {
+                        assert_eq!(*status, ah_domain_types::TaskState::Running);
+                    }
+                    other => panic!("Expected Status inner event, got {:?}", other),
+                }
             }
             _ => unreachable!(),
         }
@@ -901,7 +920,7 @@ mod tests {
                 total_sub_agents,
                 ..
             } => {
-                assert_eq!(kind, "started");
+                assert_eq!(*kind, ah_core::DelegationKind::Started);
                 assert_eq!(
                     description,
                     &Some("Starting delegation to 3 agents".to_string())
@@ -937,7 +956,7 @@ mod tests {
                 description,
                 ..
             } => {
-                assert_eq!(kind, "milestone_updated");
+                assert_eq!(*kind, ah_core::OrchestrationKind::MilestoneUpdated);
                 assert_eq!(target_session_id, &Some("sess-42".to_string()));
                 assert_eq!(description, &Some("M1 completed".to_string()));
             }

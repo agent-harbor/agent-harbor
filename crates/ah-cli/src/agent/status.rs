@@ -347,14 +347,9 @@ impl AgentStatusArgs {
             }
             SessionEvent::SubAgent(e) => {
                 let timestamp = format_timestamp(e.timestamp);
-                let kind = String::from_utf8_lossy(&e.kind);
                 let sub_id = String::from_utf8_lossy(&e.sub_agent_id);
-                let msg = e
-                    .message
-                    .as_ref()
-                    .map(|m| String::from_utf8_lossy(m).to_string())
-                    .unwrap_or_default();
-                println!("[{}] SUB-AGENT [{}] {}: {}", timestamp, sub_id, kind, msg);
+                let inner = String::from_utf8_lossy(&e.inner_event);
+                println!("[{}] SUB-AGENT [{}] inner: {}", timestamp, sub_id, inner);
             }
             SessionEvent::Delegation(e) => {
                 let timestamp = format_timestamp(e.timestamp);

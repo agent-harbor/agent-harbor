@@ -1164,7 +1164,8 @@ pub struct SessionDiffEvent {
     pub timestamp: u64,
 }
 
-/// Sub-agent lifecycle event (for delegating harness)
+/// Sub-agent event wrapping a regular SessionEvent with sub-agent identity.
+/// SSZ doesn't support recursive types, so the inner event is JSON-encoded.
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
 )]
@@ -1176,17 +1177,9 @@ pub struct SessionSubAgentEvent {
     /// Parent session ID
     #[serde(rename = "parentSessionId")]
     pub parent_session_id: Vec<u8>,
-    /// Event kind: "spawned", "progress", "completed", "failed", "report_received"
-    pub kind: Vec<u8>,
-    /// Sub-agent task description
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task: Option<Vec<u8>>,
-    /// Status message or summary
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<Vec<u8>>,
-    /// Structured payload (JSON-encoded)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub payload: Option<Vec<u8>>,
+    /// JSON-serialized inner SessionEvent
+    #[serde(rename = "innerEvent")]
+    pub inner_event: Vec<u8>,
     /// Unix timestamp
     pub timestamp: u64,
 }
@@ -1583,23 +1576,17 @@ impl SessionEvent {
         })
     }
 
-    /// Create a sub-agent lifecycle event.
+    /// Create a sub-agent event wrapping an inner event with sub-agent identity.
     pub fn sub_agent(
         sub_agent_id: String,
         parent_session_id: String,
-        kind: String,
-        task: Option<String>,
-        message: Option<String>,
-        payload: Option<String>,
+        inner_event_json: String,
         timestamp: u64,
     ) -> Self {
         Self::SubAgent(SessionSubAgentEvent {
             sub_agent_id: sub_agent_id.into_bytes(),
             parent_session_id: parent_session_id.into_bytes(),
-            kind: kind.into_bytes(),
-            task: task.map(|s| s.into_bytes()),
-            message: message.map(|s| s.into_bytes()),
-            payload: payload.map(|s| s.into_bytes()),
+            inner_event: inner_event_json.into_bytes(),
             timestamp,
         })
     }
@@ -3298,13 +3285,12 @@ mod tests {
     /// Round-trip test for SubAgent event: serialize to JSON and deserialize back.
     #[test]
     fn sub_agent_event_roundtrip() {
+        // Create a simple inner event as JSON (a status event)
+        let inner_json = r#"{"type":"status","status":"running","timestamp":1700000000000}"#;
         let event = SessionEvent::sub_agent(
             "sub-1".to_string(),
             "parent-1".to_string(),
-            "spawned".to_string(),
-            Some("Implement feature X".to_string()),
-            Some("Starting sub-agent".to_string()),
-            Some(r#"{"key":"value"}"#.to_string()),
+            inner_json.to_string(),
             1700000000000,
         );
 
@@ -3376,16 +3362,14 @@ mod tests {
         assert_eq!(event.timestamp(), 1700000000002);
     }
 
-    /// Verify SubAgent event with all optional fields set to None round-trips.
+    /// Verify SubAgent event with minimal inner event round-trips.
     #[test]
     fn sub_agent_event_minimal_roundtrip() {
+        let inner_json = r#"{"type":"status","status":"completed","timestamp":1700000000003}"#;
         let event = SessionEvent::sub_agent(
             "sub-2".to_string(),
             "parent-2".to_string(),
-            "completed".to_string(),
-            None,
-            None,
-            None,
+            inner_json.to_string(),
             1700000000003,
         );
 

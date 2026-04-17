@@ -375,23 +375,29 @@ where
                 let sub_agent_id = String::from_utf8_lossy(&event.sub_agent_id).to_string();
                 let parent_session_id =
                     String::from_utf8_lossy(&event.parent_session_id).to_string();
-                let kind = String::from_utf8_lossy(&event.kind).to_string();
-                let task = event.task.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
-                let message =
-                    event.message.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
-                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+                let inner_json = String::from_utf8_lossy(&event.inner_event).to_string();
+                let inner_event: SessionEvent = match serde_json::from_str(&inner_json) {
+                    Ok(e) => e,
+                    Err(_) => {
+                        // If we can't deserialize, create a log event with the raw JSON
+                        SessionEvent::Log {
+                            level: ah_domain_types::LogLevel::Warn,
+                            message: format!("Undeserializable sub-agent event: {}", inner_json),
+                            tool_execution_id: None,
+                            ts: datetime_ts,
+                        }
+                    }
+                };
                 SessionEvent::SubAgent {
                     sub_agent_id,
                     parent_session_id,
-                    kind,
-                    task,
-                    message,
-                    payload,
+                    event: Box::new(inner_event),
                     ts: datetime_ts,
                 }
             }
             ah_rest_api_contract::SessionEvent::Delegation(event) => {
-                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+                let kind = crate::task_manager::DelegationKind::from_str_lossy(&kind_str);
                 let description =
                     event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
                 let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
@@ -405,7 +411,8 @@ where
                 }
             }
             ah_rest_api_contract::SessionEvent::Orchestration(event) => {
-                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+                let kind = crate::task_manager::OrchestrationKind::from_str_lossy(&kind_str);
                 let target_session_id = event
                     .target_session_id
                     .as_ref()
