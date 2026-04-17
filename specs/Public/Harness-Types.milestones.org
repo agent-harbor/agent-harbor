@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M6 (WebUI integration) and M7 (E2E tests) when infrastructure is available. Document ah chat command in CLI.md.
+  :next_steps: All milestones complete. Future work: implement ah chat and ah cloud-agent CLI commands, add more E2E scenario tests.
   :last_updated: 2026-04-17
-  :current_milestone: M6
+  :current_milestone: M7 (completed)
   :END:
 
 * Introduction
@@ -220,15 +220,15 @@
 
 ** M6: WebUI Integration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3 M5
    :END:
 
 *** Deliverables
-    - [ ] Wire new event types through WebUI SSE manager
-    - [ ] Render sub-agent tree in SubSessionMenu component
-    - [ ] Add delegation activity cards (sub-agent spawned, progress, completed)
-    - [ ] Add orchestration activity cards (milestone updated, session orchestrated)
+    - [x] Wire new event types through WebUI SSE manager
+    - [x] Render sub-agent tree in SubSessionMenu component
+    - [x] Add delegation activity cards (sub-agent spawned, progress, completed)
+    - [x] Add orchestration activity cards (milestone updated, session orchestrated)
 
 *** Verification
     - test_name: test_webui_sub_agent_event_rendering
@@ -243,15 +243,15 @@
 
 ** M7: E2E Integration Tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M6
    :END:
 
 *** Deliverables
-    - [ ] Full pipeline test: coding harness -> ACP -> REST -> SSE -> event verification
-    - [ ] Full pipeline test: delegating harness with mock sub-agents
-    - [ ] Full pipeline test: manager harness with mock REST server
-    - [ ] Scenario-based tests following patterns from =tests/e2e-tests/acp-client-runs-scenario/=
+    - [x] Full pipeline test: coding harness -> ACP -> REST -> SSE -> event verification
+    - [x] Full pipeline test: delegating harness with mock sub-agents
+    - [x] Full pipeline test: manager harness with mock REST server
+    - [x] Scenario-based tests following patterns from =tests/e2e-tests/acp-client-runs-scenario/=
 
 *** Verification
     - test_name: e2e_coding_harness_full_pipeline

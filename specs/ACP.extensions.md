@@ -479,6 +479,26 @@ These ride on the regular `session/update` SSE/WebSocket stream with `update.typ
 
 Clients use these notifications to render gutter markers, time-travel scrubbers, and branch trees without polling.
 
+### Harness Notifications (Coding/Delegating/Manager Harnesses)
+
+These notifications are emitted by the TypeScript harness types when they operate as ACP servers:
+
+| Notification                                | Payload                                                                          | Purpose                                                                         |
+| ------------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `harbor/sub_agent_spawned`                  | `{ "subAgentId", "parentSessionId", "task", "agentType" }`                       | A delegating harness spawned a new sub-agent session.                           |
+| `harbor/sub_agent_progress`                 | `{ "subAgentId", "status", "turnsCompleted", "lastMessage", "reportsReceived" }` | Periodic progress update from a running sub-agent.                              |
+| `harbor/sub_agent_completed`                | `{ "subAgentId", "ok", "result": {…}, "reports": {…}, "durationMs" }`            | Sub-agent finished. Includes the DoneResult and any collected reports.          |
+| `harbor/sub_agent_failed`                   | `{ "subAgentId", "error", "durationMs" }`                                        | Sub-agent failed with error.                                                    |
+| `harbor/sub_agent_report_received`          | `{ "subAgentId", "reportName", "data": {…} }`                                    | A sub-agent called a custom report function defined by the parent.              |
+| `harbor/delegation_started`                 | `{ "description", "totalSubAgents" }`                                            | Delegating harness began a delegation phase.                                    |
+| `harbor/delegation_step`                    | `{ "description", "activeSubAgents", "totalSubAgents" }`                         | Intermediate step in delegation (e.g., awaiting results, spawning more agents). |
+| `harbor/delegation_completed`               | `{ "description", "totalSubAgents", "result": {…} }`                             | Delegation phase completed.                                                     |
+| `harbor/orchestration_milestone_updated`    | `{ "milestoneId", "status", "description" }`                                     | Manager harness updated a milestone status.                                     |
+| `harbor/orchestration_session_orchestrated` | `{ "targetSessionId", "role", "description" }`                                   | Manager harness created/managed an orchestrated session.                        |
+| `harbor/orchestration_review_requested`     | `{ "targetSessionId", "reviewType", "description" }`                             | Manager harness requested a review for a session's work.                        |
+
+These events are translated to typed `SessionEvent::SubAgent`, `SessionEvent::Delegation`, and `SessionEvent::Orchestration` variants by the ACP bridge, then flow through the standard SSE pipeline to the WebUI. The WebUI renders them as activity cards with distinct icons and colors.
+
 ---
 
 ## Multi-Agent Launch Semantics
