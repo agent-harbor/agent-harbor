@@ -197,16 +197,10 @@ export const applyEventToActivity = (
       },
     ].slice(-3);
   } else if (event.type === 'sub_agent') {
-    // Sub-agent lifecycle event: display as tool row
+    // Sub-agent lifecycle event: display inner event type with sub-agent context
     const e = event as SubAgentEvent;
-    const label =
-      e.kind === 'spawned'
-        ? `Sub-agent spawned: ${e.task ?? e.subAgentId}`
-        : e.kind === 'completed'
-          ? `Sub-agent completed: ${e.subAgentId}`
-          : e.kind === 'failed'
-            ? `Sub-agent failed: ${e.subAgentId}`
-            : `Sub-agent ${e.kind}: ${e.message ?? e.subAgentId}`;
+    const innerType = e.innerEvent?.type ?? 'unknown';
+    const label = `[Sub-agent ${e.subAgentId}] ${innerType}`;
     next.rows = [...current.rows, { type: 'tool' as const, name: label }].slice(-3);
   } else if (event.type === 'delegation') {
     // Delegation lifecycle event: display as thinking row
