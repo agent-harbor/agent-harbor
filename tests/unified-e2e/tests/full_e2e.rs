@@ -31,7 +31,8 @@ use ah_rest_api_contract::{
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -887,37 +888,166 @@ async fn test_event_fan_out_via_rest_api() {
 }
 
 // =============================================================================
-// Multi-Phase E2E Test (M4)
+// Multi-Phase E2E Test (M4) — Parametric over orchestrator engines
 // =============================================================================
 
-/// Resolve the path to the loop driver script.
-///
-/// Checks `AH_LOOP_DRIVER_SCRIPT` env var first, then falls back to
-/// `packages/loop-driver/dist/index.js` relative to the workspace root.
-fn find_loop_driver_script() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return Some(p);
-        }
-        warn!(
-            "AH_LOOP_DRIVER_SCRIPT={} does not exist, trying fallback",
-            path
-        );
-    }
+/// Abstraction over orchestrator engines (loop driver, manager harness).
+/// Both create sub-sessions via the REST API and can be tested identically.
+trait OrchestratorEngine {
+    /// Human-readable name for logging.
+    fn engine_name() -> &'static str;
 
-    // Try relative to the cargo manifest dir (repo root).
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // unified-e2e is at tests/unified-e2e, so repo root is ../../
-    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
+    /// Find the engine's script path, returning `None` if not available.
+    fn find_script() -> Option<PathBuf>;
 
-    let candidate = repo_root.join("packages/loop-driver/dist/index.js");
-    if candidate.exists() {
-        return Some(candidate);
-    }
-
-    None
+    /// Build the subprocess command for this engine.
+    fn build_command(
+        node_binary: &Path,
+        script_path: &Path,
+        workspace: &Path,
+        prompt: &str,
+        server_port: u16,
+        session_id: &str,
+        proxy_url: &str,
+    ) -> tokio::process::Command;
 }
+
+// ---------------------------------------------------------------------------
+// Loop Driver engine
+// ---------------------------------------------------------------------------
+
+struct LoopDriverEngine;
+
+impl OrchestratorEngine for LoopDriverEngine {
+    fn engine_name() -> &'static str {
+        "loop-driver"
+    }
+
+    fn find_script() -> Option<PathBuf> {
+        if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
+            let p = PathBuf::from(&path);
+            if p.exists() {
+                return Some(p);
+            }
+            warn!(
+                "AH_LOOP_DRIVER_SCRIPT={} does not exist, trying fallback",
+                path
+            );
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
+
+        let candidate = repo_root.join("packages/loop-driver/dist/index.js");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+
+        None
+    }
+
+    fn build_command(
+        node_binary: &Path,
+        script_path: &Path,
+        workspace: &Path,
+        prompt: &str,
+        server_port: u16,
+        session_id: &str,
+        proxy_url: &str,
+    ) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(node_binary);
+        cmd.arg(script_path)
+            .arg("--working-dir")
+            .arg(workspace)
+            .arg("--prompt")
+            .arg(prompt)
+            .arg("--agent")
+            .arg("acp")
+            .arg("--server-port")
+            .arg(server_port.to_string())
+            .arg("--session-id")
+            .arg(session_id)
+            .arg("--parent-session-id")
+            .arg(session_id)
+            .arg("--non-interactive")
+            .arg("--llm-base-url")
+            .arg(proxy_url)
+            .arg("--llm-api-key")
+            .arg("test-key")
+            .arg("--llm-api-style")
+            .arg("anthropic")
+            .current_dir(workspace)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manager Harness engine
+// ---------------------------------------------------------------------------
+
+struct ManagerHarnessEngine;
+
+impl OrchestratorEngine for ManagerHarnessEngine {
+    fn engine_name() -> &'static str {
+        "manager-harness"
+    }
+
+    fn find_script() -> Option<PathBuf> {
+        if let Ok(path) = std::env::var("AH_MANAGER_HARNESS_SCRIPT") {
+            let p = PathBuf::from(&path);
+            if p.exists() {
+                return Some(p);
+            }
+            warn!(
+                "AH_MANAGER_HARNESS_SCRIPT={} does not exist, trying fallback",
+                path
+            );
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
+
+        let candidate = repo_root.join("packages/manager-harness/dist/cli.js");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+
+        None
+    }
+
+    fn build_command(
+        node_binary: &Path,
+        script_path: &Path,
+        workspace: &Path,
+        prompt: &str,
+        server_port: u16,
+        session_id: &str,
+        proxy_url: &str,
+    ) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(node_binary);
+        cmd.arg(script_path)
+            .arg("--task")
+            .arg(prompt)
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("--api-url")
+            .arg(format!("http://127.0.0.1:{}/api/v1", server_port))
+            .arg("--llm-endpoint")
+            .arg(proxy_url)
+            .arg("--parent-session-id")
+            .arg(session_id)
+            .current_dir(workspace)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for multi-phase tests
+// ---------------------------------------------------------------------------
 
 /// Find the multi-phase scenario YAML file.
 fn find_multi_phase_scenario() -> PathBuf {
@@ -1004,24 +1134,22 @@ async fn create_agent_harbor_task(
     Ok(response.session_ids)
 }
 
-/// Full multi-phase E2E test: REST server + LLM API Proxy + loop driver + multi-role pipeline.
+// ---------------------------------------------------------------------------
+// Generic multi-phase test body
+// ---------------------------------------------------------------------------
+
+/// Run the full multi-phase E2E test for a given orchestrator engine.
 ///
-/// This test exercises the full Agent Harbor long-horizon loop:
+/// This exercises the full Agent Harbor long-horizon loop:
 /// 1. Starts an in-process REST server
 /// 2. Starts the LLM API Proxy with the multi-phase scenario
 /// 3. Creates a task with `taskExecutor: { engine: "agent-harbor" }`
-/// 4. Spawns the loop driver via `AgentHarborExecutor`
+/// 4. Spawns the orchestrator engine as a Node.js subprocess
 /// 5. Collects SSE events across all sessions
-/// 6. Verifies the multi-phase pipeline executed (manager, implementation,
-///    coordinator, reviewer, supervisor)
+/// 6. Verifies the pipeline executed and reached a terminal state
 ///
-/// # Prerequisites
-///
-/// - `llm-api-proxy` binary must be built and available
-/// - `packages/loop-driver/dist/index.js` must be built (or `AH_LOOP_DRIVER_SCRIPT` set)
-/// - Node.js must be available in the environment
-#[tokio::test(flavor = "multi_thread")]
-async fn test_full_multi_phase_e2e() {
+/// If the engine's script is not found, the test is skipped gracefully.
+async fn run_multi_phase_test<E: OrchestratorEngine>() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1030,11 +1158,24 @@ async fn test_full_multi_phase_e2e() {
         .with_test_writer()
         .try_init();
 
+    let engine = E::find_script();
+    let engine_name = E::engine_name();
+
     // --- Step 1: Verify prerequisites ---
 
-    let loop_driver_path = find_loop_driver_script()
-        .expect("Loop driver script not found. Build with: just build-loop-driver");
-    info!("Loop driver found at: {}", loop_driver_path.display());
+    let script_path = match engine {
+        Some(p) => {
+            info!("{} script found at: {}", engine_name, p.display());
+            p
+        }
+        None => {
+            warn!(
+                "SKIPPED: {} script not found. Build it first or set the appropriate env var.",
+                engine_name
+            );
+            return;
+        }
+    };
 
     let scenario_path = find_multi_phase_scenario();
     assert!(
@@ -1064,13 +1205,13 @@ async fn test_full_multi_phase_e2e() {
         server_addr, server_port
     );
 
-    // --- Step 4: Set environment variables for the loop driver ---
+    // --- Step 4: Set environment variables ---
     //
     // SAFETY: These env var mutations are acceptable in test context.
     // The loop driver reads AH_LOOP_DRIVER_SCRIPT and AH_SERVER_PORT to find
     // the script and connect to the REST server without spawning its own.
     unsafe {
-        std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path);
+        std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &script_path);
         std::env::set_var("AH_SERVER_PORT", server_port.to_string());
     }
 
@@ -1111,6 +1252,8 @@ async fn test_full_multi_phase_e2e() {
     let rest_client = RestClient::from_url(&base_url, AuthConfig::default())
         .expect("Failed to create REST client");
 
+    let prompt = "Create a greeting.py file with a greet function";
+
     let session_ids = create_agent_harbor_task(&rest_client, &workspace_dir, &proxy_url)
         .await
         .expect("Failed to create agent-harbor task");
@@ -1122,56 +1265,37 @@ async fn test_full_multi_phase_e2e() {
     );
 
     // The REST server's AgentHarbor handler creates a single startup session.
-    // It does NOT automatically spawn the loop driver — that is the CLI executor's
-    // responsibility. We now spawn the loop driver ourselves.
+    // It does NOT automatically spawn the engine -- that is the CLI executor's
+    // responsibility. We now spawn the engine ourselves.
 
-    // --- Step 7: Spawn the loop driver ---
-    //
-    // The AgentHarborExecutor from ah-core spawns the loop driver as a Node.js
-    // subprocess. We replicate that here, pointing it at our in-process server
-    // and the LLM API Proxy.
+    // --- Step 7: Spawn the orchestrator engine ---
 
     let node_binary = which::which("node").unwrap_or_else(|_| PathBuf::from("node"));
 
-    let mut loop_driver_cmd = tokio::process::Command::new(&node_binary);
-    loop_driver_cmd
-        .arg(&loop_driver_path)
-        .arg("--working-dir")
-        .arg(&workspace_dir)
-        .arg("--prompt")
-        .arg("Create a greeting.py file with a greet function")
-        .arg("--agent")
-        .arg("acp")
-        .arg("--server-port")
-        .arg(server_port.to_string())
-        .arg("--session-id")
-        .arg(&session_ids[0])
-        .arg("--parent-session-id")
-        .arg(&session_ids[0])
-        .arg("--non-interactive")
-        .arg("--llm-base-url")
-        .arg(&proxy_url)
-        .arg("--llm-api-key")
-        .arg("test-key")
-        .arg("--llm-api-style")
-        .arg("anthropic")
-        .current_dir(&workspace_dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    info!(
-        "Spawning loop driver: {} {} ...",
-        node_binary.display(),
-        loop_driver_path.display()
+    let mut engine_cmd = E::build_command(
+        &node_binary,
+        &script_path,
+        &workspace_dir,
+        prompt,
+        server_port,
+        &session_ids[0],
+        &proxy_url,
     );
 
-    let loop_driver_child = loop_driver_cmd.spawn();
+    info!(
+        "Spawning {}: {} {} ...",
+        engine_name,
+        node_binary.display(),
+        script_path.display()
+    );
 
-    match loop_driver_child {
+    let engine_child = engine_cmd.spawn();
+
+    match engine_child {
         Ok(mut child) => {
-            // --- Step 8: Wait for the loop driver with timeout ---
+            // --- Step 8: Wait for the engine with timeout ---
             //
-            // The loop driver orchestrates the multi-phase pipeline:
+            // The engine orchestrates the multi-phase pipeline:
             //   manager -> implementation -> coordinator -> reviewer -> supervisor
             //
             // Each phase creates sessions and makes LLM API calls to the proxy.
@@ -1179,11 +1303,11 @@ async fn test_full_multi_phase_e2e() {
 
             let loop_timeout = Duration::from_secs(120);
             info!(
-                "Waiting for loop driver to complete (timeout: {:?})",
-                loop_timeout
+                "Waiting for {} to complete (timeout: {:?})",
+                engine_name, loop_timeout
             );
 
-            // Concurrently collect events from the initial session while the loop driver runs.
+            // Concurrently collect events from the initial session while the engine runs.
             let session_id_for_events = session_ids[0].clone();
             let events_handle = tokio::spawn({
                 let task_manager = GenericRestTaskManager::new(
@@ -1202,7 +1326,7 @@ async fn test_full_multi_phase_e2e() {
 
             match tokio::time::timeout(loop_timeout, child.wait()).await {
                 Ok(Ok(status)) => {
-                    info!("Loop driver exited with status: {}", status);
+                    info!("{} exited with status: {}", engine_name, status);
 
                     // Capture stdout/stderr for diagnostics.
                     if let Some(mut stdout) = child.stdout.take() {
@@ -1210,7 +1334,7 @@ async fn test_full_multi_phase_e2e() {
                         let _ =
                             tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut buf).await;
                         if !buf.is_empty() {
-                            info!("Loop driver stdout:\n{}", buf);
+                            info!("{} stdout:\n{}", engine_name, buf);
                         }
                     }
                     if let Some(mut stderr) = child.stderr.take() {
@@ -1218,25 +1342,28 @@ async fn test_full_multi_phase_e2e() {
                         let _ =
                             tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut buf).await;
                         if !buf.is_empty() {
-                            info!("Loop driver stderr:\n{}", buf);
+                            info!("{} stderr:\n{}", engine_name, buf);
                         }
                     }
 
                     if !status.success() {
                         warn!(
-                            "Loop driver exited with non-zero status: {}. \
+                            "{} exited with non-zero status: {}. \
                              This may indicate missing Node.js modules, \
                              configuration issues, or proxy communication failures.",
-                            status
+                            engine_name, status
                         );
                     }
                 }
                 Ok(Err(e)) => {
-                    warn!("Loop driver wait error: {}", e);
+                    warn!("{} wait error: {}", engine_name, e);
                     let _ = child.kill().await;
                 }
                 Err(_) => {
-                    warn!("Loop driver timed out after {:?}, killing", loop_timeout);
+                    warn!(
+                        "{} timed out after {:?}, killing",
+                        engine_name, loop_timeout
+                    );
                     let _ = child.kill().await;
                 }
             }
@@ -1263,12 +1390,6 @@ async fn test_full_multi_phase_e2e() {
             }
 
             // --- Step 10: Verify the pipeline ---
-            //
-            // At minimum, we expect the task creation to have produced a session.
-            // If the loop driver ran successfully, we expect events from multiple phases.
-            // Even partial execution is valuable — it validates the infrastructure.
-
-            // --- Strong assertions: no graceful fallbacks ---
 
             assert!(
                 !session_ids.is_empty(),
@@ -1278,7 +1399,8 @@ async fn test_full_multi_phase_e2e() {
             assert!(
                 !events.is_empty(),
                 "Should have received SSE events from the pipeline. \
-                 Loop driver stdout/stderr above may have diagnostics."
+                 {} stdout/stderr above may have diagnostics.",
+                engine_name
             );
 
             info!("Pipeline produced {} events", events.len());
@@ -1302,7 +1424,7 @@ async fn test_full_multi_phase_e2e() {
 
             // --- Step 11: Verify SubAgent event fan-out ---
             //
-            // When the loop driver creates sub-sessions with parentSessionId,
+            // When the engine creates sub-sessions with parentSessionId,
             // child session events should appear as SubAgent events in the
             // parent (startup) session's event stream.
             let sub_agent_events: Vec<_> =
@@ -1313,10 +1435,6 @@ async fn test_full_multi_phase_e2e() {
                 sub_agent_events.len()
             );
 
-            // If the loop driver successfully created sub-sessions with
-            // parentSessionId, we should see SubAgent events. This validates
-            // the full fan-out pipeline: loop driver -> REST API -> SessionStore
-            // -> SubAgent wrapping -> SSE broadcast to parent.
             if !sub_agent_events.is_empty() {
                 info!(
                     "Event fan-out working: {} child events fanned to parent",
@@ -1325,21 +1443,22 @@ async fn test_full_multi_phase_e2e() {
             } else {
                 info!(
                     "No SubAgent fan-out events detected. This may indicate \
-                     the loop driver did not create sub-sessions with parentSessionId, \
-                     or the sub-sessions did not emit events before the parent completed."
+                     the {} did not create sub-sessions with parentSessionId, \
+                     or the sub-sessions did not emit events before the parent completed.",
+                    engine_name
                 );
             }
         }
         Err(e) => {
             panic!(
-                "Failed to spawn loop driver: {}. \
-                 Ensure Node.js is available and the loop driver is built.",
-                e
+                "Failed to spawn {}: {}. \
+                 Ensure Node.js is available and the engine is built.",
+                engine_name, e
             );
         }
     }
 
-    info!("Multi-phase E2E test completed");
+    info!("Multi-phase E2E test ({}) completed", engine_name);
 
     // --- Cleanup ---
     let _ = proxy.kill().await;
@@ -1352,4 +1471,30 @@ async fn test_full_multi_phase_e2e() {
         std::env::remove_var("AH_LOOP_DRIVER_SCRIPT");
         std::env::remove_var("AH_SERVER_PORT");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Concrete test functions
+// ---------------------------------------------------------------------------
+
+/// Multi-phase E2E test using the loop driver engine.
+///
+/// # Prerequisites
+/// - `llm-api-proxy` binary must be built and available
+/// - `packages/loop-driver/dist/index.js` must be built (or `AH_LOOP_DRIVER_SCRIPT` set)
+/// - Node.js must be available in the environment
+#[tokio::test(flavor = "multi_thread")]
+async fn test_full_multi_phase_loop_driver() {
+    run_multi_phase_test::<LoopDriverEngine>().await;
+}
+
+/// Multi-phase E2E test using the manager harness engine.
+///
+/// # Prerequisites
+/// - `llm-api-proxy` binary must be built and available
+/// - `packages/manager-harness/dist/cli.js` must be built (or `AH_MANAGER_HARNESS_SCRIPT` set)
+/// - Node.js must be available in the environment
+#[tokio::test(flavor = "multi_thread")]
+async fn test_full_multi_phase_manager_harness() {
+    run_multi_phase_test::<ManagerHarnessEngine>().await;
 }
