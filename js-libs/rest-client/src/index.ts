@@ -87,6 +87,9 @@ export type {
   SessionTurnCompleteEvent,
   SessionDiffEvent,
   SessionErrorEvent,
+  SubAgentEvent,
+  DelegationEvent,
+  OrchestrationEvent,
   OutputMetrics,
   PipelineStage,
   SessionEventHandler,
@@ -155,4 +158,7 @@ export {
   isTurnCompleteEvent,
   isDiffEvent,
   isErrorEvent,
+  isSubAgentEvent,
+  isDelegationEvent,
+  isOrchestrationEvent,
 } from './types.js';

@@ -37,6 +37,10 @@ export type {
   ToolExecutionEvent,
   FileEditEvent,
   SessionEventHandler,
+  // Harness event types
+  SubAgentEvent,
+  DelegationEvent,
+  OrchestrationEvent,
   // Log types
   LogEntry,
   LogsResponse,
@@ -107,6 +111,9 @@ export {
   isTurnCompleteEvent,
   isDiffEvent,
   isErrorEvent,
+  isSubAgentEvent,
+  isDelegationEvent,
+  isOrchestrationEvent,
 } from '@agent-harbor/rest-client';
 
 // Re-export additional event types for M0.5
