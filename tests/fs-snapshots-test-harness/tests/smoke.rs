@@ -665,6 +665,19 @@ fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
         }
     };
 
+    // The interpose shim is loaded via LD_PRELOAD and connects to the daemon
+    // in its constructor. An external daemon must be running and the socket
+    // configured via AGENTFS_INTERPOSE_SOCKET before the driver process
+    // starts — otherwise the shim's ctor cannot connect and all interposed
+    // syscalls fail in the driver process itself.
+    if std::env::var("AGENTFS_INTERPOSE_SOCKET").is_err() {
+        info!(
+            "AGENTFS_INTERPOSE_SOCKET not set; skipping interpose provider matrix \
+             (requires a running agentfs daemon)"
+        );
+        return Ok(());
+    }
+
     let driver = assert_driver_exists()?;
     let output = StdCommand::new(driver)
         .arg("provider-matrix")
@@ -677,8 +690,10 @@ fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
 
     assert!(
         output.status.success(),
-        "driver exited with status {:?}",
-        output.status.code()
+        "driver exited with status {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
     );
 
     Ok(())

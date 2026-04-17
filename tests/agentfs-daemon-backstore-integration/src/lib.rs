@@ -486,25 +486,34 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let socket_path = dir.path().join("agentfs.sock");
 
-        // Test HostFs with non-existent root directory
+        // Test HostFs with non-existent root directory.
+        // The daemon is a long-running server, so we spawn it and give it a
+        // short window to either exit with an error or start listening.
         let daemon_path = find_daemon_path();
-        let result = Command::new(&daemon_path)
+        let mut child = Command::new(&daemon_path)
             .arg("--backstore-mode")
             .arg("HostFs")
             .arg("--backstore-root")
             .arg("/nonexistent/path/that/does/not/exist")
             .arg(&socket_path)
-            .status();
+            .spawn()?;
 
-        // This should either fail to start or start but have issues
-        match result {
-            Ok(status) => {
+        // Give the daemon a moment to either fail or start
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
                 info!(status = ?status, "Daemon with invalid HostFs path exited (acceptable)");
-                // This is acceptable - daemon may start but fail during operation
+            }
+            Ok(None) => {
+                // Daemon is still running - it started despite the invalid path.
+                // This is acceptable; kill it and move on.
+                info!("Daemon started with invalid HostFs path (acceptable - it validates lazily)");
+                let _ = child.kill();
+                let _ = child.wait();
             }
             Err(e) => {
                 info!(error = %e, "Daemon failed to start with invalid HostFs path (expected)");
-                // This is also acceptable
             }
         }
 
