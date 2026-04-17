@@ -851,6 +851,8 @@ impl FsSnapshotProvider for AgentFsProvider {
                 MacOsSession::Fuse(fuse_session) => {
                     let control = fuse_session.control.clone();
                     let branch_id = fuse_session.branch_id.clone();
+                    let mount_root = fuse_session.mount_root.clone();
+                    let workspace_path = fuse_session.workspace_path.clone();
                     drop(state_guard);
 
                     // Snapshot the specific branch where the workspace lives,
@@ -875,6 +877,11 @@ impl FsSnapshotProvider for AgentFsProvider {
                     meta.insert(META_SESSION_TOKEN.into(), ws.cleanup_token.clone());
                     meta.insert(META_BRANCH_ID.into(), branch_id);
                     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+                    meta.insert(META_MOUNT_ROOT.into(), mount_root.display().to_string());
+                    meta.insert(
+                        META_WORKSPACE_PATH.into(),
+                        workspace_path.display().to_string(),
+                    );
 
                     return Ok(SnapshotRef {
                         id: snapshot.id,
@@ -1160,153 +1167,143 @@ impl FsSnapshotProvider for AgentFsProvider {
             };
 
             let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-            let session = state_guard.sessions.get(session_token).ok_or_else(|| {
-                Error::provider(format!(
-                    "AgentFS session referenced by snapshot not found: {}",
-                    session_token
-                ))
-            })?;
 
-            match session {
-                MacOsSession::Interpose(interpose_session) => {
-                    let harness = interpose_session.harness.clone();
-                    let workspace_path = interpose_session
-                        .harness
-                        .workspace_path()
-                        .map_err(|e| Error::provider(e.to_string()))?;
-                    let source_repo = interpose_session.source_repo.clone();
-                    let session_mode = interpose_session.mode;
-                    drop(state_guard);
+            if let Some(session) = state_guard.sessions.get(session_token) {
+                match session {
+                    MacOsSession::Interpose(interpose_session) => {
+                        let harness = interpose_session.harness.clone();
+                        let workspace_path = interpose_session
+                            .harness
+                            .workspace_path()
+                            .map_err(|e| Error::provider(e.to_string()))?;
+                        let source_repo = interpose_session.source_repo.clone();
+                        let session_mode = interpose_session.mode;
+                        drop(state_guard);
 
-                    if requested_mode != session_mode {
-                        return Err(Error::provider(format!(
-                            "AgentFS workspace was prepared with {:?} but {:?} was requested",
-                            session_mode, requested_mode
-                        )));
+                        if requested_mode != session_mode {
+                            return Err(Error::provider(format!(
+                                "AgentFS workspace was prepared with {:?} but {:?} was requested",
+                                session_mode, requested_mode
+                            )));
+                        }
+
+                        let mut client =
+                            harness.connect().map_err(|e| Error::provider(e.to_string()))?;
+                        let branch_name = format!("branch-{}", generate_unique_id());
+                        let branch = client
+                            .branch_create(&snapshot_id, Some(branch_name))
+                            .map_err(|e| Error::provider(e.to_string()))?;
+                        client
+                            .branch_bind(&branch.id, Some(std::process::id()))
+                            .map_err(|e| Error::provider(e.to_string()))?;
+
+                        let cleanup_token = generate_unique_id();
+                        let session = AgentFsSession {
+                            harness,
+                            cleanup_token: cleanup_token.clone(),
+                            workspace_path: workspace_path.clone(),
+                            source_repo,
+                            branch_id: branch.id.clone(),
+                            current_snapshot: Mutex::new(Some(snapshot_id.clone())),
+                            mode: requested_mode,
+                            readonly_exports: Vec::new(),
+                        };
+
+                        self._state
+                            .lock()
+                            .expect("AgentFS provider state poisoned")
+                            .sessions
+                            .insert(cleanup_token.clone(), MacOsSession::Interpose(session));
+
+                        return Ok(PreparedWorkspace {
+                            exec_path: workspace_path,
+                            working_copy: requested_mode,
+                            provider: SnapshotProviderKind::AgentFs,
+                            cleanup_token,
+                        });
                     }
+                    MacOsSession::Fuse(fuse_session) => {
+                        let control = fuse_session.control.clone();
+                        let workspace_path = fuse_session.workspace_path.clone();
+                        let mount_root = fuse_session.mount_root.clone();
+                        drop(state_guard);
 
-                    let mut client =
-                        harness.connect().map_err(|e| Error::provider(e.to_string()))?;
-                    let branch_name = format!("branch-{}", generate_unique_id());
-                    let branch = client
-                        .branch_create(&snapshot_id, Some(branch_name))
-                        .map_err(|e| Error::provider(e.to_string()))?;
-                    client
-                        .branch_bind(&branch.id, Some(std::process::id()))
-                        .map_err(|e| Error::provider(e.to_string()))?;
-
-                    let cleanup_token = generate_unique_id();
-                    let session = AgentFsSession {
-                        harness,
-                        cleanup_token: cleanup_token.clone(),
-                        workspace_path: workspace_path.clone(),
-                        source_repo,
-                        branch_id: branch.id.clone(),
-                        current_snapshot: Mutex::new(Some(snapshot_id.clone())),
-                        mode: requested_mode,
-                        readonly_exports: Vec::new(),
-                    };
-
-                    self._state
-                        .lock()
-                        .expect("AgentFS provider state poisoned")
-                        .sessions
-                        .insert(cleanup_token.clone(), MacOsSession::Interpose(session));
-
-                    Ok(PreparedWorkspace {
-                        exec_path: workspace_path,
-                        working_copy: requested_mode,
-                        provider: SnapshotProviderKind::AgentFs,
-                        cleanup_token,
-                    })
-                }
-                MacOsSession::Fuse(fuse_session) => {
-                    let control = fuse_session.control.clone();
-                    let workspace_path = fuse_session.workspace_path.clone();
-                    let mount_root = fuse_session.mount_root.clone();
-                    let session_mode = fuse_session.mode;
-                    drop(state_guard);
-
-                    if requested_mode != session_mode {
-                        return Err(Error::provider(format!(
-                            "AgentFS workspace was prepared with {:?} but {:?} was requested",
-                            session_mode, requested_mode
-                        )));
+                        return self.create_fuse_branch(
+                            &snapshot_id,
+                            requested_mode,
+                            control,
+                            workspace_path,
+                            mount_root,
+                        );
                     }
+                    #[cfg(target_os = "macos")]
+                    MacOsSession::FSKit(fskit_session) => {
+                        let control = fskit_session.control.clone();
+                        let mount_point = fskit_session.mount_point.clone();
+                        drop(state_guard);
 
-                    // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
-                    let branch_name = format!("branch-{}", generate_unique_id());
-                    let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
+                        let branch_name = format!("branch-{}", generate_unique_id());
+                        let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
 
-                    let cleanup_token = generate_unique_id();
-                    let session = FuseSession {
-                        control,
-                        cleanup_token: cleanup_token.clone(),
-                        workspace_path: workspace_path.clone(),
-                        mount_root: mount_root.clone(),
-                        branch_id: branch.id.clone(),
-                        current_snapshot: Mutex::new(Some(snapshot_id.clone())),
-                        mode: requested_mode,
-                        readonly_exports: Vec::new(),
-                    };
+                        let cleanup_token = generate_unique_id();
+                        let branch_exec_path =
+                            compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
 
-                    self._state
-                        .lock()
-                        .expect("AgentFS provider state poisoned")
-                        .sessions
-                        .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
+                        let new_session = FSKitSession {
+                            fskit_mode: None,
+                            control: control.clone(),
+                            cleanup_token: cleanup_token.clone(),
+                            mount_point: mount_point.clone(),
+                            source_repo: mount_point.clone(),
+                            branch_id: branch.id.clone(),
+                            current_snapshot: Mutex::new(Some(snapshot_id)),
+                            owns_mount: false,
+                            pool_entry_id: None,
+                        };
 
-                    let branch_exec_path =
-                        compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
+                        self._state
+                            .lock()
+                            .expect("AgentFS provider state poisoned")
+                            .sessions
+                            .insert(cleanup_token.clone(), MacOsSession::FSKit(new_session));
 
-                    Ok(PreparedWorkspace {
-                        exec_path: branch_exec_path,
-                        working_copy: requested_mode,
-                        provider: SnapshotProviderKind::AgentFs,
-                        cleanup_token,
-                    })
-                }
-                #[cfg(target_os = "macos")]
-                MacOsSession::FSKit(fskit_session) => {
-                    let control = fskit_session.control.clone();
-                    let mount_point = fskit_session.mount_point.clone();
-                    drop(state_guard);
-
-                    let branch_name = format!("branch-{}", generate_unique_id());
-                    let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
-
-                    let cleanup_token = generate_unique_id();
-                    let branch_exec_path =
-                        compute_branch_exec_path(&mount_point, &mount_point, &branch.id);
-
-                    // Create a new FSKit session for the branched workspace.
-                    // Reuse the control client (same mount) but track the new branch.
-                    let new_session = FSKitSession {
-                        fskit_mode: None,
-                        control: control.clone(),
-                        cleanup_token: cleanup_token.clone(),
-                        mount_point: mount_point.clone(),
-                        source_repo: mount_point.clone(),
-                        branch_id: branch.id.clone(),
-                        current_snapshot: Mutex::new(Some(snapshot_id)),
-                        owns_mount: false,
-                        pool_entry_id: None,
-                    };
-
-                    self._state
-                        .lock()
-                        .expect("AgentFS provider state poisoned")
-                        .sessions
-                        .insert(cleanup_token.clone(), MacOsSession::FSKit(new_session));
-
-                    Ok(PreparedWorkspace {
-                        exec_path: branch_exec_path,
-                        working_copy: requested_mode,
-                        provider: SnapshotProviderKind::AgentFs,
-                        cleanup_token,
-                    })
+                        return Ok(PreparedWorkspace {
+                            exec_path: branch_exec_path,
+                            working_copy: requested_mode,
+                            provider: SnapshotProviderKind::AgentFs,
+                            cleanup_token,
+                        });
+                    }
                 }
             }
+
+            // Session was already cleaned up (e.g. by create_clean_clone's
+            // cleanup step). Reconstruct from snapshot metadata — same
+            // approach used by the Windows code path.
+            drop(state_guard);
+
+            if let (Some(mount_root_str), Some(workspace_path_str)) = (
+                snap.meta.get(META_MOUNT_ROOT),
+                snap.meta.get(META_WORKSPACE_PATH),
+            ) {
+                let mount_root = PathBuf::from(mount_root_str);
+                let workspace_path = PathBuf::from(workspace_path_str);
+                let control_path = mount_root.join(".agentfs").join("control");
+                let control = fuse::ControlClient::new(control_path)?;
+
+                return self.create_fuse_branch(
+                    &snapshot_id,
+                    requested_mode,
+                    control,
+                    workspace_path,
+                    mount_root,
+                );
+            }
+
+            return Err(Error::provider(format!(
+                "AgentFS session referenced by snapshot not found: {}",
+                session_token
+            )));
         }
 
         #[cfg(all(feature = "agentfs", target_os = "windows"))]
@@ -1753,6 +1750,49 @@ impl FsSnapshotProvider for AgentFsProvider {
 }
 
 impl AgentFsProvider {
+    /// Create a new FUSE branch from a snapshot, register the session, and
+    /// return the prepared workspace.  Shared by the live-session and
+    /// reconstructed-from-metadata code paths in `branch_from_snapshot`.
+    #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+    fn create_fuse_branch(
+        &self,
+        snapshot_id: &str,
+        requested_mode: WorkingCopyMode,
+        control: fuse::ControlClient,
+        workspace_path: PathBuf,
+        mount_root: PathBuf,
+    ) -> Result<PreparedWorkspace> {
+        let branch_name = format!("branch-{}", generate_unique_id());
+        let branch = control.branch_create(snapshot_id, Some(&branch_name))?;
+
+        let cleanup_token = generate_unique_id();
+        let session = FuseSession {
+            control,
+            cleanup_token: cleanup_token.clone(),
+            workspace_path: workspace_path.clone(),
+            mount_root: mount_root.clone(),
+            branch_id: branch.id.clone(),
+            current_snapshot: Mutex::new(Some(snapshot_id.to_string())),
+            mode: requested_mode,
+            readonly_exports: Vec::new(),
+        };
+
+        self._state
+            .lock()
+            .expect("AgentFS provider state poisoned")
+            .sessions
+            .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
+
+        let branch_exec_path = compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
+
+        Ok(PreparedWorkspace {
+            exec_path: branch_exec_path,
+            working_copy: requested_mode,
+            provider: SnapshotProviderKind::AgentFs,
+            cleanup_token,
+        })
+    }
+
     /// Common AgentFS workspace preparation logic
     #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
     fn prepare_agentfs_workspace(
@@ -3171,6 +3211,7 @@ struct FuseSession {
     mount_root: PathBuf,
     branch_id: String,
     current_snapshot: Mutex<Option<String>>,
+    #[allow(dead_code)]
     mode: WorkingCopyMode,
     // Scaffolding for FUSE-based snapshot export cleanup on session teardown
     // (mirrors AgentFsSession::readonly_exports in the interpose path).
