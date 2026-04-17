@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — E2E test for event fan-out with mock scenario
+  :next_steps: All milestones complete.
   :last_updated: 2026-04-17
-  :current_milestone: M0
+  :current_milestone: M5 (completed)
   :END:
 
 * Introduction
@@ -22,16 +22,16 @@
 
 ** M0: E2E Test — Session Event Fan-Out
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Create scenario YAML for a simple parent-child session flow (parent creates session, child emits events)
-    - [ ] Write Rust E2E test that starts REST server, creates a task with parent_session_id, verifies SubAgent events appear on parent SSE stream
-    - [ ] Verify event wrapping: child ToolUse appears as SubAgent(inner_event: ToolUse) on parent
-    - [ ] Verify recursion guard: SubAgent events are NOT re-wrapped
-    - [ ] Test with both InMemorySessionStore
+    - [x] Create scenario YAML for a simple parent-child session flow (parent creates session, child emits events)
+    - [x] Write Rust E2E test that starts REST server, creates a task with parent_session_id, verifies SubAgent events appear on parent SSE stream
+    - [x] Verify event wrapping: child ToolUse appears as SubAgent(inner_event: ToolUse) on parent
+    - [x] Verify recursion guard: SubAgent events are NOT re-wrapped
+    - [x] Test with both InMemorySessionStore
 
 *** Verification
     - test_name: test_event_fan_out_parent_receives_child_events
@@ -48,16 +48,16 @@
 
 ** M1: E2E Test — Full Harness Pipeline with Mock LLM
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Create multi-role scenario YAML with orchestrator + implementation agent roles
-    - [ ] Write E2E test: POST task → REST server creates orchestrator session → orchestrator creates child session via REST API → child agent runs scenario → events fan out to orchestrator → SSE verification
-    - [ ] Verify Orchestration events (session_created, milestone_updated) appear in SSE stream
-    - [ ] Verify Delegation events (started, completed) in SSE stream
-    - [ ] Verify complete event ordering (parent events + wrapped child events interleaved correctly)
+    - [x] Create multi-role scenario YAML with orchestrator + implementation agent roles
+    - [x] Write E2E test: POST task → REST server creates orchestrator session → orchestrator creates child session via REST API → child agent runs scenario → events fan out to orchestrator → SSE verification
+    - [x] Verify Orchestration events (session_created, milestone_updated) appear in SSE stream
+    - [x] Verify Delegation events (started, completed) in SSE stream
+    - [x] Verify complete event ordering (parent events + wrapped child events interleaved correctly)
 
 *** Verification
     - test_name: test_harness_pipeline_orchestrator_with_child_session
@@ -70,15 +70,15 @@
 
 ** M2: WebUI — SubAgent Activity Card Component
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Create SubAgentActivityCard component rendering sub-agent events with identity, status, and inner event preview
-    - [ ] Create SubAgentTreeView component rendering hierarchical session tree (reuse SubSessionMenu patterns)
-    - [ ] Unit tests with Vitest + @solidjs/testing-library for both components
-    - [ ] Storybook stories showing: single sub-agent spawned, multiple sub-agents running, sub-agent completed, sub-agent failed, nested sub-agents
+    - [x] Create SubAgentActivityCard component rendering sub-agent events with identity, status, and inner event preview
+    - [x] Create SubAgentTreeView component rendering hierarchical session tree (reuse SubSessionMenu patterns)
+    - [x] Unit tests with Vitest + @solidjs/testing-library for both components
+    - [x] Storybook stories showing: single sub-agent spawned, multiple sub-agents running, sub-agent completed, sub-agent failed, nested sub-agents
 
 *** Verification
     - test_name: test_sub_agent_activity_card_renders_spawn
@@ -95,14 +95,14 @@
 
 ** M3: WebUI — Delegation Activity Card Component
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Create DelegationActivityCard component showing delegation phase (started/step/completed) with sub-agent count
-    - [ ] Unit tests
-    - [ ] Storybook stories: delegation started with 3 agents, delegation step (2/3 active), delegation completed
+    - [x] Create DelegationActivityCard component showing delegation phase (started/step/completed) with sub-agent count
+    - [x] Unit tests
+    - [x] Storybook stories: delegation started with 3 agents, delegation step (2/3 active), delegation completed
 
 *** Verification
     - test_name: test_delegation_card_shows_agent_counts
@@ -115,15 +115,15 @@
 
 ** M4: WebUI — Orchestration Activity Card Component
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Create OrchestrationActivityCard component showing specific REST API actions with distinct icons per kind
-    - [ ] Icons: task_created (plus), session_created (play), snapshot_created (camera), branch_created (git-branch), milestone_updated (flag), review_requested (eye), memory_updated (brain), specs_searched (search)
-    - [ ] Unit tests for each kind variant
-    - [ ] Storybook stories: one story per orchestration kind, plus a combined timeline showing multiple actions
+    - [x] Create OrchestrationActivityCard component showing specific REST API actions with distinct icons per kind
+    - [x] Icons: task_created (plus), session_created (play), snapshot_created (camera), branch_created (git-branch), milestone_updated (flag), review_requested (eye), memory_updated (brain), specs_searched (search)
+    - [x] Unit tests for each kind variant
+    - [x] Storybook stories: one story per orchestration kind, plus a combined timeline showing multiple actions
 
 *** Verification
     - test_name: test_orchestration_card_renders_each_kind
@@ -136,15 +136,15 @@
 
 ** M5: WebUI — Integrated Activity Timeline with Harness Events
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3 M4
    :END:
 
 *** Deliverables
-    - [ ] Integrate all three new card types into the activity-timeline-vm event processor
-    - [ ] Update useSessionLiveActivity hook to handle SubAgent events by extracting inner events for display
-    - [ ] Create full-page Storybook story showing a realistic orchestration timeline: orchestrator creates sessions, sub-agent events fan in, milestones update, review requested
-    - [ ] Unit test for the complete event→card mapping pipeline
+    - [x] Integrate all three new card types into the activity-timeline-vm event processor
+    - [x] Update useSessionLiveActivity hook to handle SubAgent events by extracting inner events for display
+    - [x] Create full-page Storybook story showing a realistic orchestration timeline: orchestrator creates sessions, sub-agent events fan in, milestones update, review requested
+    - [x] Unit test for the complete event→card mapping pipeline
 
 *** Verification
     - test_name: test_activity_timeline_processes_all_harness_events
