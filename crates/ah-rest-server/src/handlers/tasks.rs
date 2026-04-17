@@ -400,6 +400,18 @@ pub async fn create_task(
             // strategy decision, then launch loop driver with --skip-startup.
             let _ = &manager_prompt; // suppress unused warning
 
+            // Create a startup session in the session store so SSE subscribers can
+            // connect immediately. Use in_place mode to avoid workspace provisioning
+            // (the AgentHarbor executor manages its own workspace).
+            // We create it BEFORE spawning the executor so we can pass the session ID
+            // as --parent-session-id for event fan-out.
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
+            let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
+                ServerError::Internal(format!("Failed to create startup session: {}", e))
+            })?;
+
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
                 .task_prompt(request.prompt.clone())
@@ -419,6 +431,12 @@ pub async fn create_task(
                 request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
             {
                 executor_config = executor_config.acp_agent_cmd(acp_cmd.to_command_string());
+            }
+
+            // Pass the startup session ID so the loop driver includes it as
+            // parentSessionId in all sub-session creation requests.
+            if let Some(parent_id) = startup_session_ids.first() {
+                executor_config = executor_config.parent_session_id(parent_id.clone());
             }
 
             let executor_config = executor_config.build().map_err(|e| {
@@ -451,15 +469,7 @@ pub async fn create_task(
                 }
             });
 
-            // Create a startup session in the session store so SSE subscribers can
-            // connect immediately. Use in_place mode to avoid workspace provisioning
-            // (the AgentHarbor executor manages its own workspace).
-            let mut startup_request = request.clone();
-            startup_request.working_copy_mode = Some("in_place".to_string());
-            state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
-                ServerError::Internal(format!("Failed to create startup session: {}", e))
-            })?
+            startup_session_ids
         }
         TaskExecutorEngineConfig::ManagerHarness => {
             // Manager-harness executor: Enrich the prompt with semantic search results
@@ -512,6 +522,16 @@ pub async fn create_task(
 
             let _ = &manager_prompt; // suppress unused warning
 
+            // Create a startup session so SSE subscribers can connect immediately.
+            // We create it BEFORE spawning the executor so we can pass the session ID
+            // as --parent-session-id for event fan-out.
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
+            let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
+                ServerError::Internal(format!("Failed to create startup session: {}", e))
+            })?;
+
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
                 .task_prompt(request.prompt.clone())
@@ -524,6 +544,12 @@ pub async fn create_task(
 
             if let Some(ref llm) = request.llm_provider {
                 executor_config = executor_config.llm_provider(llm.clone());
+            }
+
+            // Pass the startup session ID so the manager harness includes it as
+            // parentSessionId in all sub-session creation requests.
+            if let Some(parent_id) = startup_session_ids.first() {
+                executor_config = executor_config.parent_session_id(parent_id.clone());
             }
 
             let executor_config = executor_config.build().map_err(|e| {
@@ -556,13 +582,7 @@ pub async fn create_task(
                 }
             });
 
-            // Create a startup session so SSE subscribers can connect immediately.
-            let mut startup_request = request.clone();
-            startup_request.working_copy_mode = Some("in_place".to_string());
-            state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
-                ServerError::Internal(format!("Failed to create startup session: {}", e))
-            })?
+            startup_session_ids
         }
     };
 

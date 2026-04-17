@@ -28,6 +28,7 @@ interface CliArgs {
   workspace: string;
   apiUrl?: string | undefined;
   llmEndpoint?: string | undefined;
+  parentSessionId?: string | undefined;
   maxTurns: number;
   verbose: boolean;
 }
@@ -61,6 +62,10 @@ function parseArgs(argv: string[]): CliArgs {
       case '--llm-endpoint':
         i++;
         args.llmEndpoint = argv[i];
+        break;
+      case '--parent-session-id':
+        i++;
+        args.parentSessionId = argv[i];
         break;
       case '--max-turns':
         i++;
@@ -101,6 +106,7 @@ Options:
   --workspace PATH      Workspace root (default: cwd)
   --api-url URL         Agent Harbor REST API URL (default: http://localhost:8374/api/v1)
   --llm-endpoint URL    LLM API endpoint (default: http://localhost:18081)
+  --parent-session-id ID  Parent session ID for event fan-out
   --max-turns N         Maximum turns (default: 50)
   --verbose             Verbose logging
   --help                Show this help`);
@@ -142,7 +148,11 @@ async function createLlmSender(endpoint: string) {
 // REST API Callbacks
 // =============================================================================
 
-function createRestApiCallbacks(apiUrl: string, defaultWorkspace: string) {
+function createRestApiCallbacks(
+  apiUrl: string,
+  defaultWorkspace: string,
+  parentSessionId?: string,
+) {
   const createSession = async (config: SessionConfig): Promise<SessionInfo> => {
     const agentType = config.agent?.type ?? 'claude-code';
     const agentVersion = config.agent?.version ?? 'latest';
@@ -164,6 +174,7 @@ function createRestApiCallbacks(apiUrl: string, defaultWorkspace: string) {
         output: { format: 'text', flavor: 'native' },
         workspacePath: defaultWorkspace,
         ...(config.taskId ? { parentTaskId: config.taskId } : {}),
+        ...(parentSessionId ? { parentSessionId } : {}),
         ...(config.labels ? { labels: config.labels } : {}),
       }),
     });
@@ -263,7 +274,7 @@ async function main(): Promise<void> {
 
   // Create REST API callbacks
   const apiUrl = args.apiUrl ?? 'http://localhost:8374/api/v1';
-  const { createSession } = createRestApiCallbacks(apiUrl, workspace);
+  const { createSession } = createRestApiCallbacks(apiUrl, workspace, args.parentSessionId);
 
   // Run the loop
   const result = await runManagerAgentLoop({

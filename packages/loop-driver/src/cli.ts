@@ -69,6 +69,7 @@ program
   .option('--llm-base-url <url>', 'LLM provider base URL')
   .option('--llm-api-key <key>', 'LLM provider API key')
   .option('--llm-model <model>', 'LLM provider model override')
+  .option('--parent-session-id <id>', 'Parent session ID for event fan-out')
   .option('-v, --verbose', 'Enable verbose output')
   .action(async options => {
     try {
@@ -179,6 +180,7 @@ interface RunOptions {
   llmBaseUrl?: string;
   llmApiKey?: string;
   llmModel?: string;
+  parentSessionId?: string;
   verbose?: boolean;
 }
 
@@ -247,6 +249,7 @@ async function runCommand(options: RunOptions): Promise<void> {
     parallelReviews: options.parallelReviews ?? false,
     acpAgentCmd: options.acpAgentCmd,
     llmProvider,
+    parentSessionId: options.parentSessionId,
   };
 
   console.log('Loop Driver Configuration:');

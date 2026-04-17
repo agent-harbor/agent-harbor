@@ -240,6 +240,11 @@ export interface CreateTaskRequest {
    * Each entry is a workspace-relative file path (e.g., "specs/Public/Auth.md").
    */
   contextFiles?: string[];
+  /**
+   * Parent session ID for event fan-out. Child session events are
+   * automatically wrapped in SubAgent events and broadcast to the parent.
+   */
+  parentSessionId?: string;
 }
 
 /**

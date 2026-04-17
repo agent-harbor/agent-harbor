@@ -224,6 +224,11 @@ export const LoopConfigSchema = z.object({
       model: z.string().optional(),
     })
     .optional(),
+
+  /** Parent session ID for event fan-out. When set, all sub-sessions created
+   *  by the loop driver include this ID so the REST server routes child events
+   *  to the parent session. */
+  parentSessionId: z.string().optional(),
 });
 export type LoopConfig = z.infer<typeof LoopConfigSchema>;
 

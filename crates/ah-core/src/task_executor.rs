@@ -187,6 +187,11 @@ pub struct ExecutorConfig {
     /// the loop driver via `--startup-decision <path>`.
     pub startup_decision_json: Option<String>,
 
+    /// Parent session ID for event fan-out. When set, the loop driver / manager
+    /// harness passes this to all sub-session creation requests so child events
+    /// are automatically broadcast to the parent session.
+    pub parent_session_id: Option<String>,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -214,6 +219,7 @@ pub struct ExecutorConfigBuilder {
     acp_agent_cmd: Option<String>,
     skip_startup: bool,
     startup_decision_json: Option<String>,
+    parent_session_id: Option<String>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -301,6 +307,12 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set the parent session ID for event fan-out.
+    pub fn parent_session_id(mut self, id: String) -> Self {
+        self.parent_session_id = Some(id);
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -343,6 +355,7 @@ impl ExecutorConfigBuilder {
             acp_agent_cmd: self.acp_agent_cmd,
             skip_startup: self.skip_startup,
             startup_decision_json: self.startup_decision_json,
+            parent_session_id: self.parent_session_id,
             env_vars: self.env_vars,
         })
     }
@@ -801,6 +814,11 @@ impl TaskExecutor for AgentHarborExecutor {
             }
         }
 
+        // Add parent session ID for event fan-out
+        if let Some(ref parent_id) = config.parent_session_id {
+            cmd.arg("--parent-session-id").arg(parent_id);
+        }
+
         // Set working directory
         cmd.current_dir(&config.working_dir);
 
@@ -1015,6 +1033,11 @@ impl TaskExecutor for ManagerHarnessExecutor {
 
         // Add max turns (use default if not specified)
         // The CLI defaults to 50, so only pass if we want to override.
+
+        // Add parent session ID for event fan-out
+        if let Some(ref parent_id) = config.parent_session_id {
+            cmd.arg("--parent-session-id").arg(parent_id);
+        }
 
         // Set working directory
         cmd.current_dir(&config.working_dir);
