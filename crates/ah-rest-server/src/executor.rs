@@ -2986,6 +2986,18 @@ fn convert_core_event_to_api_event(
             payload.as_ref().map(|v| v.to_string()),
             ts.timestamp_millis() as u64,
         )),
+        // Convert ContextFiles events to REST API format.
+        CoreEvent::ContextFiles {
+            kind,
+            files_json,
+            total_count,
+            ts,
+        } => Some(SessionEvent::context_files(
+            kind.clone(),
+            files_json.clone(),
+            *total_count,
+            ts.timestamp_millis() as u64,
+        )),
         // Other core events are not relevant for command tracing or don't have
         // a direct REST API counterpart (e.g., SandboxCommandStarted/Completed
         // are handled through ToolUse/ToolResult events).

@@ -2117,7 +2117,8 @@ pub fn process_activity_event(
         }
         SessionEvent::SubAgent { .. }
         | SessionEvent::Delegation { .. }
-        | SessionEvent::Orchestration { .. } => {
+        | SessionEvent::Orchestration { .. }
+        | SessionEvent::ContextFiles { .. } => {
             // Harness events — TODO: render as activity rows in future milestone (M6)
         }
         SessionEvent::CommandStart {

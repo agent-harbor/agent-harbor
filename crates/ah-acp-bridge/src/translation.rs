@@ -182,6 +182,21 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                         ts: Utc::now(),
                     });
                 }
+                m if m.starts_with("harbor/context_files_") => {
+                    let kind_str = m.strip_prefix("harbor/context_files_").unwrap_or("snapshot");
+                    let files_json = params
+                        .get("files")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let total_count =
+                        params.get("totalCount").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    events.push(SessionEvent::ContextFiles {
+                        kind: kind_str.to_string(),
+                        files_json,
+                        total_count,
+                        ts: Utc::now(),
+                    });
+                }
                 _ => {}
             }
 

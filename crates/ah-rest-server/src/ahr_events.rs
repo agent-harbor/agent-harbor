@@ -213,6 +213,7 @@ fn session_event_kind_tag(event: &SessionEvent) -> u8 {
         SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
         SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
     }
 }
 

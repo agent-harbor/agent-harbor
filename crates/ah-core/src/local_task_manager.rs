@@ -2208,6 +2208,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LlmRequest(_) => {
                             "LlmRequest".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ContextFiles(_) => {
+                            "ContextFiles".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3446,7 +3449,7 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
-        ah_rest_api_contract::SessionEvent::LlmRequest(event) => Some(SessionEvent::LlmRequest {
+        ApiSessionEvent::LlmRequest(event) => Some(SessionEvent::LlmRequest {
             model: String::from_utf8_lossy(&event.model).to_string(),
             message_count: event.message_count,
             response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
@@ -3456,6 +3459,16 @@ fn convert_api_session_event(
             is_session_tied: event.is_session_tied,
             ts: datetime_ts,
         }),
+        ApiSessionEvent::ContextFiles(event) => {
+            let kind = String::from_utf8_lossy(&event.kind).to_string();
+            let files_json = String::from_utf8_lossy(&event.files).to_string();
+            Some(SessionEvent::ContextFiles {
+                kind,
+                files_json,
+                total_count: event.total_count,
+                ts: datetime_ts,
+            })
+        }
     }
 }
 

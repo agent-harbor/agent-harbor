@@ -98,6 +98,7 @@ export type {
   DelegationEvent,
   OrchestrationEvent,
   LlmRequestEvent,
+  ContextFilesEvent,
   OutputMetrics,
   PipelineStage,
   SessionEventHandler,
@@ -299,4 +300,5 @@ export {
   isDelegationEvent,
   isOrchestrationEvent,
   isLlmRequestEvent,
+  isContextFilesEvent,
 } from './types.js';

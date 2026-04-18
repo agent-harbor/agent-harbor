@@ -1298,6 +1298,16 @@ pub enum SessionEvent {
         is_create: bool,
         ts: DateTime<Utc>,
     },
+    /// Context files tracking event
+    ContextFiles {
+        /// "added", "removed", "snapshot"
+        kind: String,
+        /// JSON-encoded array of {path, contentHash, reason}
+        files_json: String,
+        /// Total count of files currently in context
+        total_count: u32,
+        ts: DateTime<Utc>,
+    },
     /// Agent message detected from PTY output
     ///
     /// This event is emitted when the AgentMessageDetector identifies an agent

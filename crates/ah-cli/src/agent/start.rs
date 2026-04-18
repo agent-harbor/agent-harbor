@@ -3263,7 +3263,8 @@ fn task_event_to_session_event(
         CoreSessionEvent::RawAcpMessage { .. } => None,
         CoreSessionEvent::SubAgent { .. }
         | CoreSessionEvent::Delegation { .. }
-        | CoreSessionEvent::Orchestration { .. } => None,
+        | CoreSessionEvent::Orchestration { .. }
+        | CoreSessionEvent::ContextFiles { .. } => None,
         CoreSessionEvent::WorkspacePrepared {
             working_dir,
             working_copy,

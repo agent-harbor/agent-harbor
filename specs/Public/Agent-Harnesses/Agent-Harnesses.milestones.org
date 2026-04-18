@@ -127,22 +127,22 @@
 
 ** M4: ContextFiles Event Type
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Add =ContextFiles= variant to Rust =SessionEvent= enum with kind (added/removed/snapshot)
-    - [ ] Add TypeScript =ContextFilesEvent= interface
-    - [ ] Update ACP bridge translation
-    - [ ] Add =emitContextFiles()= to =AcpServerEmitter=
-    - [ ] Update all exhaustive match sites
-    - [ ] Serialization round-trip tests
+    - [X] Add =ContextFiles= variant to Rust =SessionEvent= enum with kind (added/removed/snapshot)
+    - [X] Add TypeScript =ContextFilesEvent= interface
+    - [X] Update ACP bridge translation
+    - [X] Add =emitContextFiles()= to =AcpServerEmitter=
+    - [X] Update all exhaustive match sites
+    - [X] Serialization round-trip tests
 
 *** Verification
     - test_name: test_context_files_event_roundtrip
       description: Serialize and deserialize ContextFilesEvent through JSON
-      status: pending
+      status: passed
 
 *** Implementation Details
 *** Key Source Files

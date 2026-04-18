@@ -107,6 +107,22 @@ class AcpServerEmitter {
     });
   }
 
+  /** Emit a context files tracking event */
+  emitContextFiles(
+    kind: string,
+    files: Array<{ path: string; contentHash: string; reason: string }>,
+    totalCount: number,
+  ): void {
+    this.emit('session/update', {
+      sessionId: this.sessionId,
+      update: {
+        sessionUpdate: 'custom',
+        customType: `harbor/context_files_${kind}`,
+        payload: { files, totalCount },
+      },
+    });
+  }
+
   /** Emit a raw JSON-RPC notification */
   private emit(method: string, params: unknown): void {
     const notification = {

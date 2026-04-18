@@ -273,7 +273,8 @@ fn classify(event: &SessionEvent) -> (u64, bool) {
         | SessionEvent::Workspace(_)
         | SessionEvent::SubAgent(_)
         | SessionEvent::Delegation(_)
-        | SessionEvent::Orchestration(_) => (0, true),
+        | SessionEvent::Orchestration(_)
+        | SessionEvent::ContextFiles(_) => (0, true),
     }
 }
 

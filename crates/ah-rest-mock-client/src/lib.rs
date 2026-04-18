@@ -525,6 +525,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::Delegation { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::Orchestration { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::LlmRequest { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::ContextFiles { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -930,6 +931,17 @@ impl ah_core::RestApiClient for MockRestClient {
                                 is_session_tied,
                                 timestamp,
                             },
+                        ),
+                        ah_core::SessionEvent::ContextFiles {
+                            kind,
+                            files_json,
+                            total_count,
+                            ..
+                        } => ah_rest_api_contract::SessionEvent::context_files(
+                            kind,
+                            files_json,
+                            total_count,
+                            timestamp,
                         ),
                     };
 

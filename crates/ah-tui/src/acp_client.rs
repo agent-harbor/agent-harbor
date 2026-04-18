@@ -367,6 +367,9 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             kind,
             description.as_deref().unwrap_or("")
         )),
+        CoreSessionEvent::ContextFiles {
+            kind, total_count, ..
+        } => Some(format!("[context] {}: {} files", kind, total_count)),
         CoreSessionEvent::CommandStart {
             executable,
             args,
@@ -912,7 +915,8 @@ fn task_event_to_activity_row(
         | CoreSessionEvent::WorkspacePrepared { .. }
         | CoreSessionEvent::SubAgent { .. }
         | CoreSessionEvent::Delegation { .. }
-        | CoreSessionEvent::Orchestration { .. } => None,
+        | CoreSessionEvent::Orchestration { .. }
+        | CoreSessionEvent::ContextFiles { .. } => None,
         // Fine-grained command trace events are mapped to activity rows
         CoreSessionEvent::CommandStart {
             execution_id,
@@ -1082,7 +1086,8 @@ fn task_event_to_session_event(
         // Harness events are handled by the REST API conversion in executor.rs
         CoreSessionEvent::SubAgent { .. }
         | CoreSessionEvent::Delegation { .. }
-        | CoreSessionEvent::Orchestration { .. } => None,
+        | CoreSessionEvent::Orchestration { .. }
+        | CoreSessionEvent::ContextFiles { .. } => None,
         // Fine-grained command trace events are not mapped to REST SessionEvents
         // They are internal events for local display only
         CoreSessionEvent::CommandStart { .. }

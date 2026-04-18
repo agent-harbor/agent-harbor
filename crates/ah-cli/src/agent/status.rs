@@ -393,6 +393,14 @@ impl AgentStatusArgs {
                     e.has_tool_calls
                 );
             }
+            SessionEvent::ContextFiles(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let kind = String::from_utf8_lossy(&e.kind);
+                println!(
+                    "[{}] CONTEXT_FILES {}: {} files",
+                    timestamp, kind, e.total_count
+                );
+            }
         }
     }
 }

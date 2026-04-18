@@ -438,6 +438,16 @@ where
                 is_session_tied: event.is_session_tied,
                 ts: datetime_ts,
             },
+            ah_rest_api_contract::SessionEvent::ContextFiles(event) => {
+                let kind = String::from_utf8_lossy(&event.kind).to_string();
+                let files_json = String::from_utf8_lossy(&event.files).to_string();
+                SessionEvent::ContextFiles {
+                    kind,
+                    files_json,
+                    total_count: event.total_count,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }

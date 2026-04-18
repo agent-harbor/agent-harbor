@@ -108,6 +108,11 @@ pub fn session_event_to_notification(
             evt.output_tokens,
             evt.is_session_tied,
         )),
+        ApiSessionEvent::ContextFiles(evt) => agent_chunk(&format!(
+            "[context] {}: {} files",
+            bytes_to_string(&evt.kind),
+            evt.total_count
+        )),
     };
 
     SessionNotification {
@@ -356,6 +361,20 @@ pub fn task_event_to_notification(
                 "type": "orchestration",
                 "kind": kind.to_string(),
                 "description": description,
+            }),
+        ),
+        CoreSessionEvent::ContextFiles {
+            kind,
+            total_count,
+            files_json,
+            ..
+        } => (
+            agent_chunk(&format!("[context] {}: {} files", kind, total_count)),
+            json!({
+                "type": "context_files",
+                "kind": kind,
+                "filesJson": files_json,
+                "totalCount": total_count,
             }),
         ),
         CoreSessionEvent::RawAcpMessage {
@@ -987,6 +1006,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "inputTokens": evt.input_tokens,
             "outputTokens": evt.output_tokens,
             "isSessionTied": evt.is_session_tied,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ContextFiles(evt) => json!({
+            "type": "context_files",
+            "kind": bytes_to_string(&evt.kind),
+            "files": bytes_to_string(&evt.files),
+            "totalCount": evt.total_count,
             "timestamp": evt.timestamp,
         }),
     }

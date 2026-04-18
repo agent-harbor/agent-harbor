@@ -1445,6 +1445,24 @@ pub struct SessionLlmRequestEvent {
     pub timestamp: u64,
 }
 
+/// Context files tracking event — reports which files are in the agent's context.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContextFilesEvent {
+    /// Event kind: "added" (new files), "removed" (dropped), "snapshot" (full list)
+    pub kind: Vec<u8>,
+    /// Files affected by this event (JSON-encoded array of {path, contentHash, reason})
+    pub files: Vec<u8>,
+    /// Total count of files currently in context
+    #[serde(rename = "totalCount")]
+    pub total_count: u32,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
+
 /// Manager orchestration event
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -1507,6 +1525,8 @@ pub enum SessionEvent {
     Orchestration(SessionOrchestrationEvent),
     /// LLM API request/response captured by the tracking proxy
     LlmRequest(SessionLlmRequestEvent),
+    /// Context files tracking event (which files are in the agent's context)
+    ContextFiles(SessionContextFilesEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -1544,6 +1564,7 @@ impl SessionEvent {
             SessionEvent::Delegation(event) => event.timestamp,
             SessionEvent::Orchestration(event) => event.timestamp,
             SessionEvent::LlmRequest(event) => event.timestamp,
+            SessionEvent::ContextFiles(event) => event.timestamp,
         }
     }
 
@@ -1863,6 +1884,21 @@ impl SessionEvent {
             target_session_id: target_session_id.map(|s| s.into_bytes()),
             description: description.map(|s| s.into_bytes()),
             payload: payload.map(|s| s.into_bytes()),
+            timestamp,
+        })
+    }
+
+    /// Create a context files tracking event.
+    pub fn context_files(
+        kind: String,
+        files_json: String,
+        total_count: u32,
+        timestamp: u64,
+    ) -> Self {
+        Self::ContextFiles(SessionContextFilesEvent {
+            kind: kind.into_bytes(),
+            files: files_json.into_bytes(),
+            total_count,
             timestamp,
         })
     }
@@ -3830,6 +3866,29 @@ mod tests {
             Some("orchestration")
         );
         assert_eq!(event.timestamp(), 1700000000002);
+    }
+
+    /// Round-trip test for ContextFiles event: serialize to JSON and deserialize back.
+    #[test]
+    fn context_files_event_roundtrip() {
+        let event = SessionEvent::context_files(
+            "added".to_string(),
+            r#"[{"path":"src/main.rs","contentHash":"abc123","reason":"tool_read"}]"#.to_string(),
+            5,
+            1700000000004,
+        );
+
+        let json = serde_json::to_string(&event).expect("serialize");
+        let deserialized: SessionEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(event, deserialized);
+
+        let value: serde_json::Value = serde_json::from_str(&json).expect("parse JSON");
+        assert_eq!(
+            value.get("type").and_then(|v| v.as_str()),
+            Some("context_files")
+        );
+        assert_eq!(value.get("totalCount").and_then(|v| v.as_u64()), Some(5));
+        assert_eq!(event.timestamp(), 1700000000004);
     }
 
     /// Verify SubAgent event with minimal inner event round-trips.

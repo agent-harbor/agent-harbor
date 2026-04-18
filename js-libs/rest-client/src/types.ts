@@ -758,6 +758,16 @@ export interface LlmRequestEvent {
   timestamp: number;
 }
 
+/** Context files tracking event — reports which files are in the agent's context */
+export interface ContextFilesEvent {
+  type: 'context_files';
+  kind: 'added' | 'removed' | 'snapshot';
+  files: Array<{ path: string; contentHash: string; reason: string }>;
+  totalCount: number;
+  timestamp: number;
+}
+
+
 /**
  * Discriminated union for all session event types.
  *
@@ -781,7 +791,8 @@ export type SessionEvent =
   | SubAgentEvent
   | DelegationEvent
   | OrchestrationEvent
-  | LlmRequestEvent;
+  | LlmRequestEvent
+  | ContextFilesEvent;
 
 /**
  * Event indicating a session status change.
@@ -1151,6 +1162,13 @@ export const isOrchestrationEvent = (e: SessionEvent): e is OrchestrationEvent =
  */
 export const isLlmRequestEvent = (e: SessionEvent): e is LlmRequestEvent =>
   e.type === 'llm_request';
+
+/**
+ * Type guard for ContextFilesEvent.
+ */
+export const isContextFilesEvent = (e: SessionEvent): e is ContextFilesEvent =>
+  e.type === 'context_files';
+
 
 // =============================================================================
 // Log Types
