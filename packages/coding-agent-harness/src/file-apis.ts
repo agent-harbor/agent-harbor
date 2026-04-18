@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Shared file APIs — enriched file reads with AGENTS.md policy injection
- * and @ah-guides frontmatter resolution.
+ * and @dev-guide frontmatter resolution.
  *
  * When reading a file, this module automatically discovers AGENTS.md
  * policy files in parent directories and referenced guides from the
@@ -43,7 +43,7 @@ function escapeXmlAttr(s: string): string {
  *
  * When reading a file:
  * 1. Discovers AGENTS.md files in parent directories
- * 2. Parses @ah-guides references from the file's header comment
+ * 2. Parses @dev-guide references from the file's header comment
  * 3. Loads referenced guides
  * 4. Wraps everything in <file-contents> XML tags
  * 5. Deduplicates files already in context
@@ -73,7 +73,7 @@ export async function enrichedRead(filePath: string, config: FileApisConfig): Pr
     }
   }
 
-  // 2. Parse @ah-dev-guide and @ah-spec from the file's header comment
+  // 2. Parse @dev-guide and @spec from the file's header comment
   const refs = extractGuideReferences(content, filePath);
 
   for (const guideRef of refs.devGuides) {

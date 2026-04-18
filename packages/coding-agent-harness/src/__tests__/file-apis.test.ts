@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Integration tests for enrichedRead() — AGENTS.md injection,
- * @ah-dev-guide / @ah-spec resolution, and context tracker deduplication.
+ * @dev-guide / @spec resolution, and context tracker deduplication.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -75,12 +75,12 @@ describe('enrichedRead', () => {
     expect(result).toContain('path="src/index.ts"');
   });
 
-  it('resolves @ah-dev-guide references and includes guide content', async () => {
+  it('resolves @dev-guide references and includes guide content', async () => {
     const guidesDir = path.join(tmpDir, '.ah-guides');
     await fs.mkdir(guidesDir);
     await fs.writeFile(path.join(guidesDir, 'style.md'), '# Style Guide\nUse 2-space indent.');
 
-    const sourceContent = `/**\n * @ah-dev-guide .ah-guides/style.md\n */\nexport function foo() {}`;
+    const sourceContent = `/**\n * @dev-guide .ah-guides/style.md\n */\nexport function foo() {}`;
     await fs.writeFile(path.join(tmpDir, 'foo.ts'), sourceContent);
 
     const result = await enrichedRead(path.join(tmpDir, 'foo.ts'), makeConfig());
@@ -91,12 +91,12 @@ describe('enrichedRead', () => {
     expect(result).toContain('path="foo.ts"');
   });
 
-  it('resolves @ah-spec references and includes spec content', async () => {
+  it('resolves @spec references and includes spec content', async () => {
     const specsDir = path.join(tmpDir, 'specs');
     await fs.mkdir(specsDir);
     await fs.writeFile(path.join(specsDir, 'api.md'), '# API Spec\nUse REST conventions.');
 
-    const sourceContent = `/**\n * @ah-spec specs/api.md\n */\nexport function bar() {}`;
+    const sourceContent = `/**\n * @spec specs/api.md\n */\nexport function bar() {}`;
     await fs.writeFile(path.join(tmpDir, 'bar.ts'), sourceContent);
 
     const result = await enrichedRead(path.join(tmpDir, 'bar.ts'), makeConfig());
@@ -113,7 +113,7 @@ describe('enrichedRead', () => {
     await fs.writeFile(path.join(guidesDir, 'testing.md'), '# Testing Guide');
     await fs.writeFile(path.join(tmpDir, 'AGENTS.md'), '# Policy');
 
-    const sourceContent = `/**\n * @ah-dev-guide .ah-guides/testing.md\n */\nexport const t = 1;`;
+    const sourceContent = `/**\n * @dev-guide .ah-guides/testing.md\n */\nexport const t = 1;`;
     await fs.writeFile(path.join(tmpDir, 'src.ts'), sourceContent);
 
     await enrichedRead(path.join(tmpDir, 'src.ts'), makeConfig());
@@ -155,8 +155,8 @@ describe('enrichedRead', () => {
     await fs.mkdir(guidesDir);
     await fs.writeFile(path.join(guidesDir, 'shared.md'), '# Shared Guide');
 
-    const src1 = `/**\n * @ah-dev-guide .ah-guides/shared.md\n */\nexport const a = 1;`;
-    const src2 = `/**\n * @ah-dev-guide .ah-guides/shared.md\n */\nexport const b = 2;`;
+    const src1 = `/**\n * @dev-guide .ah-guides/shared.md\n */\nexport const a = 1;`;
+    const src2 = `/**\n * @dev-guide .ah-guides/shared.md\n */\nexport const b = 2;`;
     await fs.writeFile(path.join(tmpDir, 'a.ts'), src1);
     await fs.writeFile(path.join(tmpDir, 'b.ts'), src2);
 

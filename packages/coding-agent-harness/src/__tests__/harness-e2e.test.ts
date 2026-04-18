@@ -26,7 +26,7 @@ beforeEach(async () => {
   //   AGENTS.md
   //   src/
   //     AGENTS.md
-  //     main.ts  (with @ah-dev-guide reference)
+  //     main.ts  (with @dev-guide reference)
   //   specs/
   //     Guide.md
 
@@ -41,7 +41,7 @@ beforeEach(async () => {
   await fs.writeFile(path.join(tmpDir, 'specs', 'Guide.md'), '# Auth Guide\nUse JWT tokens');
   await fs.writeFile(
     path.join(tmpDir, 'src', 'main.ts'),
-    '/**\n * @ah-dev-guide specs/Guide.md\n */\nexport function main() { return 42; }',
+    '/**\n * @dev-guide specs/Guide.md\n */\nexport function main() { return 42; }',
   );
 });
 
@@ -69,7 +69,7 @@ describe('HarnessImpl E2E - enriched file reading', () => {
     expect(result).toContain('Root policies');
     expect(result).toContain('Src policies');
 
-    // Should contain the guide referenced via @ah-guides
+    // Should contain the guide referenced via @dev-guide
     expect(result).toContain('Guide.md');
     expect(result).toContain('Auth Guide');
     expect(result).toContain('JWT tokens');

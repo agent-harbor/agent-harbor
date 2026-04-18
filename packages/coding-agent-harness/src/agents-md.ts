@@ -2,7 +2,7 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * AGENTS.md discovery and @ah-guides frontmatter parsing.
+ * AGENTS.md discovery and @dev-guide frontmatter parsing.
  *
  * Walks parent directories to find AGENTS.md policy files and extracts
  * guide references from source file header comments.
@@ -50,7 +50,7 @@ export interface FileReferences {
 }
 
 /**
- * Extract @ah-dev-guide and @ah-spec references from a source file's header comment.
+ * Extract @dev-guide and @spec references from a source file's header comment.
  * Supports all major programming languages' block comment syntax.
  */
 export function extractGuideReferences(fileContent: string, filePath: string): FileReferences {
@@ -129,11 +129,11 @@ export function extractGuideReferences(fileContent: string, filePath: string): F
     if (match) headerComment = match[1]?.replace(/;+\s?/g, '') ?? '';
   }
 
-  // Extract @ah-dev-guide and @ah-spec references
+  // Extract @dev-guide and @spec references
   const devGuides: string[] = [];
   const specs: string[] = [];
 
-  const devGuidePattern = /@ah-dev-guide\s+(.+)/g;
+  const devGuidePattern = /@dev-guide\s+(.+)/g;
   let m;
   while ((m = devGuidePattern.exec(headerComment)) !== null) {
     const refs = (m[1] ?? '')
@@ -143,7 +143,7 @@ export function extractGuideReferences(fileContent: string, filePath: string): F
     devGuides.push(...refs);
   }
 
-  const specPattern = /@ah-spec\s+(.+)/g;
+  const specPattern = /@spec\s+(.+)/g;
   while ((m = specPattern.exec(headerComment)) !== null) {
     const refs = (m[1] ?? '')
       .split(',')
