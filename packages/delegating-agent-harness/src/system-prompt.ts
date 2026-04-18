@@ -118,6 +118,18 @@ interface DelegatingHarness {
 
 declare const d: DelegatingHarness;`;
 
+const FILE_API_DECLARATION = `\
+
+// Optional file APIs (available when includeFileApis is enabled)
+interface DelegatingHarness {
+  /** Read a file with AGENTS.md context enrichment. */
+  read(path: string, opts?: CommonOpts): Promise<string>;
+  /** Write text to a file (creates parent directories as needed). */
+  write(path: string, text: string, opts?: { append?: boolean; timeoutMs?: number }): Promise<void>;
+  /** List directory contents. */
+  ls(path?: string, opts?: { recursive?: boolean; timeoutMs?: number }): Promise<string[]>;
+}`;
+
 // =============================================================================
 // Prompt Construction
 // =============================================================================
@@ -135,6 +147,8 @@ export interface DelegatingPromptOptions {
   previousResult?: string | undefined;
   /** Turn number (1-based). */
   turnNumber?: number;
+  /** When true, include file API type declarations in the system prompt. */
+  includeFileApis?: boolean | undefined;
 }
 
 /**
@@ -167,7 +181,7 @@ Execution contract:
   // 2. Harness API declaration
   parts.push(`Delegating Harness API:
 
-${HARNESS_API_DECLARATION}`);
+${HARNESS_API_DECLARATION}${opts.includeFileApis ? FILE_API_DECLARATION : ''}`);
 
   // 3. Task
   parts.push(`Task:

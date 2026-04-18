@@ -19,8 +19,10 @@ import type {
   DoneResult,
   AskSpec,
   CommonOpts,
+  WriteOpts,
+  LsOpts,
 } from '@agent-harbor/coding-agent-harness';
-export type { Json, Status, DoneResult, AskSpec, CommonOpts };
+export type { Json, Status, DoneResult, AskSpec, CommonOpts, WriteOpts, LsOpts };
 
 // =============================================================================
 // Task Configuration
@@ -179,6 +181,11 @@ export interface ManagerHarness {
   // Communication
   say(text: string, opts?: CommonOpts): Promise<void>;
   ask(spec: AskSpec, opts?: CommonOpts): Promise<string | boolean | string[]>;
+
+  // Optional file APIs (available when includeFileApis is true)
+  read?(path: string, opts?: CommonOpts): Promise<string>;
+  write?(path: string, text: string, opts?: WriteOpts): Promise<void>;
+  ls?(path?: string, opts?: LsOpts): Promise<string[]>;
 
   // Completion
   done(result: DoneResult): void;

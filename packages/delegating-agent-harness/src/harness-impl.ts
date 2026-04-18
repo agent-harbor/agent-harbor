@@ -10,13 +10,22 @@
  * provide the actual REST/SSE integration.
  */
 
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+
+import {
+  enrichedRead,
+  ContextTracker,
+  type FileApisConfig,
+} from '@agent-harbor/coding-agent-harness';
 
 import type {
   Json,
   DoneResult,
   AskSpec,
   CommonOpts,
+  WriteOpts,
+  LsOpts,
   SubAgentConfig,
   SubAgentHandle,
   SubAgentResult,
@@ -51,6 +60,10 @@ export interface DelegatingHarnessImplConfig {
   cancelSession: CancelSessionFn;
   onSay: SayCallback;
   onAsk: AskCallback;
+  /** When true, add read/write/ls file APIs with AGENTS.md enrichment. */
+  includeFileApis?: boolean | undefined;
+  /** Allowed directory roots for file operations (defaults to [root]). */
+  allowedRoots?: string[] | undefined;
 }
 
 // =============================================================================
@@ -83,6 +96,10 @@ interface TrackedAgent {
 const DEFAULT_WAIT_TIMEOUT_MS = 600_000;
 /** Maximum timeout for waits (30 minutes). */
 const MAX_WAIT_TIMEOUT_MS = 1_800_000;
+/** Default timeout for file operations (30 seconds). */
+const DEFAULT_OP_TIMEOUT_MS = 30_000;
+/** Maximum timeout for file operations (5 minutes). */
+const MAX_OP_TIMEOUT_MS = 300_000;
 
 // =============================================================================
 // DelegatingHarnessImpl
@@ -106,6 +123,11 @@ export class DelegatingHarnessImpl implements DelegatingHarness {
   private readonly _onSay: SayCallback;
   private readonly _onAsk: AskCallback;
 
+  /** File API support (when includeFileApis is true). */
+  private readonly _fileApisEnabled: boolean;
+  private readonly _allowedRoots: string[];
+  private readonly _contextTracker: ContextTracker | undefined;
+
   constructor(config: DelegatingHarnessImplConfig) {
     this.task = config.task;
     this.root = path.resolve(config.root);
@@ -115,6 +137,15 @@ export class DelegatingHarnessImpl implements DelegatingHarness {
     this._cancelSession = config.cancelSession;
     this._onSay = config.onSay;
     this._onAsk = config.onAsk;
+    this._fileApisEnabled = config.includeFileApis ?? false;
+    this._allowedRoots = config.allowedRoots ?? [this.root];
+
+    if (this._fileApisEnabled) {
+      this._contextTracker = new ContextTracker();
+      this.read = this._readImpl.bind(this);
+      this.write = this._writeImpl.bind(this);
+      this.ls = this._lsImpl.bind(this);
+    }
   }
 
   /** Whether d.done() has been called. */
@@ -285,6 +316,101 @@ export class DelegatingHarnessImpl implements DelegatingHarness {
 
     // Notify waiters
     this.notifyWaiters(agent);
+  }
+
+  // ===========================================================================
+  // d.read(), d.write(), d.ls() — optional file APIs
+  // ===========================================================================
+
+  /** Optional file read — assigned in constructor when includeFileApis is true. */
+  read?: (p: string, opts?: CommonOpts) => Promise<string>;
+  /** Optional file write — assigned in constructor when includeFileApis is true. */
+  write?: (p: string, text: string, opts?: WriteOpts) => Promise<void>;
+  /** Optional directory list — assigned in constructor when includeFileApis is true. */
+  ls?: (p?: string, opts?: LsOpts) => Promise<string[]>;
+
+  /** The context tracker for inspecting files in the agent's context. */
+  get contextTracker(): ContextTracker | undefined {
+    return this._contextTracker;
+  }
+
+  private _resolvePath(p: string): string {
+    const resolved = path.resolve(this.root, p);
+    const isAllowed = this._allowedRoots.some(
+      root => resolved === root || resolved.startsWith(root + path.sep),
+    );
+    if (!isAllowed) {
+      throw new Error(
+        `Path access denied: ${p} resolves to ${resolved} which is outside allowed roots`,
+      );
+    }
+    return resolved;
+  }
+
+  private _getFileTimeout(opts: CommonOpts | undefined, defaultMs: number): number {
+    const requested = opts?.timeoutMs ?? defaultMs;
+    return Math.min(requested, MAX_OP_TIMEOUT_MS);
+  }
+
+  private async _withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    });
+    try {
+      return await Promise.race([promise, timeoutPromise]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private async _readImpl(p: string, opts?: CommonOpts): Promise<string> {
+    const timeoutMs = this._getFileTimeout(opts, DEFAULT_OP_TIMEOUT_MS);
+    const fileApisConfig: FileApisConfig = {
+      workspaceRoot: this.root,
+      allowedRoots: this._allowedRoots,
+      contextTracker: this._contextTracker!,
+    };
+    return this._withTimeout(enrichedRead(p, fileApisConfig), timeoutMs, `read(${p})`);
+  }
+
+  private async _writeImpl(p: string, text: string, opts?: WriteOpts): Promise<void> {
+    const resolved = this._resolvePath(p);
+    const timeoutMs = this._getFileTimeout(opts, DEFAULT_OP_TIMEOUT_MS);
+    await fs.mkdir(path.dirname(resolved), { recursive: true });
+    const flag = opts?.append ? 'a' : 'w';
+    return this._withTimeout(fs.writeFile(resolved, text, { flag }), timeoutMs, `write(${p})`);
+  }
+
+  private async _lsImpl(p?: string, opts?: LsOpts): Promise<string[]> {
+    const resolved = this._resolvePath(p ?? '.');
+    const timeoutMs = this._getFileTimeout(opts, DEFAULT_OP_TIMEOUT_MS);
+    return this._withTimeout(
+      (async () => {
+        if (opts?.recursive) {
+          const entries: string[] = [];
+          const walk = async (dir: string, prefix: string) => {
+            const items = await fs.readdir(dir, { withFileTypes: true });
+            for (const item of items) {
+              const rel = prefix ? `${prefix}/${item.name}` : item.name;
+              entries.push(rel);
+              if (item.isDirectory()) {
+                await walk(path.join(dir, item.name), rel);
+              }
+            }
+          };
+          await walk(resolved, '');
+          return entries;
+        } else {
+          return fs.readdir(resolved);
+        }
+      })(),
+      timeoutMs,
+      `ls(${p ?? '.'})`,
+    );
   }
 
   // ===========================================================================
