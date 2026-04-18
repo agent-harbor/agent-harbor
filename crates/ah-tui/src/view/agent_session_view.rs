@@ -1282,6 +1282,162 @@ fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewMode
     frame.render_widget(footer, area);
 }
 
+/// Render the context files sidebar.
+///
+/// Groups files by reason (agents_md, referenced_guide, requested) and
+/// displays them in a bordered panel with a header showing the file count.
+fn render_context_sidebar(
+    frame: &mut Frame,
+    area: Rect,
+    vm: &AgentSessionViewModel,
+    theme: &Theme,
+) {
+    // Clear and draw background
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height == 0 || inner.width < 4 {
+        return;
+    }
+
+    let files = vm.context_files();
+    let file_count = files.len();
+
+    // Header line
+    let header_text = format!(" Context Files ({})", file_count);
+    let header = Paragraph::new(Line::from(vec![Span::styled(
+        header_text,
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+    )]))
+    .style(Style::default().bg(theme.surface));
+    let header_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: 1,
+    };
+    frame.render_widget(header, header_area);
+
+    if inner.height < 3 {
+        return;
+    }
+
+    // Token usage line
+    let tokens_used = vm.context_tokens_used();
+    let tokens_total = vm.context_tokens_total();
+    let token_line = if tokens_total > 0 {
+        format!(
+            " Tokens: {}/{}",
+            format_token_count(tokens_used),
+            format_token_count(tokens_total)
+        )
+    } else {
+        let pct = vm.context_percent();
+        format!(" Context usage: {pct}%")
+    };
+    let token_para = Paragraph::new(Line::from(vec![Span::styled(
+        token_line,
+        Style::default().fg(theme.muted),
+    )]))
+    .style(Style::default().bg(theme.surface));
+    let token_area = Rect {
+        x: inner.x,
+        y: inner.y + 1,
+        width: inner.width,
+        height: 1,
+    };
+    frame.render_widget(token_para, token_area);
+
+    // File list area starts after header + token line + separator
+    let list_y = inner.y + 3;
+    let list_height = inner.height.saturating_sub(3);
+    if list_height == 0 {
+        return;
+    }
+
+    // Separator line
+    let sep_area = Rect {
+        x: inner.x,
+        y: inner.y + 2,
+        width: inner.width,
+        height: 1,
+    };
+    let sep = Paragraph::new(Line::from(Span::styled(
+        "\u{2500}".repeat(inner.width as usize),
+        Style::default().fg(theme.border),
+    )))
+    .style(Style::default().bg(theme.surface));
+    frame.render_widget(sep, sep_area);
+
+    // Group files by reason
+    let mut agents_md: Vec<&str> = Vec::new();
+    let mut guides: Vec<&str> = Vec::new();
+    let mut requested: Vec<&str> = Vec::new();
+    for f in files {
+        match f.reason.as_str() {
+            "agents_md" => agents_md.push(&f.path),
+            "referenced_guide" => guides.push(&f.path),
+            _ => requested.push(&f.path),
+        }
+    }
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let groups: &[(&str, &[&str])] = &[
+        ("Agent Instructions", &agents_md),
+        ("Referenced Guides", &guides),
+        ("Requested Files", &requested),
+    ];
+    for (label, paths) in groups {
+        if paths.is_empty() {
+            continue;
+        }
+        // Group header
+        lines.push(Line::from(Span::styled(
+            format!(" {label}:"),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+        for path in *paths {
+            let display = if path.len() > (inner.width as usize).saturating_sub(4) {
+                let truncated =
+                    &path[path.len().saturating_sub((inner.width as usize).saturating_sub(7))..];
+                format!("   ...{truncated}")
+            } else {
+                format!("   {path}")
+            };
+            lines.push(Line::from(Span::styled(
+                display,
+                Style::default().fg(theme.muted),
+            )));
+        }
+        lines.push(Line::from("")); // blank separator between groups
+    }
+
+    let list_area = Rect {
+        x: inner.x,
+        y: list_y,
+        width: inner.width,
+        height: list_height,
+    };
+    let list = Paragraph::new(lines).style(Style::default().bg(theme.surface));
+    frame.render_widget(list, list_area);
+}
+
+/// Format a token count for display (e.g., 125000 -> "125k")
+fn format_token_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.0}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
 #[allow(clippy::needless_option_as_deref)]
 pub fn render_agent_session(
     frame: &mut Frame,
@@ -1556,9 +1712,15 @@ pub fn render_agent_session(
         render_search_footer(frame, footer_area, vm, theme);
     } else {
         let footer_width = footer_area.width as usize;
-        let left_text = "F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork";
+        let left_text =
+            "F1 Dashboard   F2 Context   Alt+\u{2191}\u{2193} Select   Ctrl+\u{2191}\u{2193} Fork";
         let context_pct = vm.context_percent();
-        let right_text = format!("Target: main   Context: {context_pct}%");
+        let file_count = vm.context_file_count();
+        let right_text = if vm.context_sidebar_visible() || file_count == 0 {
+            format!("Target: main   Context: {context_pct}%")
+        } else {
+            format!("Target: main   Context: {context_pct}% | \u{1F4C4} {file_count}")
+        };
         let left_width = width_of(left_text);
         let right_width = width_of(&right_text);
         let spacer = footer_width.saturating_sub(left_width + right_width + 1);
@@ -1574,6 +1736,18 @@ pub fn render_agent_session(
         ]);
         let footer = Paragraph::new(line).style(Style::default().bg(theme.bg));
         frame.render_widget(footer, footer_area);
+    }
+
+    // Context files sidebar (rendered as an overlay on the right side)
+    if vm.context_sidebar_visible() {
+        let sidebar_width = (area.width * 30 / 100).max(20).min(area.width.saturating_sub(40));
+        let sidebar_area = Rect {
+            x: area.x + area.width.saturating_sub(sidebar_width),
+            y: area.y,
+            width: sidebar_width,
+            height: area.height.saturating_sub(1), // leave room for footer
+        };
+        render_context_sidebar(frame, sidebar_area, vm, theme);
     }
 
     // Output modal overlay (dim background + centered panel)

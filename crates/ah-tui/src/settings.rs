@@ -184,6 +184,10 @@ pub enum KeyboardOperation {
     /// Open the global branch switcher modal (Ctrl+B)
     OpenBranchSwitcher,
 
+    // Context Sidebar
+    /// Toggle the context files sidebar in the agent session view (F2)
+    ToggleContextSidebar,
+
     // AH Multiplexer - Pane Operations
     MuxSplitHorizontal,
     MuxSplitVertical,
@@ -304,6 +308,7 @@ impl KeyboardOperation {
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
+            KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
             KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
@@ -417,6 +422,7 @@ impl KeyboardOperation {
             KeyboardOperation::FocusDashboard => "Dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
+            KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
             KeyboardOperation::MuxSplitVertical => "Split pane vertically",
@@ -888,6 +894,8 @@ pub struct KeymapConfig {
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
     /// Open the global branch switcher modal (Ctrl+Shift+B)
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
+    // Context Sidebar
+    pub toggle_context_sidebar: Option<Vec<KeyMatcher>>,
     // AH Multiplexer - Pane Operations
     pub mux_split_horizontal: Option<Vec<KeyMatcher>>,
     pub mux_split_vertical: Option<Vec<KeyMatcher>>,
@@ -1300,6 +1308,10 @@ impl KeymapConfig {
                 KeyboardOperation::FocusDashboard,
                 vec!["F1".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::ToggleContextSidebar,
+                vec!["F2".to_string()],
+            ),
             // Session Viewer Task Entry
             KeyboardOperationDefinition::new(
                 KeyboardOperation::MoveToNextSnapshot,
@@ -1496,6 +1508,7 @@ impl KeymapConfig {
             KeyboardOperation::NavigateRight => &self.navigate_right,
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
+            KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => &self.mux_split_horizontal,
             KeyboardOperation::MuxSplitVertical => &self.mux_split_vertical,
@@ -1711,6 +1724,9 @@ impl KeymapConfig {
             KeyboardOperation::OpenBranchSwitcher => {
                 self.open_branch_switcher.clone().unwrap_or_default()
             }
+            KeyboardOperation::ToggleContextSidebar => {
+                self.toggle_context_sidebar.clone().unwrap_or_default()
+            }
             // AH Multiplexer - Pane Operations
             KeyboardOperation::MuxSplitHorizontal => {
                 self.mux_split_horizontal.clone().unwrap_or_default()
@@ -1866,6 +1882,7 @@ impl Default for KeymapConfig {
             focus_dashboard: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
+            toggle_context_sidebar: None,
             // AH Multiplexer - Pane Operations
             mux_split_horizontal: None,
             mux_split_vertical: None,
@@ -2079,6 +2096,9 @@ impl Default for KeymapConfig {
                     }
                     KeyboardOperation::OpenBranchSwitcher => {
                         config.open_branch_switcher = Some(matchers)
+                    }
+                    KeyboardOperation::ToggleContextSidebar => {
+                        config.toggle_context_sidebar = Some(matchers)
                     }
                     // AH Multiplexer - Pane Operations
                     KeyboardOperation::MuxSplitHorizontal => {

@@ -15,6 +15,13 @@ use crate::view_model::input::{InputState, minor_modes};
 use crate::view_model::task_execution::{AgentActivityRow, process_activity_event};
 use ah_core::SessionEvent;
 
+/// Information about a single file in the agent's context.
+#[derive(Debug, Clone)]
+pub struct ContextFileInfo {
+    pub path: String,
+    pub reason: String, // "requested", "agents_md", "referenced_guide"
+}
+
 /// Messages emitted by the Agent Activity view model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentSessionMsg {
@@ -109,6 +116,14 @@ pub struct AgentSessionViewModel {
     /// "docked" and is rendered in a fixed position immediately above the
     /// Instructions Card. The user can "undock" to return to normal view.
     is_hero_docked: bool,
+    /// Whether the context files sidebar is visible
+    context_sidebar_visible: bool,
+    /// List of files currently in context
+    context_files: Vec<ContextFileInfo>,
+    /// Total tokens consumed (for tooltip)
+    context_tokens_used: u64,
+    /// Total tokens available
+    context_tokens_total: u64,
     /// Optional override for "now" used when computing elapsed time during rendering.
     /// When `Some`, the render layer uses this instant instead of `Instant::now()`,
     /// making snapshot tests deterministic (no timer flicker between 00:00 and 00:01).
@@ -146,6 +161,7 @@ static ACTIVITY_NAV_MODE: crate::view_model::input::InputMinorMode =
         // inside the dashboard TUI), this produces QuitRequested which exits
         // the agent detail view. The footer already advertises "F1 Dashboard".
         KeyboardOperation::FocusDashboard,
+        KeyboardOperation::ToggleContextSidebar,
     ]);
 
 impl AgentSessionViewModel {
@@ -185,6 +201,10 @@ impl AgentSessionViewModel {
             output_modal: None,
             show_task_entry: true, // Default to showing task entry
             is_hero_docked: false, // Hero card starts undocked
+            context_sidebar_visible: false,
+            context_files: Vec::new(),
+            context_tokens_used: 0,
+            context_tokens_total: 0,
             render_now: None,
         }
     }
@@ -246,6 +266,16 @@ impl AgentSessionViewModel {
 
     /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
     pub fn handle_session_event(&mut self, event: &SessionEvent) -> bool {
+        // Also handle ContextFiles events to populate the sidebar
+        if let SessionEvent::ContextFiles {
+            kind,
+            files_json,
+            total_count,
+            ..
+        } = event
+        {
+            self.apply_context_files_event(kind, files_json, *total_count);
+        }
         if process_activity_event(&mut self.activity, event, self.settings.activity_rows()) {
             // Activity entries may have been trimmed from the front (eviction of
             // old rows when the max-rows limit is exceeded). Clamp the scroll
@@ -387,6 +417,68 @@ impl AgentSessionViewModel {
 
     pub fn set_context_percent(&mut self, pct: u8) {
         self.context_percent = pct;
+    }
+
+    pub fn toggle_context_sidebar(&mut self) {
+        self.context_sidebar_visible = !self.context_sidebar_visible;
+    }
+
+    pub fn context_sidebar_visible(&self) -> bool {
+        self.context_sidebar_visible
+    }
+
+    pub fn context_files(&self) -> &[ContextFileInfo] {
+        &self.context_files
+    }
+
+    pub fn context_file_count(&self) -> usize {
+        self.context_files.len()
+    }
+
+    pub fn context_tokens_used(&self) -> u64 {
+        self.context_tokens_used
+    }
+
+    pub fn context_tokens_total(&self) -> u64 {
+        self.context_tokens_total
+    }
+
+    /// Update context files from a ContextFiles SSE event.
+    pub fn apply_context_files_event(&mut self, kind: &str, files_json: &str, total_count: u32) {
+        #[derive(serde::Deserialize)]
+        struct RawFile {
+            path: String,
+            #[serde(default)]
+            reason: String,
+        }
+        let parsed: Vec<RawFile> = serde_json::from_str(files_json).unwrap_or_default();
+        match kind {
+            "snapshot" => {
+                self.context_files = parsed
+                    .into_iter()
+                    .map(|f| ContextFileInfo {
+                        path: f.path,
+                        reason: f.reason,
+                    })
+                    .collect();
+            }
+            "added" => {
+                for f in parsed {
+                    if !self.context_files.iter().any(|c| c.path == f.path) {
+                        self.context_files.push(ContextFileInfo {
+                            path: f.path,
+                            reason: f.reason,
+                        });
+                    }
+                }
+            }
+            "removed" => {
+                let paths: Vec<String> = parsed.into_iter().map(|f| f.path).collect();
+                self.context_files.retain(|c| !paths.contains(&c.path));
+            }
+            _ => {}
+        }
+        let _ = total_count; // total_count is informational; we derive count from files vec
     }
 
     pub fn scroll(&self) -> usize {
@@ -1036,6 +1128,10 @@ impl AgentSessionViewModel {
                 // F1 — return to the dashboard grid view. Same effect as
                 // DismissOverlay/Escape when no modal or search is active.
                 Some(AgentSessionMsg::QuitRequested)
+            }
+            KeyboardOperation::ToggleContextSidebar => {
+                self.toggle_context_sidebar();
+                Some(AgentSessionMsg::RedrawRequested)
             }
             _ => None,
         }

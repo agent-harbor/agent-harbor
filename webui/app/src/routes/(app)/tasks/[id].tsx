@@ -60,7 +60,9 @@ import { MilestoneDetailView } from '../../../components/task-details/MilestoneP
 import { FeedbackBadge } from '../../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../../components/task-details/FeedbackResponse';
 import { SemanticSearchPanel } from '../../../components/task-details/SemanticSearchPanel';
+import { ContextFilesPanel } from '../../../components/task-details/ContextFilesPanel';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
+import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import type { FeedbackResponseItem, SemanticSearchStatusResponse } from '../../../lib/api';
@@ -238,6 +240,19 @@ export default function TaskDetailsPage() {
   // Subscribes to the same session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
   useTokenUsage(taskId);
+
+  // Context files tracking from ContextFiles SSE events.
+  // Subscribes to the same session's SSE stream (deduplicated by SSE manager)
+  // and maintains a ContextFilesVM for the sidebar panel.
+  const contextFilesResult = useContextFiles(taskId);
+  const contextFilesGrouped = createMemo(() => {
+    contextFilesResult.updateTrigger();
+    return contextFilesResult.contextFiles().grouped;
+  });
+  const contextFilesTotalCount = createMemo(() => {
+    contextFilesResult.updateTrigger();
+    return contextFilesResult.contextFiles().totalCount;
+  });
 
   // Breadcrumb management
   createEffect(() => {
@@ -460,6 +475,10 @@ export default function TaskDetailsPage() {
               statusFilter={statusFilter()}
               onStatusFilterChange={setStatusFilter}
               onFileSelect={file => handleFileClick(file.path)}
+            />
+            <ContextFilesPanel
+              grouped={contextFilesGrouped()}
+              totalCount={contextFilesTotalCount()}
             />
             <Show when={milestoneData()}>
               <div class="border-b border-gray-800 px-3 py-3">
