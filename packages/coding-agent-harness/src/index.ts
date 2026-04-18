@@ -58,5 +58,5 @@ export { AcpServerEmitter, type AcpServerConfig } from './acp-server.js';
 
 // File APIs and context tracking
 export { ContextTracker, type ContextFileEntry } from './context-tracker.js';
-export { findAgentsMdFiles, extractGuideReferences } from './agents-md.js';
+export { findAgentsMdFiles, extractGuideReferences, type FileReferences } from './agents-md.js';
 export { enrichedRead, type FileApisConfig } from './file-apis.js';

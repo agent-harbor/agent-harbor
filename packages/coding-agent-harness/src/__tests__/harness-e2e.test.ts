@@ -26,7 +26,7 @@ beforeEach(async () => {
   //   AGENTS.md
   //   src/
   //     AGENTS.md
-  //     main.ts  (with @ah-guides reference)
+  //     main.ts  (with @ah-dev-guide reference)
   //   specs/
   //     Guide.md
 
@@ -41,7 +41,7 @@ beforeEach(async () => {
   await fs.writeFile(path.join(tmpDir, 'specs', 'Guide.md'), '# Auth Guide\nUse JWT tokens');
   await fs.writeFile(
     path.join(tmpDir, 'src', 'main.ts'),
-    '/**\n * @ah-guides specs/Guide.md\n */\nexport function main() { return 42; }',
+    '/**\n * @ah-dev-guide specs/Guide.md\n */\nexport function main() { return 42; }',
   );
 });
 

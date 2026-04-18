@@ -73,9 +73,10 @@ export async function enrichedRead(filePath: string, config: FileApisConfig): Pr
     }
   }
 
-  // 2. Parse @ah-guides from the file's header comment
-  const guideRefs = extractGuideReferences(content, filePath);
-  for (const guideRef of guideRefs) {
+  // 2. Parse @ah-dev-guide and @ah-spec from the file's header comment
+  const refs = extractGuideReferences(content, filePath);
+
+  for (const guideRef of refs.devGuides) {
     try {
       const guidePath = path.resolve(config.workspaceRoot, guideRef);
       const guideContent = await fs.readFile(guidePath, 'utf-8');
@@ -83,11 +84,27 @@ export async function enrichedRead(filePath: string, config: FileApisConfig): Pr
 
       if (config.contextTracker.track(guideRelative, guideContent, 'referenced_guide')) {
         parts.push(
-          wrapFileContents(guideRelative, guideContent, `Referenced guide for ${relativePath}`),
+          wrapFileContents(guideRelative, guideContent, `Development guide for ${relativePath}`),
         );
       }
     } catch {
       // Guide file not found — skip silently
+    }
+  }
+
+  for (const specRef of refs.specs) {
+    try {
+      const specPath = path.resolve(config.workspaceRoot, specRef);
+      const specContent = await fs.readFile(specPath, 'utf-8');
+      const specRelative = path.relative(config.workspaceRoot, specPath);
+
+      if (config.contextTracker.track(specRelative, specContent, 'referenced_guide')) {
+        parts.push(
+          wrapFileContents(specRelative, specContent, `Specification for ${relativePath}`),
+        );
+      }
+    } catch {
+      // Spec file not found — skip silently
     }
   }
 

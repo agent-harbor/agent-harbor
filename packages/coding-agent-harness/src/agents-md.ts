@@ -41,11 +41,19 @@ export async function findAgentsMdFiles(
   return results;
 }
 
+/** Parsed references from a source file's header comment. */
+export interface FileReferences {
+  /** Development guides — practical how-to documents for working in this area */
+  devGuides: string[];
+  /** Specifications — formal definitions of behavior, APIs, and contracts */
+  specs: string[];
+}
+
 /**
- * Extract @ah-guides references from a source file's header comment.
+ * Extract @ah-dev-guide and @ah-spec references from a source file's header comment.
  * Supports all major programming languages' block comment syntax.
  */
-export function extractGuideReferences(fileContent: string, filePath: string): string[] {
+export function extractGuideReferences(fileContent: string, filePath: string): FileReferences {
   const ext = path.extname(filePath).toLowerCase();
   let headerComment = '';
 
@@ -121,17 +129,28 @@ export function extractGuideReferences(fileContent: string, filePath: string): s
     if (match) headerComment = match[1]?.replace(/;+\s?/g, '') ?? '';
   }
 
-  // Extract @ah-guides lines
-  const guides: string[] = [];
-  const guidePattern = /@ah-guides\s+(.+)/g;
-  let guideMatch;
-  while ((guideMatch = guidePattern.exec(headerComment)) !== null) {
-    const refs = (guideMatch[1] ?? '')
+  // Extract @ah-dev-guide and @ah-spec references
+  const devGuides: string[] = [];
+  const specs: string[] = [];
+
+  const devGuidePattern = /@ah-dev-guide\s+(.+)/g;
+  let m;
+  while ((m = devGuidePattern.exec(headerComment)) !== null) {
+    const refs = (m[1] ?? '')
       .split(',')
       .map(s => s.trim())
       .filter(Boolean);
-    guides.push(...refs);
+    devGuides.push(...refs);
   }
 
-  return guides;
+  const specPattern = /@ah-spec\s+(.+)/g;
+  while ((m = specPattern.exec(headerComment)) !== null) {
+    const refs = (m[1] ?? '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    specs.push(...refs);
+  }
+
+  return { devGuides, specs };
 }
