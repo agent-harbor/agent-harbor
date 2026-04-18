@@ -65,6 +65,18 @@ import {
   OutputInspectionModal,
   type OutputLine,
 } from '../components/task-details/OutputInspectionModal';
+import { useHeroCardDocking } from '../hooks/useHeroCardDocking';
+import { ContextFilesPanel } from '../components/task-details/ContextFilesPanel';
+import type { ContextFilesGrouped } from '../viewmodel/context-files-vm';
+import {
+  SubAgentActivityCard,
+  DelegationActivityCard,
+  OrchestrationActivityCard,
+} from '../components/task-details/HarnessActivityCards';
+import { SubSessionMenu } from '../components/task-details/SubSessionMenu';
+import type { SubSessionInfo } from '../components/task-details/SubSessionMenu';
+import { MilestoneProgressBar } from '../components/task-details/MilestoneProgress';
+import type { MilestoneProgressResponse } from '../lib/api';
 
 // Fixture data — mock API responses using REST client types
 import {
@@ -1828,6 +1840,779 @@ export const EmptyStatePage: Story = {
     return (
       <AppPageLayout>
         <TaskFeedContent drafts={[]} sessions={[]} />
+      </AppPageLayout>
+    );
+  },
+};
+
+// =============================================================================
+// Harness Feature Mock Data
+// =============================================================================
+
+const mockContextFilesGrouped: ContextFilesGrouped = {
+  agentsMd: [
+    { path: 'AGENTS.md', contentHash: 'abc123', reason: 'agents_md' as const },
+    { path: 'src/AGENTS.md', contentHash: 'def456', reason: 'agents_md' as const },
+  ],
+  referencedGuides: [
+    { path: 'docs/auth-guide.md', contentHash: 'ghi789', reason: 'referenced_guide' as const },
+  ],
+  requested: [
+    { path: 'src/auth/login.ts', contentHash: 'jkl012', reason: 'requested' as const },
+    { path: 'src/auth/oauth2.ts', contentHash: 'mno345', reason: 'requested' as const },
+    { path: 'src/auth/refresh.ts', contentHash: 'pqr678', reason: 'requested' as const },
+    { path: 'tests/auth.test.ts', contentHash: 'stu901', reason: 'requested' as const },
+  ],
+};
+
+const mockSubSessions: SubSessionInfo[] = [
+  {
+    id: 'sess-root',
+    name: 'Implement OAuth2 authentication',
+    depth: 0,
+    parentId: null,
+    hasChildren: true,
+    createdAt: '2026-01-26T10:00:00Z',
+  },
+  {
+    id: 'sess-impl-01',
+    name: 'Token refresh implementation',
+    depth: 1,
+    parentId: 'sess-root',
+    hasChildren: true,
+    createdAt: '2026-01-26T10:05:00Z',
+  },
+  {
+    id: 'sess-impl-02',
+    name: 'PKCE flow integration',
+    depth: 1,
+    parentId: 'sess-root',
+    hasChildren: false,
+    createdAt: '2026-01-26T10:06:00Z',
+  },
+  {
+    id: 'sess-test-01',
+    name: 'Unit tests for refresh logic',
+    depth: 2,
+    parentId: 'sess-impl-01',
+    hasChildren: false,
+    createdAt: '2026-01-26T10:10:00Z',
+  },
+  {
+    id: 'sess-test-02',
+    name: 'Integration tests for token rotation',
+    depth: 2,
+    parentId: 'sess-impl-01',
+    hasChildren: false,
+    createdAt: '2026-01-26T10:12:00Z',
+  },
+];
+
+const mockMilestoneData: MilestoneProgressResponse = {
+  taskId: 'task-harness-01',
+  files: [
+    {
+      path: '.milestones.org',
+      title: 'OAuth2 Implementation',
+      currentMilestone: 'M1',
+      status: 'in_progress',
+      lastUpdated: '2026-01-26T10:30:00Z',
+      milestones: [
+        {
+          id: 'M0',
+          title: 'Project setup and dependencies',
+          status: 'completed',
+          deliverables: { done: 3, total: 3 },
+          verifications: { passing: 5, failing: 0, pending: 0 },
+        },
+        {
+          id: 'M1',
+          title: 'Token refresh with rotation',
+          status: 'in_progress',
+          deliverables: { done: 2, total: 4 },
+          verifications: { passing: 3, failing: 1, pending: 2 },
+        },
+        {
+          id: 'M2',
+          title: 'PKCE flow and error handling',
+          status: 'planned',
+          deliverables: { done: 0, total: 5 },
+          verifications: { passing: 0, failing: 0, pending: 4 },
+        },
+      ],
+      summary: {
+        totalMilestones: 3,
+        completedMilestones: 1,
+        progressPercent: 33,
+        currentMilestoneTitle: 'Token refresh with rotation',
+      },
+    },
+  ],
+  pendingFeedback: [],
+};
+
+/**
+ * Task details with ContextFilesPanel in the sidebar.
+ *
+ * Demonstrates the context files panel expanded with files grouped by reason,
+ * alongside the standard ModifiedFiles list and activity timeline.
+ */
+const TaskDetailsWithContextFilesContent = (props: { session: SessionCardViewProps }) => {
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
+  const { isDocked, registerHeroRef, undock } = useHeroCardDocking();
+
+  const filteredFiles = () => {
+    const filter = statusFilter();
+    if (filter === 'all') return mockFiles;
+    return mockFiles.filter(f => f.status === filter);
+  };
+
+  return (
+    <div class="flex h-full bg-gray-950" data-testid="task-details-context-files">
+      {/* Left sidebar */}
+      <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
+        <ModifiedFiles
+          files={filteredFiles()}
+          searchQuery={searchQuery()}
+          onSearchChange={setSearchQuery}
+          statusFilter={statusFilter()}
+          onStatusFilterChange={setStatusFilter}
+          onFileSelect={file => {
+            const idx = mockFiles.findIndex(f => f.path === file.path);
+            if (idx >= 0) setSelectedFileIndex(idx);
+          }}
+        />
+        {/* Context Files Panel - expanded */}
+        <ContextFilesPanel grouped={mockContextFilesGrouped} totalCount={7} />
+        {/* Activity timeline */}
+        <div class="flex-1 overflow-y-auto p-4">
+          <div class="flex items-center gap-2 mb-3">
+            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
+            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
+          </div>
+          <div class="space-y-0">
+            <UserCard
+              content="Implement OAuth2 authentication with refresh tokens"
+              inputType="text"
+              isConfirmed={true}
+              timestamp="10:22:00"
+            />
+            <ThoughtCard
+              thought="I'll start by reading the existing auth module and AGENTS.md for project conventions..."
+              timestamp="10:23:15"
+            />
+            {/* Context update indicator */}
+            <div class="flex items-center gap-2 px-3 py-1.5 text-xs text-cyan-400/70">
+              <span class="h-px flex-1 bg-cyan-400/20" />
+              <span>Context updated: +4 requested files</span>
+              <span class="h-px flex-1 bg-cyan-400/20" />
+            </div>
+            <EditedCard
+              files={[
+                { path: 'src/auth/oauth2.ts', linesAdded: 25, linesRemoved: 3 },
+                { path: 'src/config.ts', linesAdded: 5, linesRemoved: 1 },
+              ]}
+              timestamp="10:24:00"
+            />
+            <ThoughtCard
+              thought="Now I need to add tests. Let me reference the auth-guide.md for testing conventions..."
+              timestamp="10:25:30"
+            />
+            <EditedCard
+              files={[{ path: 'tests/auth.test.ts', linesAdded: 120, linesRemoved: 0 }]}
+              timestamp="10:26:00"
+            />
+          </div>
+        </div>
+        <div class="border-t border-gray-800 p-4" ref={registerHeroRef}>
+          <HeroCard
+            elapsedMs={120000}
+            isRunning={true}
+            onStop={() => {}}
+            isDocked={isDocked()}
+            onUndock={undock}
+          >
+            <RanCard command="cargo test --all-features" exitCode={-1} timestamp="10:26:30" />
+          </HeroCard>
+        </div>
+      </div>
+
+      {/* Main content */}
+      <div class="flex-1 overflow-y-auto">
+        <div class="sticky top-0 z-20 border-b border-gray-800 bg-gray-950 px-4 py-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-lg font-medium text-white">{props.session.prompt}</h2>
+            <span class="text-sm text-orange-400">● running</span>
+          </div>
+        </div>
+        <FileDiff
+          file={mockFiles[selectedFileIndex()]!}
+          index={selectedFileIndex()}
+          totalFiles={mockFiles.length}
+          onNavigate={(direction, currentIndex) => {
+            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+              setSelectedFileIndex(currentIndex + 1);
+            } else if (direction === 'prev' && currentIndex > 0) {
+              setSelectedFileIndex(currentIndex - 1);
+            }
+          }}
+          diffContent={mockDiffContent}
+        />
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Task details with harness-specific activity cards in the timeline.
+ *
+ * Shows orchestration, sub-agent, and delegation cards mixed with
+ * standard thought/edit cards.
+ */
+const TaskDetailsWithHarnessEventsContent = (props: { session: SessionCardViewProps }) => {
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
+  const { isDocked, registerHeroRef, undock } = useHeroCardDocking();
+
+  const filteredFiles = () => {
+    const filter = statusFilter();
+    if (filter === 'all') return mockFiles;
+    return mockFiles.filter(f => f.status === filter);
+  };
+
+  return (
+    <div class="flex h-full bg-gray-950" data-testid="task-details-harness-events">
+      {/* Left sidebar */}
+      <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
+        <ModifiedFiles
+          files={filteredFiles()}
+          searchQuery={searchQuery()}
+          onSearchChange={setSearchQuery}
+          statusFilter={statusFilter()}
+          onStatusFilterChange={setStatusFilter}
+          onFileSelect={file => {
+            const idx = mockFiles.findIndex(f => f.path === file.path);
+            if (idx >= 0) setSelectedFileIndex(idx);
+          }}
+        />
+        {/* Activity timeline with harness events */}
+        <div class="flex-1 overflow-y-auto p-4">
+          <div class="flex items-center gap-2 mb-3">
+            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
+            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
+          </div>
+          <div class="space-y-0">
+            <UserCard
+              content="Implement OAuth2 with refresh token rotation across 3 sub-agents"
+              inputType="text"
+              isConfirmed={true}
+              timestamp="10:22:00"
+            />
+            <OrchestrationActivityCard
+              kind="session_created"
+              description="Created implementation session for OAuth2 token refresh"
+              targetSessionId="sess-impl-01"
+              timestamp="10:22:05"
+            />
+            <ThoughtCard
+              thought="Starting orchestration: delegating token refresh, PKCE flow, and test coverage to sub-agents..."
+              timestamp="10:22:10"
+            />
+            <DelegationActivityCard
+              kind="started"
+              description="Delegating OAuth2 implementation to specialized agents"
+              activeSubAgents={3}
+              totalSubAgents={3}
+              timestamp="10:22:15"
+            />
+            <SubAgentActivityCard
+              subAgentId="sess-impl-01"
+              parentSessionId="sess-root"
+              innerEventType="tool_use"
+              innerEventSummary="Running cargo test --lib auth::refresh"
+              timestamp="10:23:00"
+            />
+            <EditedCard
+              files={[{ path: 'src/auth/oauth2.ts', linesAdded: 25, linesRemoved: 3 }]}
+              timestamp="10:23:30"
+            />
+            <SubAgentActivityCard
+              subAgentId="sess-impl-02"
+              parentSessionId="sess-root"
+              innerEventType="file_edit"
+              innerEventSummary="Writing PKCE challenge generation"
+              timestamp="10:23:45"
+            />
+            <DelegationActivityCard
+              kind="step"
+              description="2/3 agents active, 1 awaiting review"
+              activeSubAgents={2}
+              totalSubAgents={3}
+              timestamp="10:24:00"
+            />
+            <ThoughtCard
+              thought="Sub-agent sess-impl-01 completed token refresh. Reviewing output before merging..."
+              timestamp="10:24:30"
+            />
+            <OrchestrationActivityCard
+              kind="milestone_updated"
+              description="M0 completed: Project setup and dependencies verified"
+              timestamp="10:25:00"
+            />
+          </div>
+        </div>
+        <div class="border-t border-gray-800 p-4" ref={registerHeroRef}>
+          <HeroCard
+            elapsedMs={180000}
+            isRunning={true}
+            onStop={() => {}}
+            isDocked={isDocked()}
+            onUndock={undock}
+          >
+            <RanCard command="cargo test --all-features" exitCode={-1} timestamp="10:25:30" />
+          </HeroCard>
+        </div>
+      </div>
+
+      {/* Main content */}
+      <div class="flex-1 overflow-y-auto">
+        <div class="sticky top-0 z-20 border-b border-gray-800 bg-gray-950 px-4 py-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-lg font-medium text-white">{props.session.prompt}</h2>
+            <div class="flex items-center gap-3">
+              <span class="text-xs text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded">
+                Orchestrated
+              </span>
+              <span class="text-sm text-orange-400">● running</span>
+            </div>
+          </div>
+        </div>
+        <FileDiff
+          file={mockFiles[selectedFileIndex()]!}
+          index={selectedFileIndex()}
+          totalFiles={mockFiles.length}
+          onNavigate={(direction, currentIndex) => {
+            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+              setSelectedFileIndex(currentIndex + 1);
+            } else if (direction === 'prev' && currentIndex > 0) {
+              setSelectedFileIndex(currentIndex - 1);
+            }
+          }}
+          diffContent={mockDiffContent}
+        />
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Task details with sub-agent session tree navigation.
+ *
+ * Shows the SubSessionMenu in the sidebar for navigating between
+ * session branches, with sub-agent wrapped events in the timeline.
+ */
+const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewProps }) => {
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
+  const [currentSessionId, setCurrentSessionId] = createSignal('sess-impl-01');
+  const { isDocked, registerHeroRef, undock } = useHeroCardDocking();
+
+  const filteredFiles = () => {
+    const filter = statusFilter();
+    if (filter === 'all') return mockFiles;
+    return mockFiles.filter(f => f.status === filter);
+  };
+
+  return (
+    <div class="flex h-full bg-gray-950" data-testid="task-details-sub-agent-tree">
+      {/* Left sidebar */}
+      <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
+        {/* Sub-session tree (always open for story) */}
+        <SubSessionMenu
+          sessions={mockSubSessions}
+          currentSessionId={currentSessionId()}
+          position={{ x: 0, y: 0 }}
+          isOpen={true}
+          onSelect={id => setCurrentSessionId(id)}
+          onClose={() => {}}
+        />
+        <ModifiedFiles
+          files={filteredFiles()}
+          searchQuery={searchQuery()}
+          onSearchChange={setSearchQuery}
+          statusFilter={statusFilter()}
+          onStatusFilterChange={setStatusFilter}
+          onFileSelect={file => {
+            const idx = mockFiles.findIndex(f => f.path === file.path);
+            if (idx >= 0) setSelectedFileIndex(idx);
+          }}
+        />
+        {/* Context Files Panel - collapsed */}
+        <ContextFilesPanel grouped={mockContextFilesGrouped} totalCount={7} />
+        {/* Activity timeline with sub-agent events */}
+        <div class="flex-1 overflow-y-auto p-4">
+          <div class="flex items-center gap-2 mb-3">
+            <div class="h-1.5 w-1.5 rounded-full bg-indigo-400" />
+            <h3 class="text-sm font-medium text-white">Sub-Agent: {currentSessionId()}</h3>
+          </div>
+          <div class="space-y-0">
+            <SubAgentActivityCard
+              subAgentId={currentSessionId()}
+              parentSessionId="sess-root"
+              innerEventType="thinking"
+              innerEventSummary="Analyzing token refresh flow requirements"
+              timestamp="10:05:00"
+            />
+            <ThoughtCard
+              thought="I need to implement token refresh with rotation. Starting with the refresh endpoint handler..."
+              timestamp="10:05:15"
+            />
+            <SubAgentActivityCard
+              subAgentId={currentSessionId()}
+              parentSessionId="sess-root"
+              innerEventType="file_edit"
+              innerEventSummary="Writing src/auth/refresh.ts"
+              timestamp="10:06:00"
+            />
+            <EditedCard
+              files={[{ path: 'src/auth/refresh.ts', linesAdded: 45, linesRemoved: 0 }]}
+              timestamp="10:06:30"
+            />
+            <SubAgentActivityCard
+              subAgentId={currentSessionId()}
+              parentSessionId="sess-root"
+              innerEventType="tool_use"
+              innerEventSummary="Running cargo test auth::refresh"
+              timestamp="10:07:00"
+            />
+            <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
+          </div>
+        </div>
+        <div class="border-t border-gray-800 p-4" ref={registerHeroRef}>
+          <HeroCard
+            elapsedMs={90000}
+            isRunning={true}
+            onStop={() => {}}
+            isDocked={isDocked()}
+            onUndock={undock}
+          >
+            <RanCard command="cargo test auth::refresh" exitCode={-1} timestamp="10:07:30" />
+          </HeroCard>
+        </div>
+      </div>
+
+      {/* Main content */}
+      <div class="flex-1 overflow-y-auto">
+        <div class="sticky top-0 z-20 border-b border-gray-800 bg-gray-950 px-4 py-3">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <h2 class="text-lg font-medium text-white">{props.session.prompt}</h2>
+              <span class="text-xs font-mono text-indigo-400 bg-indigo-400/10 px-2 py-0.5 rounded">
+                {currentSessionId()}
+              </span>
+            </div>
+            <span class="text-sm text-orange-400">● running</span>
+          </div>
+        </div>
+        <FileDiff
+          file={mockFiles[selectedFileIndex()]!}
+          index={selectedFileIndex()}
+          totalFiles={mockFiles.length}
+          onNavigate={(direction, currentIndex) => {
+            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+              setSelectedFileIndex(currentIndex + 1);
+            } else if (direction === 'prev' && currentIndex > 0) {
+              setSelectedFileIndex(currentIndex - 1);
+            }
+          }}
+          diffContent={mockDiffContent}
+        />
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Full orchestration task details combining all harness features.
+ *
+ * Demonstrates ContextFilesPanel, harness activity cards, sub-session
+ * navigation, HeroCard with active orchestration, and milestone progress.
+ */
+const TaskDetailsFullOrchestrationContent = (props: { session: SessionCardViewProps }) => {
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
+  const [currentSessionId, setCurrentSessionId] = createSignal('sess-root');
+  const { isDocked, registerHeroRef, undock } = useHeroCardDocking();
+
+  const filteredFiles = () => {
+    const filter = statusFilter();
+    if (filter === 'all') return mockFiles;
+    return mockFiles.filter(f => f.status === filter);
+  };
+
+  return (
+    <div class="flex h-full bg-gray-950" data-testid="task-details-full-orchestration">
+      {/* Left sidebar */}
+      <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
+        {/* Sub-session navigation */}
+        <SubSessionMenu
+          sessions={mockSubSessions}
+          currentSessionId={currentSessionId()}
+          position={{ x: 0, y: 0 }}
+          isOpen={true}
+          onSelect={id => setCurrentSessionId(id)}
+          onClose={() => {}}
+        />
+        <ModifiedFiles
+          files={filteredFiles()}
+          searchQuery={searchQuery()}
+          onSearchChange={setSearchQuery}
+          statusFilter={statusFilter()}
+          onStatusFilterChange={setStatusFilter}
+          onFileSelect={file => {
+            const idx = mockFiles.findIndex(f => f.path === file.path);
+            if (idx >= 0) setSelectedFileIndex(idx);
+          }}
+        />
+        {/* Context Files Panel */}
+        <ContextFilesPanel grouped={mockContextFilesGrouped} totalCount={7} />
+        {/* Activity timeline with all harness event types */}
+        <div class="flex-1 overflow-y-auto p-4">
+          <div class="flex items-center gap-2 mb-3">
+            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
+            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
+          </div>
+          <div class="space-y-0">
+            <UserCard
+              content="Implement full OAuth2 authentication with PKCE, refresh token rotation, and comprehensive test coverage"
+              inputType="text"
+              isConfirmed={true}
+              timestamp="10:20:00"
+            />
+            <OrchestrationActivityCard
+              kind="session_created"
+              description="Created root orchestration session"
+              targetSessionId="sess-root"
+              timestamp="10:20:05"
+            />
+            <OrchestrationActivityCard
+              kind="specs_searched"
+              description="Found 2 matching specs: auth-oauth2.spec, auth-testing.spec"
+              timestamp="10:20:10"
+            />
+            <ThoughtCard
+              thought="Breaking down the OAuth2 implementation into three parallel work streams: token refresh, PKCE flow, and test coverage..."
+              timestamp="10:20:30"
+            />
+            <DelegationActivityCard
+              kind="started"
+              description="Spawning 3 sub-agents for parallel implementation"
+              activeSubAgents={3}
+              totalSubAgents={3}
+              timestamp="10:21:00"
+            />
+            <SubAgentActivityCard
+              subAgentId="sess-impl-01"
+              parentSessionId="sess-root"
+              innerEventType="thinking"
+              innerEventSummary="Planning token refresh with rotation strategy"
+              timestamp="10:21:30"
+            />
+            <SubAgentActivityCard
+              subAgentId="sess-impl-02"
+              parentSessionId="sess-root"
+              innerEventType="file_edit"
+              innerEventSummary="Implementing PKCE challenge/verifier generation"
+              timestamp="10:22:00"
+            />
+            <EditedCard
+              files={[
+                { path: 'src/auth/oauth2.ts', linesAdded: 25, linesRemoved: 3 },
+                { path: 'src/config.ts', linesAdded: 5, linesRemoved: 1 },
+              ]}
+              timestamp="10:22:30"
+            />
+            <DelegationActivityCard
+              kind="step"
+              description="Token refresh complete, 2 agents still active"
+              activeSubAgents={2}
+              totalSubAgents={3}
+              timestamp="10:23:00"
+            />
+            <OrchestrationActivityCard
+              kind="milestone_updated"
+              description="M0 completed: Project setup and dependencies verified"
+              timestamp="10:23:30"
+            />
+            <SubAgentActivityCard
+              subAgentId="sess-test-01"
+              parentSessionId="sess-impl-01"
+              innerEventType="tool_use"
+              innerEventSummary="Running cargo test --lib auth::refresh -- --nocapture"
+              timestamp="10:24:00"
+            />
+            <ThoughtCard
+              thought="M0 is done. Moving to M1: Token refresh with rotation. Tests for refresh logic are passing..."
+              timestamp="10:24:30"
+            />
+            <EditedCard
+              files={[{ path: 'tests/auth.test.ts', linesAdded: 120, linesRemoved: 0 }]}
+              timestamp="10:25:00"
+            />
+            <OrchestrationActivityCard
+              kind="review_requested"
+              description="Requesting review of token rotation implementation"
+              targetSessionId="sess-impl-01"
+              timestamp="10:25:30"
+            />
+            <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
+          </div>
+        </div>
+        {/* Hero card with active orchestration */}
+        <div class="border-t border-gray-800 p-4" ref={registerHeroRef}>
+          <HeroCard
+            elapsedMs={330000}
+            isRunning={true}
+            onStop={() => {}}
+            isDocked={isDocked()}
+            onUndock={undock}
+          >
+            <RanCard
+              command="cargo test --all-features --no-fail-fast"
+              exitCode={-1}
+              timestamp="10:25:45"
+            />
+          </HeroCard>
+        </div>
+      </div>
+
+      {/* Main content */}
+      <div class="flex-1 overflow-y-auto">
+        <div class="sticky top-0 z-20 border-b border-gray-800 bg-gray-950 px-4 py-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-lg font-medium text-white">{props.session.prompt}</h2>
+            <div class="flex items-center gap-3">
+              <span class="text-xs text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded">
+                Orchestrated
+              </span>
+              <span class="text-xs text-teal-400 bg-teal-400/10 px-2 py-0.5 rounded">
+                2/3 agents
+              </span>
+              <span class="text-sm text-orange-400">● running</span>
+            </div>
+          </div>
+          {/* Milestone progress bar */}
+          <div class="mt-2">
+            <MilestoneProgressBar data={mockMilestoneData} />
+          </div>
+        </div>
+        <FileDiff
+          file={mockFiles[selectedFileIndex()]!}
+          index={selectedFileIndex()}
+          totalFiles={mockFiles.length}
+          onNavigate={(direction, currentIndex) => {
+            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+              setSelectedFileIndex(currentIndex + 1);
+            } else if (direction === 'prev' && currentIndex > 0) {
+              setSelectedFileIndex(currentIndex - 1);
+            }
+          }}
+          diffContent={mockDiffContent}
+        />
+      </div>
+    </div>
+  );
+};
+
+// =============================================================================
+// Harness Feature Stories
+// =============================================================================
+
+/** Task details with ContextFilesPanel showing files grouped by reason. */
+export const TaskDetailsWithContextFiles: Story = {
+  render: () => {
+    const session = createSessionViewProps({
+      sessionId: 'session-ctx',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout>
+        <TaskDetailsWithContextFilesContent session={session} />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with harness-specific activity cards (orchestration, sub-agent, delegation). */
+export const TaskDetailsWithHarnessEvents: Story = {
+  render: () => {
+    const session = createSessionViewProps({
+      sessionId: 'session-harness',
+      prompt: 'Implement OAuth2 with refresh token rotation across 3 sub-agents',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2-orchestrated',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout>
+        <TaskDetailsWithHarnessEventsContent session={session} />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with sub-agent session tree navigation. */
+export const TaskDetailsWithSubAgentTree: Story = {
+  render: () => {
+    const session = createSessionViewProps({
+      sessionId: 'session-tree',
+      prompt: 'Token refresh implementation (sub-agent)',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout>
+        <TaskDetailsWithSubAgentTreeContent session={session} />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Full orchestration view combining all harness features. */
+export const TaskDetailsFullOrchestration: Story = {
+  render: () => {
+    const session = createSessionViewProps({
+      sessionId: 'session-full-orch',
+      prompt:
+        'Implement full OAuth2 authentication with PKCE, refresh token rotation, and comprehensive test coverage',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2-full',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout>
+        <TaskDetailsFullOrchestrationContent session={session} />
       </AppPageLayout>
     );
   },
