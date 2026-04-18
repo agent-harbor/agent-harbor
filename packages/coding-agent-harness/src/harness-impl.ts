@@ -29,7 +29,7 @@ import type {
   DoneResult,
 } from './harness-types.js';
 import { enrichedRead } from './file-apis.js';
-import { ContextTracker } from './context-tracker.js';
+import { ContextTracker, type ContextFileEntry } from './context-tracker.js';
 
 // =============================================================================
 // Constants
@@ -50,6 +50,8 @@ const DEFAULT_RUN_TIMEOUT_MS = 120_000;
 export type SayCallback = (text: string) => Promise<void>;
 /** Callback for user questions (h.ask). */
 export type AskCallback = (spec: AskSpec) => Promise<string | boolean | string[]>;
+/** Callback for context changes (file reads that add to the agent's context). */
+export type ContextChangeCallback = (files: ContextFileEntry[]) => void;
 
 // =============================================================================
 // HarnessImpl
@@ -69,6 +71,7 @@ export class HarnessImpl implements Harness {
   /** Callbacks for host integration. */
   private readonly _onSay: SayCallback;
   private readonly _onAsk: AskCallback;
+  private readonly _onContextChange: ContextChangeCallback | undefined;
 
   /** Allowed directory roots for file operations. */
   private readonly _allowedRoots: string[];
@@ -83,6 +86,7 @@ export class HarnessImpl implements Harness {
     onSay: SayCallback;
     onAsk: AskCallback;
     allowedRoots?: string[];
+    onContextChange?: ContextChangeCallback | undefined;
   }) {
     this.task = opts.task;
     this.root = path.resolve(opts.root);
@@ -91,6 +95,7 @@ export class HarnessImpl implements Harness {
     this._onAsk = opts.onAsk;
     this._allowedRoots = opts.allowedRoots ?? [this.root];
     this._contextTracker = new ContextTracker();
+    this._onContextChange = opts.onContextChange;
   }
 
   /** Whether h.done() has been called. */
@@ -356,9 +361,7 @@ export class HarnessImpl implements Harness {
         workspaceRoot: this.root,
         allowedRoots: this._allowedRoots,
         contextTracker: this._contextTracker,
-        onContextChange: _files => {
-          // TODO: Emit ContextFiles event when ACP server is wired (M4)
-        },
+        onContextChange: this._onContextChange,
       }),
       timeoutMs,
       `read(${p})`,

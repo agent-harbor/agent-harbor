@@ -14,7 +14,12 @@
  */
 
 import type { Json, DoneResult, AskSpec } from './harness-types.js';
-import { HarnessImpl, type SayCallback, type AskCallback } from './harness-impl.js';
+import {
+  HarnessImpl,
+  type SayCallback,
+  type AskCallback,
+  type ContextChangeCallback,
+} from './harness-impl.js';
 import { buildSystemPrompt, buildFollowUpPrompt } from './system-prompt.js';
 import { executeCode, type ExecutionResult } from './code-executor.js';
 
@@ -48,6 +53,8 @@ export interface AgentLoopConfig {
   onSay?: SayCallback | undefined;
   /** Callback for user questions (h.ask). */
   onAsk?: AskCallback | undefined;
+  /** Callback for context changes (file reads that add to the agent's context). */
+  onContextChange?: ContextChangeCallback | undefined;
   /** Callback for each loop event (for logging/UI). */
   onEvent?: ((event: LoopEvent) => void) | undefined;
 }
@@ -171,6 +178,7 @@ export async function runAgentLoop(config: AgentLoopConfig): Promise<AgentLoopRe
       state,
       onSay: config.onSay ?? defaultSay,
       onAsk: config.onAsk ?? defaultAsk,
+      onContextChange: config.onContextChange,
     });
 
     // 3. Execute the code
