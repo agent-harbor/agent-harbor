@@ -980,6 +980,71 @@ mod tests {
         }
     }
 
+    /// Verifies that harbor/context_files_added ExtNotification produces a typed ContextFiles event.
+    #[test]
+    fn test_translate_harbor_context_files_added() {
+        let params = json!({
+            "kind": "added",
+            "files": [
+                {"path": "src/main.rs", "contentHash": "abc123", "reason": "requested"},
+                {"path": "AGENTS.md", "contentHash": "def456", "reason": "agents_md"}
+            ],
+            "totalCount": 5
+        });
+
+        let msg = AcpMessage::ExtNotification {
+            method: "harbor/context_files_added".to_string(),
+            params,
+        };
+        let events = acp_message_to_session_events(&msg);
+
+        // Should have at least a ContextFiles event and a RawAcpMessage
+        assert!(
+            events.len() >= 2,
+            "Expected at least 2 events, got {}",
+            events.len()
+        );
+
+        // Find the ContextFiles event
+        let context_event = events.iter().find(|e| matches!(e, SessionEvent::ContextFiles { .. }));
+        assert!(
+            context_event.is_some(),
+            "Expected a ContextFiles event, got: {:?}",
+            events
+        );
+
+        match context_event.unwrap() {
+            SessionEvent::ContextFiles {
+                kind,
+                files_json,
+                total_count,
+                ..
+            } => {
+                assert_eq!(kind, "added");
+                assert_eq!(*total_count, 5);
+                // files_json should contain the serialized files array
+                assert!(
+                    files_json.contains("src/main.rs"),
+                    "files_json should contain file paths, got: {}",
+                    files_json
+                );
+                assert!(
+                    files_json.contains("AGENTS.md"),
+                    "files_json should contain AGENTS.md, got: {}",
+                    files_json
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        // Should also have a RawAcpMessage for passthrough
+        let raw_event = events.iter().find(|e| matches!(e, SessionEvent::RawAcpMessage { .. }));
+        assert!(
+            raw_event.is_some(),
+            "Expected a RawAcpMessage passthrough event"
+        );
+    }
+
     /// Verifies that TerminalCreate message produces no SessionEvents.
     #[test]
     fn test_translate_terminal_create_empty() {

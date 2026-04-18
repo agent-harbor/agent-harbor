@@ -82,6 +82,17 @@ fn make_tool_use_event(tool_name: &str, exec_id: &str) -> SessionEvent {
     )
 }
 
+/// Create a ContextFiles event for testing.
+fn make_context_files_event(kind: &str, total_count: u32) -> SessionEvent {
+    let files_json = r#"[{"path":"src/main.rs","contentHash":"abc123","reason":"requested"}]"#;
+    SessionEvent::context_files(
+        kind.to_string(),
+        files_json.to_string(),
+        total_count,
+        chrono::Utc::now().timestamp_millis() as u64,
+    )
+}
+
 /// Create a log event for testing.
 fn make_log_event(message: &str) -> SessionEvent {
     SessionEvent::log(
@@ -377,5 +388,182 @@ async fn test_event_fan_out_multiple_children() {
     assert!(
         stored_sub_agent_ids.contains(&child2_id),
         "Parent stored events should include SubAgent from child 2"
+    );
+}
+
+// =============================================================================
+// Test 4: ContextFiles event fans out from child to parent
+// =============================================================================
+
+/// When a child session emits a ContextFiles event, the parent session's broadcast
+/// subscriber should receive a SubAgent event wrapping that ContextFiles event.
+///
+/// @tag ah-rest-server event-fan-out context-files
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_context_files_event_fan_out() {
+    let store = InMemorySessionStore::new();
+
+    // Create parent and child sessions
+    let parent_ids = store
+        .create_session(&sample_task_request("parent session"))
+        .await
+        .expect("create parent");
+    let parent_id = parent_ids.first().unwrap().clone();
+
+    let child_ids = store
+        .create_session(&sample_task_request("child session"))
+        .await
+        .expect("create child");
+    let child_id = child_ids.first().unwrap().clone();
+
+    // Register parent-child relationship
+    store
+        .register_parent_session(&child_id, &parent_id)
+        .await
+        .expect("register parent");
+
+    // Subscribe to parent session events BEFORE emitting child events
+    let mut parent_rx = store
+        .subscribe_session_events(&parent_id)
+        .await
+        .expect("parent should have a broadcaster");
+
+    // Push a ContextFiles event to the child session
+    let ctx_event = make_context_files_event("added", 5);
+    store
+        .add_session_event(&child_id, ctx_event.clone())
+        .await
+        .expect("add child context_files event");
+
+    // Receive the SubAgent event on the parent's subscriber
+    let received = timeout(Duration::from_secs(2), parent_rx.recv())
+        .await
+        .expect("should not time out waiting for parent event")
+        .expect("should receive event on parent broadcast");
+
+    // Verify it is a SubAgent event wrapping ContextFiles
+    assert!(
+        matches!(&received, SessionEvent::SubAgent(_)),
+        "Parent should receive a SubAgent event, got: {:?}",
+        received
+    );
+
+    if let SessionEvent::SubAgent(ref sub) = received {
+        let sub_agent_id = String::from_utf8_lossy(&sub.sub_agent_id);
+        assert_eq!(
+            sub_agent_id, child_id,
+            "SubAgent event should reference the child session"
+        );
+
+        // Verify the inner event is ContextFiles
+        let inner_json = String::from_utf8_lossy(&sub.inner_event);
+        let inner: SessionEvent =
+            serde_json::from_str(&inner_json).expect("inner event should be valid JSON");
+        assert!(
+            matches!(&inner, SessionEvent::ContextFiles(_)),
+            "Inner event should be ContextFiles, got: {:?}",
+            inner
+        );
+
+        // Verify fields survived the wrapping
+        if let SessionEvent::ContextFiles(ref cf) = inner {
+            let kind = String::from_utf8_lossy(&cf.kind);
+            assert_eq!(kind, "added");
+            assert_eq!(cf.total_count, 5);
+            let files = String::from_utf8_lossy(&cf.files);
+            assert!(
+                files.contains("src/main.rs"),
+                "files should contain the file path, got: {}",
+                files
+            );
+        }
+    }
+
+    // Verify the child session's own event list contains the original ContextFiles
+    let child_events = store.get_session_events(&child_id).await.expect("get child events");
+    let has_context_files = child_events.iter().any(|e| matches!(e, SessionEvent::ContextFiles(_)));
+    assert!(
+        has_context_files,
+        "Child session should contain the original ContextFiles event"
+    );
+
+    // Verify the parent session's event list contains the SubAgent event
+    let parent_events = store.get_session_events(&parent_id).await.expect("get parent events");
+    let has_sub_agent = parent_events.iter().any(|e| matches!(e, SessionEvent::SubAgent(_)));
+    assert!(
+        has_sub_agent,
+        "Parent session's stored events should include the SubAgent-wrapped ContextFiles event"
+    );
+}
+
+// =============================================================================
+// Test 5: ContextFiles event delivery via session store subscription
+// =============================================================================
+
+/// Push a ContextFiles event directly into a session and verify it appears
+/// on the subscriber channel with correct fields. This tests the in-process
+/// event delivery pipeline without needing HTTP or child-parent relationships.
+///
+/// @tag ah-rest-server event-fan-out context-files
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_context_files_event_delivery() {
+    let store = InMemorySessionStore::new();
+
+    // Create a session
+    let session_ids = store
+        .create_session(&sample_task_request("context files session"))
+        .await
+        .expect("create session");
+    let session_id = session_ids.first().unwrap().clone();
+
+    // Subscribe to session events
+    let mut rx = store
+        .subscribe_session_events(&session_id)
+        .await
+        .expect("session should have a broadcaster");
+
+    // Push a ContextFiles event
+    let ctx_event = make_context_files_event("snapshot", 3);
+    store
+        .add_session_event(&session_id, ctx_event.clone())
+        .await
+        .expect("add context_files event");
+
+    // Receive the event on the subscriber
+    let received = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("should not time out waiting for event")
+        .expect("should receive event on broadcast");
+
+    // Verify it is a ContextFiles event with correct fields
+    assert!(
+        matches!(&received, SessionEvent::ContextFiles(_)),
+        "Subscriber should receive a ContextFiles event, got: {:?}",
+        received
+    );
+
+    if let SessionEvent::ContextFiles(ref cf) = received {
+        let kind = String::from_utf8_lossy(&cf.kind);
+        assert_eq!(kind, "snapshot", "Event kind should be 'snapshot'");
+        assert_eq!(cf.total_count, 3, "Total count should be 3");
+
+        let files = String::from_utf8_lossy(&cf.files);
+        assert!(
+            files.contains("src/main.rs"),
+            "files should contain the file path, got: {}",
+            files
+        );
+    }
+
+    // Verify the stored events also contain the ContextFiles event
+    let stored_events = store.get_session_events(&session_id).await.expect("get events");
+    let stored_context_files: Vec<_> = stored_events
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::ContextFiles(_)))
+        .collect();
+    assert_eq!(
+        stored_context_files.len(),
+        1,
+        "Session should have exactly 1 ContextFiles event stored"
     );
 }
