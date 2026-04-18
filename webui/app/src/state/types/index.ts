@@ -9,6 +9,7 @@ import type {
   SubAgentEvent,
   DelegationEvent,
   OrchestrationEvent,
+  ContextFilesEvent,
 } from '~/lib/api';
 
 export type DraftSaveStatus = 'unsaved' | 'saving' | 'saved' | 'error';
@@ -211,6 +212,11 @@ export const applyEventToActivity = (
     // Orchestration event: display as thinking row
     const e = event as OrchestrationEvent;
     const label = `Orchestration ${e.kind}: ${e.description ?? ''}`;
+    next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
+  } else if (event.type === 'context_files') {
+    // Context files event: display as thinking row summarizing the change
+    const e = event as ContextFilesEvent;
+    const label = `Context files ${e.kind}: ${e.files.length} file(s), ${e.totalCount} total`;
     next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   }
 

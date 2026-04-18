@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M0 — rename packages to coding-agent-harness, delegating-agent-harness, workspace-manager-harness
-  :last_updated: 2026-04-18
-  :current_milestone: M0
+  :next_steps: Implement M6 — TUI Context Files Display
+  :last_updated: 2026-04-16
+  :current_milestone: M5 (completed)
   :END:
 
 * Introduction
@@ -150,24 +150,30 @@
 
 ** M5: WebUI Context Files Panel
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :END:
 
 *** Deliverables
-    - [ ] Create =context-files-vm.ts= ViewModel with incremental update logic
-    - [ ] Create =ContextFilesPanel.tsx= component (collapsible, grouped by reason)
-    - [ ] Storybook stories for all states
-    - [ ] Unit tests for ViewModel and component
-    - [ ] Wire into task detail page
+    - [x] Create =context-files-vm.ts= ViewModel with incremental update logic
+    - [x] Create =ContextFilesPanel.tsx= component (collapsible, grouped by reason)
+    - [x] Storybook stories for all states
+    - [x] Unit tests for ViewModel (20 tests) and component (10 tests)
+    - [x] Wire into task detail page (ContextFilesEvent in applyEventToActivity)
 
 *** Verification
-    - test_name: test_context_files_vm_incremental_updates
-      description: Apply added/removed/snapshot events, verify correct file list state
-      status: pending
+    - test_name: context-files-vm.test.ts
+      description: Apply added/removed/snapshot events, verify correct file list state (20 tests)
+      status: passed
+    - test_name: ContextFilesPanel.test.tsx
+      description: Component rendering, expand/collapse, grouping by reason (10 tests)
+      status: passed
 
 *** Implementation Details
 *** Key Source Files
+    - [[file:../../../webui/app/src/viewmodel/context-files-vm.ts][context-files-vm.ts]] — ViewModel with incremental update logic
+    - [[file:../../../webui/app/src/components/task-details/ContextFilesPanel.tsx][ContextFilesPanel.tsx]] — Collapsible panel component
+    - [[file:../../../webui/app/src/components/task-details/ContextFilesPanel.stories.tsx][ContextFilesPanel.stories.tsx]] — Storybook stories
 *** Outstanding Tasks
 
 ** M6: TUI Context Files Display
