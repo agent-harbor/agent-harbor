@@ -369,7 +369,10 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         )),
         CoreSessionEvent::ContextFiles {
             kind, total_count, ..
-        } => Some(format!("[context] {}: {} files", kind, total_count)),
+        } => Some(format!(
+            "[context] {}: {} files in context",
+            kind, total_count
+        )),
         CoreSessionEvent::CommandStart {
             executable,
             args,
@@ -915,8 +918,12 @@ fn task_event_to_activity_row(
         | CoreSessionEvent::WorkspacePrepared { .. }
         | CoreSessionEvent::SubAgent { .. }
         | CoreSessionEvent::Delegation { .. }
-        | CoreSessionEvent::Orchestration { .. }
-        | CoreSessionEvent::ContextFiles { .. } => None,
+        | CoreSessionEvent::Orchestration { .. } => None,
+        CoreSessionEvent::ContextFiles {
+            kind, total_count, ..
+        } => Some(AgentActivityRow::AgentThought {
+            thought: format!("\u{1F4C4} {} files in context ({})", total_count, kind),
+        }),
         // Fine-grained command trace events are mapped to activity rows
         CoreSessionEvent::CommandStart {
             execution_id,

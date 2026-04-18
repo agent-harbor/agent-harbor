@@ -2117,9 +2117,16 @@ pub fn process_activity_event(
         }
         SessionEvent::SubAgent { .. }
         | SessionEvent::Delegation { .. }
-        | SessionEvent::Orchestration { .. }
-        | SessionEvent::ContextFiles { .. } => {
-            // Harness events — TODO: render as activity rows in future milestone (M6)
+        | SessionEvent::Orchestration { .. } => {
+            // Harness events — not yet rendered as activity rows
+        }
+        SessionEvent::ContextFiles {
+            kind, total_count, ..
+        } => {
+            activity_entries.push(AgentActivityRow::AgentThought {
+                thought: format!("\u{1F4C4} {} files in context ({})", total_count, kind),
+            });
+            modified = true;
         }
         SessionEvent::CommandStart {
             execution_id,
