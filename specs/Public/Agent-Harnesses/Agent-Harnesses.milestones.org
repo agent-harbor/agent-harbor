@@ -101,25 +101,25 @@
 
 ** M3: Harness Read Enrichment
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Intercept =h.read()= to inject AGENTS.md content from parent directories
-    - [ ] Wrap all output in =<file-contents>= XML tags with path and relevancy attributes
-    - [ ] Deduplicate: skip files already in context with same content
-    - [ ] Load and inject =@ah-guides= referenced specs
-    - [ ] Unit tests for enriched read output
+    - [X] Intercept =h.read()= to inject AGENTS.md content from parent directories
+    - [X] Wrap all output in =<file-contents>= XML tags with path and relevancy attributes
+    - [X] Deduplicate: skip files already in context with same content
+    - [X] Load and inject =@ah-guides= referenced specs
+    - [X] Unit tests for enriched read output
 
 *** Verification
     - test_name: test_enriched_read_includes_agents_md
       description: Read a file in a directory with AGENTS.md, verify XML-wrapped output includes both
-      status: pending
+      status: passed
 
     - test_name: test_enriched_read_deduplicates
       description: Read two files in same directory, verify AGENTS.md only included once
-      status: pending
+      status: passed
 
 *** Implementation Details
 *** Key Source Files

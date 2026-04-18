@@ -28,6 +28,8 @@ import type {
   AskSpec,
   DoneResult,
 } from './harness-types.js';
+import { enrichedRead } from './file-apis.js';
+import { ContextTracker } from './context-tracker.js';
 
 // =============================================================================
 // Constants
@@ -71,6 +73,9 @@ export class HarnessImpl implements Harness {
   /** Allowed directory roots for file operations. */
   private readonly _allowedRoots: string[];
 
+  /** Tracks files included in the agent's context window. */
+  private _contextTracker: ContextTracker;
+
   constructor(opts: {
     task: string;
     root: string;
@@ -85,6 +90,7 @@ export class HarnessImpl implements Harness {
     this._onSay = opts.onSay;
     this._onAsk = opts.onAsk;
     this._allowedRoots = opts.allowedRoots ?? [this.root];
+    this._contextTracker = new ContextTracker();
   }
 
   /** Whether h.done() has been called. */
@@ -95,6 +101,11 @@ export class HarnessImpl implements Harness {
   /** The result from h.done(), or null if not yet called. */
   get doneResult(): DoneResult | null {
     return this._doneResult;
+  }
+
+  /** The context tracker for inspecting files in the agent's context. */
+  get contextTracker(): ContextTracker {
+    return this._contextTracker;
   }
 
   // ===========================================================================
@@ -339,9 +350,19 @@ export class HarnessImpl implements Harness {
   // ===========================================================================
 
   async read(p: string, opts?: CommonOpts): Promise<string> {
-    const resolved = this.resolvePath(p);
     const timeoutMs = this.getTimeout(opts, DEFAULT_OP_TIMEOUT_MS);
-    return this.withTimeout(fs.readFile(resolved, 'utf-8'), timeoutMs, `read(${p})`);
+    return this.withTimeout(
+      enrichedRead(p, {
+        workspaceRoot: this.root,
+        allowedRoots: this._allowedRoots,
+        contextTracker: this._contextTracker,
+        onContextChange: _files => {
+          // TODO: Emit ContextFiles event when ACP server is wired (M4)
+        },
+      }),
+      timeoutMs,
+      `read(${p})`,
+    );
   }
 
   async write(p: string, text: string, opts?: WriteOpts): Promise<void> {
