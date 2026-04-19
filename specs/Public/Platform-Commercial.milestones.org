@@ -1,0 +1,887 @@
+#+TITLE: Platform Commercial Features Milestones
+
+* Document
+  :PROPERTIES:
+  :current_milestone: M0
+  :next_steps: Review and finalize spec, begin M0
+  :last_updated: 2026-04-18
+  :status: planning
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build the commercial SaaS layer: user authentication, team/org management, Stripe billing (per-seat subscriptions + per-hour executor metering), invoice management, and managed executor provisioning — all cleanly separated from the open-source dashboard
+  :related_specs: [[file:Platform-Commercial.md][Platform-Commercial.md]], [[file:Multi-Tenant-Access-Point.plan.org][Multi-Tenant-Access-Point.plan.org]], [[file:WebUI-PRD.md][WebUI-PRD.md]], [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Proposed-Database-Schema.md][Proposed-Database-Schema.md]]
+  :development_guide: [[file:../../docs/contributors/how-to-add-webui-features.md][how-to-add-webui-features.md]]
+  :END:
+
+  This initiative adds the commercial platform layer on top of the open-source Agent
+  Harbor dashboard. The dashboard remains fully functional for local single-user use
+  (=ah webui=). The platform layer adds authentication, organizations, team management,
+  Stripe-based billing, and managed executor rental.
+
+  Revenue streams:
+  1. *Control Plane seats* — per-user monthly subscription ($15/seat/month on Team plan)
+  2. *Managed Executor hours* — per-hour metered billing by machine class
+
+  *Architectural principle*: The platform is a separate package/crate that plugs into
+  the dashboard and REST server. Removing it leaves a fully functional open-source
+  product with no broken links or dead code paths.
+
+  *Development process*: Each WebUI feature follows the 7-layer process documented in
+  [[file:../../docs/contributors/how-to-add-webui-features.md][how-to-add-webui-features.md]]:
+  Spec → REST API → REST Client → ViewModel → VM Tests → View → Storybook → E2E Tests.
+
+** Dependency Graph
+
+   #+begin_example
+   M0 ─── M1 ─── M2 ─── M3          Foundation (schema, auth, platform shell)
+                  │      │
+   M4 ─── M5 ────┤      │           Team Management
+                  │      │
+   M6 ─── M7 ────┘      │           Stripe Integration
+                         │
+   M8 ─── M9 ────────────┤           Billing UI & Invoices
+                         │
+   M10 ── M11 ───────────┤           Managed Executor Rental
+                         │
+   M12 ── M13 ───────────┘           Admin & Analytics
+   #+end_example
+
+   - M0-M3: Foundation — must complete before other tracks
+   - M4-M5, M6-M7: Can run in parallel after M2
+   - M8-M9: Requires M5 (team) + M7 (Stripe)
+   - M10-M11: Requires M7 (Stripe) + existing executor enrollment
+   - M12-M13: Requires all prior tracks
+
+* Milestones
+
+** M0: Platform Architecture, Schema, and Feature Slots Foundation
+   :PROPERTIES:
+   :status: not_started
+   :estimated_effort: 5 days
+   :END:
+
+   Set up the "Feature Slots" architecture: PlatformContext, data-driven navigation,
+   thin route shells with UpgradeCTA fallbacks, platform workspace package structure,
+   Rust crate, and database schema.
+
+   This milestone establishes the foundation so that subsequent milestones can add
+   features by implementing components in =@agent-harbor/platform= and endpoints
+   in =ah-platform-api= — the wiring is already in place.
+
+*** Deliverables
+
+**** Rust Server
+    - [ ] Create =crates/ah-platform-api/= Rust crate (Cargo.toml, lib.rs, empty router)
+    - [ ] Add =[platform]= section to server config (=enabled=, =stripe_secret_key=, etc.)
+    - [ ] Add =GET /api/v1/platform/capabilities= endpoint returning feature flags
+    - [ ] Conditional platform router merge in =server.rs= (follows mock_control pattern)
+    - [ ] Write migration =NNN_platform_schema.up.sql= with all new tables
+    - [ ] Extend =tenants= table with =stripe_customer_id=, =plan=, =plan_seats_limit=, =billing_email=, =trial_ends_at=
+    - [ ] Create =users= table with email, password_hash, OAuth fields
+    - [ ] Create =org_members= join table (users ↔ tenants)
+    - [ ] Create =invitations=, =subscriptions=, =payment_methods=, =invoices=, =managed_executors=, =executor_usage_records= tables
+    - [ ] Add sqlx migration tests for both SQLite and PostgreSQL
+
+**** WebUI Foundation (Feature Slots)
+    - [ ] Create =PlatformContext.tsx= — fetches =/api/v1/platform/capabilities=, provides mode + capabilities + auth state
+    - [ ] Add =PlatformProvider= as outermost wrapper in =app.tsx= provider tree
+    - [ ] Create =lib/nav-registry.ts= — core sections (always) + platform sections (capability-gated)
+    - [ ] Refactor =routes/portal.tsx= — replace hardcoded =NAV_ITEMS= with =getNavSections('portal', capabilities)=
+    - [ ] Refactor =routes/admin.tsx= — same nav registry refactor
+    - [ ] Create =components/platform/UpgradeCTA.tsx= — "requires Agent Harbor Platform" component
+    - [ ] Create =components/platform/PlatformOnly.tsx= — guard: renders children or UpgradeCTA
+    - [ ] Create thin route shells: =portal/team.tsx=, =portal/subscription.tsx=, =portal/executors.tsx=, =portal/settings.tsx=
+    - [ ] Create thin route shells: =auth/login.tsx=, =auth/signup.tsx=, =auth/callback.tsx=, =auth/reset-password.tsx=, =auth/verify-email.tsx=, =auth/invite/[token].tsx=
+    - [ ] Create thin route shells: =admin/customers/index.tsx=, =admin/customers/[orgId].tsx=, =admin/executors.tsx=, =admin/revenue.tsx=
+    - [ ] Convert =portal/billing.tsx= from "Coming Soon" placeholder to thin platform shell
+    - [ ] Add =AH_PLATFORM= env var to =app.config.ts= build defines
+
+**** Platform Submodule and Package Structure
+    - [ ] Create private repo =github.com/agent-harbor/platform=
+    - [ ] Add as git submodule: =git submodule add git@github.com:agent-harbor/platform.git platform=
+    - [ ] Create =platform/package.json= (=@agent-harbor/platform= workspace package)
+    - [ ] Create =platform/src/index.ts= — public API surface (stub implementations)
+    - [ ] Create =platform/src/nav/platform-nav-items.ts= — nav sections for platform mode
+    - [ ] Create =platform/crates/ah-platform-api/= Rust crate (Cargo.toml, lib.rs, empty router)
+    - [ ] Create =platform/crates/ah-billing/= Rust crate (standalone billing service skeleton)
+    - [ ] Create =platform/crates/ah-auth/= Rust crate (auth service skeleton)
+    - [ ] Add =platform= to root =package.json= workspaces (conditional on directory existence)
+    - [ ] Add =.gitmodules= entry for the platform submodule
+    - [ ] Verify dashboard builds and works without =platform/= directory present (submodule not initialized)
+
+*** Verification
+
+**** Integration Tests
+     - test_name: test_platform_schema_sqlite
+       description: All platform tables created correctly in SQLite
+       status: not_started
+
+     - test_name: test_platform_schema_postgres
+       description: All platform tables created correctly in PostgreSQL
+       status: not_started
+
+     - test_name: test_capabilities_endpoint_local
+       description: GET /api/v1/platform/capabilities returns all features false in local mode
+       status: not_started
+
+     - test_name: test_platform_router_not_merged_local
+       description: Platform API routes return 404 when platform.enabled=false
+       status: not_started
+
+**** E2E Tests
+     - test_name: e2e_local_mode_nav_core_only
+       description: Portal sidebar shows only core sections (no Team/Billing/Subscription)
+       status: not_started
+
+     - test_name: e2e_local_mode_upgrade_cta
+       description: Navigating to /portal/team shows UpgradeCTA, not 404
+       status: not_started
+
+     - test_name: e2e_local_mode_auth_cta
+       description: Navigating to /auth/login shows UpgradeCTA, not 404
+       status: not_started
+
+     - test_name: e2e_dashboard_works_without_platform
+       description: Dashboard builds and runs without @agent-harbor/platform package
+       status: not_started
+
+*** Key Source Files
+    - platform/crates/ah-platform-api/src/lib.rs (in git submodule)
+    - platform/crates/ah-billing/src/lib.rs (in git submodule)
+    - crates/ah-rest-server/src/server.rs (conditional merge, lines 360-383)
+    - crates/ah-rest-server/src/config.rs (DeploymentMode + platform config)
+    - crates/ah-local-db/migrations/NNN_platform_schema.up.sql
+    - webui/app/src/contexts/PlatformContext.tsx
+    - webui/app/src/lib/nav-registry.ts
+    - webui/app/src/routes/portal.tsx (nav refactor)
+    - webui/app/src/components/platform/UpgradeCTA.tsx
+    - webui/app/src/components/platform/PlatformOnly.tsx
+    - platform/package.json (in git submodule)
+    - platform/src/index.ts (in git submodule)
+    - .gitmodules (submodule reference)
+
+** M1: User Authentication (Backend)
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-04-19
+   :depends_on: M0
+   :estimated_effort: 5 days
+   :END:
+
+   Implement user authentication: email/password sign-up and sign-in, OAuth (GitHub,
+   Google, GitLab), email verification, password reset, JWT session tokens.
+
+*** Deliverables
+    - [ ] Create =crates/ah-auth/= crate with auth logic
+    - [ ] Implement Argon2id password hashing with OWASP parameters
+    - [ ] Implement JWT access tokens (15min) + refresh tokens (7 days, rotated)
+    - [ ] Implement email/password sign-up with email verification flow
+    - [ ] Implement email/password sign-in with rate limiting (5/min per IP)
+    - [ ] Implement OAuth server-side flow for GitHub, Google, GitLab
+    - [ ] Implement password reset flow (token-based, 1hr expiry)
+    - [ ] Add auth middleware that populates =UserContext= + =TenantContext= from JWT
+    - [ ] Register auth endpoints: =POST /api/v1/auth/{signup,signin,reset-password,verify-email}=
+    - [ ] Register OAuth endpoints: =GET /api/v1/auth/oauth/{provider}/{callback}=
+    - [ ] Wire into existing TenantContext (user's org → tenant_id)
+
+*** Verification
+
+**** Unit Tests
+     - test_name: test_password_hashing_argon2id
+       description: Passwords hashed and verified correctly
+       status: not_started
+
+     - test_name: test_jwt_token_lifecycle
+       description: Access token creation, validation, refresh, and expiry
+       status: not_started
+
+     - test_name: test_rate_limiting_auth
+       description: Login rate limiting blocks after 5 attempts
+       status: not_started
+
+**** Integration Tests
+     - test_name: test_signup_email_password
+       description: Full sign-up flow creates user, sends verification
+       status: not_started
+
+     - test_name: test_signin_email_password
+       description: Sign-in returns valid JWT pair
+       status: not_started
+
+     - test_name: test_oauth_github_flow
+       description: OAuth code exchange creates/links user account
+       status: not_started
+
+     - test_name: test_password_reset_flow
+       description: Reset token generated, new password accepted, old invalidated
+       status: not_started
+
+*** Key Source Files
+    - crates/ah-auth/src/lib.rs
+    - crates/ah-auth/src/password.rs
+    - crates/ah-auth/src/jwt.rs
+    - crates/ah-auth/src/oauth.rs
+    - crates/ah-platform-api/src/auth_handlers.rs
+
+** M2: Authentication UI
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M1
+   :estimated_effort: 4 days
+   :END:
+
+   Build the sign-up, sign-in, password reset, email verification, and invitation
+   acceptance pages. Following the 7-layer process:
+   REST Client types → ViewModel → Tests → View → Storybook → E2E.
+
+*** Deliverables
+    - [ ] REST Client: Add auth types and methods to =js-libs/rest-client/=
+    - [ ] ViewModel: =platform/src/viewmodel/auth-vm.ts= (form validation, state)
+    - [ ] VM Tests: Full coverage of validation rules and state transitions
+    - [ ] View: Sign Up page (=/auth/signup=) with email form + OAuth buttons
+    - [ ] View: Sign In page (=/auth/signin=)
+    - [ ] View: Password Reset page (=/auth/reset-password=)
+    - [ ] View: Email Verification page (=/auth/verify-email=)
+    - [ ] View: Accept Invitation page (=/auth/invite/:token=)
+    - [ ] Storybook: Stories for all auth forms (empty, filled, error, loading states)
+    - [ ] E2E Tests: Sign-up → verify → sign-in → dashboard flow
+
+*** Verification
+
+**** ViewModel Tests
+     - test_name: test_signup_form_validation
+       description: Email, password strength, terms acceptance validation
+       status: not_started
+
+     - test_name: test_signin_form_state
+       description: Loading, error, success state transitions
+       status: not_started
+
+**** E2E Tests
+     - test_name: e2e_signup_signin_flow
+       description: Full sign-up through to dashboard access
+       status: not_started
+
+     - test_name: e2e_password_reset_flow
+       description: Request reset, use token, sign in with new password
+       status: not_started
+
+     - test_name: e2e_oauth_signin
+       description: OAuth button redirects and callback completes sign-in
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/auth/login.tsx (thin shell, created in M0)
+    - webui/app/src/routes/auth/signup.tsx (thin shell, created in M0)
+    - webui/app/src/routes/auth/reset-password.tsx (thin shell, created in M0)
+    - webui/app/src/routes/auth/verify-email.tsx (thin shell, created in M0)
+    - webui/app/src/routes/auth/invite/[token].tsx (thin shell, created in M0)
+    - platform/src/auth/LoginPage.tsx (real implementation)
+    - platform/src/auth/SignupPage.tsx (real implementation)
+    - platform/src/viewmodel/auth-vm.ts
+    - platform/src/viewmodel/__tests__/auth-vm.test.ts
+
+** M3: Platform Shell and Onboarding
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M2
+   :estimated_effort: 3 days
+   :END:
+
+   Build the onboarding wizard (create org, choose plan, invite team) and integrate
+   the platform shell into the existing dashboard layout — conditionally injecting
+   nav items when platform mode is active.
+
+*** Deliverables
+    - [ ] Platform shell integration: inject nav items (Team, Subscription, Billing) into portal sidebar
+    - [ ] Conditional rendering: hide platform nav items in local/non-platform mode
+    - [ ] Onboarding wizard (=/onboarding=): Create Org → Choose Plan → Invite Team
+    - [ ] REST endpoints: =POST /api/v1/orgs= (create org), org auto-creates tenant
+    - [ ] ViewModel: =platform/src/viewmodel/onboarding-vm.ts= (wizard step state)
+    - [ ] VM Tests: Wizard step transitions, validation per step
+    - [ ] Storybook: Each wizard step in all states
+    - [ ] E2E Test: Full onboarding flow from first sign-in to dashboard
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_onboarding_flow
+       description: New user signs up, creates org, chooses free plan, reaches dashboard
+       status: not_started
+
+     - test_name: e2e_platform_nav_items_visible
+       description: Portal sidebar shows Team/Billing when platform mode is active
+       status: not_started
+
+     - test_name: e2e_local_mode_no_platform_nav
+       description: Portal sidebar hides platform items in local mode
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/onboarding.tsx (thin shell)
+    - platform/src/onboarding/OnboardingWizard.tsx (real implementation)
+    - platform/src/viewmodel/onboarding-vm.ts
+
+** M4: Team Management (Backend)
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M1
+   :estimated_effort: 4 days
+   :END:
+
+   REST API for organization member management: list members, change roles, remove
+   members, send invitations, accept invitations.
+
+*** Deliverables
+    - [ ] Implement org member CRUD handlers in =ah-platform-api=
+    - [ ] Implement invitation system (create, list, revoke, accept)
+    - [ ] Invitation emails via configurable SMTP/transactional email provider
+    - [ ] Invitation tokens: cryptographically random, 7-day expiry, single-use
+    - [ ] RBAC enforcement: only admins can invite/remove/change roles
+    - [ ] Seat limit enforcement: reject invitation if org at seat limit
+    - [ ] Endpoints: =GET/PATCH/DELETE /api/v1/orgs/:orgId/members/:userId=
+    - [ ] Endpoints: =GET/POST/DELETE /api/v1/orgs/:orgId/invitations/:inviteId=
+    - [ ] Endpoint: =POST /api/v1/auth/invite/:token/accept=
+
+*** Verification
+
+**** Integration Tests
+     - test_name: test_list_org_members
+       description: Returns members scoped to requesting user's org
+       status: not_started
+
+     - test_name: test_change_member_role
+       description: Admin can change roles, non-admin gets 403
+       status: not_started
+
+     - test_name: test_remove_member
+       description: Member removed, their JWT invalidated on next refresh
+       status: not_started
+
+     - test_name: test_invitation_flow
+       description: Create invitation, verify token, accept, member added
+       status: not_started
+
+     - test_name: test_seat_limit_enforcement
+       description: Invitation rejected when org at plan seat limit
+       status: not_started
+
+*** Key Source Files
+    - crates/ah-platform-api/src/team_handlers.rs
+    - crates/ah-platform-api/src/invitation_handlers.rs
+    - crates/ah-platform-api/src/email.rs
+
+** M5: Team Management UI
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M3, M4
+   :estimated_effort: 4 days
+   :END:
+
+   Team management page with members table, role management, invitation flow.
+
+*** Deliverables
+    - [ ] REST Client: team/invitation types and methods
+    - [ ] ViewModel: =platform/src/viewmodel/team-vm.ts= (member list, invite modal state)
+    - [ ] VM Tests: Role changes, seat limit display, invitation states
+    - [ ] View: Team Management page (=/portal/team=) with Members and Invitations tabs
+    - [ ] View: Invite modal (email input, role selector)
+    - [ ] View: Role change dropdown with confirmation
+    - [ ] View: Remove member with confirmation dialog
+    - [ ] Storybook: Members table, empty state, invite modal, role dropdown
+    - [ ] E2E Tests: Invite member, change role, remove member
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_invite_member
+       description: Admin invites member by email, invitation appears in pending list
+       status: not_started
+
+     - test_name: e2e_change_member_role
+       description: Admin changes member from viewer to operator
+       status: not_started
+
+     - test_name: e2e_remove_member
+       description: Admin removes member with confirmation
+       status: not_started
+
+     - test_name: e2e_seat_limit_warning
+       description: Invite button disabled/warning when at seat limit
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/portal/team.tsx (thin shell, created in M0)
+    - platform/src/team/TeamPage.tsx (real implementation)
+    - platform/src/viewmodel/team-vm.ts
+    - platform/src/team/InviteModal.tsx
+    - platform/src/team/MembersTable.tsx
+
+** M6: Standalone Billing Service (=ah-billing=)
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M1
+   :estimated_effort: 8 days
+   :END:
+
+   Build the standalone billing microservice in Rust, following the architecture
+   of metacraft-billing. Includes Stripe client, webhook handling, subscription
+   management, usage metering, dunning state machine, and invoice listing.
+   All integration tests use localstripe as a stateful Stripe mock.
+
+   Reference implementation: =~/metacraft/metacraft-billing/= (Nim)
+   Stripe mock: =~/metacraft/localstripe/= (Python, port 8420)
+
+*** Deliverables
+
+**** Core Service
+    - [ ] Implement =ah-billing= Axum server (port 4100, configurable via =BILLING_PORT=)
+    - [ ] Implement =StripeClient= struct: HTTP Basic auth, form-encoded requests, env-based config
+    - [ ] Support both =https://api.stripe.com= and =http://localhost:8420= (localstripe) via =STRIPE_API_URL=
+    - [ ] Health endpoint: =GET /health=
+
+**** Customer & Subscription Management
+    - [ ] Customer endpoints: =POST/GET /api/v1/customers=, find by email
+    - [ ] On org creation (called by access point): create Stripe Customer, store mapping
+    - [ ] Subscription endpoints: =POST/GET/PUT/DELETE /api/v1/subscriptions=
+    - [ ] Checkout session creation: =POST /api/v1/checkout= (Stripe Checkout for plan selection)
+    - [ ] Customer portal session: =POST /api/v1/portal= (Stripe Customer Portal)
+    - [ ] Payment method endpoints: =POST/GET/DELETE /api/v1/payment-methods=, set default
+
+**** Webhook Handling
+    - [ ] Webhook endpoint: =POST /api/v1/webhooks/stripe= (no auth, signature verification)
+    - [ ] Signature verification: =whsec_test_*= bypass for localstripe, HMAC-SHA256 for production
+    - [ ] Idempotency: track processed webhook event IDs, reject duplicates
+    - [ ] Handle: =customer.subscription.created/updated/deleted=, =invoice.payment_succeeded/failed=
+    - [ ] Event forwarding to access point webhook URL with =X-Billing-Event-Id=, =X-Billing-Event-Type= headers
+
+**** Dunning State Machine
+    - [ ] Implement 5-state dunning: Active → PastDue (0-7d) → Restricted (7-21d) → Suspended (21-90d) → Canceled
+    - [ ] Automatic state evaluation based on Stripe subscription status + elapsed time
+    - [ ] Payment recovery clears dunning back to Active
+    - [ ] Dunning query endpoint: =GET /api/v1/dunning/{customerId}=
+    - [ ] Admin endpoints: =POST /api/v1/admin/evaluate-dunning=, =GET /api/v1/admin/dunning-summary=
+
+**** Usage Metering
+    - [ ] Usage report endpoint: =POST /api/v1/usage= (customerId, metric, value)
+    - [ ] Aggregation by (customerId, productId, metric)
+    - [ ] Background job: hourly seat count + executor-seconds reporting to Stripe via =subscription_items.create_usage_record=
+    - [ ] Idempotency keys for all Stripe usage reports: ={orgId}:{metric}:{period}=
+
+**** Invoices
+    - [ ] Invoice listing: =GET /api/v1/invoices?customerId=...= (delegates to Stripe API)
+    - [ ] Local cache of invoice metadata for fast portal queries
+
+**** Database & Persistence
+    - [ ] sqlx-based persistence (PostgreSQL production, SQLite for dev/test)
+    - [ ] Schema: customers, subscriptions, dunning_records, usage_events, webhook_events, invoices_cache
+    - [ ] Migrations in =platform/crates/ah-billing/migrations/=
+
+**** localstripe Integration Test Infrastructure
+    - [ ] Add localstripe to =docker-compose.test.yml= (port 8420)
+    - [ ] Create test helper: =localstripe_client()= with =sk_test_localstripe= key
+    - [ ] Create test helper: =clear_localstripe_state()= — =DELETE http://localhost:8420/_config/data=
+    - [ ] Cargo feature flag: =integration-tests= (tests requiring localstripe)
+
+*** Verification
+
+**** Unit Tests
+     - test_name: test_stripe_client_auth_header
+       description: HTTP Basic auth header correctly encodes secret key
+       status: not_started
+
+     - test_name: test_webhook_signature_verification
+       description: whsec_test_* bypasses HMAC, production secrets validated
+       status: not_started
+
+     - test_name: test_webhook_idempotency
+       description: Duplicate event IDs rejected
+       status: not_started
+
+     - test_name: test_dunning_state_machine
+       description: All state transitions and time-based escalation
+       status: not_started
+       notes: Test each transition, including payment recovery back to Active
+
+     - test_name: test_usage_aggregation
+       description: Seat counts and executor hours aggregated correctly
+       status: not_started
+
+**** Integration Tests (require localstripe)
+     - test_name: localstripe_create_customer_subscription
+       description: Full flow: create customer → checkout → subscription active
+       status: not_started
+       notes: Runs against localstripe on port 8420
+
+     - test_name: localstripe_webhook_invoice_paid
+       description: Inject invoice.payment_succeeded event, verify dunning cleared
+       status: not_started
+
+     - test_name: localstripe_webhook_subscription_canceled
+       description: Inject cancellation event, verify dunning → Canceled
+       status: not_started
+
+     - test_name: localstripe_usage_reporting
+       description: Report usage, verify Stripe usage records created
+       status: not_started
+
+     - test_name: localstripe_checkout_session
+       description: Create checkout session via billing service, verify Stripe session exists
+       status: not_started
+
+     - test_name: localstripe_customer_portal
+       description: Create portal session, verify redirect URL returned
+       status: not_started
+
+*** Key Source Files
+    - platform/crates/ah-billing/src/server.rs
+    - platform/crates/ah-billing/src/stripe_client.rs
+    - platform/crates/ah-billing/src/webhooks.rs
+    - platform/crates/ah-billing/src/dunning.rs
+    - platform/crates/ah-billing/src/usage.rs
+    - platform/crates/ah-billing/src/checkout.rs
+    - platform/crates/ah-billing/src/invoicing.rs
+    - platform/crates/ah-billing/src/db.rs
+    - platform/crates/ah-billing/migrations/
+    - platform/crates/ah-billing/tests/localstripe_*.rs
+    - docker-compose.test.yml (localstripe service)
+
+** M7: Subscription & Plan UI
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M3, M6
+   :estimated_effort: 3 days
+   :END:
+
+   Subscription management page: current plan, plan comparison, upgrade/downgrade,
+   payment method management via Stripe Elements. The UI communicates with the
+   standalone =ah-billing= service (M6) through the access point proxy.
+
+*** Deliverables
+    - [ ] REST Client: subscription and payment method types/methods
+    - [ ] ViewModel: =platform/src/viewmodel/subscription-vm.ts=
+    - [ ] VM Tests: Plan state, upgrade/downgrade eligibility, proration display
+    - [ ] View: Subscription page (=/portal/subscription=) — current plan, seat usage
+    - [ ] View: Plan comparison modal with feature matrix and pricing
+    - [ ] View: Payment method section using Stripe Elements (=@stripe/stripe-js=)
+    - [ ] View: Add payment method modal (Stripe SetupIntent flow)
+    - [ ] Storybook: All plan states, payment method list, add card modal
+    - [ ] E2E Tests: View plan, change plan, add payment method
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_view_current_plan
+       description: Subscription page shows correct plan and seat usage
+       status: not_started
+
+     - test_name: e2e_upgrade_plan
+       description: Upgrade from Free to Team, Stripe checkout completes
+       status: not_started
+
+     - test_name: e2e_add_payment_method
+       description: Stripe Elements card form submits successfully
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/portal/subscription.tsx (thin shell, created in M0)
+    - platform/src/subscription/SubscriptionPage.tsx (real implementation)
+    - platform/src/viewmodel/subscription-vm.ts
+    - platform/src/subscription/PlanComparison.tsx
+    - platform/src/subscription/PaymentMethodForm.tsx
+
+** M8: Billing & Invoices UI
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M5, M7
+   :estimated_effort: 3 days
+   :END:
+
+   Replace the billing placeholder with full invoice history, payment method
+   management, and current-period cost summary.
+
+*** Deliverables
+    - [ ] REST Client: invoice types and methods
+    - [ ] ViewModel: =platform/src/viewmodel/billing-vm.ts=
+    - [ ] VM Tests: Invoice list sorting, cost formatting, status display
+    - [ ] View: Billing page (=/portal/billing=) — replaces "Coming Soon" placeholder
+    - [ ] View: Invoice history table with date filter and PDF download
+    - [ ] View: Current period summary (seats + executor breakdown)
+    - [ ] View: Payment methods section (list, add, remove, set default)
+    - [ ] Storybook: Invoice table states, payment method cards, cost summary
+    - [ ] E2E Tests: View invoices, download PDF, manage payment methods
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_view_invoice_history
+       description: Invoice table renders with correct data
+       status: not_started
+
+     - test_name: e2e_download_invoice_pdf
+       description: PDF download link works
+       status: not_started
+
+     - test_name: e2e_current_period_summary
+       description: Cost summary matches seat count + executor hours
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/portal/billing.tsx (thin shell, converted in M0)
+    - platform/src/billing/BillingPage.tsx (real implementation)
+    - platform/src/viewmodel/billing-vm.ts
+    - platform/src/billing/InvoiceTable.tsx
+    - platform/src/billing/CostSummary.tsx
+
+** M9: Enhanced Usage Dashboard
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M7
+   :estimated_effort: 3 days
+   :END:
+
+   Enhance the existing usage page with billing-relevant charts and breakdowns.
+
+*** Deliverables
+    - [ ] REST Client: usage detail types (seats over time, executor hours by class)
+    - [ ] REST endpoints: =GET /api/v1/orgs/:orgId/usage/{seats,executors,export}=
+    - [ ] ViewModel: =platform/src/viewmodel/usage-vm.ts=
+    - [ ] VM Tests: Chart data transformation, CSV export formatting
+    - [ ] View: Enhanced usage page with Control Plane and Executor tabs
+    - [ ] View: Line charts (seats, cost accumulation), bar charts (tasks, executor hours)
+    - [ ] View: Breakdown by project/workspace and by team member
+    - [ ] View: CSV export button
+    - [ ] Storybook: Charts with sample data, empty states
+    - [ ] E2E Tests: Charts render, date range filter, CSV download
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_usage_charts_render
+       description: Seat and executor charts display with data
+       status: not_started
+
+     - test_name: e2e_usage_csv_export
+       description: CSV download contains expected columns and data
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/portal/usage.tsx (existing, enhanced with platform data)
+    - platform/src/usage/EnhancedUsagePage.tsx (billing-aware charts)
+    - platform/src/viewmodel/usage-vm.ts
+    - platform/src/usage/UsageCharts.tsx
+
+** M10: Managed Executor Rental (Backend)
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M6
+   :estimated_effort: 5 days
+   :END:
+
+   API and orchestration for provisioning, managing, and billing managed executors.
+   Integrates with existing executor enrollment infrastructure.
+
+*** Deliverables
+    - [ ] Managed executor CRUD endpoints in =ah-platform-api=
+    - [ ] Provisioning orchestration: API → infra provisioning (NixOS/cloud) → executor enrollment
+    - [ ] Machine class registry: specs, pricing, availability per region
+    - [ ] Lifecycle management: provision → running → stop → start → terminate
+    - [ ] Auto-stop: idle detection (no active task for 30 min) → automatic stop
+    - [ ] Usage tracking: per-second metering, stored in =executor_usage_records=
+    - [ ] Stripe metering: hourly job reports executor-seconds per org per machine class
+    - [ ] Endpoints: =GET/POST /api/v1/orgs/:orgId/executors=, =POST .../stop=, =POST .../start=, =DELETE=
+
+*** Verification
+
+**** Integration Tests
+     - test_name: test_provision_managed_executor
+       description: Provisioning creates record, triggers enrollment
+       status: not_started
+
+     - test_name: test_executor_auto_stop
+       description: Idle executor stopped after 30 minutes
+       status: not_started
+
+     - test_name: test_executor_usage_metering
+       description: Usage records created with correct duration
+       status: not_started
+
+     - test_name: test_executor_billing_aggregation
+       description: Hourly job aggregates and reports to Stripe
+       status: not_started
+
+*** Key Source Files
+    - crates/ah-platform-api/src/executor_handlers.rs
+    - crates/ah-platform-api/src/executor_orchestrator.rs
+    - crates/ah-platform-api/src/executor_metering.rs
+
+** M11: Managed Executor UI
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M3, M10
+   :estimated_effort: 4 days
+   :END:
+
+   Executor rental page: list active executors, provision new, stop/start/terminate,
+   view history and costs.
+
+*** Deliverables
+    - [ ] REST Client: managed executor types and methods
+    - [ ] ViewModel: =platform/src/viewmodel/executors-vm.ts=
+    - [ ] VM Tests: Status display, cost calculation, provisioning form validation
+    - [ ] View: Managed Executors page (=/portal/executors=) with Active and History tabs
+    - [ ] View: Provisioning modal (machine class, OS, region, cost estimate)
+    - [ ] View: Executor row with status, uptime, cost, start/stop/terminate actions
+    - [ ] Storybook: Executor table, provisioning modal, empty state
+    - [ ] E2E Tests: Provision executor, stop, start, terminate, view history
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_provision_executor
+       description: Provisioning modal submits and executor appears in list
+       status: not_started
+
+     - test_name: e2e_stop_start_executor
+       description: Stop and start actions update executor status
+       status: not_started
+
+     - test_name: e2e_executor_cost_display
+       description: Running cost updates in real-time
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/portal/executors.tsx (thin shell, created in M0)
+    - platform/src/executors/ExecutorsPage.tsx (real implementation)
+    - platform/src/viewmodel/executors-vm.ts
+    - platform/src/executors/ProvisionExecutorModal.tsx
+    - platform/src/executors/ExecutorTable.tsx
+
+** M12: Admin Panel — Customer & Revenue Management
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M8, M9, M11
+   :estimated_effort: 4 days
+   :END:
+
+   Internal admin pages for the Agent Harbor team to manage customers, view revenue,
+   and oversee the managed executor fleet.
+
+*** Deliverables
+    - [ ] Admin REST endpoints: customer list, customer detail, fleet overview, revenue
+    - [ ] ViewModel: =platform/src/viewmodel/admin-customers-vm.ts=, =admin-revenue-vm.ts=
+    - [ ] VM Tests: Revenue calculations, customer filtering
+    - [ ] View: Customer Management (=/admin/customers=) — table with search, plan filter
+    - [ ] View: Customer Detail (=/admin/customers/:orgId=) — full org overview
+    - [ ] View: Managed Executor Fleet (=/admin/executors=) — cross-tenant fleet view
+    - [ ] View: Revenue Dashboard (=/admin/revenue=) — MRR, churn, cohorts
+    - [ ] Storybook: All admin views with sample data
+    - [ ] E2E Tests: Navigate admin views, filter customers, view details
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_admin_customer_list
+       description: Customer table renders with search and filter
+       status: not_started
+
+     - test_name: e2e_admin_revenue_dashboard
+       description: MRR chart and breakdown render correctly
+       status: not_started
+
+     - test_name: e2e_admin_fleet_overview
+       description: Cross-tenant executor fleet table displays
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/admin/customers/index.tsx (thin shell, created in M0)
+    - webui/app/src/routes/admin/customers/[orgId].tsx (thin shell, created in M0)
+    - webui/app/src/routes/admin/executors.tsx (thin shell, created in M0)
+    - webui/app/src/routes/admin/revenue.tsx (thin shell, created in M0)
+    - platform/src/admin/CustomersPage.tsx (real implementation)
+    - platform/src/admin/CustomerDetailPage.tsx
+    - platform/src/admin/FleetPage.tsx
+    - platform/src/admin/RevenuePage.tsx
+    - platform/src/viewmodel/admin-customers-vm.ts
+    - platform/src/viewmodel/admin-revenue-vm.ts
+
+** M13: Organization Settings & Polish
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M5
+   :estimated_effort: 3 days
+   :END:
+
+   Organization settings page, account deletion, and final polish across all
+   platform features.
+
+*** Deliverables
+    - [ ] REST endpoints: =GET/PATCH/DELETE /api/v1/orgs/:orgId=
+    - [ ] ViewModel: =platform/src/viewmodel/org-settings-vm.ts=
+    - [ ] View: Organization Settings page (=/portal/settings=) — name, logo, defaults
+    - [ ] View: Danger zone — delete organization (type-to-confirm)
+    - [ ] Stripe cleanup on org deletion: cancel subscription, archive customer
+    - [ ] Cross-feature polish: loading states, error boundaries, empty states
+    - [ ] Accessibility audit: keyboard navigation, ARIA labels, contrast ratios
+    - [ ] E2E Tests: Update org settings, delete org with confirmation
+
+*** Verification
+
+**** E2E Tests
+     - test_name: e2e_update_org_settings
+       description: Name and default settings saved correctly
+       status: not_started
+
+     - test_name: e2e_delete_organization
+       description: Type-to-confirm deletion, subscription canceled, data removed
+       status: not_started
+
+*** Key Source Files
+    - webui/app/src/routes/portal/settings.tsx (thin shell, created in M0)
+    - platform/src/settings/OrgSettingsPage.tsx (real implementation)
+    - platform/src/viewmodel/org-settings-vm.ts
+    - platform/src/settings/DangerZone.tsx
+
+** M14: Security Audit & Production Readiness
+   :PROPERTIES:
+   :status: not_started
+   :depends_on: M12, M13
+   :estimated_effort: 3 days
+   :END:
+
+   Comprehensive security review before production launch.
+
+*** Deliverables
+    - [ ] Auth security audit: token handling, password storage, OAuth flows
+    - [ ] Stripe integration audit: webhook verification, PII handling
+    - [ ] RBAC enforcement audit: verify all endpoints check roles correctly
+    - [ ] Rate limiting on all public endpoints
+    - [ ] CSRF protection on all state-changing forms
+    - [ ] Input validation and sanitization review
+    - [ ] SQL injection review on new platform queries
+    - [ ] Org isolation audit: cross-tenant access attempts must fail
+    - [ ] Penetration testing: auth bypass, privilege escalation, IDOR
+    - [ ] Create runbook for common billing/auth support scenarios
+
+*** Verification
+
+**** Manual Review
+     - test_name: security_audit_platform
+       description: Comprehensive security review of all platform features
+       status: not_started
+       checklist:
+         - [ ] Auth tokens cannot be forged or replayed
+         - [ ] Password reset tokens are single-use and expire
+         - [ ] OAuth state parameter prevents CSRF
+         - [ ] Stripe webhooks verified via signature
+         - [ ] No PII in logs
+         - [ ] All org-scoped endpoints verify membership
+         - [ ] Admin endpoints require admin role
+         - [ ] Rate limits active on auth endpoints
+         - [ ] CORS policy correctly configured
+
+*** Key Source Files
+    - All crates/ah-auth/ and crates/ah-platform-api/ files
+    - All platform/ frontend files
