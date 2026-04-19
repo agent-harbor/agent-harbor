@@ -42,25 +42,25 @@ export interface StatusDisplayInfo {
 export const getStatusDisplay = (status: SessionStatus | string): StatusDisplayInfo => {
   switch (status) {
     case 'running':
-      return { icon: '●', color: 'text-green-600', bg: 'bg-green-50' };
+      return { icon: '●', color: 'text-status-success', bg: 'bg-status-success/10' };
     case 'queued':
-      return { icon: '●', color: 'text-yellow-600', bg: 'bg-yellow-50' };
+      return { icon: '●', color: 'text-status-warning', bg: 'bg-status-warning/10' };
     case 'provisioning':
-      return { icon: '●', color: 'text-blue-600', bg: 'bg-blue-50' };
+      return { icon: '●', color: 'text-brand-primary', bg: 'bg-brand-light' };
     case 'pausing':
     case 'paused':
-      return { icon: '⏸', color: 'text-orange-600', bg: 'bg-orange-50' };
+      return { icon: '⏸', color: 'text-status-active', bg: 'bg-status-active/10' };
     case 'resuming':
-      return { icon: '●', color: 'text-blue-600', bg: 'bg-blue-50' };
+      return { icon: '●', color: 'text-brand-primary', bg: 'bg-brand-light' };
     case 'stopping':
-      return { icon: '⏹', color: 'text-red-600', bg: 'bg-red-50' };
+      return { icon: '⏹', color: 'text-status-error', bg: 'bg-status-error/10' };
     case 'stopped':
     case 'completed':
-      return { icon: '✓', color: 'text-gray-600', bg: 'bg-gray-50' };
+      return { icon: '✓', color: 'text-muted', bg: 'bg-surface-hover' };
     case 'failed':
     case 'cancelled':
-      return { icon: '✗', color: 'text-red-600', bg: 'bg-red-50' };
+      return { icon: '✗', color: 'text-status-error', bg: 'bg-status-error/10' };
     default:
-      return { icon: '?', color: 'text-gray-600', bg: 'bg-gray-50' };
+      return { icon: '?', color: 'text-muted', bg: 'bg-surface-hover' };
   }
 };

@@ -14,7 +14,7 @@ export const Navbar = () => {
   const isActive = (path: string) => location.pathname === path;
 
   return (
-    <header class="border-b border-white/10 bg-gray-950/80 px-6 py-4 backdrop-blur-md">
+    <header class="border-b border-subtle bg-surface-page/80 px-6 py-4 backdrop-blur-md">
       <div class="flex items-center">
         <div class="flex items-center space-x-3">
           <img
@@ -24,7 +24,7 @@ export const Navbar = () => {
             width="32"
             height="32"
           />
-          <h1 class="font-mono text-lg font-bold tracking-tight text-white">Agent Harbor</h1>
+          <h1 class="font-mono text-lg font-bold tracking-tight text-heading">Agent Harbor</h1>
         </div>
         <Breadcrumbs />
         <nav class="flex space-x-1" aria-label="Primary">
@@ -33,11 +33,11 @@ export const Navbar = () => {
             class={`
               rounded-lg px-4 py-2 font-mono text-sm font-medium transition-all duration-200
               focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-2 focus-visible:ring-offset-gray-950
+              focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
             `}
             classList={{
-              'bg-gray-800 text-white': isActive('/settings'),
-              'text-gray-400 hover:text-white hover:bg-gray-800/50': !isActive('/settings'),
+              'bg-surface-hover text-heading': isActive('/settings'),
+              'text-secondary hover:text-heading hover:bg-surface-hover/50': !isActive('/settings'),
             }}
             aria-current={location.pathname === '/settings' ? 'page' : undefined}
           >

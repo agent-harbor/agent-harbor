@@ -651,7 +651,7 @@ describe('M8: Draft Card Component Tests', () => {
       const card = screen.getByTestId('draft-task-card');
 
       // When not selected: single border with brand accent on dark background
-      expect(card.classList.contains('bg-[#0d1117]')).toBe(true);
+      expect(card.classList.contains('bg-surface-card')).toBe(true);
       expect(card.classList.contains('border')).toBe(true);
     });
   });

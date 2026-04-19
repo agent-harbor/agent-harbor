@@ -42,7 +42,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       aria-selected={props.isSelected}
       class={`
         relative rounded-xl p-3 pt-4
-        bg-[#0d1117] font-mono text-[10px] leading-relaxed
+        bg-surface-card font-mono text-[10px] leading-relaxed
         shadow-lg
         transition-all duration-200
         group
@@ -58,7 +58,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       <div
         class={`
           absolute -top-2 left-2
-          bg-[#0d1117] px-1
+          bg-surface-card px-1
           text-brand text-[10px] font-bold tracking-wide
         `}
       >
@@ -72,10 +72,10 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         }}
         class={`
           absolute top-1 right-1 flex h-5 w-5 cursor-pointer items-center
-          justify-center rounded text-gray-500 text-[10px] transition-colors
+          justify-center rounded text-muted text-[10px] transition-colors
           hover:bg-red-900/50 hover:text-red-400
           focus-visible:ring-2 focus-visible:ring-cyan-400
-          focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+          focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
         `}
         aria-label="Remove draft"
         title="Remove draft task"
@@ -97,8 +97,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           placeholder={props.promptPlaceholder}
           class={`
             w-full resize-none rounded-md border-0 bg-transparent p-2 pr-16
-            text-[11px] text-gray-300 font-mono
-            placeholder:text-gray-500
+            text-[11px] text-primary font-mono
+            placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
           rows="2"
@@ -120,11 +120,11 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             text-[9px] font-bold
             transition-colors duration-150 cursor-pointer
             focus-visible:ring-2 focus-visible:ring-cyan-400
-            focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+            focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
           `}
           classList={{
             'text-brand border-brand/50 bg-brand/10': arenaMode(),
-            'text-gray-600 border-gray-800 hover:text-gray-400 hover:border-gray-700': !arenaMode(),
+            'text-muted border-default hover:text-secondary hover:border-default': !arenaMode(),
           }}
           aria-label="Toggle arena mode"
           title="Arena mode: run two agents side-by-side"
@@ -135,8 +135,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Repository badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-gray-500 border-r border-gray-700">
+          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-muted border-r border-default">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -159,8 +159,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Branch badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-gray-700">
+          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-default">
               <Icon variant="book" size="xs" />
             </span>
             <TomSelectComponent
@@ -180,9 +180,9 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Model badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-gray-800/80 rounded-md border border-gray-700 flex items-center h-7">
+          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
             <span
-              class="px-1.5 py-1 flex items-center gap-1 border-r border-gray-700"
+              class="px-1.5 py-1 flex items-center gap-1 border-r border-default"
               classList={{
                 'text-brand': arenaMode(),
                 'text-purple-400': !arenaMode(),
@@ -205,13 +205,13 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Arena mode: VS separator and opponent placeholder */}
         <Show when={arenaMode()}>
-          <span class="text-gray-600 text-[9px] font-bold self-center">VS</span>
+          <span class="text-muted text-[9px] font-bold self-center">VS</span>
           <div class="flex items-center">
-            <div class="bg-gray-800/80 rounded-md border border-red-900/30 flex items-center h-7">
+            <div class="bg-surface-hover/80 rounded-md border border-red-900/30 flex items-center h-7">
               <span class="px-1.5 py-1 flex items-center gap-1 text-red-400 border-r border-red-900/30 text-[9px] font-bold">
                 🆚
               </span>
-              <span class="px-2 py-1 text-[10px] text-gray-400">Select opponent...</span>
+              <span class="px-2 py-1 text-[10px] text-secondary">Select opponent...</span>
             </div>
           </div>
         </Show>
@@ -223,11 +223,11 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             class={`
               text-[9px] flex items-center gap-0.5
               border rounded-md px-1.5 py-1
-              text-gray-500 border-gray-800
-              hover:text-gray-300 hover:border-gray-700
+              text-muted border-default
+              hover:text-primary hover:border-default
               transition-colors duration-150 cursor-pointer
               focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+              focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
             `}
             aria-label="Launch options"
             title="Advanced launch options"
@@ -247,13 +247,13 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               border rounded px-2 py-1
               transition-colors duration-150 cursor-pointer
               focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-1 focus-visible:ring-offset-[#0d1117]
+              focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
             `}
             classList={{
               'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
                 props.canSubmit && !props.isSubmitting,
               ),
-              'text-gray-600 border-gray-800 bg-transparent cursor-not-allowed': Boolean(
+              'text-muted border-default bg-transparent cursor-not-allowed': Boolean(
                 !props.canSubmit || props.isSubmitting,
               ),
             }}

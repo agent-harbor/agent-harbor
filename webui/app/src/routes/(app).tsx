@@ -9,7 +9,7 @@ import { Footer } from '../components/layout/Footer';
 
 export default function AppLayout(props: RouteSectionProps) {
   return (
-    <div class="flex h-screen flex-col bg-gray-950">
+    <div class="flex h-screen flex-col bg-surface-page">
       <Navbar />
       <main id="main" class="flex-1 overflow-hidden">
         {props.children}

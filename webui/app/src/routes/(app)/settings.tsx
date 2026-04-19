@@ -26,7 +26,7 @@ export default function Settings() {
         content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
       />
       <div class="flex h-full flex-col">
-        <div class="border-b border-gray-800 px-6">
+        <div class="border-b border-default px-6">
           <nav class="flex gap-0" aria-label="Settings tabs">
             <For each={TABS}>
               {tab => (
@@ -35,7 +35,7 @@ export default function Settings() {
                   class={`px-4 py-3 text-sm font-medium border-b-2 transition-colors ${
                     activeTab() === tab.id
                       ? 'border-brand text-brand'
-                      : 'border-transparent text-gray-400 hover:text-gray-200 hover:border-gray-600'
+                      : 'border-transparent text-secondary hover:text-primary hover:border-muted'
                   }`}
                   aria-selected={activeTab() === tab.id}
                   role="tab"
@@ -68,10 +68,10 @@ export default function Settings() {
 
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
-    <div class="flex items-center justify-between rounded-xl border border-gray-800 bg-gray-900 p-4">
+    <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
       <div>
-        <p class="text-sm font-medium text-white">{props.label}</p>
-        <p class="text-xs text-gray-400">{props.description}</p>
+        <p class="text-sm font-medium text-heading">{props.label}</p>
+        <p class="text-xs text-secondary">{props.description}</p>
       </div>
       <div>{props.children}</div>
     </div>
@@ -82,18 +82,18 @@ function GeneralSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-white">General Settings</h2>
-        <p class="mt-1 text-sm text-gray-400">Configure your Agent Harbor preferences.</p>
+        <h2 class="text-lg font-bold text-heading">General Settings</h2>
+        <p class="mt-1 text-sm text-secondary">Configure your Agent Harbor preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
-          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
             <option>Dark (Default)</option>
             <option>Light</option>
           </select>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
-          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
             <option>VS Code</option>
             <option>Cursor</option>
             <option>Windsurf</option>
@@ -108,7 +108,7 @@ function GeneralSettings() {
             value="3"
             min="1"
             max="10"
-            class="w-20 rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+            class="w-20 rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
           />
         </SettingRow>
       </div>
@@ -133,28 +133,28 @@ function KeyboardSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-white">Keyboard Shortcuts</h2>
-        <p class="mt-1 text-sm text-gray-400">View and customize keyboard shortcuts.</p>
+        <h2 class="text-lg font-bold text-heading">Keyboard Shortcuts</h2>
+        <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
       </div>
-      <div class="overflow-hidden rounded-xl border border-gray-800 bg-gray-900">
+      <div class="overflow-hidden rounded-xl border border-default bg-surface-overlay">
         <table class="w-full text-sm">
           <thead>
-            <tr class="border-b border-gray-800">
-              <th class="px-4 py-3 text-left text-xs font-medium uppercase text-gray-400">
+            <tr class="border-b border-default">
+              <th class="px-4 py-3 text-left text-xs font-medium uppercase text-secondary">
                 Action
               </th>
-              <th class="px-4 py-3 text-right text-xs font-medium uppercase text-gray-400">
+              <th class="px-4 py-3 text-right text-xs font-medium uppercase text-secondary">
                 Shortcut
               </th>
             </tr>
           </thead>
-          <tbody class="divide-y divide-gray-800/60">
+          <tbody class="divide-y divide-default/60">
             <For each={shortcuts}>
               {s => (
-                <tr class="transition-colors hover:bg-gray-800/50">
-                  <td class="px-4 py-3 text-gray-300">{s.action}</td>
+                <tr class="transition-colors hover:bg-surface-hover/50">
+                  <td class="px-4 py-3 text-primary">{s.action}</td>
                   <td class="px-4 py-3 text-right">
-                    <kbd class="rounded border border-gray-700 bg-gray-800 px-2 py-1 font-mono text-xs text-gray-300">
+                    <kbd class="rounded border border-default bg-surface-hover px-2 py-1 font-mono text-xs text-primary">
                       {s.keys}
                     </kbd>
                   </td>
@@ -172,26 +172,26 @@ function AgentSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-white">Agent Settings</h2>
-        <p class="mt-1 text-sm text-gray-400">Configure default agent behavior and preferences.</p>
+        <h2 class="text-lg font-bold text-heading">Agent Settings</h2>
+        <p class="mt-1 text-sm text-secondary">Configure default agent behavior and preferences.</p>
       </div>
       <div class="space-y-4">
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
-          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
             <option>Claude Code</option>
             <option>Codex</option>
             <option>Copilot</option>
           </select>
         </SettingRow>
         <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
-          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
             <option>Docker (Recommended)</option>
             <option>Copy-on-Write</option>
             <option>None</option>
           </select>
         </SettingRow>
         <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
-          <select class="rounded-lg border border-gray-700 bg-gray-800 px-3 py-2 text-sm text-gray-200 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
             <option>Isolated Copy</option>
             <option>In-Place</option>
           </select>
@@ -212,24 +212,24 @@ function ActiveAgentsSettings() {
   return (
     <div class="max-w-2xl space-y-6">
       <div>
-        <h2 class="text-lg font-bold text-white">Active Agents</h2>
-        <p class="mt-1 text-sm text-gray-400">
+        <h2 class="text-lg font-bold text-heading">Active Agents</h2>
+        <p class="mt-1 text-sm text-secondary">
           Manage which agents are available for task creation.
         </p>
       </div>
       <div class="space-y-3">
         <For each={agents}>
           {agent => (
-            <div class="flex items-center justify-between rounded-xl border border-gray-800 bg-gray-900 p-4 transition-all duration-200 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)]">
+            <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4 transition-all duration-200 hover:shadow-[0_0_15px_var(--brand-glow)]">
               <div>
-                <p class="text-sm font-medium text-white">{agent.name}</p>
-                <p class="text-xs text-gray-400">{agent.model}</p>
+                <p class="text-sm font-medium text-heading">{agent.name}</p>
+                <p class="text-xs text-secondary">{agent.model}</p>
               </div>
               <div
-                class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${agent.active ? 'bg-brand/60' : 'bg-gray-700'}`}
+                class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${agent.active ? 'bg-brand/60' : 'bg-surface-hover'}`}
               >
                 <div
-                  class={`h-4 w-4 rounded-full transition-transform ${agent.active ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-gray-400'}`}
+                  class={`h-4 w-4 rounded-full transition-transform ${agent.active ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
                 />
               </div>
             </div>

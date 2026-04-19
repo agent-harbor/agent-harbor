@@ -188,7 +188,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
 
   return (
     <div
-      class={`rounded-md overflow-hidden bg-gray-950 border border-gray-800 ${props.class ?? ''}`}
+      class={`rounded-md overflow-hidden bg-surface-page border border-default ${props.class ?? ''}`}
       data-testid="code-block"
     >
       {/* Code header with language/title and copy button */}
@@ -197,12 +197,12 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-3 py-1.5
-            bg-gray-900/50 border-b border-gray-800
+            bg-surface-overlay/50 border-b border-default
           `}
           data-testid="code-block-header"
         >
           {/* Language/title label */}
-          <span class="text-xs text-gray-500 font-mono" data-testid="code-block-language">
+          <span class="text-xs text-muted font-mono" data-testid="code-block-language">
             {headerText()}
           </span>
 
@@ -214,8 +214,8 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
               px-2 py-0.5 rounded
               text-xs
               transition-colors duration-200
-              hover:bg-gray-800
-              ${isCopied() ? 'text-green-400' : 'text-gray-500 hover:text-gray-300'}
+              hover:bg-surface-hover
+              ${isCopied() ? 'text-status-success' : 'text-muted hover:text-primary'}
             `}
             title={isCopied() ? 'Copied!' : 'Copy code'}
             aria-label={isCopied() ? 'Code copied' : 'Copy code'}
@@ -275,13 +275,13 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
           <Show
             when={props.showLineNumbers}
             fallback={
-              <code class="text-sm font-mono text-gray-300 whitespace-pre">
+              <code class="text-sm font-mono text-primary whitespace-pre">
                 {isCollapsible() && !isExpanded() ? visibleLines().join('\n') : props.code}
               </code>
             }
           >
             {/* Code with line numbers */}
-            <code class="text-sm font-mono text-gray-300 whitespace-pre">
+            <code class="text-sm font-mono text-primary whitespace-pre">
               <For each={visibleLines()}>
                 {(line, index) => (
                   <div class="flex" data-testid={`code-line-${index()}`}>
@@ -289,8 +289,8 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
                       class={`
                         select-none
                         w-8 pr-3
-                        text-right text-gray-600
-                        border-r border-gray-800 mr-3
+                        text-right text-muted
+                        border-r border-default mr-3
                       `}
                       aria-hidden="true"
                     >
@@ -307,14 +307,14 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
 
       {/* Expand/collapse button for long code */}
       <Show when={isCollapsible()}>
-        <div class="border-t border-gray-800">
+        <div class="border-t border-default">
           <button
             onClick={toggleExpanded}
             class={`
               w-full
               px-3 py-1.5
-              text-xs text-gray-500
-              hover:text-gray-300 hover:bg-gray-900/50
+              text-xs text-muted
+              hover:text-primary hover:bg-surface-overlay/50
               transition-colors duration-200
               flex items-center justify-center gap-1
             `}

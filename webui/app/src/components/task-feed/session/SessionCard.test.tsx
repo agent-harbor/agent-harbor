@@ -255,7 +255,7 @@ describe('M7: Session Card Component Tests', () => {
       // Check active card has core dark theme layout classes
       expect(activeCard.classList.contains('rounded-xl')).toBe(true);
       expect(activeCard.classList.contains('border')).toBe(true);
-      expect(activeCard.classList.contains('bg-[#0d1117]')).toBe(true);
+      expect(activeCard.classList.contains('bg-surface-card')).toBe(true);
       expect(activeCard.classList.contains('p-4')).toBe(true);
 
       cleanup();
@@ -271,7 +271,7 @@ describe('M7: Session Card Component Tests', () => {
       // Note: completed cards use p-3 (compact) vs active cards' p-4
       expect(completedCard.classList.contains('rounded-xl')).toBe(true);
       expect(completedCard.classList.contains('border')).toBe(true);
-      expect(completedCard.classList.contains('bg-[#0d1117]')).toBe(true);
+      expect(completedCard.classList.contains('bg-surface-card')).toBe(true);
       expect(completedCard.classList.contains('p-3')).toBe(true);
 
       // Both cards use consistent padding and structure even though active shows activity rows
@@ -366,8 +366,8 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      // Dark theme uses text-[10px] text-gray-500 for the metadata container
-      const metadataLine = card.querySelector('.text-\\[10px\\].text-gray-500');
+      // Semantic token: text-muted for the metadata container
+      const metadataLine = card.querySelector('.text-\\[10px\\].text-muted');
 
       expect(metadataLine).toBeTruthy();
       expect(metadataLine!.textContent).toContain('my-repo');

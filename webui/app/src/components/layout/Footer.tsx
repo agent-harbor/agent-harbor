@@ -126,20 +126,20 @@ export const Footer = () => {
 
     switch (usage.usageLevel) {
       case 'high':
-        return 'text-red-400';
+        return 'text-status-error';
       case 'medium':
-        return 'text-yellow-400';
+        return 'text-status-warning';
       case 'low':
       default:
-        return 'text-green-400';
+        return 'text-status-success';
     }
   });
 
   return (
     <footer
       class={`
-        flex items-center justify-between border-t border-gray-800/60 bg-[#0d1117]
-        px-4 py-2 font-mono text-[9px] text-gray-600
+        flex items-center justify-between border-t border-default/60 bg-surface-card
+        px-4 py-2 font-mono text-[9px] text-muted
       `}
       role="contentinfo"
       aria-label="Keyboard shortcuts"
@@ -149,13 +149,13 @@ export const Footer = () => {
         <button
           onClick={() => void handleNewDraft()}
           class={`
-            cursor-pointer font-mono text-[9px] text-gray-600 transition-colors
+            cursor-pointer font-mono text-[9px] text-muted transition-colors
             hover:text-brand
             focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
           `}
           aria-label={`New draft task (${modKey()}+N)`}
         >
-          <span class="text-gray-400 font-bold">{modKey()}+N</span> <span>New task</span>
+          <span class="text-secondary font-bold">{modKey()}+N</span> <span>New task</span>
         </button>
       </div>
 
@@ -163,34 +163,34 @@ export const Footer = () => {
       <div class="flex gap-4" role="toolbar" aria-label="Keyboard shortcuts">
         <Show when={footerContext() === 'task-feed'}>
           <span aria-label="Keyboard shortcut: Navigate between tasks">
-            <span class="text-gray-400 font-bold">↑↓</span> Navigate
+            <span class="text-secondary font-bold">↑↓</span> Navigate
           </span>
           <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
-            <span class="text-gray-400 font-bold">Enter</span> {enterShortcutLabel()}
+            <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
           </span>
         </Show>
 
         <Show when={footerContext() === 'draft-task'}>
           <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
-            <span class="text-gray-400 font-bold">Enter</span> {enterShortcutLabel()}
+            <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
           </span>
           <span aria-label="Keyboard shortcut: Shift+Enter inserts a new line">
-            <span class="text-gray-400 font-bold">Shift+Enter</span> Insert newline
+            <span class="text-secondary font-bold">Shift+Enter</span> Insert newline
           </span>
           <span aria-label="Keyboard shortcut: Tab moves to the next field">
-            <span class="text-gray-400 font-bold">Tab</span> Next field
+            <span class="text-secondary font-bold">Tab</span> Next field
           </span>
         </Show>
 
         <Show when={footerContext() === 'default'}>
           <span aria-label="Keyboard shortcut: Navigate between tasks">
-            <span class="text-gray-400 font-bold">↑↓</span> Navigate
+            <span class="text-secondary font-bold">↑↓</span> Navigate
           </span>
           <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
-            <span class="text-gray-400 font-bold">Enter</span> {enterShortcutLabel()}
+            <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
           </span>
           <span aria-label="Keyboard shortcut: Ctrl+? for help">
-            <span class="text-gray-400 font-bold">{modKey()}+?</span> Shortcut help
+            <span class="text-secondary font-bold">{modKey()}+?</span> Shortcut help
           </span>
         </Show>
       </div>
