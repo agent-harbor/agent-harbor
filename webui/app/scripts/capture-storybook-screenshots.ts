@@ -77,10 +77,10 @@ function parseArgs(argv: string[]): {
         size = args[++i];
         break;
       case '--storybook-url':
-        storybookUrl = args[++i];
+        storybookUrl = args[++i] ?? storybookUrl;
         break;
       case '--output-dir':
-        outputDir = resolve(args[++i]);
+        outputDir = resolve(args[++i] ?? outputDir);
         break;
       case '--list':
         list = true;
@@ -95,7 +95,13 @@ function parseArgs(argv: string[]): {
     process.exit(1);
   }
 
-  return { view, size, storybookUrl, outputDir, list };
+  return {
+    ...(view !== undefined ? { view } : {}),
+    ...(size !== undefined ? { size } : {}),
+    storybookUrl,
+    outputDir,
+    list,
+  };
 }
 
 /**
@@ -127,16 +133,18 @@ function groupStoriesByPrefix(index: StorybookIndex): Record<string, ViewGroup> 
     if (entry.title.startsWith('Platform') && !platformExists) continue;
 
     // Use the full title path as the group key, normalized to kebab-case
-    const prefix = entry.title.split('/')[0];
+    const prefix = entry.title.split('/')[0] ?? entry.title;
     const groupKey = prefix.toLowerCase().replace(/\s+/g, '-');
 
-    if (!groups[groupKey]) {
-      groups[groupKey] = {
+    let group = groups[groupKey];
+    if (!group) {
+      group = {
         description: prefix,
         storyIds: [],
       };
+      groups[groupKey] = group;
     }
-    groups[groupKey].storyIds.push(entry.id);
+    group.storyIds.push(entry.id);
   }
 
   return groups;
@@ -214,7 +222,7 @@ async function main(): Promise<void> {
   if (opts.list) {
     console.log('\nAvailable view groups:\n');
     for (const name of groupNames) {
-      const group = viewGroups[name];
+      const group = viewGroups[name]!;
       console.log(`  ${name} (${group.storyIds.length} stories) — ${group.description}`);
     }
     console.log(`\nAvailable sizes: ${Object.keys(SIZES).join(', ')}`);
@@ -231,8 +239,8 @@ async function main(): Promise<void> {
   }
 
   // Determine which groups and sizes to capture
-  const targetGroups = opts.view ? { [opts.view]: viewGroups[opts.view] } : viewGroups;
-  const targetSizes = opts.size ? { [opts.size]: SIZES[opts.size] } : SIZES;
+  const targetGroups = opts.view ? { [opts.view]: viewGroups[opts.view]! } : viewGroups;
+  const targetSizes = opts.size ? { [opts.size]: SIZES[opts.size]! } : SIZES;
 
   // Clean output directory on full regeneration (no filters)
   if (!opts.view && !opts.size && existsSync(opts.outputDir)) {
@@ -245,8 +253,8 @@ async function main(): Promise<void> {
   const launchOptions: Record<string, unknown> = { headless: true };
 
   // Use Nix-provided Chromium if available (same pattern as e2e tests)
-  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE) {
-    launchOptions.executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+  if (process.env['PLAYWRIGHT_CHROMIUM_EXECUTABLE']) {
+    launchOptions['executablePath'] = process.env['PLAYWRIGHT_CHROMIUM_EXECUTABLE'];
   }
 
   console.log('Launching browser...');
@@ -256,7 +264,10 @@ async function main(): Promise<void> {
 
   let captured = 0;
   let skipped = 0;
-  const totalStories = Object.values(targetGroups).reduce((sum, g) => sum + g.storyIds.length, 0);
+  const totalStories = Object.values(targetGroups).reduce(
+    (sum, g) => sum + (g?.storyIds.length ?? 0),
+    0,
+  );
   const totalScreenshots = totalStories * Object.keys(targetSizes).length;
 
   console.log(
@@ -264,11 +275,13 @@ async function main(): Promise<void> {
       `(${totalStories} stories x ${Object.keys(targetSizes).length} sizes)...\n`,
   );
 
-  for (const [groupName, group] of Object.entries(targetGroups)) {
+  for (const [groupName, groupEntry] of Object.entries(targetGroups)) {
+    const group = groupEntry!;
     console.log(`[${groupName}] ${group.description} (${group.storyIds.length} stories)`);
 
     for (const storyId of group.storyIds) {
-      for (const [sizeName, size] of Object.entries(targetSizes)) {
+      for (const [sizeName, sizeEntry] of Object.entries(targetSizes)) {
+        const size = sizeEntry!;
         const result = await captureStory(
           page,
           opts.storybookUrl,

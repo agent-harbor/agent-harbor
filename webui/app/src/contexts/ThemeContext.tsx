@@ -24,7 +24,7 @@ interface ThemeContextValue {
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
-  theme: () => 'dark',
+  theme: () => 'dark' as Theme,
   setTheme: () => {},
   toggleTheme: () => {},
 });
@@ -76,5 +76,9 @@ export function ThemeProvider(props: { children: JSX.Element }) {
  * Hook to access theme state and controls.
  */
 export function useTheme(): ThemeContextValue {
-  return useContext(ThemeContext);
+  const ctx = useContext(ThemeContext);
+  if (!ctx) {
+    throw new Error('useTheme must be used within a ThemeProvider');
+  }
+  return ctx;
 }
