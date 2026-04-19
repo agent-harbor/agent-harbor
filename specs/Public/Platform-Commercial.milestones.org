@@ -644,7 +644,8 @@
 
 ** M9: Enhanced Usage Dashboard
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M7
    :estimated_effort: 3 days
    :END:
@@ -682,7 +683,8 @@
 
 ** M10: Managed Executor Rental (Backend)
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M6
    :estimated_effort: 5 days
    :END:

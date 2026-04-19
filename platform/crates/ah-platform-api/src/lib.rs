@@ -8,6 +8,9 @@
 //! and invitations.
 
 pub mod auth_handlers;
+pub mod executor_catalog;
+pub mod executor_handlers;
+pub mod executor_metering;
 pub mod invitation_handlers;
 pub mod middleware;
 pub mod org_handlers;
@@ -92,7 +95,37 @@ pub fn team_router() -> axum::Router<PlatformApiState> {
         )
 }
 
-/// Build the complete platform API router (auth + org + team routes).
+/// Build the managed executor router.
+///
+/// Mounts executor CRUD under `/api/v1/orgs/:org_id/executors` and the
+/// public catalog at `/api/v1/catalog/machine-classes`.
+pub fn executor_router() -> axum::Router<PlatformApiState> {
+    use axum::routing::{delete, get, post};
+
+    axum::Router::new()
+        .route(
+            "/api/v1/orgs/:org_id/executors",
+            get(executor_handlers::list_executors).post(executor_handlers::provision_executor),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/executors/:executor_id/stop",
+            post(executor_handlers::stop_executor),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/executors/:executor_id/start",
+            post(executor_handlers::start_executor),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/executors/:executor_id",
+            delete(executor_handlers::terminate_executor),
+        )
+        .route(
+            "/api/v1/catalog/machine-classes",
+            get(executor_handlers::catalog_machine_classes),
+        )
+}
+
+/// Build the complete platform API router (auth + org + team + executor routes).
 pub fn platform_router() -> axum::Router<PlatformApiState> {
-    auth_router().merge(org_router()).merge(team_router())
+    auth_router().merge(org_router()).merge(team_router()).merge(executor_router())
 }
