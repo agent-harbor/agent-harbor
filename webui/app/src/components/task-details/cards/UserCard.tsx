@@ -200,7 +200,7 @@ function EditToBranchButton(props: { onClick: () => void; disabled?: boolean }):
         transition-all duration-200
         ${
           props.disabled
-            ? 'bg-gray-800 text-gray-500 cursor-not-allowed'
+            ? 'bg-surface-hover text-muted cursor-not-allowed'
             : `
             bg-cyan-500/10 text-cyan-400
             border border-cyan-500/30
@@ -303,7 +303,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
 
               {/* Collaborative mode indicator */}
               <Show when={props.userName}>
-                <div class="text-xs text-gray-500 mt-0.5" data-testid="collaborative-indicator">
+                <div class="text-xs text-muted mt-0.5" data-testid="collaborative-indicator">
                   from {props.userName}
                 </div>
               </Show>
@@ -328,7 +328,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
             data-testid="user-content-box"
           >
             <p
-              class="text-sm text-gray-200 whitespace-pre-wrap break-words"
+              class="text-sm text-primary whitespace-pre-wrap break-words"
               data-testid="user-content-text"
             >
               {props.content}
@@ -355,7 +355,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
           {/* Audio indicator for voice messages */}
           <Show when={props.inputType === 'audio'}>
             <div
-              class="mt-2 flex items-center gap-2 text-xs text-gray-500"
+              class="mt-2 flex items-center gap-2 text-xs text-muted"
               data-testid="audio-indicator"
             >
               <span class="flex gap-0.5">
@@ -371,7 +371,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
 
           {/* Optimistic state notice */}
           <Show when={props.isConfirmed === false}>
-            <div class="mt-2 text-xs text-gray-500 italic" data-testid="optimistic-notice">
+            <div class="mt-2 text-xs text-muted italic" data-testid="optimistic-notice">
               Sending to agent...
             </div>
           </Show>

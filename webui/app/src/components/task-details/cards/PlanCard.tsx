@@ -93,9 +93,9 @@ function getStatusIcon(status: PlanEntryStatus): string {
  */
 function getStatusColor(status: PlanEntryStatus): string {
   const colors: Record<PlanEntryStatus, string> = {
-    pending: 'text-gray-500',
-    in_progress: 'text-cyan-400',
-    completed: 'text-green-400',
+    pending: 'text-muted',
+    in_progress: 'text-brand-primary',
+    completed: 'text-status-success',
   };
   return colors[status];
 }
@@ -108,9 +108,9 @@ function getStatusColor(status: PlanEntryStatus): string {
  */
 function getTextColor(status: PlanEntryStatus): string {
   const colors: Record<PlanEntryStatus, string> = {
-    pending: 'text-gray-400',
-    in_progress: 'text-white font-medium',
-    completed: 'text-gray-500 line-through',
+    pending: 'text-secondary',
+    in_progress: 'text-heading font-medium',
+    completed: 'text-muted line-through',
   };
   return colors[status];
 }
@@ -183,10 +183,10 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
       class={`
         flex items-start gap-2
         px-3 py-2 rounded-md
-        border border-gray-800
+        border border-default
         ${priorityBg()}
         transition-all duration-300
-        ${props.entry.status === 'in_progress' ? 'bg-cyan-950/20 border-cyan-700/30' : 'bg-gray-950/30'}
+        ${props.entry.status === 'in_progress' ? 'bg-cyan-950/20 border-cyan-700/30' : 'bg-surface-page/30'}
       `}
       data-testid={`plan-entry-${props.index}`}
       data-status={props.entry.status}
@@ -252,12 +252,12 @@ function ProgressBar(props: { completed: number; total: number }): JSX.Element {
   return (
     <div class="mb-3" data-testid="plan-progress">
       <div class="flex items-center justify-between mb-1">
-        <span class="text-xs text-gray-500">Progress</span>
-        <span class="text-xs text-gray-400">
+        <span class="text-xs text-muted">Progress</span>
+        <span class="text-xs text-secondary">
           {props.completed}/{props.total} ({percentage()}%)
         </span>
       </div>
-      <div class="h-1.5 bg-gray-800 rounded-full overflow-hidden">
+      <div class="h-1.5 bg-surface-hover rounded-full overflow-hidden">
         <div
           class={`
             h-full rounded-full
@@ -358,7 +358,7 @@ export function PlanCard(props: PlanCardProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.entries.length === 0}>
-          <p class="text-sm text-gray-500 italic py-2" data-testid="plan-empty-state">
+          <p class="text-sm text-muted italic py-2" data-testid="plan-empty-state">
             No plan items
           </p>
         </Show>

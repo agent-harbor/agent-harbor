@@ -110,7 +110,7 @@ function FileEntry(props: { path: string; index: number }): JSX.Element {
         <div class="font-mono text-sm truncate" data-testid={`deleted-file-path-${props.index}`}>
           {/* Directory part (muted) */}
           <Show when={directory()}>
-            <span class="text-gray-500 line-through opacity-75">{directory()}</span>
+            <span class="text-muted line-through opacity-75">{directory()}</span>
           </Show>
           {/* Filename (red, struck through) */}
           <span class="text-red-400 line-through">{filename()}</span>
@@ -199,7 +199,7 @@ export function DeletedCard(props: DeletedCardProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.files.length === 0}>
-          <p class="text-sm text-gray-500 italic py-2" data-testid="deleted-empty-state">
+          <p class="text-sm text-muted italic py-2" data-testid="deleted-empty-state">
             No files deleted
           </p>
         </Show>
@@ -207,7 +207,7 @@ export function DeletedCard(props: DeletedCardProps): JSX.Element {
         {/* Summary for multiple files */}
         <Show when={props.files.length > 1}>
           <div
-            class="mt-2 pt-2 border-t border-gray-800 text-xs text-red-400/70"
+            class="mt-2 pt-2 border-t border-default text-xs text-status-error/70"
             data-testid="deleted-summary"
           >
             {props.files.length} files removed

@@ -96,7 +96,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const icon = screen.getByTestId('plan-entry-icon-0');
-      expect(icon.classList.contains('text-gray-500')).toBe(true);
+      expect(icon.classList.contains('text-muted')).toBe(true);
     });
 
     it('applies cyan color for in_progress status', () => {
@@ -105,7 +105,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const icon = screen.getByTestId('plan-entry-icon-0');
-      expect(icon.classList.contains('text-cyan-400')).toBe(true);
+      expect(icon.classList.contains('text-brand-primary')).toBe(true);
     });
 
     it('applies green color for completed status', () => {
@@ -114,7 +114,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const icon = screen.getByTestId('plan-entry-icon-0');
-      expect(icon.classList.contains('text-green-400')).toBe(true);
+      expect(icon.classList.contains('text-status-success')).toBe(true);
     });
   });
 
@@ -176,7 +176,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const content = screen.getByTestId('plan-entry-content-0');
-      expect(content.classList.contains('text-gray-500')).toBe(true);
+      expect(content.classList.contains('text-muted')).toBe(true);
     });
   });
 
@@ -394,7 +394,7 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
     });
   });
 
@@ -460,14 +460,14 @@ describe('M0.6: PlanCard Component Tests', () => {
       expect(inProgressEntry.getAttribute('data-status')).toBe('in_progress');
       const inProgressIcon = screen.getByTestId('plan-entry-icon-1');
       expect(inProgressIcon.textContent).toBe('●');
-      expect(inProgressIcon.classList.contains('text-cyan-400')).toBe(true);
+      expect(inProgressIcon.classList.contains('text-brand-primary')).toBe(true);
 
       // Verify completed entry
       const completedEntry = screen.getByTestId('plan-entry-2');
       expect(completedEntry.getAttribute('data-status')).toBe('completed');
       const completedIcon = screen.getByTestId('plan-entry-icon-2');
       expect(completedIcon.textContent).toBe('✓');
-      expect(completedIcon.classList.contains('text-green-400')).toBe(true);
+      expect(completedIcon.classList.contains('text-status-success')).toBe(true);
     });
 
     /**
@@ -488,7 +488,7 @@ describe('M0.6: PlanCard Component Tests', () => {
 
       let icon = screen.getByTestId('plan-entry-icon-0');
       expect(icon.textContent).toBe('○');
-      expect(icon.classList.contains('text-gray-500')).toBe(true);
+      expect(icon.classList.contains('text-muted')).toBe(true);
 
       cleanup();
 
@@ -499,7 +499,7 @@ describe('M0.6: PlanCard Component Tests', () => {
 
       icon = screen.getByTestId('plan-entry-icon-0');
       expect(icon.textContent).toBe('●');
-      expect(icon.classList.contains('text-cyan-400')).toBe(true);
+      expect(icon.classList.contains('text-brand-primary')).toBe(true);
       expect(icon.classList.contains('animate-pulse')).toBe(true);
       expect(icon.classList.contains('font-bold')).toBe(true);
 
@@ -512,7 +512,7 @@ describe('M0.6: PlanCard Component Tests', () => {
 
       icon = screen.getByTestId('plan-entry-icon-0');
       expect(icon.textContent).toBe('✓');
-      expect(icon.classList.contains('text-green-400')).toBe(true);
+      expect(icon.classList.contains('text-status-success')).toBe(true);
     });
 
     /**

@@ -133,21 +133,19 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
     <Show when={props.isOpen}>
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
         {/* Modal Container */}
-        <div class="bg-white dark:bg-gray-800 rounded-lg shadow-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
+        <div class="bg-surface-hover rounded-lg shadow-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
           {/* Header */}
-          <div class="flex items-center justify-between p-6 border-b border-gray-200 dark:border-gray-700">
+          <div class="flex items-center justify-between p-6 border-b border-default">
             <div class="flex flex-col">
-              <h2 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
-                Tool Configuration
-              </h2>
-              <p class="text-sm text-gray-600 dark:text-gray-400 mt-1">
+              <h2 class="text-xl font-semibold text-heading">Tool Configuration</h2>
+              <p class="text-sm text-secondary mt-1">
                 {viewModel.enabledToolCount} of {viewModel.totalToolCount} tools enabled
               </p>
             </div>
             <button
               type="button"
               onClick={() => props.onClose?.()}
-              class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+              class="text-secondary hover:text-primary"
               aria-label="Close"
             >
               <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -165,14 +163,14 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
           <div class="flex-1 overflow-y-auto p-6 space-y-6">
             {/* Category Filter */}
             <div class="flex items-center gap-2 flex-wrap">
-              <span class="text-sm font-medium text-gray-700 dark:text-gray-300">Category:</span>
+              <span class="text-sm font-medium text-primary">Category:</span>
               <button
                 type="button"
                 onClick={() => setSelectedCategory(null)}
                 class={`px-3 py-1 text-sm rounded ${
                   selectedCategory() === null
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                    ? 'bg-blue-600 text-heading'
+                    : 'bg-gray-200 dark:bg-gray-700 text-primary'
                 }`}
               >
                 All
@@ -184,8 +182,8 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                     onClick={() => setSelectedCategory(category)}
                     class={`px-3 py-1 text-sm rounded capitalize ${
                       selectedCategory() === category
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                        ? 'bg-blue-600 text-heading'
+                        : 'bg-gray-200 dark:bg-gray-700 text-primary'
                     }`}
                   >
                     {category}
@@ -206,25 +204,21 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                     <div
                       class={`p-4 rounded-lg border-2 ${
                         isEnabled
-                          ? 'border-blue-500 bg-blue-50 dark:bg-blue-900/20'
-                          : 'border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800'
+                          ? 'border-blue-500 bg-blue-900/20'
+                          : 'border-gray-300 dark:border-gray-600 bg-surface-hover'
                       }`}
                     >
                       <div class="flex items-start justify-between">
                         <div class="flex-1 min-w-0">
-                          <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">
-                            {tool.name}
-                          </h3>
-                          <p class="text-xs text-gray-600 dark:text-gray-400 mt-1">
-                            {tool.description}
-                          </p>
+                          <h3 class="text-sm font-semibold text-heading truncate">{tool.name}</h3>
+                          <p class="text-xs text-secondary mt-1">{tool.description}</p>
                           <Show when={dependencies.length > 0}>
-                            <p class="text-xs text-gray-500 dark:text-gray-500 mt-2">
+                            <p class="text-xs text-muted mt-2">
                               Requires: {dependencies.map(d => d.name).join(', ')}
                             </p>
                           </Show>
                           <Show when={dependents.length > 0 && isEnabled}>
-                            <p class="text-xs text-orange-600 dark:text-orange-400 mt-1">
+                            <p class="text-xs text-status-active mt-1">
                               Required by: {dependents.map(d => d.name).join(', ')}
                             </p>
                           </Show>
@@ -233,7 +227,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                           type="button"
                           onClick={() => handleToolToggle(tool.name)}
                           class={`ml-2 flex-shrink-0 w-12 h-6 rounded-full transition ${
-                            isEnabled ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600'
+                            isEnabled ? 'bg-blue-600' : 'bg-gray-600'
                           }`}
                           aria-label={`Toggle ${tool.name}`}
                         >
@@ -251,8 +245,8 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
             </div>
 
             {/* Tool Sets Section */}
-            <div class="border-t border-gray-200 dark:border-gray-700 pt-6">
-              <h3 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">Tool Sets</h3>
+            <div class="border-t border-default pt-6">
+              <h3 class="text-lg font-semibold text-heading mb-4">Tool Sets</h3>
 
               {/* Save New Set */}
               <div class="flex items-center gap-2 mb-4">
@@ -261,13 +255,13 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                   value={toolSetName()}
                   onInput={e => setToolSetName((e.target as HTMLInputElement).value)}
                   placeholder="Tool set name"
-                  class="flex-1 px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100"
+                  class="flex-1 px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded bg-surface-hover text-heading"
                 />
                 <button
                   type="button"
                   onClick={handleSaveToolSet}
                   disabled={toolSetName().trim() === ''}
-                  class="px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed rounded"
+                  class="px-4 py-2 text-sm font-medium text-heading bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed rounded"
                 >
                   Save Current
                 </button>
@@ -277,30 +271,24 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
               <div class="space-y-2">
                 <Show
                   when={viewModel.listToolSets().length > 0}
-                  fallback={
-                    <p class="text-sm text-gray-500 dark:text-gray-400 italic">
-                      No saved tool sets
-                    </p>
-                  }
+                  fallback={<p class="text-sm text-secondary italic">No saved tool sets</p>}
                 >
                   <For each={viewModel.listToolSets()}>
                     {setName => (
-                      <div class="flex items-center justify-between p-3 bg-gray-100 dark:bg-gray-700 rounded">
-                        <span class="text-sm font-medium text-gray-900 dark:text-gray-100">
-                          {setName}
-                        </span>
+                      <div class="flex items-center justify-between p-3 bg-surface-hover rounded">
+                        <span class="text-sm font-medium text-heading">{setName}</span>
                         <div class="flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => handleLoadToolSet(setName)}
-                            class="px-3 py-1 text-sm text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"
+                            class="px-3 py-1 text-sm text-brand-primary hover:text-brand-primary"
                           >
                             Load
                           </button>
                           <button
                             type="button"
                             onClick={() => handleDeleteToolSet(setName)}
-                            class="px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                            class="px-3 py-1 text-sm text-status-error hover:text-status-error"
                           >
                             Delete
                           </button>
@@ -314,19 +302,19 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between p-6 border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
+          <div class="flex items-center justify-between p-6 border-t border-default bg-surface-overlay">
             <div class="flex items-center gap-2">
               <button
                 type="button"
                 onClick={handleResetToDefaults}
-                class="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
+                class="px-4 py-2 text-sm font-medium text-primary bg-surface-hover border border-default hover:bg-surface-hover rounded"
               >
                 Reset to Defaults
               </button>
               <button
                 type="button"
                 onClick={handleClearAll}
-                class="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 rounded"
+                class="px-4 py-2 text-sm font-medium text-primary bg-surface-hover border border-default hover:bg-surface-hover rounded"
               >
                 Clear All
               </button>
@@ -334,7 +322,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
             <button
               type="button"
               onClick={() => props.onClose?.()}
-              class="px-6 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded"
+              class="px-6 py-2 text-sm font-medium text-heading bg-blue-600 hover:bg-blue-700 rounded"
             >
               Done
             </button>

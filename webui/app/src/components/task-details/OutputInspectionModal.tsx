@@ -137,10 +137,10 @@ function TextView(props: { lines: OutputLine[] }): JSX.Element {
             <div
               class={`
                 w-12 flex-shrink-0 px-2 py-0.5
-                text-right text-gray-500
+                text-right text-muted
                 select-none
                 border-r
-                ${line.isStderr ? 'bg-red-500/20 border-red-500/30' : 'border-gray-700'}
+                ${line.isStderr ? 'bg-red-500/20 border-red-500/30' : 'border-default'}
               `}
             >
               {index() + 1}
@@ -158,7 +158,7 @@ function TextView(props: { lines: OutputLine[] }): JSX.Element {
               class={`
                 flex-1 px-3 py-0.5
                 whitespace-pre-wrap break-all
-                ${line.isStderr ? 'text-red-400' : 'text-gray-300'}
+                ${line.isStderr ? 'text-status-error' : 'text-primary'}
               `}
             >
               {line.content || ' '}
@@ -190,9 +190,9 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
     <div class="font-mono text-sm overflow-auto max-h-[60vh]" data-testid="hex-view">
       <For each={rows()}>
         {(row, rowIndex) => (
-          <div class="flex hover:bg-gray-800/50" data-testid={`hex-row-${rowIndex()}`}>
+          <div class="flex hover:bg-surface-hover/50" data-testid={`hex-row-${rowIndex()}`}>
             {/* Offset */}
-            <div class="w-20 flex-shrink-0 px-2 py-0.5 text-gray-500 select-none">
+            <div class="w-20 flex-shrink-0 px-2 py-0.5 text-muted select-none">
               {(rowIndex() * 16).toString(16).padStart(8, '0').toUpperCase()}
             </div>
 
@@ -201,7 +201,9 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
               <For each={row}>
                 {(byte, byteIndex) => (
                   <>
-                    <span class={byte.isStderr ? 'text-red-400' : 'text-cyan-400'}>{byte.hex}</span>
+                    <span class={byte.isStderr ? 'text-status-error' : 'text-cyan-400'}>
+                      {byte.hex}
+                    </span>
                     {/* Add extra space after 8 bytes */}
                     {byteIndex() === 7 && <span class="w-2" />}
                   </>
@@ -219,13 +221,15 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
             </div>
 
             {/* Separator */}
-            <div class="w-px bg-gray-700 mx-2" />
+            <div class="w-px bg-default mx-2" />
 
             {/* ASCII representation */}
             <div class="flex-1 px-2 py-0.5">
               <For each={row}>
                 {byte => (
-                  <span class={byte.isStderr ? 'text-red-400' : 'text-gray-300'}>{byte.char}</span>
+                  <span class={byte.isStderr ? 'text-status-error' : 'text-primary'}>
+                    {byte.char}
+                  </span>
                 )}
               </For>
             </div>
@@ -303,7 +307,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
       <div
         class={`
           w-full max-w-4xl mx-4
-          bg-gray-900 border border-gray-800
+          bg-surface-overlay border border-default
           rounded-lg shadow-2xl
           overflow-hidden
         `}
@@ -315,8 +319,8 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
           class={`
             flex items-center justify-between
             px-4 py-3
-            border-b border-gray-800
-            bg-gray-900
+            border-b border-default
+            bg-surface-overlay
           `}
         >
           <div class="flex items-center gap-3">
@@ -324,25 +328,25 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
               class={`
                 px-2 py-1 rounded
                 text-xs font-mono
-                ${props.exitCode === 0 ? 'bg-green-500/20 text-green-400' : 'bg-red-500/20 text-red-400'}
+                ${props.exitCode === 0 ? 'bg-status-success/20 text-status-success' : 'bg-status-error/20 text-status-error'}
               `}
             >
               {props.exitCode === 0 ? 'SUCCESS' : `EXIT ${props.exitCode}`}
             </div>
-            <code class="text-sm text-gray-300 font-mono truncate max-w-md" title={props.command}>
+            <code class="text-sm text-primary font-mono truncate max-w-md" title={props.command}>
               $ {props.command}
             </code>
           </div>
 
           <div class="flex items-center gap-2">
             {/* View mode toggle */}
-            <div class="flex items-center bg-gray-800 rounded-md p-0.5">
+            <div class="flex items-center bg-surface-hover rounded-md p-0.5">
               <button
                 onClick={() => setViewMode('text')}
                 class={`
                   px-3 py-1 rounded text-xs font-medium
                   transition-colors duration-200
-                  ${viewMode() === 'text' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-gray-300'}
+                  ${viewMode() === 'text' ? 'bg-default text-heading' : 'text-gray-400 hover:text-primary'}
                 `}
                 data-testid="view-mode-text"
               >
@@ -353,7 +357,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
                 class={`
                   px-3 py-1 rounded text-xs font-medium
                   transition-colors duration-200
-                  ${viewMode() === 'hex' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-gray-300'}
+                  ${viewMode() === 'hex' ? 'bg-default text-heading' : 'text-gray-400 hover:text-primary'}
                 `}
                 data-testid="view-mode-hex"
               >
@@ -366,8 +370,8 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
               onClick={handleCopy}
               class={`
                 p-1.5 rounded
-                text-gray-400
-                hover:text-white hover:bg-gray-800
+                text-secondary
+                hover:text-heading hover:bg-surface-hover
                 transition-colors duration-200
               `}
               title={isCopied() ? 'Copied!' : 'Copy output'}
@@ -407,8 +411,8 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
               onClick={handleClose}
               class={`
                 p-1.5 rounded
-                text-gray-400
-                hover:text-white hover:bg-gray-800
+                text-secondary
+                hover:text-heading hover:bg-surface-hover
                 transition-colors duration-200
               `}
               title="Close"
@@ -428,7 +432,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
         </div>
 
         {/* Content */}
-        <div class="bg-gray-950">
+        <div class="bg-surface-page">
           <Show when={viewMode() === 'text'} fallback={<HexView lines={props.lines} />}>
             <TextView lines={props.lines} />
           </Show>
@@ -439,20 +443,21 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
           class={`
             flex items-center justify-between
             px-4 py-2
-            border-t border-gray-800
-            bg-gray-900/50
-            text-xs text-gray-500
+            border-t border-default
+            bg-surface-overlay/50
+            text-xs text-muted
           `}
         >
           <div class="flex items-center gap-4">
             <span>{formatBytes(props.totalBytes)}</span>
             <span>{props.lines.length} lines</span>
             <Show when={stderrLineCount() > 0}>
-              <span class="text-red-400">{stderrLineCount()} stderr lines</span>
+              <span class="text-status-error">{stderrLineCount()} stderr lines</span>
             </Show>
           </div>
-          <div class="text-gray-600">
-            Press <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-400">Esc</kbd> to close
+          <div class="text-muted">
+            Press <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Esc</kbd> to
+            close
           </div>
         </div>
       </div>

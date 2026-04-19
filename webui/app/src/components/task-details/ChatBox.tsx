@@ -4,7 +4,7 @@
  */
 
 export const ChatBox = () => (
-  <div class="h-1/5 border-t border-gray-800 p-3">
+  <div class="h-1/5 border-t border-default p-3">
     <div class="flex h-full flex-col">
       <div class="flex flex-1 flex-col">
         <div class="relative flex-1">
@@ -12,8 +12,8 @@ export const ChatBox = () => (
             <div class="flex items-center space-x-1">
               <button
                 class={`
-                  rounded p-1 text-sm text-gray-500
-                  hover:bg-gray-800 hover:text-gray-200
+                  rounded p-1 text-sm text-muted
+                  hover:bg-surface-hover hover:text-primary
                 `}
                 title="Add file context"
               >
@@ -21,8 +21,8 @@ export const ChatBox = () => (
               </button>
               <button
                 class={`
-                  rounded p-1 text-sm text-gray-500
-                  hover:bg-gray-800 hover:text-gray-200
+                  rounded p-1 text-sm text-muted
+                  hover:bg-surface-hover hover:text-primary
                 `}
                 title="Configure tools"
               >
@@ -30,8 +30,8 @@ export const ChatBox = () => (
               </button>
               <button
                 class={`
-                  rounded p-1 text-sm text-gray-500
-                  hover:bg-gray-800 hover:text-gray-200
+                  rounded p-1 text-sm text-muted
+                  hover:bg-surface-hover hover:text-primary
                 `}
                 title="Add attachments"
               >
@@ -40,7 +40,7 @@ export const ChatBox = () => (
             </div>
 
             <div class="flex items-center space-x-2">
-              <div class="flex items-center space-x-1 text-xs text-gray-400">
+              <div class="flex items-center space-x-1 text-xs text-secondary">
                 <div
                   class="h-2 w-2 rounded-full bg-green-400"
                   title="Context: 2.3K tokens | TPS: 45 | Cost: $0.02"
@@ -57,7 +57,7 @@ export const ChatBox = () => (
 
               <select
                 class={`
-                  border-0 bg-transparent text-xs text-gray-500
+                  border-0 bg-transparent text-xs text-muted
                   focus:text-gray-200 focus:outline-none
                 `}
               >
@@ -71,7 +71,7 @@ export const ChatBox = () => (
           <div class="flex">
             <textarea
               class={`
-                flex-1 resize-none rounded-l border border-gray-700 px-3 py-2
+                flex-1 resize-none rounded-l border border-default px-3 py-2
                 text-sm
                 focus:border-transparent focus:ring-2 focus:ring-blue-500
                 focus:outline-none

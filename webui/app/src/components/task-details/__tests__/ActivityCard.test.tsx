@@ -324,9 +324,9 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const card = screen.getByTestId('activity-card');
 
       // Should have dark theme styling
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
       expect(card.classList.contains('border')).toBe(true);
-      expect(card.classList.contains('border-gray-800')).toBe(true);
+      expect(card.classList.contains('border-default')).toBe(true);
       expect(card.classList.contains('rounded-lg')).toBe(true);
     });
 

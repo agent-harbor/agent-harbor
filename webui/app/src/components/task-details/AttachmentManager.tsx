@@ -274,13 +274,11 @@ export function AttachmentManager(props: AttachmentManagerProps) {
 
   return (
     <Show when={props.expanded !== false}>
-      <div class="bg-gray-900 rounded-lg p-4 space-y-4" data-testid="attachment-manager">
+      <div class="bg-surface-overlay rounded-lg p-4 space-y-4" data-testid="attachment-manager">
         {/* Drop Zone */}
         <div
           class={`relative border-2 border-dashed rounded-lg p-6 text-center transition-colors ${
-            dragActive()
-              ? 'border-cyan-500 bg-cyan-500/10'
-              : 'border-gray-700 hover:border-gray-600'
+            dragActive() ? 'border-cyan-500 bg-cyan-500/10' : 'border-default hover:border-default'
           }`}
           onDragEnter={handleDragEnter}
           onDragLeave={handleDragLeave}
@@ -297,7 +295,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
 
           <div class="space-y-2">
             <svg
-              class="mx-auto h-12 w-12 text-gray-500"
+              class="mx-auto h-12 w-12 text-muted"
               fill="none"
               viewBox="0 0 24 24"
               stroke="currentColor"
@@ -309,15 +307,15 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"
               />
             </svg>
-            <div class="text-gray-400">
-              <span class="font-medium text-cyan-500">Click to upload</span> or drag and drop
+            <div class="text-secondary">
+              <span class="font-medium text-brand-primary">Click to upload</span> or drag and drop
             </div>
-            <p class="text-xs text-gray-500">
+            <p class="text-xs text-muted">
               {props.allowedTypes && props.allowedTypes.length > 0
                 ? `Allowed: ${props.allowedTypes.join(', ')}`
                 : 'All file types allowed'}
             </p>
-            <p class="text-xs text-gray-500">
+            <p class="text-xs text-muted">
               Max {formatBytes(props.maxTotalSizeBytes)} total, {props.maxAttachmentCount} files
             </p>
           </div>
@@ -325,14 +323,14 @@ export function AttachmentManager(props: AttachmentManagerProps) {
 
         {/* Error Message */}
         <Show when={error()}>
-          <div class="bg-red-500/10 border border-red-500/50 rounded-lg p-3 text-sm text-red-400">
+          <div class="bg-red-500/10 border border-red-500/50 rounded-lg p-3 text-sm text-status-error">
             {error()}
           </div>
         </Show>
 
         {/* Size Warning */}
         <Show when={viewModel.sizeWarning.hasWarning}>
-          <div class="bg-yellow-500/10 border border-yellow-500/50 rounded-lg p-3 text-sm text-yellow-400">
+          <div class="bg-yellow-500/10 border border-yellow-500/50 rounded-lg p-3 text-sm text-status-warning">
             {viewModel.sizeWarning.message}
           </div>
         </Show>
@@ -340,7 +338,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
         {/* Toolbar */}
         <Show when={attachments().length > 0}>
           <div class="flex items-center justify-between text-sm">
-            <div class="text-gray-400">
+            <div class="text-secondary">
               {attachments().length} file{attachments().length !== 1 ? 's' : ''} (
               {formatBytes(viewModel.totalSizeBytes)})
             </div>
@@ -351,7 +349,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 class={`px-3 py-1 rounded text-sm transition-colors ${
                   batchMode()
                     ? 'bg-cyan-500 text-white'
-                    : 'bg-gray-800 text-gray-400 hover:text-white'
+                    : 'bg-surface-hover text-secondary hover:text-heading'
                 }`}
               >
                 {batchMode() ? 'Exit Select' : 'Select'}
@@ -360,7 +358,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 <button
                   type="button"
                   onClick={handleRemoveSelected}
-                  class="px-3 py-1 rounded text-sm bg-red-500/20 text-red-400 hover:bg-red-500/30"
+                  class="px-3 py-1 rounded text-sm bg-status-error/20 text-status-error hover:bg-red-500/30"
                 >
                   Remove ({viewModel.selectedCount})
                 </button>
@@ -368,7 +366,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
               <button
                 type="button"
                 onClick={handleClearAll}
-                class="px-3 py-1 rounded text-sm bg-gray-800 text-gray-400 hover:text-white"
+                class="px-3 py-1 rounded text-sm bg-surface-hover text-secondary hover:text-heading"
               >
                 Clear All
               </button>
@@ -385,7 +383,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                   class={`relative group rounded-lg overflow-hidden border transition-colors ${
                     attachment.selected
                       ? 'border-cyan-500 bg-cyan-500/10'
-                      : 'border-gray-700 bg-gray-800 hover:border-gray-600'
+                      : 'border-default bg-surface-hover hover:border-default'
                   }`}
                   onClick={() => batchMode() && handleToggleSelection(attachment.id)}
                 >
@@ -403,10 +401,10 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                   </Show>
 
                   {/* Preview */}
-                  <div class="aspect-square bg-gray-900 flex items-center justify-center">
+                  <div class="aspect-square bg-surface-overlay flex items-center justify-center">
                     <Show
                       when={attachment.type === 'image' && attachment.preview}
-                      fallback={<div class="text-gray-500">{getTypeIcon(attachment.type)}</div>}
+                      fallback={<div class="text-muted">{getTypeIcon(attachment.type)}</div>}
                     >
                       <img
                         src={attachment.preview ?? undefined}
@@ -415,7 +413,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                       />
                     </Show>
                     <Show when={attachment.previewLoading}>
-                      <div class="absolute inset-0 flex items-center justify-center bg-gray-900/50">
+                      <div class="absolute inset-0 flex items-center justify-center bg-surface-overlay/50">
                         <div class="animate-spin rounded-full h-6 w-6 border-b-2 border-cyan-500" />
                       </div>
                     </Show>
@@ -423,10 +421,10 @@ export function AttachmentManager(props: AttachmentManagerProps) {
 
                   {/* Info */}
                   <div class="p-2">
-                    <p class="text-xs text-gray-300 truncate" title={attachment.name}>
+                    <p class="text-xs text-primary truncate" title={attachment.name}>
                       {attachment.name}
                     </p>
-                    <p class="text-xs text-gray-500">{formatBytes(attachment.sizeBytes)}</p>
+                    <p class="text-xs text-muted">{formatBytes(attachment.sizeBytes)}</p>
                   </div>
 
                   {/* Remove button (non-batch mode) */}
@@ -437,7 +435,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                         e.stopPropagation();
                         handleRemoveAttachment(attachment.id);
                       }}
-                      class="absolute top-2 right-2 p-1 rounded-full bg-gray-900/80 text-gray-400 hover:text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                      class="absolute top-2 right-2 p-1 rounded-full bg-gray-900/80 text-secondary hover:text-heading opacity-0 group-hover:opacity-100 transition-opacity"
                       aria-label={`Remove ${attachment.name}`}
                     >
                       <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -457,7 +455,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
         </Show>
 
         {/* Paste Hint */}
-        <p class="text-xs text-gray-500 text-center">
+        <p class="text-xs text-muted text-center">
           Tip: You can paste images from clipboard (Ctrl/Cmd+V)
         </p>
       </div>

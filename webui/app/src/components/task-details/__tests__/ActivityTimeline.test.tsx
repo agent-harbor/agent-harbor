@@ -491,9 +491,9 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       const container = screen.getByTestId('activity-timeline');
 
       // Should have dark theme styling
-      expect(container.classList.contains('bg-gray-950')).toBe(true);
+      expect(container.classList.contains('bg-surface-page')).toBe(true);
       expect(container.classList.contains('border')).toBe(true);
-      expect(container.classList.contains('border-gray-800')).toBe(true);
+      expect(container.classList.contains('border-default')).toBe(true);
       expect(container.classList.contains('rounded-lg')).toBe(true);
     });
   });

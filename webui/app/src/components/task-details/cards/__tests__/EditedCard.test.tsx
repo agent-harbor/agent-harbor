@@ -65,7 +65,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       const addedElement = screen.getByTestId('lines-added');
       expect(addedElement).toBeTruthy();
       expect(addedElement.textContent).toBe('+25');
-      expect(addedElement.classList.contains('text-green-400')).toBe(true);
+      expect(addedElement.classList.contains('text-status-success')).toBe(true);
     });
 
     it('shows red -N for lines removed', () => {
@@ -76,7 +76,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       const removedElement = screen.getByTestId('lines-removed');
       expect(removedElement).toBeTruthy();
       expect(removedElement.textContent).toBe('-15');
-      expect(removedElement.classList.contains('text-red-400')).toBe(true);
+      expect(removedElement.classList.contains('text-status-error')).toBe(true);
     });
 
     it('shows both additions and deletions', () => {
@@ -120,7 +120,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('edited-file-path-0');
-      const directory = pathElement.querySelector('.text-gray-500');
+      const directory = pathElement.querySelector('.text-muted');
       expect(directory).toBeTruthy();
       expect(directory?.textContent).toBe('/home/user/project/src/');
     });
@@ -276,7 +276,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       await fireEvent.click(fileEntry.firstElementChild!);
 
       const diffLine = screen.getByTestId('diff-line-0');
-      const cyanText = diffLine.querySelector('.text-cyan-400');
+      const cyanText = diffLine.querySelector('.text-brand-primary');
       expect(cyanText).toBeTruthy();
     });
 
@@ -401,7 +401,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
     });
 
     it('has edit icon for each entry', () => {
@@ -456,12 +456,12 @@ describe('M0.6: EditedCard Component Tests', () => {
       // Should show additions in green
       const addedElement = screen.getByTestId('lines-added');
       expect(addedElement.textContent).toBe('+5');
-      expect(addedElement.classList.contains('text-green-400')).toBe(true);
+      expect(addedElement.classList.contains('text-status-success')).toBe(true);
 
       // Should show removals in red
       const removedElement = screen.getByTestId('lines-removed');
       expect(removedElement.textContent).toBe('-3');
-      expect(removedElement.classList.contains('text-red-400')).toBe(true);
+      expect(removedElement.classList.contains('text-status-error')).toBe(true);
     });
 
     /**
@@ -523,7 +523,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       // Check diff line coloring
       // Line 0: @@ header - should have cyan text
       const hunkLine = screen.getByTestId('diff-line-0');
-      expect(hunkLine.querySelector('.text-cyan-400')).toBeTruthy();
+      expect(hunkLine.querySelector('.text-brand-primary')).toBeTruthy();
 
       // Line 2: +added line - should have green background
       const addedLine = screen.getByTestId('diff-line-2');

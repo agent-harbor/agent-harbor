@@ -299,7 +299,7 @@ describe('M0.6: UserCard Component Tests', () => {
       render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
     });
 
     it('avatar has orange styling', () => {

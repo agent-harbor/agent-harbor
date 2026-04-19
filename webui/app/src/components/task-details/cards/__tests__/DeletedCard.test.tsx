@@ -72,7 +72,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
       render(() => <DeletedCard files={['/home/user/project/src/file.ts']} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('deleted-file-path-0');
-      const directory = pathElement.querySelector('.line-through.text-gray-500');
+      const directory = pathElement.querySelector('.line-through.text-muted');
       expect(directory).toBeTruthy();
       expect(directory?.textContent).toBe('/home/user/project/src/');
     });
@@ -255,7 +255,7 @@ describe('M0.6: DeletedCard Component Tests', () => {
       render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
     });
   });
 

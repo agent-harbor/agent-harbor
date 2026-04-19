@@ -75,7 +75,7 @@ export interface SessionBreadcrumbsProps {
 function ChevronSeparator(): JSX.Element {
   return (
     <svg
-      class="w-4 h-4 text-gray-600 flex-shrink-0"
+      class="w-4 h-4 text-muted flex-shrink-0"
       fill="none"
       stroke="currentColor"
       viewBox="0 0 24 24"
@@ -102,7 +102,7 @@ function SiblingsDropdown(props: {
         class={`
           absolute top-full left-0 mt-1 z-50
           min-w-[200px] max-h-60
-          bg-gray-900 border border-gray-800 rounded-lg
+          bg-surface-overlay border border-default rounded-lg
           shadow-lg shadow-black/50
           overflow-y-auto
         `}
@@ -124,7 +124,7 @@ function SiblingsDropdown(props: {
                   ${
                     sibling.id === props.currentSessionId
                       ? 'bg-cyan-500/10 text-cyan-400'
-                      : 'text-gray-300 hover:bg-gray-800 hover:text-white'
+                      : 'text-primary hover:bg-surface-hover hover:text-heading'
                   }
                 `}
                 data-testid={`sibling-${sibling.id}`}
@@ -146,7 +146,7 @@ function SiblingsDropdown(props: {
 
         {/* Empty state */}
         <Show when={props.siblings.length === 0}>
-          <div class="px-3 py-2 text-sm text-gray-500">No other sessions</div>
+          <div class="px-3 py-2 text-sm text-muted">No other sessions</div>
         </Show>
       </div>
     </Show>
@@ -196,8 +196,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
         class={`
           flex items-center gap-1.5
           px-2 py-1 rounded
-          text-gray-400
-          hover:text-white hover:bg-gray-800
+          text-secondary
+          hover:text-heading hover:bg-surface-hover
           transition-colors duration-200
         `}
         title="Go to workspace"
@@ -242,8 +242,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       transition-colors duration-200
                       ${
                         session.isActive
-                          ? 'text-cyan-400 font-medium'
-                          : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                          ? 'text-brand-primary font-medium'
+                          : 'text-secondary hover:text-heading hover:bg-surface-hover'
                       }
                     `}
                     title={session.name}
@@ -264,8 +264,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       flex items-center gap-1
                       px-2 py-1 rounded
                       transition-colors duration-200
-                      ${session.isActive ? 'text-cyan-400 font-medium' : 'text-gray-400'}
-                      hover:bg-gray-800
+                      ${session.isActive ? 'text-brand-primary font-medium' : 'text-gray-400'}
+                      hover:bg-surface-hover
                     `}
                     title="Select session"
                     aria-expanded={isDropdownOpen()}
@@ -310,7 +310,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Tree branch indicator (visual decoration) */}
       <Show when={props.sessionPath.length > 1}>
         <div
-          class="ml-2 px-1.5 py-0.5 rounded bg-gray-800/50 text-[10px] text-gray-500"
+          class="ml-2 px-1.5 py-0.5 rounded bg-surface-hover/50 text-[10px] text-muted"
           title="Session depth"
           aria-hidden="true"
           data-testid="depth-indicator"

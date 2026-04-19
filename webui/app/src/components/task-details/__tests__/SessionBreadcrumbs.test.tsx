@@ -133,7 +133,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       ));
 
       const session2 = screen.getByTestId('breadcrumb-session-2');
-      expect(session2.classList.contains('text-cyan-400')).toBe(true);
+      expect(session2.classList.contains('text-brand-primary')).toBe(true);
     });
 
     it('does not apply active styling to inactive sessions', () => {

@@ -114,7 +114,7 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
             cy="18"
             r="16"
             fill="none"
-            class="stroke-current text-gray-200 dark:text-gray-700"
+            class="stroke-current text-primary dark:text-gray-700"
             stroke-width="2"
           />
           {/* Progress circle */}
@@ -143,11 +143,11 @@ export function ContextWindowIndicator(props: ContextWindowIndicatorProps) {
       {/* Tooltip (expanded state) */}
       <Show when={isExpanded()}>
         <div
-          class="absolute z-10 px-3 py-2 text-sm text-white bg-gray-900 rounded-lg shadow-lg -top-2 right-14 w-80"
+          class="absolute z-10 px-3 py-2 text-sm text-white bg-surface-overlay rounded-lg shadow-lg -top-2 right-14 w-80"
           data-testid="context-window-tooltip"
         >
           {/* Arrow pointing to indicator */}
-          <div class="absolute w-2 h-2 bg-gray-900 transform rotate-45 -right-1 top-4" />
+          <div class="absolute w-2 h-2 bg-surface-overlay transform rotate-45 -right-1 top-4" />
 
           {/* Tooltip content */}
           <div class="space-y-1 font-mono text-xs whitespace-pre-line">

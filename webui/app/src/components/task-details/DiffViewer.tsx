@@ -407,13 +407,13 @@ const LAZY_LOAD_THRESHOLD = 100;
  */
 const lineClasses = {
   /** Hunk header styling - distinct blue border for navigation */
-  hunk: 'bg-gray-800 text-gray-400 px-2 py-1 text-xs border-l-4 border-blue-400',
+  hunk: 'bg-surface-hover text-secondary px-2 py-1 text-xs border-l-4 border-blue-400',
   /** Added lines - green-tinted background (#193223) */
   addition: 'text-green-300 border-l-4 border-green-400',
   /** Removed lines - red-tinted background (#3c1923) */
   deletion: 'text-red-300 border-l-4 border-red-400',
   /** Context lines - neutral dark background */
-  context: 'bg-gray-900 text-gray-400 border-l-4 border-gray-600',
+  context: 'bg-surface-overlay text-secondary border-l-4 border-gray-600',
 };
 
 /**
@@ -498,7 +498,7 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
       data-diff-line-type={lineType()}
     >
       <div
-        class="w-12 pr-2 text-right text-gray-500 select-none"
+        class="w-12 pr-2 text-right text-muted select-none"
         role="cell"
         aria-label={lineNumber() ? `Line ${lineNumber()}` : undefined}
       >
@@ -533,10 +533,10 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
 function HunkExpander(_props: { hunkHeader: string }): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 px-3 py-1 text-[10px] text-gray-500 hover:text-cyan-400 hover:bg-cyan-400/5 cursor-pointer transition-colors group"
+      class="flex items-center gap-2 px-3 py-1 text-[10px] text-gray-500 hover:text-brand-primary hover:bg-cyan-400/5 cursor-pointer transition-colors group"
       title="Expand to show more context lines"
     >
-      <div class="flex-1 border-t border-dashed border-gray-700 group-hover:border-cyan-400/30" />
+      <div class="flex-1 border-t border-dashed border-default group-hover:border-cyan-400/30" />
       <span class="flex items-center gap-1 font-mono">
         <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
@@ -548,7 +548,7 @@ function HunkExpander(_props: { hunkHeader: string }): JSX.Element {
         </svg>
         Show more context
       </span>
-      <div class="flex-1 border-t border-dashed border-gray-700 group-hover:border-cyan-400/30" />
+      <div class="flex-1 border-t border-dashed border-default group-hover:border-cyan-400/30" />
     </div>
   );
 }
@@ -565,22 +565,20 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
 
   return (
     <div
-      class="flex flex-col gap-1 p-4 bg-gray-900 rounded"
+      class="flex flex-col gap-1 p-4 bg-surface-overlay rounded"
       role="status"
       aria-label={`Loading ${props.lineCount} diff lines...`}
     >
       <For each={Array.from({ length: Math.min(5, props.lineCount) })}>
         {() => (
           <div
-            class={`h-5 bg-gray-700 rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
+            class={`h-5 bg-default rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
             style={{ width: `${60 + Math.random() * 30}%` }}
           />
         )}
       </For>
       <Show when={props.lineCount > 5}>
-        <div class="text-center text-sm text-gray-500 mt-2">
-          {props.lineCount - 5} more lines...
-        </div>
+        <div class="text-center text-sm text-muted mt-2">{props.lineCount - 5} more lines...</div>
       </Show>
     </div>
   );
@@ -704,14 +702,14 @@ export const DiffViewer = (props: DiffViewerProps) => {
       <Show when={shouldLazyLoad() && hasMore()}>
         <div
           ref={setSentinelRef}
-          class="flex items-center justify-center p-4 bg-gray-900 border-t border-gray-800"
+          class="flex items-center justify-center p-4 bg-gray-900 border-t border-default"
         >
           <button
             onClick={loadMore}
             class={`
               px-4 py-2 text-sm font-medium
-              bg-gray-800 hover:bg-gray-700
-              text-gray-300 rounded
+              bg-surface-hover hover:bg-gray-700
+              text-primary rounded
               transition-colors duration-200
               focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             `}
@@ -725,7 +723,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
       {/* Completion indicator */}
       <Show when={shouldLazyLoad() && !hasMore()}>
         <div
-          class="flex items-center justify-center p-2 text-sm text-gray-500 bg-gray-900 border-t border-gray-800"
+          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-overlay border-t border-default"
           role="status"
           aria-label="All diff lines loaded"
         >

@@ -262,7 +262,7 @@ function ConnectionStatusBadge(props: { state: SSEConnectionState }) {
  */
 function LoadingIndicator() {
   return (
-    <div class="absolute inset-0 z-10 flex items-center justify-center bg-white/50">
+    <div class="absolute inset-0 z-10 flex items-center justify-center bg-surface-page/50">
       <div class="h-6 w-6 animate-spin rounded-full border-2 border-blue-500 border-t-transparent" />
     </div>
   );

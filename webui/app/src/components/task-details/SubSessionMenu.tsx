@@ -245,7 +245,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         class={`
           fixed z-50
           min-w-[280px] max-w-[400px] max-h-[400px]
-          bg-gray-900 border border-gray-800 rounded-lg
+          bg-surface-overlay border border-default rounded-lg
           shadow-lg shadow-black/50
           overflow-y-auto overflow-x-hidden
           backdrop-blur-sm
@@ -259,8 +259,8 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         data-testid="sub-session-menu"
       >
         {/* Header */}
-        <div class="px-3 py-2 border-b border-gray-800">
-          <h3 class="text-xs font-medium text-gray-400 uppercase tracking-wider">
+        <div class="px-3 py-2 border-b border-default">
+          <h3 class="text-xs font-medium text-secondary uppercase tracking-wider">
             Session Branches
           </h3>
         </div>
@@ -286,8 +286,8 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                       isCurrent()
                         ? 'bg-cyan-500/10 text-cyan-400'
                         : isFocused()
-                          ? 'bg-gray-800 text-white'
-                          : 'text-gray-300 hover:bg-gray-800 hover:text-white'
+                          ? 'bg-surface-hover text-heading'
+                          : 'text-primary hover:bg-surface-hover hover:text-heading'
                     }
                   `}
                   role="menuitem"
@@ -296,7 +296,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                 >
                   {/* Tree connector */}
                   <span
-                    class="font-mono text-gray-600 flex-shrink-0 whitespace-pre"
+                    class="font-mono text-muted flex-shrink-0 whitespace-pre"
                     aria-hidden="true"
                   >
                     {getTreeConnector(session.depth, isLast())}
@@ -308,7 +308,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
                       when={session.hasChildren}
                       fallback={
                         <svg
-                          class="w-3.5 h-3.5 text-gray-500"
+                          class="w-3.5 h-3.5 text-muted"
                           fill="none"
                           stroke="currentColor"
                           viewBox="0 0 24 24"
@@ -352,17 +352,17 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.sessions.length === 0}>
-          <div class="px-3 py-4 text-sm text-gray-500 text-center">No sub-sessions created yet</div>
+          <div class="px-3 py-4 text-sm text-muted text-center">No sub-sessions created yet</div>
         </Show>
 
         {/* Footer hint */}
-        <div class="px-3 py-2 border-t border-gray-800">
-          <p class="text-[10px] text-gray-500">
-            <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-400">↑↓</kbd>
+        <div class="px-3 py-2 border-t border-default">
+          <p class="text-[10px] text-muted">
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">↑↓</kbd>
             {' Navigate '}
-            <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-400">Enter</kbd>
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Enter</kbd>
             {' Select '}
-            <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-400">Esc</kbd>
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Esc</kbd>
             {' Close'}
           </p>
         </div>

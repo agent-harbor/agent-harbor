@@ -207,17 +207,17 @@ export default function TaskDetailsPage() {
     <Show
       when={task()}
       fallback={
-        <div class="flex min-h-screen items-center justify-center bg-gray-950">
+        <div class="flex min-h-screen items-center justify-center bg-surface-page">
           <div class="text-center">
-            <h2 class="mb-2 text-xl font-semibold text-white">Task not found</h2>
-            <p class="text-gray-400">The requested task could not be loaded.</p>
+            <h2 class="mb-2 text-xl font-semibold text-heading">Task not found</h2>
+            <p class="text-secondary">The requested task could not be loaded.</p>
           </div>
         </div>
       }
     >
-      <div class="min-h-screen bg-gray-950" data-testid="task-details">
+      <div class="min-h-screen bg-surface-page" data-testid="task-details">
         <div class="flex h-[calc(100vh-80px)]">
-          <div class="flex w-3/10 flex-col border-r border-gray-800 bg-[#0d1117]">
+          <div class="flex w-3/10 flex-col border-r border-default bg-surface-card">
             <ModifiedFiles
               files={filteredModifiedFiles()}
               searchQuery={searchQuery()}
@@ -227,7 +227,7 @@ export default function TaskDetailsPage() {
               onFileSelect={file => handleFileClick(file.path)}
             />
             <ActivityTimeline sessionId={taskId() ?? ''} class="flex-1 min-h-0" />
-            <div class="border-t border-gray-800">
+            <div class="border-t border-default">
               <InstructionsCard
                 onSubmit={text => {
                   console.log('[TaskDetails] Submit instructions:', text);
@@ -241,7 +241,7 @@ export default function TaskDetailsPage() {
               />
             </div>
           </div>
-          <div class="w-7/10 bg-[#0d1117]">
+          <div class="w-7/10 bg-surface-card">
             <div class="h-full overflow-y-auto">
               <For each={filteredModifiedFiles()}>
                 {(file, index) => (

@@ -169,12 +169,12 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
   // Get match count style
   const getMatchCountStyle = () => {
     if (props.error) {
-      return 'text-red-400';
+      return 'text-status-error';
     }
     if (props.matchCount === 0 && query().trim()) {
-      return 'text-yellow-400';
+      return 'text-status-warning';
     }
-    return 'text-gray-400';
+    return 'text-secondary';
   };
 
   // Don't render if not open
@@ -187,7 +187,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       class={`
         flex items-center gap-2
         px-4 py-2
-        bg-gray-900 border-t border-gray-800
+        bg-surface-overlay border-t border-default
         shadow-lg
       `}
       data-testid="timeline-search-overlay"
@@ -215,10 +215,10 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
         class={`
           flex-1 min-w-0
           bg-transparent
-          text-white text-sm
+          text-heading text-sm
           placeholder-gray-500
           outline-none
-          ${props.error ? 'text-red-400' : ''}
+          ${props.error ? 'text-status-error' : ''}
         `}
         data-testid="search-input"
         aria-label="Search timeline"
@@ -249,8 +249,8 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             transition-colors duration-200
             ${
               props.matchCount === 0
-                ? 'text-gray-600 cursor-not-allowed'
-                : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                ? 'text-muted cursor-not-allowed'
+                : 'text-secondary hover:text-heading hover:bg-surface-hover'
             }
           `}
           title="Previous match (Shift+Enter)"
@@ -278,8 +278,8 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             transition-colors duration-200
             ${
               props.matchCount === 0
-                ? 'text-gray-600 cursor-not-allowed'
-                : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                ? 'text-muted cursor-not-allowed'
+                : 'text-secondary hover:text-heading hover:bg-surface-hover'
             }
           `}
           title="Next match (Enter)"
@@ -298,7 +298,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       </div>
 
       {/* Divider */}
-      <div class="w-px h-5 bg-gray-700" aria-hidden="true" />
+      <div class="w-px h-5 bg-default" aria-hidden="true" />
 
       {/* Search options */}
       <div class="flex items-center gap-1">
@@ -315,7 +315,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             ${
               options().caseSensitive
                 ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+                : 'text-muted hover:text-primary hover:bg-surface-hover'
             }
           `}
           title="Match case (Aa)"
@@ -339,7 +339,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             ${
               options().wholeWord
                 ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+                : 'text-muted hover:text-primary hover:bg-surface-hover'
             }
           `}
           title="Match whole word"
@@ -363,7 +363,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
             ${
               options().regex
                 ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-                : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+                : 'text-muted hover:text-primary hover:bg-surface-hover'
             }
           `}
           title="Use regular expression"
@@ -376,7 +376,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       </div>
 
       {/* Divider */}
-      <div class="w-px h-5 bg-gray-700" aria-hidden="true" />
+      <div class="w-px h-5 bg-default" aria-hidden="true" />
 
       {/* Close button */}
       <button

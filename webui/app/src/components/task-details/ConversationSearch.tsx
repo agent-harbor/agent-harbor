@@ -325,7 +325,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
       <div
         class={`
           w-full max-w-2xl
-          bg-gray-900 border border-gray-800
+          bg-surface-overlay border border-default
           rounded-lg shadow-2xl
           overflow-hidden
         `}
@@ -338,7 +338,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           class={`
             flex items-center gap-3
             px-4 py-3
-            border-b border-gray-800
+            border-b border-default
           `}
         >
           {/* Search icon */}
@@ -363,7 +363,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             class={`
               flex-1 min-w-0
               bg-transparent
-              text-white text-base
+              text-heading text-base
               placeholder-gray-500
               outline-none
             `}
@@ -397,7 +397,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             class={`
               flex-shrink-0
               text-sm
-              ${results().length > 0 ? 'text-gray-400' : 'text-gray-600'}
+              ${results().length > 0 ? 'text-secondary' : 'text-muted'}
             `}
             data-testid="result-count"
           >
@@ -414,7 +414,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             class={`
               p-1 rounded
               text-gray-400
-              hover:text-white hover:bg-gray-800
+              hover:text-heading hover:bg-surface-hover
               transition-colors duration-200
             `}
             title="Close (Escape)"
@@ -452,7 +452,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                     ${
                       index() === selectedIndex()
                         ? 'bg-cyan-500/10 border-l-2 border-cyan-400'
-                        : 'hover:bg-gray-800/50 border-l-2 border-transparent'
+                        : 'hover:bg-surface-hover/50 border-l-2 border-transparent'
                     }
                   `}
                   onClick={() => handleResultClick(result, index())}
@@ -474,7 +474,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                   {/* Result content */}
                   <div class="flex-1 min-w-0">
                     {/* Preview text */}
-                    <p class="text-sm text-gray-300 truncate" data-testid="result-preview">
+                    <p class="text-sm text-primary truncate" data-testid="result-preview">
                       {result.preview}
                     </p>
 
@@ -482,7 +482,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                     <div class="flex items-center gap-3 mt-1">
                       {/* Timestamp */}
                       <Show when={result.timestamp}>
-                        <span class="text-xs text-gray-500 font-mono">{result.timestamp}</span>
+                        <span class="text-xs text-muted font-mono">{result.timestamp}</span>
                       </Show>
 
                       {/* Thread jump button */}
@@ -490,8 +490,8 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
                         <button
                           onClick={e => handleThreadJump(e, result.messageId)}
                           class={`
-                            text-xs text-gray-500
-                            hover:text-cyan-400
+                            text-xs text-muted
+                            hover:text-brand-primary
                             transition-colors duration-200
                           `}
                           title="Jump to thread"
@@ -528,12 +528,12 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           <div
             class={`
               px-4 py-8
-              text-center text-gray-500
+              text-center text-muted
             `}
             data-testid="empty-state"
           >
             <svg
-              class="w-12 h-12 mx-auto mb-3 text-gray-600"
+              class="w-12 h-12 mx-auto mb-3 text-muted"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -555,19 +555,19 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           class={`
             flex items-center justify-center gap-4
             px-4 py-2
-            border-t border-gray-800
+            border-t border-default
             text-[10px] text-gray-600
           `}
           aria-hidden="true"
         >
           <span>
-            <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-500">↑↓</kbd> Navigate
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-muted">↑↓</kbd> Navigate
           </span>
           <span>
-            <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-500">Enter</kbd> Select
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-muted">Enter</kbd> Select
           </span>
           <span>
-            <kbd class="px-1 py-0.5 bg-gray-800 rounded text-gray-500">Esc</kbd> Close
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-muted">Esc</kbd> Close
           </span>
         </div>
       </div>

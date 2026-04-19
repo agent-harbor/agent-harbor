@@ -195,23 +195,23 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       return 'bg-red-500/20 border-red-500/50 text-red-400 hover:bg-red-500/30';
     }
     if (!canSubmit()) {
-      return 'bg-gray-800 border-gray-700 text-gray-500 cursor-not-allowed';
+      return 'bg-surface-hover border-default text-muted cursor-not-allowed';
     }
-    return 'bg-cyan-500/20 border-cyan-500/50 text-cyan-400 hover:bg-cyan-500/30';
+    return 'bg-cyan-500/20 border-cyan-500/50 text-brand-primary hover:bg-cyan-500/30';
   };
 
   return (
     <div
       class={`
         relative
-        bg-gray-900 border rounded-lg
+        bg-surface-overlay border rounded-lg
         transition-all duration-200
         ${
           props.isForkMode
             ? 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : isFocused()
               ? 'border-cyan-500/50 ring-1 ring-cyan-500/20'
-              : 'border-gray-800 hover:border-gray-700'
+              : 'border-default hover:border-default'
         }
       `}
       data-testid="instructions-card"
@@ -225,7 +225,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             absolute -top-3 left-4 z-10
             inline-flex items-center gap-1.5
             px-2 py-0.5 rounded-full
-            bg-gray-900 border border-yellow-500/50
+            bg-surface-overlay border border-yellow-500/50
             text-xs font-medium text-yellow-400
           `}
           data-testid="fork-indicator"
@@ -256,7 +256,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           class={`
             w-full
             bg-transparent
-            text-white text-sm
+            text-heading text-sm
             placeholder-gray-500
             resize-none
             outline-none
@@ -272,7 +272,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         class={`
           flex items-center justify-between
           px-3 py-2
-          border-t border-gray-800
+          border-t border-default
         `}
       >
         {/* Left side: Model selector */}
@@ -286,9 +286,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               inline-flex items-center gap-1.5
               px-2 py-1 rounded
               text-xs font-medium
-              bg-gray-800 border border-gray-700
-              text-gray-300
-              hover:bg-gray-700 hover:text-white
+              bg-surface-hover border border-default
+              text-primary
+              hover:bg-gray-700 hover:text-heading
               transition-colors duration-200
             `}
             title="Select model"
@@ -316,9 +316,9 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               inline-flex items-center
               px-2 py-1 rounded
               text-xs font-medium
-              bg-gray-800 border border-gray-700
-              text-gray-300
-              hover:bg-gray-700 hover:text-white
+              bg-surface-hover border border-default
+              text-primary
+              hover:bg-gray-700 hover:text-heading
               transition-colors duration-200
             `}
             title="Options"

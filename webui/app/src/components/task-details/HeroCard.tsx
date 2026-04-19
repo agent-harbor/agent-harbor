@@ -146,7 +146,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
             absolute -top-3 left-4 z-10
             inline-flex items-center gap-2
             px-3 py-1 rounded-full
-            bg-gray-900 border border-cyan-400/50
+            bg-surface-overlay border border-cyan-400/50
             text-sm font-medium
           `}
           data-testid="hero-badge"
@@ -161,10 +161,10 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
           />
 
           {/* Label */}
-          <span class="text-cyan-400">{props.isRunning ? 'Active' : 'Completed'}</span>
+          <span class="text-brand-primary">{props.isRunning ? 'Active' : 'Completed'}</span>
 
           {/* Elapsed time */}
-          <span class="font-mono text-white" data-testid="elapsed-time">
+          <span class="font-mono text-heading" data-testid="elapsed-time">
             {formatElapsedTime(props.elapsedMs)}
           </span>
         </div>
@@ -212,9 +212,9 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
               class={`
                 inline-flex items-center gap-1.5
                 px-3 py-1 rounded-full
-                bg-gray-800 border border-gray-700
-                text-sm font-medium text-gray-300
-                hover:bg-gray-700 hover:border-gray-600
+                bg-surface-hover border border-default
+                text-sm font-medium text-primary
+                hover:bg-gray-700 hover:border-default
                 transition-colors duration-200
               `}
               title="Return to position in timeline"
@@ -253,7 +253,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
         <div
           class={`
             absolute inset-0 -z-10
-            bg-gray-950/80 backdrop-blur-sm
+            bg-surface-page/80 backdrop-blur-sm
             rounded-xl
           `}
           aria-hidden="true"

@@ -218,17 +218,17 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
       {/* Modal Content */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
         <div
-          class="bg-gray-900 rounded-lg shadow-xl max-w-4xl w-full max-h-[80vh] flex flex-col"
+          class="bg-surface-overlay rounded-lg shadow-xl max-w-4xl w-full max-h-[80vh] flex flex-col"
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between p-4 border-b border-gray-800">
-            <h2 class="text-lg font-semibold text-gray-100 font-[Manrope]">
+          <div class="flex items-center justify-between p-4 border-b border-default">
+            <h2 class="text-lg font-semibold text-heading font-[Manrope]">
               Select Files for Context
             </h2>
             <button
               onClick={handleClose}
-              class="text-gray-500 hover:text-gray-300 transition-colors"
+              class="text-muted hover:text-primary transition-colors"
               aria-label="Close"
             >
               <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -243,20 +243,20 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           </div>
 
           {/* Search Bar */}
-          <div class="p-4 border-b border-gray-800">
+          <div class="p-4 border-b border-default">
             <div class="relative">
               <input
                 type="text"
                 value={searchQuery()}
                 onInput={handleSearchInput}
                 placeholder="Search files (fuzzy matching)..."
-                class="w-full px-4 py-2 pl-10 border border-gray-700 rounded-lg
-                       bg-gray-800 text-gray-100
+                class="w-full px-4 py-2 pl-10 border border-default rounded-lg
+                       bg-surface-hover text-heading
                        placeholder-gray-500
                        focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
               />
               <svg
-                class="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-gray-500"
+                class="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -272,7 +272,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
             {/* Feature Toggles */}
             <div class="flex items-center gap-4 mt-3">
-              <label class="flex items-center gap-2 text-sm text-gray-400 cursor-pointer">
+              <label class="flex items-center gap-2 text-sm text-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={lineRangeModeEnabled()}
@@ -285,7 +285,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                 />
                 Line Range Selection
               </label>
-              <label class="flex items-center gap-2 text-sm text-gray-400 cursor-pointer">
+              <label class="flex items-center gap-2 text-sm text-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={markdownSectionModeEnabled()}
@@ -302,23 +302,23 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           </div>
 
           {/* Token Count Display */}
-          <div class="px-4 py-2 bg-gray-950 border-b border-gray-800">
+          <div class="px-4 py-2 bg-surface-page border-b border-default">
             <div class="flex items-center justify-between text-sm">
-              <span class="text-gray-400">
+              <span class="text-secondary">
                 Selected: {selectedCount()} file{selectedCount() !== 1 ? 's' : ''}
               </span>
               <div class="flex items-center gap-4">
-                <span class="font-medium text-cyan-400">
+                <span class="font-medium text-brand-primary">
                   Total Tokens: {formatTokens(totalTokens())}
                 </span>
                 <Show when={props.maxTokenBudget}>
                   <span
                     class={`text-sm ${
                       totalTokens() > (props.maxTokenBudget ?? 0)
-                        ? 'text-red-400'
+                        ? 'text-status-error'
                         : totalTokens() > (props.maxTokenBudget ?? 0) * 0.8
-                          ? 'text-yellow-400'
-                          : 'text-gray-500'
+                          ? 'text-status-warning'
+                          : 'text-muted'
                     }`}
                   >
                     / {formatTokens(props.maxTokenBudget ?? 0)} budget
@@ -333,7 +333,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
             <Show
               when={filteredFiles().length > 0}
               fallback={
-                <div class="text-center py-8 text-gray-500">
+                <div class="text-center py-8 text-muted">
                   {searchQuery()
                     ? `No files found matching "${searchQuery()}"`
                     : 'No files available'}
@@ -354,13 +354,13 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                         class={`border rounded-lg overflow-hidden transition-colors ${
                           isSelected
                             ? 'border-cyan-500 bg-cyan-500/5'
-                            : 'border-gray-800 hover:border-gray-700'
+                            : 'border-default hover:border-default'
                         }`}
                         onMouseEnter={() => handleMouseEnter(file.path)}
                         onMouseLeave={handleMouseLeave}
                       >
                         {/* File Header */}
-                        <div class="flex items-center p-3 bg-gray-900">
+                        <div class="flex items-center p-3 bg-surface-overlay">
                           <input
                             type="checkbox"
                             checked={isSelected}
@@ -369,7 +369,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                           />
                           <div class="flex-1 min-w-0">
                             <div class="flex items-center justify-between">
-                              <span class="text-sm font-medium text-gray-100 truncate">
+                              <span class="text-sm font-medium text-heading truncate">
                                 {file.path}
                               </span>
                               <div class="flex items-center gap-2 ml-2">
@@ -377,10 +377,10 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                 <span
                                   class={`text-xs px-2 py-0.5 rounded ${
                                     impact.exceedsBudget
-                                      ? 'bg-red-500/20 text-red-400'
+                                      ? 'bg-status-error/20 text-status-error'
                                       : impact.budgetPercentage > 10
-                                        ? 'bg-yellow-500/20 text-yellow-400'
-                                        : 'bg-gray-800 text-gray-400'
+                                        ? 'bg-status-warning/20 text-status-warning'
+                                        : 'bg-surface-hover text-secondary'
                                   }`}
                                   title={`${impact.fullFileTokens} tokens (${impact.budgetPercentage.toFixed(1)}% of budget)`}
                                 >
@@ -391,7 +391,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                           </div>
                           <button
                             onClick={() => handlePreviewToggle(file.path)}
-                            class="ml-2 p-1 text-gray-500 hover:text-gray-300 transition-colors"
+                            class="ml-2 p-1 text-muted hover:text-primary transition-colors"
                             aria-label="Toggle preview"
                           >
                             <svg
@@ -414,17 +414,17 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
                         {/* File Preview (expanded) */}
                         <Show when={viewModel.isPreviewExpanded(file.path)}>
-                          <div class="p-3 bg-gray-950 border-t border-gray-800">
+                          <div class="p-3 bg-surface-page border-t border-default">
                             <Show
                               when={preview && !preview.loading}
                               fallback={
                                 <Show
                                   when={preview?.loading}
                                   fallback={
-                                    <div class="text-xs text-gray-500">Preview not available</div>
+                                    <div class="text-xs text-muted">Preview not available</div>
                                   }
                                 >
-                                  <div class="flex items-center gap-2 text-xs text-gray-500">
+                                  <div class="flex items-center gap-2 text-xs text-muted">
                                     <div class="animate-spin rounded-full h-4 w-4 border-b-2 border-cyan-500" />
                                     Loading preview...
                                   </div>
@@ -434,7 +434,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                               <Show
                                 when={preview?.error}
                                 fallback={
-                                  <div class="bg-gray-900 rounded p-2 text-xs font-mono text-gray-300 max-h-40 overflow-auto">
+                                  <div class="bg-surface-overlay rounded p-2 text-xs font-mono text-primary max-h-40 overflow-auto">
                                     <pre class="whitespace-pre-wrap">
                                       {preview?.content?.slice(0, 500) ?? ''}
                                       {(preview?.content?.length ?? 0) > 500 && '...'}
@@ -442,7 +442,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                   </div>
                                 }
                               >
-                                <div class="text-xs text-red-400">{preview?.error}</div>
+                                <div class="text-xs text-status-error">{preview?.error}</div>
                               </Show>
                             </Show>
                           </div>
@@ -450,8 +450,8 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
                         {/* Inclusion Mode Selector (if file is selected) */}
                         <Show when={isSelected}>
-                          <div class="p-3 bg-gray-900 border-t border-gray-800">
-                            <label class="text-xs font-medium text-gray-400 mb-2 block">
+                          <div class="p-3 bg-surface-overlay border-t border-default">
+                            <label class="text-xs font-medium text-secondary mb-2 block">
                               Inclusion Mode:
                             </label>
                             <div class="flex gap-2 flex-wrap">
@@ -459,8 +459,8 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                 onClick={() => handleInclusionModeChange(file.path, 'full')}
                                 class={`px-3 py-1 text-xs rounded transition-colors ${
                                   viewModel.getInclusionMode(file.path) === 'full'
-                                    ? 'bg-cyan-500 text-white'
-                                    : 'bg-gray-800 text-gray-400 hover:text-white'
+                                    ? 'bg-cyan-500 text-heading'
+                                    : 'bg-surface-hover text-secondary hover:text-heading'
                                 }`}
                               >
                                 Full File
@@ -470,8 +470,8 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                   onClick={() => handleInclusionModeChange(file.path, 'range')}
                                   class={`px-3 py-1 text-xs rounded transition-colors ${
                                     viewModel.getInclusionMode(file.path) === 'range'
-                                      ? 'bg-cyan-500 text-white'
-                                      : 'bg-gray-800 text-gray-400 hover:text-white'
+                                      ? 'bg-cyan-500 text-heading'
+                                      : 'bg-surface-hover text-secondary hover:text-heading'
                                   }`}
                                 >
                                   Line Range
@@ -482,8 +482,8 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                   onClick={() => handleInclusionModeChange(file.path, 'sections')}
                                   class={`px-3 py-1 text-xs rounded transition-colors ${
                                     viewModel.getInclusionMode(file.path) === 'sections'
-                                      ? 'bg-cyan-500 text-white'
-                                      : 'bg-gray-800 text-gray-400 hover:text-white'
+                                      ? 'bg-cyan-500 text-heading'
+                                      : 'bg-surface-hover text-secondary hover:text-heading'
                                   }`}
                                 >
                                   Sections
@@ -500,7 +500,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                               keyed
                             >
                               {range => (
-                                <div class="mt-2 text-xs text-gray-400">
+                                <div class="mt-2 text-xs text-secondary">
                                   Lines {range.start} - {range.end}
                                   <button
                                     onClick={() => {
@@ -525,10 +525,10 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                               }
                             >
                               <div class="mt-3 space-y-1">
-                                <div class="text-xs text-gray-500 mb-2">Select sections:</div>
+                                <div class="text-xs text-muted mb-2">Select sections:</div>
                                 <For each={sections}>
                                   {section => (
-                                    <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer hover:bg-gray-800 p-1 rounded">
+                                    <label class="flex items-center gap-2 text-xs text-primary cursor-pointer hover:bg-surface-hover p-1 rounded">
                                       <input
                                         type="checkbox"
                                         checked={viewModel.isMarkdownSectionSelected(
@@ -545,7 +545,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                       >
                                         {section.heading}
                                       </span>
-                                      <span class="text-gray-500 ml-auto">
+                                      <span class="text-muted ml-auto">
                                         ~{formatTokens(section.tokenCount)} tokens
                                       </span>
                                     </label>
@@ -564,17 +564,17 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between p-4 border-t border-gray-800 bg-gray-950">
+          <div class="flex items-center justify-between p-4 border-t border-default bg-surface-page">
             <button
               onClick={handleClearSelection}
-              class="px-4 py-2 text-sm text-gray-400
-                     hover:bg-gray-800 rounded-lg transition-colors"
+              class="px-4 py-2 text-sm text-secondary
+                     hover:bg-surface-hover rounded-lg transition-colors"
             >
               Clear All
             </button>
             <button
               onClick={handleClose}
-              class="px-4 py-2 text-sm bg-cyan-500 text-white
+              class="px-4 py-2 text-sm bg-cyan-500 text-heading
                      hover:bg-cyan-600 rounded-lg transition-colors"
             >
               Apply Selection
@@ -587,13 +587,13 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
       <Show when={showLineRangePicker()}>
         <div class="fixed inset-0 bg-black bg-opacity-50 z-60 flex items-center justify-center">
           <div
-            class="bg-gray-900 rounded-lg shadow-xl p-6 max-w-sm w-full"
+            class="bg-surface-overlay rounded-lg shadow-xl p-6 max-w-sm w-full"
             onClick={e => e.stopPropagation()}
           >
-            <h3 class="text-lg font-semibold text-gray-100 mb-4">Select Line Range</h3>
+            <h3 class="text-lg font-semibold text-heading mb-4">Select Line Range</h3>
             <div class="space-y-4">
               <div>
-                <label class="block text-sm text-gray-400 mb-1">Start Line</label>
+                <label class="block text-sm text-secondary mb-1">Start Line</label>
                 <input
                   type="number"
                   min="1"
@@ -601,11 +601,11 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                   onInput={e =>
                     setLineRangeStart(parseInt((e.target as HTMLInputElement).value) || 1)
                   }
-                  class="w-full px-3 py-2 border border-gray-700 rounded-lg bg-gray-800 text-gray-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  class="w-full px-3 py-2 border border-default rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
               </div>
               <div>
-                <label class="block text-sm text-gray-400 mb-1">End Line</label>
+                <label class="block text-sm text-secondary mb-1">End Line</label>
                 <input
                   type="number"
                   min={lineRangeStart()}
@@ -615,20 +615,20 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                       parseInt((e.target as HTMLInputElement).value) || lineRangeStart(),
                     )
                   }
-                  class="w-full px-3 py-2 border border-gray-700 rounded-lg bg-gray-800 text-gray-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  class="w-full px-3 py-2 border border-default rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
               </div>
             </div>
             <div class="flex justify-end gap-2 mt-6">
               <button
                 onClick={() => setShowLineRangePicker(false)}
-                class="px-4 py-2 text-sm text-gray-400 hover:bg-gray-800 rounded-lg transition-colors"
+                class="px-4 py-2 text-sm text-secondary hover:bg-surface-hover rounded-lg transition-colors"
               >
                 Cancel
               </button>
               <button
                 onClick={handleApplyLineRange}
-                class="px-4 py-2 text-sm bg-cyan-500 text-white hover:bg-cyan-600 rounded-lg transition-colors"
+                class="px-4 py-2 text-sm bg-cyan-500 text-heading hover:bg-cyan-600 rounded-lg transition-colors"
               >
                 Apply
               </button>

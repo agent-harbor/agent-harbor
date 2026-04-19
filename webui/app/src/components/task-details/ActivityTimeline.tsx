@@ -357,7 +357,7 @@ function renderCardContent(
     default:
       return (
         <ActivityCard type="thought" title="Activity" timestamp={timestamp} isDimmed={isDimmed}>
-          <div class="text-sm text-gray-400">{JSON.stringify(content, null, 2)}</div>
+          <div class="text-sm text-secondary">{JSON.stringify(content, null, 2)}</div>
         </ActivityCard>
       );
   }
@@ -531,7 +531,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     <div
       class={`
         relative flex flex-col h-full
-        bg-gray-950 border border-gray-800 rounded-lg
+        bg-surface-page border border-default rounded-lg
         ${props.class ?? ''}
       `}
       classList={{
@@ -562,7 +562,10 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
 
       {/* Error display */}
       <Show when={props.error}>
-        <div class="p-4 bg-red-900/20 border-b border-red-800 text-red-400 text-sm" role="alert">
+        <div
+          class="p-4 bg-red-900/20 border-b border-red-800 text-status-error text-sm"
+          role="alert"
+        >
           <span class="font-semibold">Error:</span> {props.error?.message}
         </div>
       </Show>
@@ -588,7 +591,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
         {/* Empty state */}
         <Show when={props.timeline.isEmpty && !props.isLoading}>
           <div
-            class="flex items-center justify-center h-full text-gray-500"
+            class="flex items-center justify-center h-full text-muted"
             role="status"
             aria-label="Waiting for agent activity"
           >
@@ -645,7 +648,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                     `}
                     classList={{
                       'opacity-50': isDimmed,
-                      'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg':
+                      'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg':
                         isFocused,
                     }}
                     style={{
@@ -697,7 +700,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
                   `}
                   classList={{
                     'opacity-50': isDimmed,
-                    'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-gray-950 rounded-lg':
+                    'ring-2 ring-cyan-400/50 ring-offset-2 ring-offset-surface-page rounded-lg':
                       isFocused,
                   }}
                 >
@@ -759,7 +762,9 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               <div class="w-full border-t border-dashed border-cyan-400/50" />
             </div>
             <div class="relative flex justify-center">
-              <span class="bg-gray-950 px-3 text-xs text-cyan-400 font-medium">Fork Point</span>
+              <span class="bg-surface-page px-3 text-xs text-brand-primary font-medium">
+                Fork Point
+              </span>
             </div>
           </div>
         </Show>
@@ -773,8 +778,8 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
             absolute top-2 left-1/2 -translate-x-1/2 z-10
             flex items-center gap-1.5
             px-2.5 py-1 rounded-full
-            bg-gray-800/90 border border-gray-700
-            text-gray-400 text-xs font-medium
+            bg-surface-hover/90 border border-default
+            text-secondary text-xs font-medium
             ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
             backdrop-blur-sm
           `}
@@ -798,7 +803,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
             flex items-center gap-2
             px-4 py-2 rounded-lg
             bg-cyan-500/20 border border-cyan-400/50
-            text-cyan-400 text-sm font-medium
+            text-brand-primary text-sm font-medium
             hover:bg-cyan-500/30 hover:border-cyan-400
             focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
             ${prefersReducedMotion() ? '' : 'transition-all duration-200'}
@@ -818,7 +823,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
               class="
                 inline-flex items-center justify-center
                 min-w-[1.25rem] h-5 px-1.5 rounded-full
-                bg-cyan-400 text-gray-950 text-xs font-bold
+                bg-cyan-400 text-surface-page text-xs font-bold
               "
               data-testid="unseen-event-count"
             >
@@ -1153,7 +1158,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
  */
 function ConnectionStatusBadge(props: { state: SSEConnectionState }): JSX.Element {
   const stateStyles: Record<SSEConnectionState, { bg: string; text: string }> = {
-    disconnected: { bg: 'bg-gray-700', text: 'text-gray-300' },
+    disconnected: { bg: 'bg-gray-700', text: 'text-primary' },
     connecting: { bg: 'bg-yellow-900/50', text: 'text-yellow-400' },
     connected: { bg: 'bg-green-900/50', text: 'text-green-400' },
     reconnecting: { bg: 'bg-orange-900/50', text: 'text-orange-400' },
@@ -1209,7 +1214,7 @@ function ConnectionStatusBadge(props: { state: SSEConnectionState }): JSX.Elemen
 function LoadingIndicator(): JSX.Element {
   return (
     <div
-      class="absolute inset-0 z-10 flex items-center justify-center bg-gray-950/80"
+      class="absolute inset-0 z-10 flex items-center justify-center bg-surface-page/80"
       role="status"
       aria-label="Loading activity timeline"
       data-testid="loading-indicator"
@@ -1219,7 +1224,7 @@ function LoadingIndicator(): JSX.Element {
           class="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent"
           aria-hidden="true"
         />
-        <span class="text-sm text-gray-400">Loading activity...</span>
+        <span class="text-sm text-secondary">Loading activity...</span>
       </div>
     </div>
   );

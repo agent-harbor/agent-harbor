@@ -100,15 +100,15 @@ function formatBytes(bytes: number): string {
  */
 function getStatusColor(exitCode: number | null, skipped = false): string {
   if (skipped) {
-    return 'text-gray-500 bg-gray-500/10 border-gray-600';
+    return 'text-muted bg-gray-500/10 border-gray-600';
   }
   if (exitCode === null) {
     return 'text-cyan-400 bg-cyan-500/10 border-cyan-600 animate-pulse';
   }
   if (exitCode === 0) {
-    return 'text-green-400 bg-green-500/10 border-green-600';
+    return 'text-status-success bg-status-success/10 border-green-600';
   }
-  return 'text-red-400 bg-red-500/10 border-red-600';
+  return 'text-status-error bg-status-error/10 border-red-600';
 }
 
 /**
@@ -119,12 +119,12 @@ function getStatusColor(exitCode: number | null, skipped = false): string {
  */
 function getExitCodeBadgeColor(exitCode: number | undefined): string {
   if (exitCode === undefined) {
-    return 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30';
+    return 'bg-cyan-500/20 text-brand-primary border-cyan-500/30';
   }
   if (exitCode === 0) {
-    return 'bg-green-500/20 text-green-400 border-green-500/30';
+    return 'bg-status-success/20 text-status-success border-green-500/30';
   }
-  return 'bg-red-500/20 text-red-400 border-red-500/30';
+  return 'bg-status-error/20 text-status-error border-red-500/30';
 }
 
 /**
@@ -165,7 +165,7 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
           <>
             {/* Pipe symbol between stages */}
             <Show when={index() > 0}>
-              <span class="text-gray-600 mx-1">|</span>
+              <span class="text-muted mx-1">|</span>
             </Show>
 
             {/* Stage badge */}
@@ -191,7 +191,7 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 
               {/* Output size */}
               <Show when={stage.outputBytes > 0}>
-                <span class="text-gray-500 text-[10px]">({formatBytes(stage.outputBytes)})</span>
+                <span class="text-muted text-[10px]">({formatBytes(stage.outputBytes)})</span>
               </Show>
 
               {/* Exit code indicator */}
@@ -200,7 +200,7 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
                   class={`
                     w-4 h-4 flex items-center justify-center
                     rounded-full text-[10px] font-bold
-                    ${stage.exitCode === 0 ? 'bg-green-500/30' : 'bg-red-500/30'}
+                    ${stage.exitCode === 0 ? 'bg-status-success/30' : 'bg-status-error/30'}
                   `}
                 >
                   {stage.exitCode === 0 ? '✓' : stage.exitCode}
@@ -209,7 +209,7 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 
               {/* Skipped indicator */}
               <Show when={stage.skipped}>
-                <span class="text-gray-500">—</span>
+                <span class="text-muted">—</span>
               </Show>
             </div>
           </>
@@ -234,10 +234,10 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 function CommandDisplay(props: { command: string }): JSX.Element {
   return (
     <div
-      class="font-mono text-sm bg-gray-950 rounded-md px-3 py-2 border border-gray-800 overflow-x-auto"
+      class="font-mono text-sm bg-surface-page rounded-md px-3 py-2 border border-default overflow-x-auto"
       data-testid="command-display"
     >
-      <span class="text-gray-500 mr-2 select-none">$</span>
+      <span class="text-muted mr-2 select-none">$</span>
       {highlightCommand(props.command)}
     </div>
   );
@@ -254,7 +254,7 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
 
   return (
     <div class="mt-2" data-testid="output-display">
-      <div class="bg-gray-950 rounded-md border border-gray-800 overflow-hidden">
+      <div class="bg-surface-page rounded-md border border-default overflow-hidden">
         {/* Output lines */}
         <div class={`overflow-x-auto ${!isExpanded() && hasMore() ? 'max-h-60' : ''}`}>
           <pre class="text-xs">
@@ -264,7 +264,7 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
                 return (
                   <div
                     class={`
-                      flex hover:bg-gray-900/50
+                      flex hover:bg-surface-overlay/50
                       ${isError ? 'bg-red-950/20' : ''}
                     `}
                     data-testid={`output-line-${index()}`}
@@ -273,8 +273,8 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
                     <span
                       class={`
                         w-10 flex-shrink-0 text-right pr-2 py-0.5
-                        text-gray-600 select-none border-r
-                        ${isError ? 'border-red-500/50 bg-red-950/30' : 'border-gray-800'}
+                        text-muted select-none border-r
+                        ${isError ? 'border-red-500/50 bg-red-950/30' : 'border-default'}
                       `}
                     >
                       {index() + 1}
@@ -293,7 +293,7 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
                     <span
                       class={`
                         flex-1 px-2 py-0.5 font-mono whitespace-pre
-                        ${isError ? 'text-red-400' : 'text-gray-400'}
+                        ${isError ? 'text-status-error' : 'text-secondary'}
                       `}
                     >
                       {line || '\u00A0'}
@@ -311,9 +311,9 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
             onClick={() => setIsExpanded(!isExpanded())}
             class={`
               w-full py-1.5
-              text-xs text-gray-500
-              hover:text-gray-300 hover:bg-gray-900/50
-              border-t border-gray-800
+              text-xs text-muted
+              hover:text-primary hover:bg-surface-overlay/50
+              border-t border-default
               transition-colors duration-200
             `}
             data-testid="output-expand-button"
@@ -353,20 +353,20 @@ function OutputSizeIndicator(props: {
   const tooltipContent = () => (
     <div class="space-y-1 font-mono text-xs">
       <div class="flex justify-between gap-4">
-        <span class="text-gray-400">Bytes:</span>
-        <span class="text-gray-200">{bytes().toLocaleString()}</span>
+        <span class="text-secondary">Bytes:</span>
+        <span class="text-primary">{bytes().toLocaleString()}</span>
       </div>
       <div class="flex justify-between gap-4">
-        <span class="text-gray-400">Lines:</span>
-        <span class="text-gray-200">{props.lineCount.toLocaleString()}</span>
+        <span class="text-secondary">Lines:</span>
+        <span class="text-primary">{props.lineCount.toLocaleString()}</span>
       </div>
       <div class="flex justify-between gap-4">
-        <span class="text-gray-400">Est. Tokens:</span>
-        <span class="text-gray-200">~{estimatedTokens().toLocaleString()}</span>
+        <span class="text-secondary">Est. Tokens:</span>
+        <span class="text-primary">~{estimatedTokens().toLocaleString()}</span>
       </div>
       <div class="flex justify-between gap-4">
-        <span class="text-gray-400">Characters:</span>
-        <span class="text-gray-200">{props.output.length.toLocaleString()}</span>
+        <span class="text-secondary">Characters:</span>
+        <span class="text-primary">{props.output.length.toLocaleString()}</span>
       </div>
     </div>
   );
@@ -379,9 +379,9 @@ function OutputSizeIndicator(props: {
           class={`
             inline-flex items-center gap-1
             px-2 py-0.5 rounded
-            text-xs text-gray-400
-            bg-gray-800 border border-gray-700
-            hover:bg-gray-700 hover:text-gray-300
+            text-xs text-secondary
+            bg-surface-hover border border-default
+            hover:bg-gray-700 hover:text-primary
             transition-colors duration-200
           `}
           title="Inspect full output"
@@ -401,8 +401,8 @@ function OutputSizeIndicator(props: {
       <Tooltip content={tooltipContent()} position="top">
         <span
           class="
-            text-xs text-gray-600
-            hover:text-gray-400
+            text-xs text-muted
+            hover:text-secondary
             cursor-help
             transition-colors duration-200
           "
@@ -505,10 +505,10 @@ export function RanCard(props: RanCardProps): JSX.Element {
               >
                 <span>exit {props.exitCode}</span>
                 <Show when={props.exitCode === 0}>
-                  <span class="text-green-400">✓</span>
+                  <span class="text-status-success">✓</span>
                 </Show>
                 <Show when={props.exitCode !== 0}>
-                  <span class="text-red-400">✗</span>
+                  <span class="text-status-error">✗</span>
                 </Show>
               </Show>
             </span>

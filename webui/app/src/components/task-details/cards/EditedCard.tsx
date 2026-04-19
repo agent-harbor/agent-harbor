@@ -165,21 +165,21 @@ function DiffStats(props: { added: number; removed: number; compact?: boolean })
     >
       {/* Lines added */}
       <Show when={props.added > 0}>
-        <span class="text-green-400" data-testid="lines-added">
+        <span class="text-status-success" data-testid="lines-added">
           +{props.added}
         </span>
       </Show>
 
       {/* Lines removed */}
       <Show when={props.removed > 0}>
-        <span class="text-red-400" data-testid="lines-removed">
+        <span class="text-status-error" data-testid="lines-removed">
           -{props.removed}
         </span>
       </Show>
 
       {/* No changes */}
       <Show when={props.added === 0 && props.removed === 0}>
-        <span class="text-gray-500" data-testid="no-changes">
+        <span class="text-muted" data-testid="no-changes">
           (no changes)
         </span>
       </Show>
@@ -195,7 +195,7 @@ function DiffPreview(props: { content: string }): JSX.Element {
 
   return (
     <div
-      class="mt-2 rounded-md overflow-hidden bg-gray-950 border border-gray-800"
+      class="mt-2 rounded-md overflow-hidden bg-surface-page border border-default"
       data-testid="diff-preview"
     >
       <pre class="text-xs font-mono overflow-x-auto">
@@ -203,16 +203,16 @@ function DiffPreview(props: { content: string }): JSX.Element {
           {(line, index) => {
             // Determine line type and styling
             let bgClass = '';
-            let textClass = 'text-gray-400';
+            let textClass = 'text-secondary';
 
             if (line.startsWith('+') && !line.startsWith('+++')) {
               bgClass = 'bg-green-950/30';
-              textClass = 'text-green-400';
+              textClass = 'text-status-success';
             } else if (line.startsWith('-') && !line.startsWith('---')) {
               bgClass = 'bg-red-950/30';
-              textClass = 'text-red-400';
+              textClass = 'text-status-error';
             } else if (line.startsWith('@@')) {
-              textClass = 'text-cyan-400';
+              textClass = 'text-brand-primary';
             }
 
             return (
@@ -241,7 +241,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
 
   return (
     <div
-      class="rounded-md bg-gray-950/50 border border-gray-800 overflow-hidden"
+      class="rounded-md bg-surface-page/50 border border-default overflow-hidden"
       data-testid={`edited-file-entry-${props.index}`}
     >
       {/* File header */}
@@ -249,7 +249,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
         class={`
           flex items-center justify-between gap-2
           px-3 py-2
-          ${hasDiff() ? 'cursor-pointer hover:bg-gray-950' : ''}
+          ${hasDiff() ? 'cursor-pointer hover:bg-surface-page' : ''}
           transition-colors duration-200
         `}
         onClick={() => hasDiff() && setIsExpanded(!isExpanded())}
@@ -268,7 +268,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
           {/* File path */}
           <div class="font-mono text-sm truncate" data-testid={`edited-file-path-${props.index}`}>
             <Show when={directory()}>
-              <span class="text-gray-500">{directory()}</span>
+              <span class="text-muted">{directory()}</span>
             </Show>
             <span class={fileColor()}>{filename()}</span>
           </div>
@@ -277,7 +277,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
           <Show when={hasDiff()}>
             <span
               class={`
-                flex-shrink-0 text-gray-500
+                flex-shrink-0 text-muted
                 transition-transform duration-200
                 ${isExpanded() ? 'rotate-90' : ''}
               `}
@@ -300,7 +300,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
 
       {/* Diff preview (collapsible) */}
       <Show when={isExpanded() && props.file.diffPreview}>
-        <div class="border-t border-gray-800">
+        <div class="border-t border-default">
           <DiffPreview content={props.file.diffPreview!} />
         </div>
       </Show>
@@ -359,11 +359,11 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
         {/* Total diff summary for multiple files */}
         <Show when={props.files.length > 1}>
           <div
-            class="mb-3 px-3 py-2 rounded-md bg-gray-800/50 border border-gray-700"
+            class="mb-3 px-3 py-2 rounded-md bg-surface-hover/50 border border-default"
             data-testid="edited-total-summary"
           >
             <div class="flex items-center justify-between">
-              <span class="text-xs text-gray-400">Total changes</span>
+              <span class="text-xs text-secondary">Total changes</span>
               <DiffStats added={totalAdded()} removed={totalRemoved()} />
             </div>
           </div>
@@ -376,7 +376,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.files.length === 0}>
-          <p class="text-sm text-gray-500 italic py-2" data-testid="edited-empty-state">
+          <p class="text-sm text-muted italic py-2" data-testid="edited-empty-state">
             No files edited
           </p>
         </Show>

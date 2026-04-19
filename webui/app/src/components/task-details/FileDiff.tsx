@@ -48,7 +48,7 @@ export const FileDiff = (props: FileDiffProps) => {
             >
               {badge().icon} {badge().label}
             </span>
-            <h3 class="font-mono text-base font-semibold text-white">{file().path}</h3>
+            <h3 class="font-mono text-base font-semibold text-heading">{file().path}</h3>
             <span class="text-sm text-gray-400">
               <span class="text-green-400">+{file().linesAdded}</span>{' '}
               <span class="text-red-400">-{file().linesRemoved}</span> <span>lines</span>

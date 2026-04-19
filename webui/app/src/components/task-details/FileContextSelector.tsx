@@ -119,17 +119,15 @@ export function FileContextSelector(props: FileContextSelectorProps) {
       {/* Modal Content */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
         <div
-          class="bg-white dark:bg-gray-800 rounded-lg shadow-xl max-w-4xl w-full max-h-[80vh] flex flex-col"
+          class="bg-surface-hover rounded-lg shadow-xl max-w-4xl w-full max-h-[80vh] flex flex-col"
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700">
-            <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">
-              Select Files for Context
-            </h2>
+          <div class="flex items-center justify-between p-4 border-b border-default">
+            <h2 class="text-lg font-semibold text-heading">Select Files for Context</h2>
             <button
               onClick={handleClose}
-              class="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+              class="text-secondary hover:text-heading"
               aria-label="Close"
             >
               <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -144,26 +142,24 @@ export function FileContextSelector(props: FileContextSelectorProps) {
           </div>
 
           {/* Search Bar */}
-          <div class="p-4 border-b border-gray-200 dark:border-gray-700">
+          <div class="p-4 border-b border-default">
             <input
               type="text"
               value={searchQuery()}
               onInput={handleSearchInput}
               placeholder="Search files (fuzzy matching)..."
-              class="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md
-                     bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100
+              class="w-full px-3 py-2 border border-default rounded-md
+                     bg-surface-hover text-heading
                      placeholder-gray-500 dark:placeholder-gray-400
                      focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
 
           {/* Token Count Display */}
-          <div class="px-4 py-2 bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700">
+          <div class="px-4 py-2 bg-surface-overlay border-b border-default">
             <div class="flex items-center justify-between text-sm">
-              <span class="text-gray-700 dark:text-gray-300">
-                Selected: {viewModel.selectedFiles.length} file(s)
-              </span>
-              <span class="font-medium text-blue-600 dark:text-blue-400">
+              <span class="text-primary">Selected: {viewModel.selectedFiles.length} file(s)</span>
+              <span class="font-medium text-brand-primary">
                 Total Tokens: {viewModel.totalTokens.toLocaleString()}
               </span>
             </div>
@@ -174,7 +170,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
             <Show
               when={viewModel.filteredFiles.length > 0}
               fallback={
-                <div class="text-center py-8 text-gray-500 dark:text-gray-400">
+                <div class="text-center py-8 text-secondary">
                   No files found matching "{searchQuery()}"
                 </div>
               }
@@ -182,9 +178,9 @@ export function FileContextSelector(props: FileContextSelectorProps) {
               <div class="space-y-2">
                 <For each={viewModel.filteredFiles}>
                   {file => (
-                    <div class="border border-gray-200 dark:border-gray-700 rounded-md overflow-hidden">
+                    <div class="border border-default rounded-md overflow-hidden">
                       {/* File Header */}
-                      <div class="flex items-center p-3 bg-gray-50 dark:bg-gray-900">
+                      <div class="flex items-center p-3 bg-surface-overlay">
                         <input
                           type="checkbox"
                           checked={viewModel.isFileSelected(file.path)}
@@ -193,10 +189,10 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                         />
                         <div class="flex-1 min-w-0">
                           <div class="flex items-center justify-between">
-                            <span class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">
+                            <span class="text-sm font-medium text-heading truncate">
                               {file.path}
                             </span>
-                            <span class="ml-2 text-xs text-gray-500 dark:text-gray-400">
+                            <span class="ml-2 text-xs text-secondary">
                               {Math.floor(file.sizeBytes / viewModel['tokenEstimationFactor'])}{' '}
                               tokens
                             </span>
@@ -204,7 +200,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                         </div>
                         <button
                           onClick={() => handlePreviewToggle(file.path)}
-                          class="ml-2 p-1 text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                          class="ml-2 p-1 text-secondary hover:text-heading"
                           aria-label="Toggle preview"
                         >
                           <svg
@@ -227,11 +223,11 @@ export function FileContextSelector(props: FileContextSelectorProps) {
 
                       {/* File Preview (expanded) */}
                       <Show when={viewModel.isPreviewExpanded(file.path)}>
-                        <div class="p-3 bg-gray-100 dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700">
-                          <div class="text-xs text-gray-600 dark:text-gray-400 mb-2">
+                        <div class="p-3 bg-surface-hover border-t border-default">
+                          <div class="text-xs text-secondary mb-2">
                             Preview (actual file content would be loaded here)
                           </div>
-                          <div class="bg-white dark:bg-gray-900 rounded p-2 text-xs font-mono text-gray-800 dark:text-gray-200">
+                          <div class="bg-surface-overlay rounded p-2 text-xs font-mono text-primary">
                             <pre>{`// Preview of ${file.path}\n// (actual content not loaded in this demo)`}</pre>
                           </div>
                         </div>
@@ -239,8 +235,8 @@ export function FileContextSelector(props: FileContextSelectorProps) {
 
                       {/* Inclusion Mode Selector (if file is selected) */}
                       <Show when={viewModel.isFileSelected(file.path)}>
-                        <div class="p-3 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700">
-                          <label class="text-xs font-medium text-gray-700 dark:text-gray-300 mb-2 block">
+                        <div class="p-3 bg-surface-hover border-t border-default">
+                          <label class="text-xs font-medium text-primary mb-2 block">
                             Inclusion Mode:
                           </label>
                           <div class="flex gap-2">
@@ -248,8 +244,8 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               onClick={() => handleInclusionModeChange(file.path, 'full')}
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'full'
-                                  ? 'bg-blue-600 text-white'
-                                  : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                                  ? 'bg-blue-600 text-heading'
+                                  : 'bg-gray-200 dark:bg-gray-700 text-primary'
                               }`}
                             >
                               Full File
@@ -258,8 +254,8 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               onClick={() => handleInclusionModeChange(file.path, 'sections')}
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'sections'
-                                  ? 'bg-blue-600 text-white'
-                                  : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                                  ? 'bg-blue-600 text-heading'
+                                  : 'bg-gray-200 dark:bg-gray-700 text-primary'
                               }`}
                             >
                               Sections
@@ -268,8 +264,8 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               onClick={() => handleInclusionModeChange(file.path, 'range')}
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'range'
-                                  ? 'bg-blue-600 text-white'
-                                  : 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300'
+                                  ? 'bg-blue-600 text-heading'
+                                  : 'bg-gray-200 dark:bg-gray-700 text-primary'
                               }`}
                             >
                               Line Range
@@ -285,17 +281,17 @@ export function FileContextSelector(props: FileContextSelectorProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between p-4 border-t border-gray-200 dark:border-gray-700">
+          <div class="flex items-center justify-between p-4 border-t border-default">
             <button
               onClick={handleClearSelection}
-              class="px-4 py-2 text-sm text-gray-700 dark:text-gray-300
-                     hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md"
+              class="px-4 py-2 text-sm text-primary
+                     hover:bg-surface-hover rounded-md"
             >
               Clear All
             </button>
             <button
               onClick={handleClose}
-              class="px-4 py-2 text-sm bg-blue-600 text-white
+              class="px-4 py-2 text-sm bg-blue-600 text-heading
                      hover:bg-blue-700 rounded-md"
             >
               Apply Selection

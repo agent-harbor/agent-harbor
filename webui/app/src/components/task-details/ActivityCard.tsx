@@ -169,14 +169,14 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
     <article
       class={`
         relative
-        bg-gray-900 border border-gray-800 rounded-lg
+        bg-surface-overlay border border-default rounded-lg
         transition-all duration-200
-        hover:border-gray-700 hover:shadow-lg
+        hover:border-default hover:shadow-lg
         ${glowColor()}
         ${props.isDimmed ? 'opacity-50 grayscale-[30%]' : ''}
       `}
       classList={{
-        'ring-1 ring-gray-700': isExpanded(),
+        'ring-1 ring-default': isExpanded(),
       }}
       data-testid="activity-card"
       data-card-type={props.type}
@@ -189,7 +189,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
           class={`
             inline-flex items-center gap-1.5
             px-2 py-1 rounded-md
-            bg-gray-800/80 border
+            bg-surface-hover/80 border
             text-xs font-medium
             ${accentColor()}
           `}
@@ -210,8 +210,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               }}
               class={`
                 p-1 rounded
-                text-gray-500 hover:text-gray-300
-                hover:bg-gray-800
+                text-muted hover:text-primary
+                hover:bg-surface-hover
                 transition-colors duration-200
               `}
               title={isCopied() ? 'Copied!' : 'Copy content'}
@@ -257,8 +257,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               }}
               class={`
                 p-1 rounded
-                text-gray-500 hover:text-gray-300
-                hover:bg-gray-800
+                text-muted hover:text-primary
+                hover:bg-surface-hover
                 transition-colors duration-200
               `}
               title={isExpanded() ? 'Collapse' : 'Expand'}
@@ -283,7 +283,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
           </Show>
 
           {/* Timestamp */}
-          <time class="text-xs text-gray-500 font-mono" data-testid="card-timestamp">
+          <time class="text-xs text-muted font-mono" data-testid="card-timestamp">
             {props.timestamp}
           </time>
         </div>
@@ -292,7 +292,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       {/* Card title */}
       <div class="px-3 pb-2">
         <h4
-          class="text-sm font-medium text-white truncate"
+          class="text-sm font-medium text-heading truncate"
           title={props.title}
           data-testid="card-title"
         >
@@ -317,8 +317,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
           class={`
             absolute top-2 left-2
             px-1.5 py-0.5 rounded
-            bg-gray-800/90 border border-gray-700
-            text-[10px] text-gray-500
+            bg-surface-hover/90 border border-default
+            text-[10px] text-muted
           `}
           data-testid="dimmed-indicator"
         >

@@ -72,7 +72,7 @@ describe('M0.6: ReadCard Component Tests', () => {
 
       const pathElement = screen.getByTestId('read-file-path-0');
       // Directory should be in muted color
-      const directory = pathElement.querySelector('.text-gray-500');
+      const directory = pathElement.querySelector('.text-muted');
       expect(directory).toBeTruthy();
       expect(directory?.textContent).toBe('/home/user/project/src/');
     });
@@ -297,7 +297,7 @@ describe('M0.6: ReadCard Component Tests', () => {
       render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
     });
 
     it('has file icon for each entry', () => {

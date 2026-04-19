@@ -170,8 +170,8 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
       class={`
         flex items-start gap-2
         px-3 py-2 rounded-md
-        bg-gray-950/50 border border-gray-800
-        hover:border-gray-700 hover:bg-gray-950
+        bg-surface-page/50 border border-default
+        hover:border-default hover:bg-surface-page
         transition-colors duration-200
       `}
       data-testid={`read-file-entry-${props.index}`}
@@ -191,14 +191,14 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
         <div class="font-mono text-sm truncate" data-testid={`read-file-path-${props.index}`}>
           {/* Directory part (muted) */}
           <Show when={directory()}>
-            <span class="text-gray-500">{directory()}</span>
+            <span class="text-muted">{directory()}</span>
           </Show>
           {/* Filename (highlighted by type) */}
           <span class={fileColor()}>{filename()}</span>
         </div>
 
         {/* Line range */}
-        <div class="text-xs text-gray-500 mt-0.5" data-testid={`read-file-lines-${props.index}`}>
+        <div class="text-xs text-muted mt-0.5" data-testid={`read-file-lines-${props.index}`}>
           {lineRange()}
         </div>
       </div>
@@ -258,7 +258,7 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={props.files.length === 0}>
-          <p class="text-sm text-gray-500 italic py-2" data-testid="read-empty-state">
+          <p class="text-sm text-muted italic py-2" data-testid="read-empty-state">
             No files read
           </p>
         </Show>
@@ -266,7 +266,7 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
         {/* Summary for multiple files */}
         <Show when={props.files.length > 1}>
           <div
-            class="mt-2 pt-2 border-t border-gray-800 text-xs text-gray-500"
+            class="mt-2 pt-2 border-t border-default text-xs text-muted"
             data-testid="read-summary"
           >
             {props.files.length} files

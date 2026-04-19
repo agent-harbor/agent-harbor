@@ -58,7 +58,7 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       // Should have green styling
-      expect(exitBadge.classList.contains('text-green-400')).toBe(true);
+      expect(exitBadge.classList.contains('text-status-success')).toBe(true);
       expect(exitBadge.textContent).toContain('✓');
     });
 
@@ -67,7 +67,7 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       // Should have red styling
-      expect(exitBadge.classList.contains('text-red-400')).toBe(true);
+      expect(exitBadge.classList.contains('text-status-error')).toBe(true);
       expect(exitBadge.textContent).toContain('✗');
     });
 
@@ -76,7 +76,7 @@ describe('M0.6: RanCard Component Tests', () => {
 
       const exitBadge = screen.getByTestId('exit-code-badge');
       // Should have cyan styling for running
-      expect(exitBadge.classList.contains('text-cyan-400')).toBe(true);
+      expect(exitBadge.classList.contains('text-brand-primary')).toBe(true);
       expect(exitBadge.textContent).toContain('Running');
     });
   });
@@ -124,7 +124,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ));
 
       const stage = screen.getByTestId('pipeline-stage-0');
-      expect(stage.classList.contains('text-green-400')).toBe(true);
+      expect(stage.classList.contains('text-status-success')).toBe(true);
     });
 
     it('shows red for failed pipeline stages', () => {
@@ -139,7 +139,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ));
 
       const stage = screen.getByTestId('pipeline-stage-0');
-      expect(stage.classList.contains('text-red-400')).toBe(true);
+      expect(stage.classList.contains('text-status-error')).toBe(true);
     });
 
     it('shows gray for skipped pipeline stages', () => {
@@ -158,7 +158,7 @@ describe('M0.6: RanCard Component Tests', () => {
       ));
 
       const skippedStage = screen.getByTestId('pipeline-stage-1');
-      expect(skippedStage.classList.contains('text-gray-500')).toBe(true);
+      expect(skippedStage.classList.contains('text-muted')).toBe(true);
     });
 
     it('shows output size in pipeline stages', () => {
@@ -409,7 +409,7 @@ more output`;
       render(() => <RanCard command="test" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-gray-900')).toBe(true);
+      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
     });
 
     it('command display has monospace font', () => {

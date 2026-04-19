@@ -235,7 +235,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
       <div
         class={`
           w-full max-w-lg
-          bg-gray-900 border border-gray-800
+          bg-surface-overlay border border-default
           rounded-lg shadow-2xl
           overflow-hidden
         `}
@@ -247,12 +247,12 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-6 py-4
-            border-b border-gray-800
+            border-b border-default
           `}
         >
           <div>
-            <h2 class="text-lg font-semibold text-white">Export Conversation</h2>
-            <p class="text-sm text-gray-400 mt-0.5">
+            <h2 class="text-lg font-semibold text-heading">Export Conversation</h2>
+            <p class="text-sm text-secondary mt-0.5">
               {props.conversation.title || 'Untitled conversation'}
             </p>
           </div>
@@ -263,7 +263,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
             class={`
               p-1 rounded
               text-gray-400
-              hover:text-white hover:bg-gray-800
+              hover:text-heading hover:bg-surface-hover
               transition-colors duration-200
               disabled:opacity-50 disabled:cursor-not-allowed
             `}
@@ -286,7 +286,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
         <div class="px-6 py-4 space-y-6">
           {/* Format selection */}
           <div>
-            <label class="block text-sm font-medium text-gray-300 mb-3">Export Format</label>
+            <label class="block text-sm font-medium text-primary mb-3">Export Format</label>
             <div class="grid grid-cols-3 gap-3">
               <For each={FORMAT_OPTIONS}>
                 {option => (
@@ -301,7 +301,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                       ${
                         selectedFormat() === option.value
                           ? 'bg-cyan-500/10 border-cyan-500/50 text-cyan-400'
-                          : 'bg-gray-800/50 border-gray-700 text-gray-400 hover:border-gray-600 hover:text-gray-300'
+                          : 'bg-surface-hover/50 border-default text-secondary hover:border-gray-600 hover:text-primary'
                       }
                       disabled:opacity-50 disabled:cursor-not-allowed
                     `}
@@ -309,7 +309,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   >
                     {option.icon()}
                     <span class="mt-2 text-sm font-medium">{option.label}</span>
-                    <span class="mt-0.5 text-xs text-gray-500">{option.description}</span>
+                    <span class="mt-0.5 text-xs text-muted">{option.description}</span>
                   </button>
                 )}
               </For>
@@ -318,14 +318,14 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
 
           {/* Export options */}
           <div>
-            <label class="block text-sm font-medium text-gray-300 mb-3">Include</label>
+            <label class="block text-sm font-medium text-primary mb-3">Include</label>
             <div class="space-y-2">
               {/* Timestamps */}
               <label
                 class={`
                   flex items-center gap-3
                   p-2 rounded
-                  hover:bg-gray-800/50
+                  hover:bg-surface-hover/50
                   cursor-pointer
                 `}
               >
@@ -338,8 +338,8 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   data-testid="option-timestamps"
                 />
                 <div>
-                  <span class="text-sm text-gray-300">Timestamps</span>
-                  <p class="text-xs text-gray-500">Show when each message was sent</p>
+                  <span class="text-sm text-primary">Timestamps</span>
+                  <p class="text-xs text-muted">Show when each message was sent</p>
                 </div>
               </label>
 
@@ -348,7 +348,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 class={`
                   flex items-center gap-3
                   p-2 rounded
-                  hover:bg-gray-800/50
+                  hover:bg-surface-hover/50
                   cursor-pointer
                 `}
               >
@@ -361,8 +361,8 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   data-testid="option-metadata"
                 />
                 <div>
-                  <span class="text-sm text-gray-300">Metadata</span>
-                  <p class="text-xs text-gray-500">Repository, branch, and session info</p>
+                  <span class="text-sm text-primary">Metadata</span>
+                  <p class="text-xs text-muted">Repository, branch, and session info</p>
                 </div>
               </label>
 
@@ -371,7 +371,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 class={`
                   flex items-center gap-3
                   p-2 rounded
-                  hover:bg-gray-800/50
+                  hover:bg-surface-hover/50
                   cursor-pointer
                 `}
               >
@@ -384,8 +384,8 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   data-testid="option-tools"
                 />
                 <div>
-                  <span class="text-sm text-gray-300">Tool executions</span>
-                  <p class="text-xs text-gray-500">Commands, file reads, and other actions</p>
+                  <span class="text-sm text-primary">Tool executions</span>
+                  <p class="text-xs text-muted">Commands, file reads, and other actions</p>
                 </div>
               </label>
 
@@ -394,7 +394,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 class={`
                   flex items-center gap-3
                   p-2 rounded
-                  hover:bg-gray-800/50
+                  hover:bg-surface-hover/50
                   cursor-pointer
                 `}
               >
@@ -407,8 +407,8 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   data-testid="option-thoughts"
                 />
                 <div>
-                  <span class="text-sm text-gray-300">Agent thoughts</span>
-                  <p class="text-xs text-gray-500">Reasoning and analysis steps</p>
+                  <span class="text-sm text-primary">Agent thoughts</span>
+                  <p class="text-xs text-muted">Reasoning and analysis steps</p>
                 </div>
               </label>
 
@@ -417,7 +417,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 class={`
                   flex items-center gap-3
                   p-2 rounded
-                  hover:bg-gray-800/50
+                  hover:bg-surface-hover/50
                   cursor-pointer
                 `}
               >
@@ -430,8 +430,8 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   data-testid="option-system"
                 />
                 <div>
-                  <span class="text-sm text-gray-300">System messages</span>
-                  <p class="text-xs text-gray-500">Internal system prompts and configuration</p>
+                  <span class="text-sm text-primary">System messages</span>
+                  <p class="text-xs text-muted">Internal system prompts and configuration</p>
                 </div>
               </label>
             </div>
@@ -443,17 +443,17 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-6 py-4
-            border-t border-gray-800
-            bg-gray-900/50
+            border-t border-default
+            bg-surface-overlay/50
           `}
         >
           {/* Estimated size */}
-          <div class="text-sm text-gray-500">
+          <div class="text-sm text-muted">
             <Show
               when={exportState() === 'idle' || exportState() === 'error'}
               fallback={
                 <Show when={exportState() === 'completed'}>
-                  <span class="text-green-400 flex items-center gap-1">
+                  <span class="text-status-success flex items-center gap-1">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"
@@ -479,8 +479,8 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
               class={`
                 px-4 py-2 rounded
                 text-sm font-medium
-                bg-gray-800 text-gray-300
-                hover:bg-gray-700 hover:text-white
+                bg-surface-hover text-primary
+                hover:bg-gray-700 hover:text-heading
                 transition-colors duration-200
                 disabled:opacity-50 disabled:cursor-not-allowed
               `}
@@ -495,7 +495,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
               class={`
                 px-4 py-2 rounded
                 text-sm font-medium
-                bg-cyan-500/20 text-cyan-400
+                bg-cyan-500/20 text-brand-primary
                 border border-cyan-500/50
                 hover:bg-cyan-500/30
                 transition-colors duration-200
@@ -547,7 +547,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
             class={`
               px-6 py-3
               bg-red-500/10 border-t border-red-500/30
-              text-sm text-red-400
+              text-sm text-status-error
             `}
             data-testid="error-message"
           >
