@@ -120,6 +120,11 @@ export type {
   CreateOrgRequest,
   OrgResponse,
   InviteMembersRequest,
+  // Team management types (M5)
+  OrgMember,
+  ChangeRoleRequest,
+  Invitation,
+  SendInvitationRequest,
 } from './types.js';
 
 // Re-export type guards for session events

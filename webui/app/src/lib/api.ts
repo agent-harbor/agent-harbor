@@ -108,6 +108,14 @@ export type {
   InviteMembersRequest,
 } from '@agent-harbor/rest-client';
 
+// Re-export team management types (M5)
+export type {
+  OrgMember,
+  ChangeRoleRequest,
+  Invitation,
+  SendInvitationRequest,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

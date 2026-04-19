@@ -378,7 +378,8 @@
 
 ** M5: Team Management UI
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M3, M4
    :estimated_effort: 4 days
    :END:

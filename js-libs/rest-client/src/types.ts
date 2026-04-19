@@ -1123,3 +1123,59 @@ export interface InviteMembersRequest {
   /** Array of invitations to send */
   invitations: Array<{ email: string; role: string }>;
 }
+
+// =============================================================================
+// Team Management Types (M5)
+// =============================================================================
+
+/**
+ * An organization member with role information.
+ */
+export interface OrgMember {
+  /** User identifier */
+  userId: string;
+  /** User email address */
+  email: string;
+  /** User display name */
+  name: string;
+  /** Member role in the organization */
+  role: 'admin' | 'operator' | 'viewer';
+  /** ISO 8601 timestamp of when the user joined */
+  joinedAt: string;
+}
+
+/**
+ * Request body for changing a member's role.
+ */
+export interface ChangeRoleRequest {
+  /** New role to assign */
+  role: 'admin' | 'operator' | 'viewer';
+}
+
+/**
+ * An invitation to join an organization.
+ */
+export interface Invitation {
+  /** Unique invitation identifier */
+  id: string;
+  /** Invited email address */
+  email: string;
+  /** Role the invitee will receive */
+  role: string;
+  /** Name or ID of the user who sent the invitation */
+  invitedBy: string;
+  /** ISO 8601 expiration timestamp */
+  expiresAt: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Request body for sending a single invitation.
+ */
+export interface SendInvitationRequest {
+  /** Email address to invite */
+  email: string;
+  /** Role to assign to the invitee */
+  role: string;
+}

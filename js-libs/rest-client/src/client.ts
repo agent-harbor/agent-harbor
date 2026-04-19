@@ -33,14 +33,17 @@ import { ApiClientError } from './errors.js';
 import type {
   AgentType,
   AuthMessageResponse,
+  ChangeRoleRequest,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
   DraftUpdate,
+  Invitation,
   InviteMembersRequest,
   LogsResponse,
+  OrgMember,
   OrgResponse,
   RefreshTokenRequest,
   RepositoriesListResponse,
@@ -48,6 +51,7 @@ import type {
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
   RuntimeType,
+  SendInvitationRequest,
   Session,
   SessionEventHandler,
   SessionsListResponse,
@@ -686,6 +690,87 @@ export class ApiClient {
     return this.request(`/orgs/${orgId}/invitations`, {
       method: 'POST',
       body: JSON.stringify(data),
+    });
+  }
+
+  // ===========================================================================
+  // Team Management Operations (M5)
+  // ===========================================================================
+
+  /**
+   * Lists members of an organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Array of organization members
+   */
+  async listMembers(orgId: string): Promise<OrgMember[]> {
+    return this.request(`/orgs/${orgId}/members`);
+  }
+
+  /**
+   * Changes a member's role in an organization.
+   *
+   * @param orgId - Organization ID
+   * @param userId - User ID of the member to update
+   * @param data - New role assignment
+   * @returns Updated member record
+   */
+  async changeMemberRole(
+    orgId: string,
+    userId: string,
+    data: ChangeRoleRequest,
+  ): Promise<OrgMember> {
+    return this.request(`/orgs/${orgId}/members/${userId}/role`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Removes a member from an organization.
+   *
+   * @param orgId - Organization ID
+   * @param userId - User ID of the member to remove
+   */
+  async removeMember(orgId: string, userId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/members/${userId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Lists pending invitations for an organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Array of pending invitations
+   */
+  async listInvitations(orgId: string): Promise<Invitation[]> {
+    return this.request(`/orgs/${orgId}/invitations`);
+  }
+
+  /**
+   * Sends a single invitation to join an organization.
+   *
+   * @param orgId - Organization ID
+   * @param data - Invitation details (email and role)
+   * @returns Created invitation
+   */
+  async sendInvitation(orgId: string, data: SendInvitationRequest): Promise<Invitation> {
+    return this.request(`/orgs/${orgId}/invitations/send`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Revokes a pending invitation.
+   *
+   * @param orgId - Organization ID
+   * @param invitationId - Invitation ID to revoke
+   */
+  async revokeInvitation(orgId: string, invitationId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/invitations/${invitationId}`, {
+      method: 'DELETE',
     });
   }
 }
