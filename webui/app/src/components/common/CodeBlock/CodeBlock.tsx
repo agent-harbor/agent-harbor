@@ -23,7 +23,8 @@
  * - Animations: 0.2s for interactions
  */
 
-import { createSignal, Show, For, type JSX } from 'solid-js';
+import { createSignal, createResource, Show, For, type JSX } from 'solid-js';
+import { highlightCode } from '~/lib/syntax-highlighter';
 
 // =============================================================================
 // Types
@@ -144,6 +145,15 @@ function splitIntoLines(code: string): string[] {
 export function CodeBlock(props: CodeBlockProps): JSX.Element {
   const [isCopied, setIsCopied] = createSignal(false);
   const [isExpanded, setIsExpanded] = createSignal(props.initiallyExpanded ?? true);
+
+  // Async syntax highlighting via Shiki
+  const [highlighted] = createResource(
+    () => ({ code: props.code, lang: props.language }),
+    async ({ code, lang }) => {
+      if (!lang || lang === 'text' || lang === 'plaintext') return null;
+      return highlightCode(code, lang);
+    },
+  );
 
   // Default to showing header
   const showHeader = () => props.showHeader !== false;
@@ -271,38 +281,49 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
         style={props.maxHeight ? { 'max-height': props.maxHeight } : undefined}
         data-testid="code-block-content"
       >
-        <pre class="p-3 m-0">
-          <Show
-            when={props.showLineNumbers}
-            fallback={
-              <code class="text-sm font-mono text-primary whitespace-pre">
-                {isCollapsible() && !isExpanded() ? visibleLines().join('\n') : props.code}
-              </code>
-            }
-          >
-            {/* Code with line numbers */}
-            <code class="text-sm font-mono text-primary whitespace-pre">
-              <For each={visibleLines()}>
-                {(line, index) => (
-                  <div class="flex" data-testid={`code-line-${index()}`}>
-                    <span
-                      class={`
-                        select-none
-                        w-8 pr-3
-                        text-right text-muted
-                        border-r border-default mr-3
-                      `}
-                      aria-hidden="true"
-                    >
-                      {index() + 1}
-                    </span>
-                    <span>{line}</span>
-                  </div>
-                )}
-              </For>
-            </code>
-          </Show>
-        </pre>
+        <Show
+          when={!props.showLineNumbers && highlighted()}
+          fallback={
+            <pre class="p-3 m-0">
+              <Show
+                when={props.showLineNumbers}
+                fallback={
+                  <code class="text-sm font-mono text-primary whitespace-pre">
+                    {isCollapsible() && !isExpanded() ? visibleLines().join('\n') : props.code}
+                  </code>
+                }
+              >
+                {/* Code with line numbers */}
+                <code class="text-sm font-mono text-primary whitespace-pre">
+                  <For each={visibleLines()}>
+                    {(line, index) => (
+                      <div class="flex" data-testid={`code-line-${index()}`}>
+                        <span
+                          class={`
+                            select-none
+                            w-8 pr-3
+                            text-right text-muted
+                            border-r border-default mr-3
+                          `}
+                          aria-hidden="true"
+                        >
+                          {index() + 1}
+                        </span>
+                        <span>{line}</span>
+                      </div>
+                    )}
+                  </For>
+                </code>
+              </Show>
+            </pre>
+          }
+        >
+          {/* Shiki-highlighted code (includes its own <pre><code> wrapper) */}
+          <div
+            class="p-3 text-sm font-mono [&>pre]:m-0 [&>pre]:bg-transparent"
+            innerHTML={highlighted()!}
+          />
+        </Show>
       </div>
 
       {/* Expand/collapse button for long code */}

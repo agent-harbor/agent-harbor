@@ -28,6 +28,10 @@ import { useLazyLoad, useLazyLoadBatch } from '~/hooks/useLazyLoad';
 import { useReducedMotion } from '~/hooks/useAccessibility';
 import { DiffViewerVM, type HighlightRange } from '~/viewmodel/diff-viewer-vm';
 
+// TODO: Replace this custom Rust-only tokenizer with Shiki for language-agnostic
+// syntax highlighting. Per-line highlighting with Shiki requires either highlighting
+// full blocks and splitting by newline, or batching single-line highlight calls.
+// See ~/lib/syntax-highlighter.ts for the Shiki service.
 const highlightSyntax = (code: string) => {
   if (!code || code.trim() === '') {
     return <span>{code || '\u00A0'}</span>;

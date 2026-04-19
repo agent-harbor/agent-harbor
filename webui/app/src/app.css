@@ -436,3 +436,29 @@ body {
 .skip-link:focus {
   top: 0;
 }
+
+/* =============================================================================
+ * Shiki Syntax Highlighting — Dual Theme Support
+ * =============================================================================
+ * Shiki generates elements with --shiki-dark and --shiki-light CSS variables.
+ * We map them to the active theme using the root class.
+ */
+
+/* Dark theme (default): use --shiki-dark values */
+:root .shiki,
+:root .shiki span {
+  color: var(--shiki-dark) !important;
+  background-color: transparent !important;
+}
+
+/* Light theme: use --shiki-light values */
+:root.light .shiki,
+:root.light .shiki span {
+  color: var(--shiki-light) !important;
+  background-color: transparent !important;
+}
+
+/* Override Shiki's default <pre> background — use our surface tokens */
+.shiki {
+  background-color: transparent !important;
+}
