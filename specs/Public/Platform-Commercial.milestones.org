@@ -771,7 +771,8 @@
 
 ** M12: Admin Panel — Customer & Revenue Management
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M8, M9, M11
    :estimated_effort: 4 days
    :END:

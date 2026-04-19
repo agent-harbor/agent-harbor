@@ -142,6 +142,11 @@ export type {
   MachineClass,
   ManagedExecutor,
   ProvisionExecutorRequest,
+  // Admin panel types (M12)
+  AdminCustomer,
+  AdminCustomerDetail,
+  AdminExecutorFleetItem,
+  RevenueMetrics,
 } from './types.js';
 
 // Re-export type guards for session events

@@ -31,6 +31,9 @@
 
 import { ApiClientError } from './errors.js';
 import type {
+  AdminCustomer,
+  AdminCustomerDetail,
+  AdminExecutorFleetItem,
   AgentType,
   AuthMessageResponse,
   BillingPeriodSummary,
@@ -59,6 +62,7 @@ import type {
   RepositoryItem,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
+  RevenueMetrics,
   RuntimeType,
   SeatUsageData,
   SendInvitationRequest,
@@ -1049,6 +1053,53 @@ export class ApiClient {
     await this.request(`/orgs/${orgId}/executors/${executorId}/terminate`, {
       method: 'POST',
     });
+  }
+
+  // ===========================================================================
+  // Admin Panel Operations (M12)
+  // ===========================================================================
+
+  /**
+   * Lists all customer organizations for admin view.
+   *
+   * @param params - Optional filter parameters
+   * @returns Array of admin customer records
+   */
+  async listAdminCustomers(params?: { plan?: string; search?: string }): Promise<AdminCustomer[]> {
+    const searchParams = new URLSearchParams();
+    if (params?.plan) searchParams.set('plan', params.plan);
+    if (params?.search) searchParams.set('search', params.search);
+
+    const query = searchParams.toString();
+    return this.request(`/admin/customers${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Gets detailed information about a specific customer organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Detailed admin customer record with members, subscription, and invoices
+   */
+  async getAdminCustomerDetail(orgId: string): Promise<AdminCustomerDetail> {
+    return this.request(`/admin/customers/${orgId}`);
+  }
+
+  /**
+   * Lists the full executor fleet across all organizations.
+   *
+   * @returns Array of executor fleet items
+   */
+  async listAdminExecutorFleet(): Promise<AdminExecutorFleetItem[]> {
+    return this.request('/admin/executors');
+  }
+
+  /**
+   * Gets aggregate revenue metrics for the admin dashboard.
+   *
+   * @returns Revenue metrics including MRR, customer counts, and revenue split
+   */
+  async getRevenueMetrics(): Promise<RevenueMetrics> {
+    return this.request('/admin/revenue');
   }
 }
 

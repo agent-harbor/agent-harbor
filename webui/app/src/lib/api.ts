@@ -142,6 +142,14 @@ export type {
   ProvisionExecutorRequest,
 } from '@agent-harbor/rest-client';
 
+// Re-export admin panel types (M12)
+export type {
+  AdminCustomer,
+  AdminCustomerDetail,
+  AdminExecutorFleetItem,
+  RevenueMetrics,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

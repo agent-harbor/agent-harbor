@@ -1406,3 +1406,81 @@ export interface ProvisionExecutorRequest {
   /** Optional display name */
   name?: string;
 }
+
+// =============================================================================
+// Admin Panel Types (M12)
+// =============================================================================
+
+/**
+ * Admin view of a customer organization.
+ */
+export interface AdminCustomer {
+  /** Organization ID */
+  orgId: string;
+  /** Organization display name */
+  orgName: string;
+  /** URL-safe slug */
+  slug: string;
+  /** Plan tier (e.g., 'free', 'team', 'enterprise') */
+  plan: string;
+  /** Number of seats currently in use */
+  seatsUsed: number;
+  /** Monthly recurring revenue in cents */
+  mrr: number;
+  /** Executor spend in cents for the current period */
+  executorSpend: number;
+  /** Customer status (e.g., 'active', 'suspended', 'deleted') */
+  status: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Detailed admin view of a customer organization.
+ */
+export interface AdminCustomerDetail extends AdminCustomer {
+  /** Organization members */
+  members: OrgMember[];
+  /** Current subscription information (null if on free plan) */
+  subscriptionInfo: SubscriptionInfo | null;
+  /** Recent invoices for this organization */
+  recentInvoices: Invoice[];
+}
+
+/**
+ * An executor in the admin fleet overview.
+ */
+export interface AdminExecutorFleetItem {
+  /** Unique executor identifier */
+  executorId: string;
+  /** Organization name that owns this executor */
+  orgName: string;
+  /** Machine class (e.g., 'small (2 vCPU)') */
+  machineClass: string;
+  /** Operating system */
+  os: string;
+  /** Current executor status */
+  status: string;
+  /** Deployment region */
+  region: string;
+  /** Human-readable uptime (e.g., '3d 12h') */
+  uptime: string;
+}
+
+/**
+ * Aggregate revenue metrics for the admin dashboard.
+ */
+export interface RevenueMetrics {
+  /** Total monthly recurring revenue in cents */
+  mrr: number;
+  /** Total number of customer organizations */
+  totalCustomers: number;
+  /** Number of customers on paid plans */
+  paidCustomers: number;
+  /** Number of currently active executors */
+  activeExecutors: number;
+  /** Revenue from seat charges in cents */
+  seatRevenue: number;
+  /** Revenue from executor charges in cents */
+  executorRevenue: number;
+}
