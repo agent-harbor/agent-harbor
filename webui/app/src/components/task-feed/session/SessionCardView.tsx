@@ -90,7 +90,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       {/* Metadata row with status indicator */}
       <div class="mb-3">
         <div class="flex items-center justify-between gap-3">
-          <div class="flex flex-wrap items-center gap-2 text-[10px] text-muted min-w-0">
+          <div class="flex flex-wrap items-center gap-1 text-xs text-muted min-w-0">
             {/* Pulsing status indicator */}
             <Show when={isRunning()}>
               <span
@@ -103,7 +103,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
             </Show>
             <Show when={!isRunning()}>
               <span
-                class={`text-[10px] flex-shrink-0 ${statusDisplay().color}`}
+                class={`text-xs flex-shrink-0 ${statusDisplay().color}`}
                 aria-label={`Status: ${props.sessionStatus}`}
               >
                 {statusDisplay().icon}
@@ -112,17 +112,17 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
             {/* Repo badge */}
             <span class="text-secondary truncate">{props.repoName}</span>
-            <span class="text-muted">•</span>
+            <span class="text-muted mx-1">·</span>
 
             {/* Branch badge */}
             <Show when={props.branch}>
               <span class="text-secondary truncate">{props.branch}</span>
-              <span class="text-muted">•</span>
+              <span class="text-muted mx-1">·</span>
             </Show>
 
             {/* Agent info */}
             <span class="text-secondary">{props.agentType} (x1)</span>
-            <span class="text-muted">•</span>
+            <span class="text-muted mx-1">·</span>
 
             {/* Timestamp */}
             <time datetime={props.createdAtIso} class="text-muted">
@@ -131,20 +131,20 @@ export const SessionCardView = (props: SessionCardViewProps) => {
 
             {/* Delivery indicator for completed sessions */}
             <Show when={props.sessionStatus === 'completed'}>
-              <span class="text-muted">•</span>
-              <span class="text-status-success text-[10px]">✓ merged</span>
+              <span class="text-muted mx-1">·</span>
+              <span class="text-status-success text-xs">✓ merged</span>
             </Show>
 
             {/* Change summary for completed/terminal sessions */}
             <Show when={props.changeSummary && !isRunning()}>
-              <span class="text-muted">&bull;</span>
+              <span class="text-muted mx-1">·</span>
               <span class="text-primary">{props.changeSummary}</span>
             </Show>
 
             {/* Needs follow-up indicator for paused sessions */}
             <Show when={isPaused()}>
-              <span class="text-muted">•</span>
-              <span class="text-brand text-[10px] font-bold animate-pulse">● Needs input</span>
+              <span class="text-muted mx-1">·</span>
+              <span class="text-brand text-xs font-bold animate-pulse">● Needs input</span>
             </Show>
           </div>
 

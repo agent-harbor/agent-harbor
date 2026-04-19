@@ -198,7 +198,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               onSelectionChange={props.onAgentSelectionsChange}
               placeholder="Models"
               testId="model-selector"
-              class="min-w-32 border-0 bg-transparent text-[10px]"
+              class="min-w-[200px] border-0 bg-transparent text-[10px]"
             />
           </div>
         </div>

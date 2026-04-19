@@ -328,8 +328,8 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
           const decreaseDisabled = count <= 0 ? 'disabled' : '';
           const key = modelKey(data.value);
           return `
-            <div class="flex items-center justify-between gap-3">
-              <span class="model-label">${escape(data.label)}</span>
+            <div class="flex items-center justify-between gap-3 min-w-[200px]">
+              <span class="model-label whitespace-nowrap overflow-hidden text-ellipsis">${escape(data.label)}</span>
               <div class="model-counter flex items-center gap-1" data-model-key="${key}">
                 <button
                   type="button"
@@ -359,8 +359,8 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
           const count = counts()[data.value] ?? MIN_SELECTED_INSTANCES;
           const key = modelKey(data.value);
           return `
-            <div class="model-badge item inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-sm" data-model-key="${key}">
-              <span class="model-label">${escape(data.label)}</span>
+            <div class="model-badge item inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-sm whitespace-nowrap" data-model-key="${key}">
+              <span class="model-label whitespace-nowrap overflow-hidden text-ellipsis">${escape(data.label)}</span>
               <span class="count-badge rounded bg-blue-100 px-1.5 py-0.5 text-xs font-semibold text-blue-700">×${count}</span>
               <div class="badge-controls ml-1 flex items-center gap-0.5">
                 <button

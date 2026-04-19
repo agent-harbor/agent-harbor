@@ -367,7 +367,7 @@ describe('M7: Session Card Component Tests', () => {
 
       const card = screen.getByTestId('task-card');
       // Semantic token: text-muted for the metadata container
-      const metadataLine = card.querySelector('.text-\\[10px\\].text-muted');
+      const metadataLine = card.querySelector('.text-xs.text-muted');
 
       expect(metadataLine).toBeTruthy();
       expect(metadataLine!.textContent).toContain('my-repo');

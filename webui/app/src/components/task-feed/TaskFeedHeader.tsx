@@ -37,7 +37,12 @@ export const TaskFeedHeader = () => {
           <span class="text-muted">Repo</span>
           <select
             data-testid="repo-filter"
-            class="cursor-pointer rounded border border-default bg-surface-card px-2 py-0.5 text-xs text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            class="cursor-pointer appearance-none rounded-md border border-default bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            style={{
+              'background-image': `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")`,
+              'background-repeat': 'no-repeat',
+              'background-position': 'right 0.5rem center',
+            }}
             aria-label="Filter sessions by repository"
             value={repoFilter()}
             onInput={event => {
@@ -54,7 +59,12 @@ export const TaskFeedHeader = () => {
           <select
             id="status-filter"
             data-testid="status-filter"
-            class="cursor-pointer rounded border border-default bg-surface-card px-2 py-0.5 text-xs text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            class="cursor-pointer appearance-none rounded-md border border-default bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            style={{
+              'background-image': `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")`,
+              'background-repeat': 'no-repeat',
+              'background-position': 'right 0.5rem center',
+            }}
             aria-label="Filter sessions by status"
             value={statusFilter()}
             onInput={event => {
