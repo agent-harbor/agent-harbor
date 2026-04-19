@@ -33,12 +33,15 @@ import { ApiClientError } from './errors.js';
 import type {
   AgentType,
   AuthMessageResponse,
+  CreateOrgRequest,
   CreateTaskRequest,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
   DraftUpdate,
+  InviteMembersRequest,
   LogsResponse,
+  OrgResponse,
   RefreshTokenRequest,
   RepositoriesListResponse,
   RepositoryItem,
@@ -650,6 +653,37 @@ export class ApiClient {
    */
   async confirmResetPassword(data: ResetPasswordConfirmRequest): Promise<AuthMessageResponse> {
     return this.request('/auth/reset-password/confirm', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  // ===========================================================================
+  // Organization Operations
+  // ===========================================================================
+
+  /**
+   * Creates a new organization.
+   *
+   * @param data - Organization creation request data
+   * @returns Created organization details
+   */
+  async createOrg(data: CreateOrgRequest): Promise<OrgResponse> {
+    return this.request('/orgs', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Invites members to an organization.
+   *
+   * @param orgId - Organization ID
+   * @param data - Invitation request with email/role pairs
+   * @returns Message response
+   */
+  async inviteMembers(orgId: string, data: InviteMembersRequest): Promise<AuthMessageResponse> {
+    return this.request(`/orgs/${orgId}/invitations`, {
       method: 'POST',
       body: JSON.stringify(data),
     });

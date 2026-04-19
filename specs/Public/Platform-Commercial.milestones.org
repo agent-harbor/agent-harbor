@@ -286,7 +286,8 @@
 
 ** M3: Platform Shell and Onboarding
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M2
    :estimated_effort: 3 days
    :END:

@@ -101,6 +101,13 @@ export type {
   AuthMessageResponse,
 } from '@agent-harbor/rest-client';
 
+// Re-export organization types (M3)
+export type {
+  CreateOrgRequest,
+  OrgResponse,
+  InviteMembersRequest,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

@@ -7,6 +7,7 @@
 //! password reset, email verification).
 
 pub mod auth_handlers;
+pub mod org_handlers;
 
 use ah_auth::{JwtConfig, RateLimiter};
 use std::sync::{Arc, Mutex};
@@ -44,4 +45,21 @@ pub fn auth_router() -> axum::Router<PlatformApiState> {
             "/api/v1/auth/verify-email/:token",
             get(auth_handlers::verify_email),
         )
+}
+
+/// Build the platform organization router.
+///
+/// Mounts all `/api/v1/orgs/*` endpoints under a nested Axum router.
+pub fn org_router() -> axum::Router<PlatformApiState> {
+    use axum::routing::post;
+
+    axum::Router::new().route("/api/v1/orgs", post(org_handlers::create_org)).route(
+        "/api/v1/orgs/:org_id/invitations",
+        post(org_handlers::invite_members),
+    )
+}
+
+/// Build the complete platform API router (auth + org routes).
+pub fn platform_router() -> axum::Router<PlatformApiState> {
+    auth_router().merge(org_router())
 }

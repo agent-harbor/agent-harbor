@@ -1083,3 +1083,43 @@ export interface AuthMessageResponse {
   /** Optional user ID (e.g., after sign-up) */
   userId?: string;
 }
+
+// =============================================================================
+// Organization Types
+// =============================================================================
+
+/**
+ * Request body for creating a new organization.
+ */
+export interface CreateOrgRequest {
+  /** Organization display name */
+  name: string;
+  /** URL-safe slug (lowercase alphanumeric + hyphens) */
+  slug: string;
+  /** Optional plan selection */
+  plan?: string;
+}
+
+/**
+ * Response from organization creation.
+ */
+export interface OrgResponse {
+  /** Unique organization identifier */
+  id: string;
+  /** Organization display name */
+  name: string;
+  /** URL-safe slug */
+  slug: string;
+  /** Selected plan */
+  plan: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Request body for inviting members to an organization.
+ */
+export interface InviteMembersRequest {
+  /** Array of invitations to send */
+  invitations: Array<{ email: string; role: string }>;
+}

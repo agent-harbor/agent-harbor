@@ -116,6 +116,10 @@ export type {
   ResetPasswordRequest,
   ResetPasswordConfirmRequest,
   AuthMessageResponse,
+  // Organization types
+  CreateOrgRequest,
+  OrgResponse,
+  InviteMembersRequest,
 } from './types.js';
 
 // Re-export type guards for session events
