@@ -556,18 +556,18 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             flex items-center justify-center gap-4
             px-4 py-2
             border-t border-default
-            text-[10px] text-muted
+            text-[10px] text-secondary
           `}
           aria-hidden="true"
         >
           <span>
-            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-muted">↑↓</kbd> Navigate
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">↑↓</kbd> Navigate
           </span>
           <span>
-            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-muted">Enter</kbd> Select
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Enter</kbd> Select
           </span>
           <span>
-            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-muted">Esc</kbd> Close
+            <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">Esc</kbd> Close
           </span>
         </div>
       </div>

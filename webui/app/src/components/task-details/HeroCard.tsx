@@ -172,7 +172,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
         {/* Control buttons */}
         <div
           class={`
-            absolute -top-3 right-4 z-10
+            absolute top-3 right-4 z-10
             flex items-center gap-2
           `}
         >
