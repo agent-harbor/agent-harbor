@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: M0
-  :next_steps: Review and finalize spec, begin M0
-  :last_updated: 2026-04-18
-  :status: planning
+  :current_milestone: M14
+  :next_steps: All milestones completed
+  :last_updated: 2026-04-19
+  :status: completed
   :END:
 
 * Introduction
@@ -820,7 +820,8 @@
 
 ** M13: Organization Settings & Polish
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M5
    :estimated_effort: 3 days
    :END:
@@ -857,7 +858,8 @@
 
 ** M14: Security Audit & Production Readiness
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M12, M13
    :estimated_effort: 3 days
    :END:
