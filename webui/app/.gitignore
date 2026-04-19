@@ -40,3 +40,6 @@ temp/
 
 *storybook.log
 storybook-static
+
+# Visual design review screenshots (ephemeral)
+screenshots/

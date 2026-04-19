@@ -2172,6 +2172,10 @@ webui-storybook:
     # Keep running in foreground so Ctrl-C stops it
     wait "$sb_pid"
 
+# Capture Storybook screenshots for visual design review
+webui-screenshot-stories *args:
+    cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
+
 # Build Storybook as a static site for deployment preview
 # Output: webui/app/storybook-static/
 webui-storybook-build:
