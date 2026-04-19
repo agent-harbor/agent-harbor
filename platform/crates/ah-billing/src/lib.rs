@@ -3,5 +3,13 @@
 
 //! Agent Harbor Billing
 //!
-//! Stub crate for Stripe billing integration.
-//! Real implementations will be added in subsequent milestones.
+//! Standalone billing microservice with Stripe integration, dunning state machine,
+//! usage metering, and webhook handling.
+
+pub mod checkout;
+pub mod db;
+pub mod dunning;
+pub mod server;
+pub mod stripe_client;
+pub mod usage;
+pub mod webhooks;

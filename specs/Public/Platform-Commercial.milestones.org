@@ -425,7 +425,8 @@
 
 ** M6: Standalone Billing Service (=ah-billing=)
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M1
    :estimated_effort: 8 days
    :END:
