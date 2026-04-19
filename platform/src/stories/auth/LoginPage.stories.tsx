@@ -51,3 +51,80 @@ export const WithServerError: Story = {
     }),
   ],
 };
+
+/**
+ * Validation errors state: form submitted with empty fields.
+ * Renders the login form and immediately clicks submit to trigger
+ * client-side validation error messages on email and password fields.
+ */
+export const WithValidationErrors: Story = {
+  decorators: [
+    (Story: () => any) => {
+      setTimeout(() => {
+        const btn = document.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+        btn?.click();
+      }, 100);
+      return <Story />;
+    },
+  ],
+};
+
+/**
+ * Form with email filled but no password.
+ * Shows a partially completed form state.
+ */
+export const WithEmailOnly: Story = {
+  decorators: [
+    (Story: () => any) => {
+      setTimeout(() => {
+        const emailInput = document.querySelector('#email') as HTMLInputElement | null;
+        if (emailInput) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+            emailInput,
+            'user@example.com',
+          );
+          emailInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }, 100);
+      return <Story />;
+    },
+  ],
+};
+
+/**
+ * Submitting state: form in loading/disabled state.
+ * Renders the login form with valid-looking data and a mock endpoint
+ * that never resolves, so the button stays in "Signing in..." state.
+ */
+export const Submitting: Story = {
+  decorators: [
+    withMockApi({
+      '/api/v1/auth/signin': () => new Promise(() => {}), // never resolves
+    }),
+    (Story: () => any) => {
+      setTimeout(() => {
+        const emailInput = document.querySelector('#email') as HTMLInputElement | null;
+        const passwordInput = document.querySelector('#password') as HTMLInputElement | null;
+        if (emailInput) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+            emailInput,
+            'user@example.com',
+          );
+          emailInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        if (passwordInput) {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+            passwordInput,
+            'Password1',
+          );
+          passwordInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        setTimeout(() => {
+          const btn = document.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+          btn?.click();
+        }, 50);
+      }, 100);
+      return <Story />;
+    },
+  ],
+};
