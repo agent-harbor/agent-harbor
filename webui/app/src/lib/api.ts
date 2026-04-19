@@ -127,6 +127,14 @@ export type {
 // Re-export billing & invoice types (M8)
 export type { Invoice, BillingPeriodSummary } from '@agent-harbor/rest-client';
 
+// Re-export usage dashboard types (M9)
+export type {
+  UsageDataPoint,
+  SeatUsageData,
+  ExecutorUsageData,
+  UsageExportParams,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

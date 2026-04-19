@@ -1290,3 +1290,51 @@ export interface BillingPeriodSummary {
   /** ISO 8601 timestamp for the end of the billing period */
   periodEnd: string;
 }
+
+// =============================================================================
+// Usage Dashboard Types (M9)
+// =============================================================================
+
+/**
+ * A single data point in a usage time series.
+ */
+export interface UsageDataPoint {
+  /** ISO 8601 date string (e.g., "2026-04-10") */
+  date: string;
+  /** Metric value for this date */
+  value: number;
+}
+
+/**
+ * Seat usage data over time.
+ */
+export interface SeatUsageData {
+  /** Time series of active seat counts */
+  dataPoints: UsageDataPoint[];
+  /** Number of seats currently in use */
+  currentSeats: number;
+  /** Maximum seats allowed on the current plan */
+  seatLimit: number;
+}
+
+/**
+ * Executor usage data over time with per-machine-class breakdown.
+ */
+export interface ExecutorUsageData {
+  /** Time series of total executor hours */
+  dataPoints: UsageDataPoint[];
+  /** Breakdown by machine class */
+  byMachineClass: Record<string, { hours: number; cost: number }>;
+}
+
+/**
+ * Parameters for exporting usage data.
+ */
+export interface UsageExportParams {
+  /** Start date (ISO 8601) */
+  startDate: string;
+  /** End date (ISO 8601) */
+  endDate: string;
+  /** Export format */
+  format: 'csv';
+}

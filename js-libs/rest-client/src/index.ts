@@ -133,6 +133,11 @@ export type {
   // Billing & invoice types (M8)
   Invoice,
   BillingPeriodSummary,
+  // Usage dashboard types (M9)
+  UsageDataPoint,
+  SeatUsageData,
+  ExecutorUsageData,
+  UsageExportParams,
 } from './types.js';
 
 // Re-export type guards for session events

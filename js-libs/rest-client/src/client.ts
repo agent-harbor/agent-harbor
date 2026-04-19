@@ -42,6 +42,7 @@ import type {
   DraftCreate,
   DraftTask,
   DraftUpdate,
+  ExecutorUsageData,
   Invitation,
   Invoice,
   InviteMembersRequest,
@@ -56,6 +57,7 @@ import type {
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
   RuntimeType,
+  SeatUsageData,
   SendInvitationRequest,
   Session,
   SessionEventHandler,
@@ -65,6 +67,7 @@ import type {
   SignUpRequest,
   SubscriptionInfo,
   TaskExecutorRequest,
+  UsageExportParams,
 } from './types.js';
 
 // =============================================================================
@@ -908,6 +911,68 @@ export class ApiClient {
     await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}/default`, {
       method: 'PUT',
     });
+  }
+
+  // ===========================================================================
+  // Usage Dashboard Operations (M9)
+  // ===========================================================================
+
+  /**
+   * Gets seat usage data for an organization over time.
+   *
+   * @param orgId - Organization ID
+   * @param params - Optional query parameters
+   * @returns Seat usage time series and current/limit counts
+   */
+  async getSeatUsage(orgId: string, params?: { days?: number }): Promise<SeatUsageData> {
+    const searchParams = new URLSearchParams();
+    if (params?.days) searchParams.set('days', params.days.toString());
+
+    const query = searchParams.toString();
+    return this.request(`/orgs/${orgId}/usage/seats${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Gets executor usage data for an organization over time.
+   *
+   * @param orgId - Organization ID
+   * @param params - Optional query parameters
+   * @returns Executor usage time series and per-machine-class breakdown
+   */
+  async getExecutorUsage(orgId: string, params?: { days?: number }): Promise<ExecutorUsageData> {
+    const searchParams = new URLSearchParams();
+    if (params?.days) searchParams.set('days', params.days.toString());
+
+    const query = searchParams.toString();
+    return this.request(`/orgs/${orgId}/usage/executors${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Exports usage data as CSV for an organization.
+   *
+   * @param orgId - Organization ID
+   * @param params - Export parameters (date range, format)
+   * @returns CSV file as Blob
+   */
+  async exportUsage(orgId: string, params: UsageExportParams): Promise<Blob> {
+    const searchParams = new URLSearchParams();
+    searchParams.set('startDate', params.startDate);
+    searchParams.set('endDate', params.endDate);
+    searchParams.set('format', params.format);
+
+    const url = `${this.baseUrl}/orgs/${orgId}/usage/export?${searchParams.toString()}`;
+
+    const response = await this.fetchFn(url, {
+      headers: {
+        ...this.headers,
+      },
+    });
+
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+
+    return response.blob();
   }
 }
 
