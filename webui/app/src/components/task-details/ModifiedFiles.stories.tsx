@@ -92,7 +92,7 @@ export default {
   },
   decorators: [
     (Story: () => any) => (
-      <div class="w-[420px] bg-gray-950">
+      <div class="w-[420px] bg-surface-page">
         <Story />
       </div>
     ),

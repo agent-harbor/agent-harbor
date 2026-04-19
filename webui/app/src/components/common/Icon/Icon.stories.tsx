@@ -66,7 +66,7 @@ export const AllVariants = {
       {icon_variants.map(variant => (
         <div class="flex flex-col items-center gap-2">
           <Icon variant={variant} size={args.size!} />
-          <span class="text-xs text-gray-600">{variant}</span>
+          <span class="text-xs text-muted">{variant}</span>
         </div>
       ))}
     </div>
@@ -78,19 +78,19 @@ export const AllSizes = {
     <div class="flex items-end gap-4">
       <div class="flex flex-col items-center gap-2">
         <Icon variant={args.variant} size="xs" />
-        <span class="text-xs text-gray-600">xs</span>
+        <span class="text-xs text-muted">xs</span>
       </div>
       <div class="flex flex-col items-center gap-2">
         <Icon variant={args.variant} size="sm" />
-        <span class="text-xs text-gray-600">sm</span>
+        <span class="text-xs text-muted">sm</span>
       </div>
       <div class="flex flex-col items-center gap-2">
         <Icon variant={args.variant} size="md" />
-        <span class="text-xs text-gray-600">md</span>
+        <span class="text-xs text-muted">md</span>
       </div>
       <div class="flex flex-col items-center gap-2">
         <Icon variant={args.variant} size="lg" />
-        <span class="text-xs text-gray-600">lg</span>
+        <span class="text-xs text-muted">lg</span>
       </div>
     </div>
   ),

@@ -159,7 +159,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[600px] h-[500px] p-4 bg-gray-950 relative">
+      <div class="w-[600px] h-[500px] p-4 bg-surface-page relative">
         <Story />
       </div>
     ),
@@ -323,7 +323,7 @@ export const Interactive: Story = {
         >
           Open Menu
         </button>
-        <p class="text-white mb-4">
+        <p class="text-heading mb-4">
           Current session: <span class="text-cyan-400">{currentId()}</span>
         </p>
         <SubSessionMenu

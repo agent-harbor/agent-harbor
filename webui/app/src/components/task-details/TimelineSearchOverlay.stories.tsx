@@ -31,7 +31,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[800px] bg-gray-950 relative">
+      <div class="w-[800px] bg-surface-page relative">
         <div class="h-[100px]" /> {/* Spacer to show overlay at bottom */}
         <Story />
       </div>

@@ -24,7 +24,7 @@ export default {
   decorators: [
     (Story: () => any) => (
       <StorybookProviders>
-        <div class="w-[800px] bg-gray-950">
+        <div class="w-[800px] bg-surface-page">
           <Story />
         </div>
       </StorybookProviders>

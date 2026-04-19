@@ -132,7 +132,7 @@ export const WithResults: Story = {
     // This story shows the component ready to search
     return (
       <div>
-        <p class="text-gray-400 text-sm mb-4 px-4">
+        <p class="text-secondary text-sm mb-4 px-4">
           Type "authentication" or "token" in the search box to see results
         </p>
         <ConversationSearch

@@ -29,7 +29,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="flex items-center gap-4 p-8 bg-gray-950">
+      <div class="flex items-center gap-4 p-8 bg-surface-page">
         <Story />
       </div>
     ),
@@ -61,9 +61,7 @@ function IconDisplay(props: { path: string; label?: string }) {
   return (
     <div class="flex flex-col items-center gap-2">
       <FileIcon path={props.path} size="md" />
-      <span class="text-xs text-gray-500 font-mono">
-        {props.label ?? props.path.split('/').pop()}
-      </span>
+      <span class="text-xs text-muted font-mono">{props.label ?? props.path.split('/').pop()}</span>
     </div>
   );
 }
@@ -214,19 +212,19 @@ export const SizeVariants: Story = {
     <div class="flex items-end gap-8">
       <div class="flex flex-col items-center gap-2">
         <FileIcon path="app.ts" size="xs" />
-        <span class="text-xs text-gray-500">xs</span>
+        <span class="text-xs text-muted">xs</span>
       </div>
       <div class="flex flex-col items-center gap-2">
         <FileIcon path="app.ts" size="sm" />
-        <span class="text-xs text-gray-500">sm</span>
+        <span class="text-xs text-muted">sm</span>
       </div>
       <div class="flex flex-col items-center gap-2">
         <FileIcon path="app.ts" size="md" />
-        <span class="text-xs text-gray-500">md</span>
+        <span class="text-xs text-muted">md</span>
       </div>
       <div class="flex flex-col items-center gap-2">
         <FileIcon path="app.ts" size="lg" />
-        <span class="text-xs text-gray-500">lg</span>
+        <span class="text-xs text-muted">lg</span>
       </div>
     </div>
   ),
@@ -264,15 +262,15 @@ export const FullPath: Story = {
 export const InlineWithText: Story = {
   render: () => (
     <div class="space-y-2">
-      <div class="flex items-center gap-2 text-gray-300">
+      <div class="flex items-center gap-2 text-primary">
         <FileIcon path="app.ts" size="sm" />
         <span class="font-mono text-sm">src/app.ts</span>
       </div>
-      <div class="flex items-center gap-2 text-gray-300">
+      <div class="flex items-center gap-2 text-primary">
         <FileIcon path="main.rs" size="sm" />
         <span class="font-mono text-sm">src/main.rs</span>
       </div>
-      <div class="flex items-center gap-2 text-gray-300">
+      <div class="flex items-center gap-2 text-primary">
         <FileIcon path="config.json" size="sm" />
         <span class="font-mono text-sm">config.json</span>
       </div>
@@ -286,21 +284,21 @@ export const InlineWithText: Story = {
 export const NerdFontIcons: Story = {
   render: () => (
     <div class="space-y-4">
-      <p class="text-xs text-gray-500">
+      <p class="text-xs text-muted">
         Note: Requires Nerd Fonts to be installed to display correctly
       </p>
       <div class="flex flex-wrap gap-8">
         <div class="flex flex-col items-center gap-2">
           <FileIcon path="app.ts" size="md" useNerdFonts />
-          <span class="text-xs text-gray-500">.ts</span>
+          <span class="text-xs text-muted">.ts</span>
         </div>
         <div class="flex flex-col items-center gap-2">
           <FileIcon path="main.rs" size="md" useNerdFonts />
-          <span class="text-xs text-gray-500">.rs</span>
+          <span class="text-xs text-muted">.rs</span>
         </div>
         <div class="flex flex-col items-center gap-2">
           <FileIcon path="app.py" size="md" useNerdFonts />
-          <span class="text-xs text-gray-500">.py</span>
+          <span class="text-xs text-muted">.py</span>
         </div>
       </div>
     </div>

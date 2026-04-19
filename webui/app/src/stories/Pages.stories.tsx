@@ -143,26 +143,26 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
 const AppPageLayout = (props: { children: any }) => {
   return (
     <StorybookProviders>
-      <div class="flex h-screen flex-col bg-gray-950">
-        <header class="border-b border-white/10 bg-gray-950/80 px-6 py-3 backdrop-blur-md">
+      <div class="flex h-screen flex-col bg-surface-page">
+        <header class="border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md">
           <div class="flex items-center">
             <div class="flex items-center space-x-3">
               <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
                 AH
               </div>
-              <h1 class="text-xl font-bold text-white">Agent Harbor</h1>
+              <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
             </div>
           </div>
         </header>
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>
-        <footer class="flex items-center justify-between border-t border-gray-800 bg-[#0d1117] px-4 py-2 font-mono text-[9px] text-gray-600">
+        <footer class="flex items-center justify-between border-t border-default bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
           <span>
-            <span class="text-gray-400 font-bold">Ctrl+N</span> New task
+            <span class="text-secondary font-bold">Ctrl+N</span> New task
           </span>
           <span>
-            <span class="text-gray-400 font-bold">↑↓</span> Navigate
+            <span class="text-secondary font-bold">↑↓</span> Navigate
           </span>
         </footer>
       </div>
@@ -184,10 +184,10 @@ const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
 
   return (
     <StorybookProviders>
-      <div class="flex h-screen bg-gray-950">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-gray-800 bg-gray-900 md:block">
-          <div class="flex h-16 items-center border-b border-gray-800 px-6">
-            <span class="text-lg font-semibold text-white">Admin</span>
+      <div class="flex h-screen bg-surface-page">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-default px-6">
+            <span class="text-lg font-semibold text-heading">Admin</span>
           </div>
           <nav class="mt-6 px-3">
             <ul class="space-y-1">
@@ -198,7 +198,7 @@ const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
                     class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
                       item.name === (props.activeNav ?? 'Dashboard')
                         ? 'bg-brand/10 text-brand'
-                        : 'text-gray-400 hover:bg-gray-800 hover:text-white'
+                        : 'text-secondary hover:bg-gray-800 hover:text-heading'
                     }`}
                   >
                     {item.name}
@@ -232,10 +232,10 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
 
   return (
     <StorybookProviders>
-      <div class="flex h-screen bg-gray-950">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-gray-800 bg-gray-900 md:block">
-          <div class="flex h-16 items-center border-b border-gray-800 px-6">
-            <span class="text-lg font-semibold text-white">Portal</span>
+      <div class="flex h-screen bg-surface-page">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-default px-6">
+            <span class="text-lg font-semibold text-heading">Portal</span>
           </div>
           <nav class="mt-6 px-3">
             <ul class="space-y-1">
@@ -246,7 +246,7 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
                     class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
                       item.name === (props.activeNav ?? 'Dashboard')
                         ? 'bg-brand/10 text-brand'
-                        : 'text-gray-400 hover:bg-gray-800 hover:text-white'
+                        : 'text-secondary hover:bg-gray-800 hover:text-heading'
                     }`}
                   >
                     {item.name}
@@ -293,7 +293,9 @@ const TaskFeedContent = (props: {
         <div class="p-4">
           <Show when={props.drafts.length > 0}>
             <div class="mb-6">
-              <h3 class="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">Drafts</h3>
+              <h3 class="mb-3 text-sm font-medium text-secondary uppercase tracking-wide">
+                Drafts
+              </h3>
               <div class="space-y-3">
                 <For each={props.drafts}>{draft => <DraftTaskCardView {...draft} />}</For>
               </div>
@@ -301,7 +303,7 @@ const TaskFeedContent = (props: {
           </Show>
           <Show when={props.sessions.length > 0}>
             <div>
-              <h3 class="mb-3 text-sm font-medium text-gray-400 uppercase tracking-wide">
+              <h3 class="mb-3 text-sm font-medium text-secondary uppercase tracking-wide">
                 Sessions
               </h3>
               <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
@@ -326,10 +328,10 @@ const TaskFeedContent = (props: {
                   />
                 </svg>
               </div>
-              <h3 class="mb-2 text-xl font-bold text-white">No tasks yet</h3>
-              <p class="text-sm text-gray-400 max-w-md">
+              <h3 class="mb-2 text-xl font-bold text-heading">No tasks yet</h3>
+              <p class="text-sm text-secondary max-w-md">
                 Press{' '}
-                <span class="font-mono text-gray-300 bg-gray-800 px-1.5 py-0.5 rounded text-xs">
+                <span class="font-mono text-primary bg-gray-800 px-1.5 py-0.5 rounded text-xs">
                   Ctrl+N
                 </span>{' '}
                 to create your first draft task and start an agent session.
@@ -384,9 +386,9 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
   };
 
   return (
-    <div class="flex h-full bg-gray-950" data-testid="task-details">
+    <div class="flex h-full bg-surface-page" data-testid="task-details">
       {/* Left sidebar with real ModifiedFiles */}
-      <div class="flex w-80 flex-col border-r border-gray-800 bg-gray-900">
+      <div class="flex w-80 flex-col border-r border-default bg-surface-overlay">
         <ModifiedFiles
           files={filteredFiles()}
           searchQuery={searchQuery()}
@@ -402,7 +404,7 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
         <div class="flex-1 overflow-y-auto p-4">
           <div class="flex items-center gap-2 mb-3">
             <div class="h-1.5 w-1.5 rounded-full bg-brand" />
-            <h3 class="text-sm font-medium text-white">Agent Activity</h3>
+            <h3 class="text-sm font-medium text-heading">Agent Activity</h3>
           </div>
           <div class="space-y-0">
             <UserCard
@@ -425,7 +427,7 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
           </div>
         </div>
         {/* Hero card showing currently active action */}
-        <div class="border-t border-gray-800 p-4" ref={registerHeroRef}>
+        <div class="border-t border-default p-4" ref={registerHeroRef}>
           <HeroCard
             elapsedMs={45000}
             isRunning={true}
@@ -440,9 +442,9 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
 
       {/* Main content with real FileDiff */}
       <div class="flex-1 overflow-y-auto">
-        <div class="sticky top-0 z-20 border-b border-gray-800 bg-gray-950 px-4 py-3">
+        <div class="sticky top-0 z-20 border-b border-default bg-surface-page px-4 py-3">
           <div class="flex items-center justify-between">
-            <h2 class="text-lg font-medium text-white">{props.session.prompt}</h2>
+            <h2 class="text-lg font-medium text-heading">{props.session.prompt}</h2>
             <span class="text-sm text-orange-400">● running</span>
           </div>
         </div>
@@ -620,12 +622,12 @@ export const AdminDashboardPage: Story = {
     <AdminPageLayout activeNav="Dashboard">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-mono font-bold text-white">Dashboard</h1>
-          <p class="mt-1 text-sm text-gray-400">Overview of your Agent Harbor deployment.</p>
+          <h1 class="text-2xl font-mono font-bold text-heading">Dashboard</h1>
+          <p class="mt-1 text-sm text-secondary">Overview of your Agent Harbor deployment.</p>
         </div>
-        <div class="rounded-xl border border-gray-800/60 bg-gray-900 p-8 text-center">
-          <p class="text-gray-400">Dashboard stats will load from the API.</p>
-          <p class="text-xs text-gray-500 mt-2">
+        <div class="rounded-xl border border-default/60 bg-surface-overlay p-8 text-center">
+          <p class="text-secondary">Dashboard stats will load from the API.</p>
+          <p class="text-xs text-muted mt-2">
             In production, this shows tenant counts, session metrics, and quick actions.
           </p>
         </div>
@@ -640,8 +642,8 @@ export const AdminTenantsPage: Story = {
     <AdminPageLayout activeNav="Tenants">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-mono font-bold text-white">Tenants</h1>
-          <p class="mt-1 text-sm text-gray-400">
+          <h1 class="text-2xl font-mono font-bold text-heading">Tenants</h1>
+          <p class="mt-1 text-sm text-secondary">
             Manage tenant organizations and their configurations.
           </p>
         </div>
@@ -657,8 +659,8 @@ export const AdminAuditLogsPage: Story = {
     <AdminPageLayout activeNav="Audit Logs">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-mono font-bold text-white">Audit Logs</h1>
-          <p class="mt-1 text-sm text-gray-400">
+          <h1 class="text-2xl font-mono font-bold text-heading">Audit Logs</h1>
+          <p class="mt-1 text-sm text-secondary">
             Review security events, access decisions, and administrative actions.
           </p>
         </div>

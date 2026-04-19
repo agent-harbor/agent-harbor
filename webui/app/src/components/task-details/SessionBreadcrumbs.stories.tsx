@@ -85,7 +85,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[800px] p-4 bg-gray-950">
+      <div class="w-[800px] p-4 bg-surface-page">
         <Story />
       </div>
     ),
@@ -265,7 +265,7 @@ export const Interactive: Story = {
             setLastAction('Navigated to workspace');
           }}
         />
-        <div class="mt-4 p-2 bg-gray-800 rounded text-sm text-gray-300">
+        <div class="mt-4 p-2 bg-surface-overlay rounded text-sm text-primary">
           Last action: <span class="text-cyan-400">{lastAction() || 'None'}</span>
         </div>
       </div>

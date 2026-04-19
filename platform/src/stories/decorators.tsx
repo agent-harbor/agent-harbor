@@ -107,7 +107,7 @@ export function withPlatformEnabled() {
  */
 export function withPageLayout(Story: () => any) {
   return (
-    <div class="min-h-screen bg-gray-950 text-gray-200">
+    <div class="min-h-screen bg-surface-page text-primary">
       <Story />
     </div>
   );

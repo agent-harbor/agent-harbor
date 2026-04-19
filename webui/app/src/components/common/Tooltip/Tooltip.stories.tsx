@@ -29,7 +29,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="flex items-center justify-center min-h-[200px] p-8 bg-gray-950">
+      <div class="flex items-center justify-center min-h-[200px] p-8 bg-surface-page">
         <Story />
       </div>
     ),
@@ -143,22 +143,22 @@ export const CustomContent: Story = {
         <div class="space-y-1">
           <div class="font-medium text-cyan-400">Output Details</div>
           <div class="flex justify-between gap-4 text-xs">
-            <span class="text-gray-400">Bytes:</span>
-            <span class="text-gray-200">1,234</span>
+            <span class="text-secondary">Bytes:</span>
+            <span class="text-primary">1,234</span>
           </div>
           <div class="flex justify-between gap-4 text-xs">
-            <span class="text-gray-400">Lines:</span>
-            <span class="text-gray-200">42</span>
+            <span class="text-secondary">Lines:</span>
+            <span class="text-primary">42</span>
           </div>
           <div class="flex justify-between gap-4 text-xs">
-            <span class="text-gray-400">Tokens:</span>
-            <span class="text-gray-200">~308</span>
+            <span class="text-secondary">Tokens:</span>
+            <span class="text-primary">~308</span>
           </div>
         </div>
       }
       delay={0}
     >
-      <span class="text-gray-400 hover:text-gray-200 cursor-help text-sm">1.2KB - 42 lines</span>
+      <span class="text-secondary hover:text-primary cursor-help text-sm">1.2KB - 42 lines</span>
     </Tooltip>
   ),
 };
@@ -169,7 +169,7 @@ export const CustomContent: Story = {
 export const Disabled: Story = {
   render: () => (
     <Tooltip content="This tooltip is disabled" disabled delay={0}>
-      <button class="px-4 py-2 bg-gray-800 text-gray-500 rounded cursor-not-allowed">
+      <button class="px-4 py-2 bg-gray-800 text-muted rounded cursor-not-allowed">
         Disabled tooltip
       </button>
     </Tooltip>
@@ -227,7 +227,7 @@ export const WithDelay: Story = {
 export const OnIconButton: Story = {
   render: () => (
     <Tooltip content="Copy to clipboard" delay={0}>
-      <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white hover:bg-gray-700">
+      <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white hover:bg-gray-700">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
             stroke-linecap="round"
@@ -248,7 +248,7 @@ export const MultipleTooltips: Story = {
   render: () => (
     <div class="flex gap-4">
       <Tooltip content="First action" delay={0}>
-        <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white">
+        <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -260,7 +260,7 @@ export const MultipleTooltips: Story = {
         </button>
       </Tooltip>
       <Tooltip content="Second action" delay={0}>
-        <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white">
+        <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -272,7 +272,7 @@ export const MultipleTooltips: Story = {
         </button>
       </Tooltip>
       <Tooltip content="Third action" delay={0}>
-        <button class="p-2 bg-gray-800 text-gray-400 rounded hover:text-white">
+        <button class="p-2 bg-gray-800 text-secondary rounded hover:text-white">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"

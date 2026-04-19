@@ -30,7 +30,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[600px] p-4 bg-gray-950">
+      <div class="w-[600px] p-4 bg-surface-page">
         <Story />
       </div>
     ),

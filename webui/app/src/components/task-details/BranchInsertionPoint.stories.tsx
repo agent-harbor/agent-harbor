@@ -31,7 +31,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[600px] p-4 bg-gray-950 space-y-4">
+      <div class="w-[600px] p-4 bg-surface-page space-y-4">
         <Story />
       </div>
     ),
@@ -188,7 +188,7 @@ export const WithClickHandler: Story = {
   render: () => {
     return (
       <div class="space-y-4">
-        <p class="text-sm text-gray-400">Click the branch indicator to see an alert.</p>
+        <p class="text-sm text-secondary">Click the branch indicator to see an alert.</p>
         <div class="space-y-0">
           <UserCard
             content="Add error handling to the API endpoint"
