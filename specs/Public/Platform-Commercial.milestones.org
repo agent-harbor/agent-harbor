@@ -600,7 +600,8 @@
 
 ** M8: Billing & Invoices UI
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M5, M7
    :estimated_effort: 3 days
    :END:

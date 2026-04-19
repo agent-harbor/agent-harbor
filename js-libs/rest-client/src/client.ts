@@ -33,6 +33,7 @@ import { ApiClientError } from './errors.js';
 import type {
   AgentType,
   AuthMessageResponse,
+  BillingPeriodSummary,
   ChangeRoleRequest,
   CheckoutSessionResponse,
   CreateOrgRequest,
@@ -42,6 +43,7 @@ import type {
   DraftTask,
   DraftUpdate,
   Invitation,
+  Invoice,
   InviteMembersRequest,
   LogsResponse,
   OrgMember,
@@ -836,6 +838,75 @@ export class ApiClient {
   async createPortalSession(orgId: string): Promise<PortalSessionResponse> {
     return this.request(`/orgs/${orgId}/subscription/portal`, {
       method: 'POST',
+    });
+  }
+
+  // ===========================================================================
+  // Billing & Invoice Operations (M8)
+  // ===========================================================================
+
+  /**
+   * Lists invoices for an organization.
+   *
+   * @param orgId - Organization ID
+   * @param params - Optional pagination parameters
+   * @returns Array of invoices
+   */
+  async listInvoices(
+    orgId: string,
+    params?: { limit?: number; offset?: number },
+  ): Promise<Invoice[]> {
+    const searchParams = new URLSearchParams();
+    if (params?.limit) searchParams.set('limit', params.limit.toString());
+    if (params?.offset) searchParams.set('offset', params.offset.toString());
+
+    const query = searchParams.toString();
+    return this.request(`/orgs/${orgId}/invoices${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Gets the billing period summary for an organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Current billing period summary with estimated charges
+   */
+  async getBillingPeriodSummary(orgId: string): Promise<BillingPeriodSummary> {
+    return this.request(`/orgs/${orgId}/billing/summary`);
+  }
+
+  /**
+   * Adds a new payment method via Stripe SetupIntent.
+   *
+   * @param orgId - Organization ID
+   * @returns Client secret for Stripe.js confirmation
+   */
+  async addPaymentMethod(orgId: string): Promise<{ clientSecret: string }> {
+    return this.request(`/orgs/${orgId}/payment-methods`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Removes a saved payment method.
+   *
+   * @param orgId - Organization ID
+   * @param paymentMethodId - Payment method ID to remove
+   */
+  async removePaymentMethod(orgId: string, paymentMethodId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Sets a payment method as the default for an organization.
+   *
+   * @param orgId - Organization ID
+   * @param paymentMethodId - Payment method ID to set as default
+   */
+  async setDefaultPaymentMethod(orgId: string, paymentMethodId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}/default`, {
+      method: 'PUT',
     });
   }
 }

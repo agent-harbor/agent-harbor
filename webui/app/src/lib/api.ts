@@ -124,6 +124,9 @@ export type {
   PortalSessionResponse,
 } from '@agent-harbor/rest-client';
 
+// Re-export billing & invoice types (M8)
+export type { Invoice, BillingPeriodSummary } from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

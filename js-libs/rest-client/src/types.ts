@@ -1239,3 +1239,54 @@ export interface PortalSessionResponse {
   /** URL to redirect the user to for the customer portal */
   url: string;
 }
+
+// =============================================================================
+// Billing & Invoice Types (M8)
+// =============================================================================
+
+/**
+ * An invoice from Stripe.
+ */
+export interface Invoice {
+  /** Unique invoice identifier */
+  id: string;
+  /** Invoice number (e.g., "INV-0001") */
+  number: string | null;
+  /** Amount due in cents */
+  amountDue: number;
+  /** Amount paid in cents */
+  amountPaid: number;
+  /** Currency code (e.g., "usd") */
+  currency: string;
+  /** Invoice status */
+  status: 'draft' | 'open' | 'paid' | 'void' | 'uncollectible';
+  /** ISO 8601 timestamp for the start of the billing period */
+  periodStart: string;
+  /** ISO 8601 timestamp for the end of the billing period */
+  periodEnd: string;
+  /** URL to download the invoice PDF */
+  pdfUrl: string | null;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Summary of charges for the current billing period.
+ */
+export interface BillingPeriodSummary {
+  /** Seat-based charges */
+  seatCharges: { count: number; ratePerSeat: number; total: number };
+  /** Executor-based charges */
+  executorCharges: Array<{
+    machineClass: string;
+    hours: number;
+    ratePerHour: number;
+    total: number;
+  }>;
+  /** Total estimated charges in cents */
+  totalEstimate: number;
+  /** ISO 8601 timestamp for the start of the billing period */
+  periodStart: string;
+  /** ISO 8601 timestamp for the end of the billing period */
+  periodEnd: string;
+}

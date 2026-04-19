@@ -130,6 +130,9 @@ export type {
   PaymentMethod,
   CheckoutSessionResponse,
   PortalSessionResponse,
+  // Billing & invoice types (M8)
+  Invoice,
+  BillingPeriodSummary,
 } from './types.js';
 
 // Re-export type guards for session events
