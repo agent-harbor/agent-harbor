@@ -90,6 +90,17 @@ export type {
   PipelineStage,
 } from '@agent-harbor/rest-client';
 
+// Re-export auth types (M2)
+export type {
+  SignUpRequest,
+  SignInRequest,
+  SignInResponse,
+  RefreshTokenRequest,
+  ResetPasswordRequest,
+  ResetPasswordConfirmRequest,
+  AuthMessageResponse,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

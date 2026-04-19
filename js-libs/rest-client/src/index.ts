@@ -108,6 +108,14 @@ export type {
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,
+  // Auth types
+  SignUpRequest,
+  SignInRequest,
+  SignInResponse,
+  RefreshTokenRequest,
+  ResetPasswordRequest,
+  ResetPasswordConfirmRequest,
+  AuthMessageResponse,
 } from './types.js';
 
 // Re-export type guards for session events

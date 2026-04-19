@@ -32,18 +32,25 @@
 import { ApiClientError } from './errors.js';
 import type {
   AgentType,
+  AuthMessageResponse,
   CreateTaskRequest,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
   DraftUpdate,
   LogsResponse,
+  RefreshTokenRequest,
   RepositoriesListResponse,
   RepositoryItem,
+  ResetPasswordConfirmRequest,
+  ResetPasswordRequest,
   RuntimeType,
   Session,
   SessionEventHandler,
   SessionsListResponse,
+  SignInRequest,
+  SignInResponse,
+  SignUpRequest,
   TaskExecutorRequest,
 } from './types.js';
 
@@ -576,6 +583,75 @@ export class ApiClient {
   async deleteDraft(id: string): Promise<void> {
     await this.request(`/drafts/${id}`, {
       method: 'DELETE',
+    });
+  }
+
+  // ===========================================================================
+  // Auth Operations
+  // ===========================================================================
+
+  /**
+   * Registers a new user account.
+   *
+   * @param data - Sign-up request data
+   * @returns Message response (may include userId)
+   */
+  async signup(data: SignUpRequest): Promise<AuthMessageResponse> {
+    return this.request('/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Signs in with email and password.
+   *
+   * @param data - Sign-in credentials
+   * @returns Access token, refresh token, and user info
+   */
+  async signin(data: SignInRequest): Promise<SignInResponse> {
+    return this.request('/auth/signin', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Refreshes an access token using a refresh token.
+   *
+   * @param data - Refresh token request
+   * @returns New access token, refresh token, and user info
+   */
+  async refreshToken(data: RefreshTokenRequest): Promise<SignInResponse> {
+    return this.request('/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Initiates a password reset flow.
+   *
+   * @param data - Email address to send the reset link to
+   * @returns Message response
+   */
+  async resetPassword(data: ResetPasswordRequest): Promise<AuthMessageResponse> {
+    return this.request('/auth/reset-password', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Confirms a password reset with a new password.
+   *
+   * @param data - Reset token and new password
+   * @returns Message response
+   */
+  async confirmResetPassword(data: ResetPasswordConfirmRequest): Promise<AuthMessageResponse> {
+    return this.request('/auth/reset-password/confirm', {
+      method: 'POST',
+      body: JSON.stringify(data),
     });
   }
 }

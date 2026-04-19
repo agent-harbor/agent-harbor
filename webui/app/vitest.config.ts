@@ -25,6 +25,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '~': resolve(__dirname, './src'),
+      '@agent-harbor/platform': resolve(__dirname, '../../platform'),
     },
   },
 });

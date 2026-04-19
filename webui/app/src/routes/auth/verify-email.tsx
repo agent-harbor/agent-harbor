@@ -1,19 +1,98 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Email Verification Page
+ *
+ * Reads ?token= from URL, calls the verify endpoint, shows result.
  */
 
+import { createSignal, onMount, Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+import { A, useSearchParams } from '@solidjs/router';
+import type { AuthFormState } from '@agent-harbor/platform/src/viewmodel/auth-vm';
 
 export default function VerifyEmailRoute() {
+  const [searchParams] = useSearchParams();
+
+  const [state, setState] = createSignal<AuthFormState>('idle');
+  const [message, setMessage] = createSignal('');
+
+  onMount(async () => {
+    const token = searchParams['token'];
+    if (!token) {
+      setState('error');
+      setMessage('No verification token found. Please check your email link.');
+      return;
+    }
+
+    setState('submitting');
+    try {
+      const response = await fetch('/api/v1/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error((data as { message?: string }).message || 'Verification failed');
+      }
+
+      setState('success');
+      setMessage('Your email has been verified successfully!');
+    } catch (err: unknown) {
+      setState('error');
+      setMessage(
+        err instanceof Error ? err.message : 'Verification failed. The link may have expired.',
+      );
+    }
+  });
+
   return (
     <>
       <Title>Email Verification - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Email Verification">
-        {/* Platform implementation will be lazy-loaded here in future milestones */}
-        <div>Platform feature placeholder</div>
-      </PlatformOnly>
+      <div class="flex min-h-screen items-center justify-center bg-gray-950 px-4">
+        <div class="w-full max-w-md">
+          {/* Logo */}
+          <div class="mb-8 text-center">
+            <h1 class="font-mono text-2xl font-bold text-cyan-400">Agent Harbor</h1>
+            <p class="mt-2 text-sm text-gray-400">Email Verification</p>
+          </div>
+
+          {/* Card */}
+          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-8 text-center">
+            <Show when={state() === 'idle' || state() === 'submitting'}>
+              <div class="flex flex-col items-center gap-3">
+                <div class="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
+                <p class="font-mono text-sm text-gray-400">Verifying your email...</p>
+              </div>
+            </Show>
+
+            <Show when={state() === 'success'}>
+              <div class="rounded-md border border-green-800 bg-green-900/20 px-4 py-3 text-sm text-green-400">
+                {message()}
+              </div>
+              <p class="mt-4">
+                <A href="/auth/login" class="font-mono text-sm text-cyan-400 hover:text-cyan-300">
+                  Sign in to your account
+                </A>
+              </p>
+            </Show>
+
+            <Show when={state() === 'error'}>
+              <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+                {message()}
+              </div>
+              <p class="mt-4">
+                <A href="/auth/login" class="font-mono text-sm text-cyan-400 hover:text-cyan-300">
+                  Back to Sign In
+                </A>
+              </p>
+            </Show>
+          </div>
+        </div>
+      </div>
     </>
   );
 }

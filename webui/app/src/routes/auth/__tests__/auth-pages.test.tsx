@@ -1,0 +1,179 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * M2: Auth Page Component Tests
+ *
+ * Tests that the auth route components render the expected form fields and
+ * display validation errors on submission.
+ */
+
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
+
+// Mock @solidjs/router
+vi.mock('@solidjs/router', () => ({
+  A: ({ children, href, ...props }: any) => (
+    <a href={href} {...props}>
+      {children}
+    </a>
+  ),
+  useNavigate: () => vi.fn(),
+  useSearchParams: () => [{}],
+  useParams: () => ({ token: 'test-token' }),
+}));
+
+// Mock @solidjs/meta
+vi.mock('@solidjs/meta', () => ({
+  Title: ({ children }: any) => <title>{children}</title>,
+}));
+
+// Mock api client
+vi.mock('~/lib/api', () => ({
+  apiClient: {
+    signin: vi.fn(),
+    signup: vi.fn(),
+    resetPassword: vi.fn(),
+    confirmResetPassword: vi.fn(),
+  },
+}));
+
+import LoginRoute from '../login';
+import SignUpRoute from '../signup';
+import ResetPasswordRoute from '../reset-password';
+
+describe('M2: Auth Page Tests', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  // ===========================================================================
+  // Sign In Page
+  // ===========================================================================
+  describe('LoginRoute', () => {
+    it('renders email and password inputs', () => {
+      render(() => <LoginRoute />);
+
+      const emailInput = screen.getByLabelText('Email');
+      expect(emailInput).toBeTruthy();
+      expect(emailInput.getAttribute('type')).toBe('email');
+
+      const passwordInput = screen.getByLabelText('Password');
+      expect(passwordInput).toBeTruthy();
+      expect(passwordInput.getAttribute('type')).toBe('password');
+    });
+
+    it('renders sign in button', () => {
+      render(() => <LoginRoute />);
+
+      const button = screen.getByRole('button', { name: 'Sign In' });
+      expect(button).toBeTruthy();
+    });
+
+    it('renders links to signup and password reset', () => {
+      render(() => <LoginRoute />);
+
+      const signUpLink = screen.getByText('Sign up');
+      expect(signUpLink).toBeTruthy();
+      expect(signUpLink.getAttribute('href')).toBe('/auth/signup');
+
+      const forgotLink = screen.getByText('Forgot password?');
+      expect(forgotLink).toBeTruthy();
+      expect(forgotLink.getAttribute('href')).toBe('/auth/reset-password');
+    });
+
+    it('shows validation errors on empty submit', async () => {
+      render(() => <LoginRoute />);
+
+      const button = screen.getByRole('button', { name: 'Sign In' });
+      await fireEvent.click(button);
+
+      // Should show email error
+      expect(screen.getByText('Email is required')).toBeTruthy();
+      // Should show password error
+      expect(screen.getByText('Password is required')).toBeTruthy();
+    });
+  });
+
+  // ===========================================================================
+  // Sign Up Page
+  // ===========================================================================
+  describe('SignUpRoute', () => {
+    it('renders all required form fields', () => {
+      render(() => <SignUpRoute />);
+
+      expect(screen.getByLabelText('Name')).toBeTruthy();
+      expect(screen.getByLabelText('Email')).toBeTruthy();
+      expect(screen.getByLabelText('Password')).toBeTruthy();
+      expect(screen.getByLabelText('Confirm Password')).toBeTruthy();
+    });
+
+    it('renders terms checkbox', () => {
+      render(() => <SignUpRoute />);
+
+      const checkbox = screen.getByRole('checkbox');
+      expect(checkbox).toBeTruthy();
+    });
+
+    it('renders create account button', () => {
+      render(() => <SignUpRoute />);
+
+      const button = screen.getByRole('button', { name: 'Create Account' });
+      expect(button).toBeTruthy();
+    });
+
+    it('renders link to sign in', () => {
+      render(() => <SignUpRoute />);
+
+      const link = screen.getByText('Sign in');
+      expect(link).toBeTruthy();
+      expect(link.getAttribute('href')).toBe('/auth/login');
+    });
+
+    it('shows validation errors on empty submit', async () => {
+      render(() => <SignUpRoute />);
+
+      const button = screen.getByRole('button', { name: 'Create Account' });
+      await fireEvent.click(button);
+
+      expect(screen.getByText('Name is required')).toBeTruthy();
+      expect(screen.getByText('Email is required')).toBeTruthy();
+      expect(screen.getByText('Password is required')).toBeTruthy();
+    });
+  });
+
+  // ===========================================================================
+  // Reset Password Page
+  // ===========================================================================
+  describe('ResetPasswordRoute', () => {
+    it('renders email input for requesting reset', () => {
+      render(() => <ResetPasswordRoute />);
+
+      const emailInput = screen.getByLabelText('Email');
+      expect(emailInput).toBeTruthy();
+    });
+
+    it('renders send reset link button', () => {
+      render(() => <ResetPasswordRoute />);
+
+      const button = screen.getByRole('button', { name: 'Send Reset Link' });
+      expect(button).toBeTruthy();
+    });
+
+    it('renders link back to sign in', () => {
+      render(() => <ResetPasswordRoute />);
+
+      const link = screen.getByText('Back to Sign In');
+      expect(link).toBeTruthy();
+    });
+
+    it('shows validation error on empty submit', async () => {
+      render(() => <ResetPasswordRoute />);
+
+      const button = screen.getByRole('button', { name: 'Send Reset Link' });
+      await fireEvent.click(button);
+
+      expect(screen.getByText('Email is required')).toBeTruthy();
+    });
+  });
+});

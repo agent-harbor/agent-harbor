@@ -37,10 +37,10 @@ describe('getPortalNavSections', () => {
 
     // Should have exactly one section (core, no title)
     expect(sections.length).toBe(1);
-    expect(sections[0].title).toBeNull();
+    expect(sections[0]!.title).toBeNull();
 
     // Core section should not contain items that require platform features
-    const itemNames = sections[0].items.map(i => i.name);
+    const itemNames = sections[0]!.items.map(i => i.name);
     expect(itemNames).toContain('Dashboard');
     expect(itemNames).toContain('API Keys');
     expect(itemNames).toContain('Usage');
@@ -122,9 +122,9 @@ describe('getAdminNavSections', () => {
     const sections = getAdminNavSections(ALL_FALSE);
 
     expect(sections.length).toBe(1);
-    expect(sections[0].title).toBeNull();
+    expect(sections[0]!.title).toBeNull();
 
-    const itemNames = sections[0].items.map(i => i.name);
+    const itemNames = sections[0]!.items.map(i => i.name);
     expect(itemNames).toContain('Dashboard');
     expect(itemNames).toContain('Tenants');
     expect(itemNames).toContain('Audit Logs');

@@ -1005,3 +1005,81 @@ export interface FeedbackResponse {
   /** ISO 8601 response timestamp */
   respondedAt: string;
 }
+
+// =============================================================================
+// Auth Types
+// =============================================================================
+
+/**
+ * Request body for user sign-up.
+ */
+export interface SignUpRequest {
+  /** User email address */
+  email: string;
+  /** User password */
+  password: string;
+  /** User display name */
+  name: string;
+}
+
+/**
+ * Request body for user sign-in.
+ */
+export interface SignInRequest {
+  /** User email address */
+  email: string;
+  /** User password */
+  password: string;
+}
+
+/**
+ * Response from successful sign-in.
+ */
+export interface SignInResponse {
+  /** JWT access token */
+  accessToken: string;
+  /** Refresh token for obtaining new access tokens */
+  refreshToken: string;
+  /** Authenticated user info */
+  user: {
+    id: string;
+    email: string;
+    name: string;
+  };
+}
+
+/**
+ * Request body for refreshing an access token.
+ */
+export interface RefreshTokenRequest {
+  /** Refresh token from a previous sign-in */
+  refreshToken: string;
+}
+
+/**
+ * Request body for initiating a password reset.
+ */
+export interface ResetPasswordRequest {
+  /** Email address to send the reset link to */
+  email: string;
+}
+
+/**
+ * Request body for confirming a password reset.
+ */
+export interface ResetPasswordConfirmRequest {
+  /** Password reset token from email link */
+  token: string;
+  /** New password */
+  newPassword: string;
+}
+
+/**
+ * Generic auth response with a message.
+ */
+export interface AuthMessageResponse {
+  /** Human-readable message */
+  message: string;
+  /** Optional user ID (e.g., after sign-up) */
+  userId?: string;
+}
