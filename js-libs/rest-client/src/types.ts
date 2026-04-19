@@ -1179,3 +1179,63 @@ export interface SendInvitationRequest {
   /** Role to assign to the invitee */
   role: string;
 }
+
+// =============================================================================
+// Subscription & Billing Types (M7)
+// =============================================================================
+
+/**
+ * Current subscription information for an organization.
+ */
+export interface SubscriptionInfo {
+  /** Unique subscription identifier */
+  id: string;
+  /** Active plan tier */
+  plan: 'free' | 'team' | 'enterprise';
+  /** Subscription status (e.g., 'active', 'trialing', 'past_due', 'canceled') */
+  status: string;
+  /** Number of seats currently in use */
+  seatsUsed: number;
+  /** Maximum seats allowed on the current plan */
+  seatsLimit: number;
+  /** ISO 8601 timestamp for end of current billing period */
+  currentPeriodEnd: string;
+  /** Whether the subscription will cancel at the end of the current period */
+  cancelAtPeriodEnd: boolean;
+}
+
+/**
+ * A saved payment method (card).
+ */
+export interface PaymentMethod {
+  /** Payment method identifier */
+  id: string;
+  /** Card brand (e.g., 'visa', 'mastercard') */
+  cardBrand: string;
+  /** Last 4 digits of the card number */
+  cardLast4: string;
+  /** Card expiration month (1-12) */
+  cardExpMonth: number;
+  /** Card expiration year */
+  cardExpYear: number;
+  /** Whether this is the default payment method */
+  isDefault: boolean;
+}
+
+/**
+ * Response from creating a Stripe Checkout session.
+ */
+export interface CheckoutSessionResponse {
+  /** URL to redirect the user to for checkout */
+  url: string;
+  /** Stripe Checkout session ID */
+  sessionId: string;
+}
+
+/**
+ * Response from creating a Stripe Customer Portal session.
+ */
+export interface PortalSessionResponse {
+  /** URL to redirect the user to for the customer portal */
+  url: string;
+}

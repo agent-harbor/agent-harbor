@@ -125,6 +125,11 @@ export type {
   ChangeRoleRequest,
   Invitation,
   SendInvitationRequest,
+  // Subscription & billing types (M7)
+  SubscriptionInfo,
+  PaymentMethod,
+  CheckoutSessionResponse,
+  PortalSessionResponse,
 } from './types.js';
 
 // Re-export type guards for session events

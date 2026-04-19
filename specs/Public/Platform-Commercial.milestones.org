@@ -555,7 +555,8 @@
 
 ** M7: Subscription & Plan UI
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M3, M6
    :estimated_effort: 3 days
    :END:

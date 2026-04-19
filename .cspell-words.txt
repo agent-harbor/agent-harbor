@@ -1,3 +1,4 @@
+adrienverge
 bootout
 browsable
 dasht
@@ -5,9 +6,12 @@ docset
 docsets
 ENODEV
 frontends
+localstripe
 pandoc
 Resumability
 serverd
 Skippability
 Tabnine
+uncollectible
+whsec
 WWDR

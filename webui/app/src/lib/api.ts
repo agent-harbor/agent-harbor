@@ -116,6 +116,14 @@ export type {
   SendInvitationRequest,
 } from '@agent-harbor/rest-client';
 
+// Re-export subscription & billing types (M7)
+export type {
+  SubscriptionInfo,
+  PaymentMethod,
+  CheckoutSessionResponse,
+  PortalSessionResponse,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

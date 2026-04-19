@@ -34,6 +34,7 @@ import type {
   AgentType,
   AuthMessageResponse,
   ChangeRoleRequest,
+  CheckoutSessionResponse,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateTaskResponse,
@@ -45,6 +46,8 @@ import type {
   LogsResponse,
   OrgMember,
   OrgResponse,
+  PaymentMethod,
+  PortalSessionResponse,
   RefreshTokenRequest,
   RepositoriesListResponse,
   RepositoryItem,
@@ -58,6 +61,7 @@ import type {
   SignInRequest,
   SignInResponse,
   SignUpRequest,
+  SubscriptionInfo,
   TaskExecutorRequest,
 } from './types.js';
 
@@ -771,6 +775,67 @@ export class ApiClient {
   async revokeInvitation(orgId: string, invitationId: string): Promise<void> {
     await this.request(`/orgs/${orgId}/invitations/${invitationId}`, {
       method: 'DELETE',
+    });
+  }
+
+  // ===========================================================================
+  // Subscription & Billing Operations (M7)
+  // ===========================================================================
+
+  /**
+   * Gets the current subscription for an organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Current subscription information
+   */
+  async getSubscription(orgId: string): Promise<SubscriptionInfo> {
+    return this.request(`/orgs/${orgId}/subscription`);
+  }
+
+  /**
+   * Creates a Stripe Checkout session for upgrading to a plan.
+   *
+   * @param orgId - Organization ID
+   * @param plan - Target plan tier (e.g., 'team')
+   * @returns Checkout session URL and ID
+   */
+  async createCheckoutSession(orgId: string, plan: string): Promise<CheckoutSessionResponse> {
+    return this.request(`/orgs/${orgId}/subscription/checkout`, {
+      method: 'POST',
+      body: JSON.stringify({ plan }),
+    });
+  }
+
+  /**
+   * Cancels the current subscription at the end of the billing period.
+   *
+   * @param orgId - Organization ID
+   */
+  async cancelSubscription(orgId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/subscription`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Lists saved payment methods for an organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Array of payment methods
+   */
+  async listPaymentMethods(orgId: string): Promise<PaymentMethod[]> {
+    return this.request(`/orgs/${orgId}/payment-methods`);
+  }
+
+  /**
+   * Creates a Stripe Customer Portal session for managing billing.
+   *
+   * @param orgId - Organization ID
+   * @returns Portal session URL
+   */
+  async createPortalSession(orgId: string): Promise<PortalSessionResponse> {
+    return this.request(`/orgs/${orgId}/subscription/portal`, {
+      method: 'POST',
     });
   }
 }
