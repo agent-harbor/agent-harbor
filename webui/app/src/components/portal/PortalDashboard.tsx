@@ -66,21 +66,21 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-xl bg-gray-900 px-4 py-5 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200 sm:p-6">
+    <div class="overflow-hidden rounded-xl bg-surface-overlay px-4 py-5 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200 sm:p-6">
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
-          <svg class="h-6 w-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="h-6 w-6 text-heading" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
         </div>
         <div class="ml-5 w-0 flex-1">
           <dl>
-            <dt class="truncate text-sm font-medium text-gray-500">{props.title}</dt>
+            <dt class="truncate text-sm font-medium text-muted">{props.title}</dt>
             <dd class="flex items-baseline">
-              <div class="text-2xl font-semibold text-white">{props.value}</div>
+              <div class="text-2xl font-semibold text-heading">{props.value}</div>
             </dd>
             <Show when={props.subtitle}>
-              <dd class="text-xs text-gray-500">{props.subtitle}</dd>
+              <dd class="text-xs text-muted">{props.subtitle}</dd>
             </Show>
           </dl>
         </div>
@@ -96,7 +96,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-xl border border-gray-700 bg-gray-900 px-6 py-5 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)] transition-all duration-200"
+      class="group relative flex items-center space-x-3 rounded-xl border border-default bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)] transition-all duration-200"
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/80 text-black group-hover:bg-brand">
@@ -107,8 +107,8 @@ function QuickAction(props: { title: string; description: string; href: string; 
       </div>
       <div class="min-w-0 flex-1">
         <span class="absolute inset-0" aria-hidden="true" />
-        <p class="text-sm font-medium text-white">{props.title}</p>
-        <p class="truncate text-sm text-gray-500">{props.description}</p>
+        <p class="text-sm font-medium text-heading">{props.title}</p>
+        <p class="truncate text-sm text-muted">{props.description}</p>
       </div>
     </A>
   );
@@ -125,14 +125,14 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
   return (
     <div class="space-y-1">
       <div class="flex items-center justify-between text-sm">
-        <span class="font-medium text-gray-300">{props.label}</span>
-        <span class="text-gray-500">
+        <span class="font-medium text-primary">{props.label}</span>
+        <span class="text-muted">
           {formatNumber(props.used)}
           {isUnlimited() ? '' : ` / ${formatNumber(props.limit!)}`}
           {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
         </span>
       </div>
-      <div class="h-2 w-full overflow-hidden rounded-full bg-gray-800">
+      <div class="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
         <Show when={!isUnlimited()}>
           <div
             class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
@@ -172,15 +172,15 @@ export function PortalDashboard(props: PortalDashboardProps) {
     <div class="space-y-6">
       {/* Page Header */}
       <div>
-        <h1 class="text-2xl font-bold text-white">Dashboard</h1>
-        <p class="mt-1 text-sm text-gray-500">Welcome to your Agent Harbor tenant portal.</p>
+        <h1 class="text-2xl font-bold text-heading">Dashboard</h1>
+        <p class="mt-1 text-sm text-muted">Welcome to your Agent Harbor tenant portal.</p>
       </div>
 
       <Suspense
         fallback={
           <div class="flex items-center justify-center py-12">
             <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-            <span class="ml-2 text-gray-400">Loading dashboard...</span>
+            <span class="ml-2 text-secondary">Loading dashboard...</span>
           </div>
         }
       >
@@ -246,8 +246,8 @@ export function PortalDashboard(props: PortalDashboardProps) {
                 </div>
 
                 {/* Quota Usage Summary */}
-                <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
-                  <h3 class="mb-4 text-sm font-medium text-white">Quota Usage</h3>
+                <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+                  <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
                   <div class="space-y-4">
                     <QuotaProgressBar
                       label="Daily Requests"
@@ -269,7 +269,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
 
                 {/* Quick Actions */}
                 <div>
-                  <h2 class="text-lg font-medium text-white">Quick Actions</h2>
+                  <h2 class="text-lg font-medium text-heading">Quick Actions</h2>
                   <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                     <QuickAction
                       title="Manage API Keys"

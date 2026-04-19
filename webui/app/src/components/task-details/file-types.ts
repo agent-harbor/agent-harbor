@@ -99,9 +99,9 @@ export function getStatusBadge(status: string): StatusBadge {
       };
     default:
       return {
-        bg: 'bg-gray-800',
-        text: 'text-gray-400',
-        border: 'border-gray-700',
+        bg: 'bg-surface-hover',
+        text: 'text-secondary',
+        border: 'border-default',
         icon: '?',
         label: 'Unknown',
       };

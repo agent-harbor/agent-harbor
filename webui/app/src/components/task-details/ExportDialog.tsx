@@ -262,7 +262,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
             disabled={exportState() === 'exporting'}
             class={`
               p-1 rounded
-              text-gray-400
+              text-secondary
               hover:text-heading hover:bg-surface-hover
               transition-colors duration-200
               disabled:opacity-50 disabled:cursor-not-allowed
@@ -301,7 +301,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                       ${
                         selectedFormat() === option.value
                           ? 'bg-cyan-500/10 border-cyan-500/50 text-cyan-400'
-                          : 'bg-surface-hover/50 border-default text-secondary hover:border-gray-600 hover:text-primary'
+                          : 'bg-surface-hover/50 border-default text-secondary hover:border-default hover:text-primary'
                       }
                       disabled:opacity-50 disabled:cursor-not-allowed
                     `}
@@ -334,7 +334,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeTimestamps()}
                   onChange={e => setIncludeTimestamps(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
+                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-timestamps"
                 />
                 <div>
@@ -357,7 +357,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeMetadata()}
                   onChange={e => setIncludeMetadata(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
+                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-metadata"
                 />
                 <div>
@@ -380,7 +380,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeToolExecutions()}
                   onChange={e => setIncludeToolExecutions(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
+                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-tools"
                 />
                 <div>
@@ -403,7 +403,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeThoughts()}
                   onChange={e => setIncludeThoughts(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
+                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-thoughts"
                 />
                 <div>
@@ -426,7 +426,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeSystemMessages()}
                   onChange={e => setIncludeSystemMessages(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 focus:ring-offset-gray-900"
+                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-system"
                 />
                 <div>
@@ -480,7 +480,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                 px-4 py-2 rounded
                 text-sm font-medium
                 bg-surface-hover text-primary
-                hover:bg-gray-700 hover:text-heading
+                hover:bg-surface-hover hover:text-heading
                 transition-colors duration-200
                 disabled:opacity-50 disabled:cursor-not-allowed
               `}

@@ -74,7 +74,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
           </ul>
 
           <Show when={(sessionsInfo().total ?? 0) > filteredSessions().length}>
-            <div class="mt-4 text-center text-sm text-gray-500" role="status">
+            <div class="mt-4 text-center text-sm text-muted" role="status">
               Showing {filteredSessions().length} of {sessionsInfo().total ?? 0} sessions
             </div>
           </Show>
@@ -82,7 +82,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
       </Show>
 
       <Show when={sessionsInfo().items.length > 0 && filteredSessions().length === 0}>
-        <div class="py-8 text-center text-sm text-gray-500" role="status">
+        <div class="py-8 text-center text-sm text-muted" role="status">
           No sessions match the selected filter.
         </div>
       </Show>
@@ -90,7 +90,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
       <Show when={sessionsInfo().items.length === 0 && draftsCount() === 0}>
         <div class="py-8 text-center" role="status">
           <svg
-            class="mx-auto h-12 w-12 text-gray-400"
+            class="mx-auto h-12 w-12 text-secondary"
             fill="none"
             viewBox="0 0 24 24"
             stroke="currentColor"
@@ -104,7 +104,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
             />
           </svg>
           <h3 class="mt-2 text-sm font-medium text-gray-900">No tasks</h3>
-          <p class="mt-1 text-sm text-gray-500">Get started by creating a new task.</p>
+          <p class="mt-1 text-sm text-muted">Get started by creating a new task.</p>
         </div>
       </Show>
     </>

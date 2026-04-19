@@ -46,7 +46,7 @@ export default function TenantApiKeysPage() {
             <li class="inline-flex items-center">
               <A
                 href="/admin"
-                class="inline-flex items-center text-sm font-medium text-gray-400 hover:text-gray-300"
+                class="inline-flex items-center text-sm font-medium text-secondary hover:text-primary"
               >
                 Admin
               </A>
@@ -54,7 +54,7 @@ export default function TenantApiKeysPage() {
             <li>
               <div class="flex items-center">
                 <svg
-                  class="h-5 w-5 text-gray-400"
+                  class="h-5 w-5 text-secondary"
                   fill="currentColor"
                   viewBox="0 0 20 20"
                   aria-hidden="true"
@@ -67,7 +67,7 @@ export default function TenantApiKeysPage() {
                 </svg>
                 <A
                   href="/admin/tenants"
-                  class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
+                  class="ml-1 text-sm font-medium text-secondary hover:text-primary md:ml-2"
                 >
                   Tenants
                 </A>
@@ -76,7 +76,7 @@ export default function TenantApiKeysPage() {
             <li>
               <div class="flex items-center">
                 <svg
-                  class="h-5 w-5 text-gray-400"
+                  class="h-5 w-5 text-secondary"
                   fill="currentColor"
                   viewBox="0 0 20 20"
                   aria-hidden="true"
@@ -89,7 +89,7 @@ export default function TenantApiKeysPage() {
                 </svg>
                 <A
                   href={`/admin/tenants/${params.id}`}
-                  class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
+                  class="ml-1 text-sm font-medium text-secondary hover:text-primary md:ml-2"
                 >
                   {loading() ? 'Loading...' : (tenant()?.name ?? 'Tenant')}
                 </A>
@@ -98,7 +98,7 @@ export default function TenantApiKeysPage() {
             <li aria-current="page">
               <div class="flex items-center">
                 <svg
-                  class="h-5 w-5 text-gray-400"
+                  class="h-5 w-5 text-secondary"
                   fill="currentColor"
                   viewBox="0 0 20 20"
                   aria-hidden="true"
@@ -109,24 +109,24 @@ export default function TenantApiKeysPage() {
                     clip-rule="evenodd"
                   />
                 </svg>
-                <span class="ml-1 text-sm font-medium text-gray-300 md:ml-2">API Keys</span>
+                <span class="ml-1 text-sm font-medium text-primary md:ml-2">API Keys</span>
               </div>
             </li>
           </ol>
         </nav>
 
         {/* Navigation Tabs */}
-        <div class="border-b border-gray-800">
+        <div class="border-b border-default">
           <nav class="-mb-px flex space-x-8" aria-label="Tabs">
             <A
               href={`/admin/tenants/${params.id}`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
             >
               Overview
             </A>
             <A
               href={`/admin/tenants/${params.id}/quotas`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
             >
               Quotas
             </A>
@@ -138,7 +138,7 @@ export default function TenantApiKeysPage() {
             </A>
             <A
               href={`/admin/tenants/${params.id}/usage`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
             >
               Usage
             </A>

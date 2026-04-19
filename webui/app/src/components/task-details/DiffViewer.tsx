@@ -113,7 +113,7 @@ const highlightSyntax = (code: string) => {
             return <span class="text-green-600">{token}</span>;
           }
           if (token.startsWith('//')) {
-            return <span class="text-gray-500 italic">{token}</span>;
+            return <span class="text-muted italic">{token}</span>;
           }
           if (/^[{}();,.=<>!+\-*/&|?:[\]]+$/.test(token)) {
             return <span class="text-blue-500">{token}</span>;
@@ -413,7 +413,7 @@ const lineClasses = {
   /** Removed lines - red-tinted background (#3c1923) */
   deletion: 'text-red-300 border-l-4 border-red-400',
   /** Context lines - neutral dark background */
-  context: 'bg-surface-overlay text-secondary border-l-4 border-gray-600',
+  context: 'bg-surface-overlay text-secondary border-l-4 border-default',
 };
 
 /**
@@ -533,7 +533,7 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
 function HunkExpander(_props: { hunkHeader: string }): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 px-3 py-1 text-[10px] text-gray-500 hover:text-brand-primary hover:bg-cyan-400/5 cursor-pointer transition-colors group"
+      class="flex items-center gap-2 px-3 py-1 text-[10px] text-muted hover:text-brand-primary hover:bg-cyan-400/5 cursor-pointer transition-colors group"
       title="Expand to show more context lines"
     >
       <div class="flex-1 border-t border-dashed border-default group-hover:border-cyan-400/30" />
@@ -702,13 +702,13 @@ export const DiffViewer = (props: DiffViewerProps) => {
       <Show when={shouldLazyLoad() && hasMore()}>
         <div
           ref={setSentinelRef}
-          class="flex items-center justify-center p-4 bg-gray-900 border-t border-default"
+          class="flex items-center justify-center p-4 bg-surface-overlay border-t border-default"
         >
           <button
             onClick={loadMore}
             class={`
               px-4 py-2 text-sm font-medium
-              bg-surface-hover hover:bg-gray-700
+              bg-surface-hover hover:bg-surface-hover
               text-primary rounded
               transition-colors duration-200
               focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400

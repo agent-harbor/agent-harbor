@@ -99,7 +99,7 @@ function statusBadgeClasses(color: string): string {
     case 'red':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-gray-800 text-gray-400 border-gray-600';
+      return 'bg-surface-hover text-secondary border-default';
   }
 }
 

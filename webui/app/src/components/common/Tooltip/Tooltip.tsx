@@ -15,9 +15,9 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background: bg-gray-800 for tooltip background
- * - Border: border-gray-700
- * - Text: text-gray-200
+ * - Background: bg-surface-hover for tooltip background
+ * - Border: border-default
+ * - Text: text-primary
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s fade for show/hide
  */
@@ -313,8 +313,8 @@ export const Tooltip: ParentComponent<TooltipProps> = props => {
           class={`
             fixed z-50
             px-3 py-2 rounded-lg
-            bg-gray-800 border border-gray-700
-            text-sm text-gray-200
+            bg-surface-hover border border-default
+            text-sm text-primary
             shadow-lg shadow-black/30
             animate-in fade-in duration-200
             pointer-events-none

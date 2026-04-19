@@ -15,8 +15,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
@@ -97,7 +97,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          class="text-gray-700"
+          class="text-muted"
         />
         {/* Progress circle */}
         <circle
@@ -257,7 +257,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             w-full
             bg-transparent
             text-heading text-sm
-            placeholder-gray-500
+            placeholder-muted
             resize-none
             outline-none
             ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
@@ -288,7 +288,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               text-xs font-medium
               bg-surface-hover border border-default
               text-primary
-              hover:bg-gray-700 hover:text-heading
+              hover:bg-surface-hover hover:text-heading
               transition-colors duration-200
             `}
             title="Select model"
@@ -318,7 +318,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               text-xs font-medium
               bg-surface-hover border border-default
               text-primary
-              hover:bg-gray-700 hover:text-heading
+              hover:bg-surface-hover hover:text-heading
               transition-colors duration-200
             `}
             title="Options"

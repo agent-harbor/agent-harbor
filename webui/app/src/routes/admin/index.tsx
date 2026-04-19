@@ -64,18 +64,18 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-gray-900 px-4 py-5 shadow-sm sm:p-6">
+    <div class="overflow-hidden rounded-lg bg-surface-overlay px-4 py-5 shadow-sm sm:p-6">
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
-          <svg class="h-6 w-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="h-6 w-6 text-heading" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
         </div>
         <div class="ml-5 w-0 flex-1">
           <dl>
-            <dt class="truncate text-sm font-medium text-gray-400">{props.title}</dt>
+            <dt class="truncate text-sm font-medium text-secondary">{props.title}</dt>
             <dd class="flex items-baseline">
-              <div class="text-2xl font-semibold text-white">{props.value}</div>
+              <div class="text-2xl font-semibold text-heading">{props.value}</div>
               <Show when={props.change}>
                 <div
                   class={`ml-2 flex items-baseline text-sm font-semibold ${
@@ -83,7 +83,7 @@ function StatCard(props: {
                       ? 'text-green-400'
                       : props.changeType === 'negative'
                         ? 'text-red-400'
-                        : 'text-gray-400'
+                        : 'text-secondary'
                   }`}
                 >
                   {props.change}
@@ -104,7 +104,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-gray-700 bg-gray-900 px-6 py-5 shadow-sm hover:border-brand/40"
+      class="group relative flex items-center space-x-3 rounded-lg border border-default bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40"
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-black group-hover:bg-brand-hover">
@@ -115,8 +115,8 @@ function QuickAction(props: { title: string; description: string; href: string; 
       </div>
       <div class="min-w-0 flex-1">
         <span class="absolute inset-0" aria-hidden="true" />
-        <p class="text-sm font-medium text-white">{props.title}</p>
-        <p class="truncate text-sm text-gray-400">{props.description}</p>
+        <p class="text-sm font-medium text-heading">{props.title}</p>
+        <p class="truncate text-sm text-secondary">{props.description}</p>
       </div>
     </A>
   );
@@ -132,8 +132,8 @@ export default function AdminDashboard() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-white">Dashboard</h1>
-          <p class="mt-1 text-sm text-gray-400">
+          <h1 class="text-2xl font-bold text-heading">Dashboard</h1>
+          <p class="mt-1 text-sm text-secondary">
             Overview of your Agent Harbor multi-tenant deployment.
           </p>
         </div>
@@ -142,7 +142,7 @@ export default function AdminDashboard() {
           fallback={
             <div class="flex items-center justify-center py-12">
               <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-              <span class="ml-2 text-gray-400">Loading dashboard...</span>
+              <span class="ml-2 text-secondary">Loading dashboard...</span>
             </div>
           }
         >
@@ -190,7 +190,7 @@ export default function AdminDashboard() {
 
                   {/* Quick Actions */}
                   <div>
-                    <h2 class="text-lg font-medium text-white">Quick Actions</h2>
+                    <h2 class="text-lg font-medium text-heading">Quick Actions</h2>
                     <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                       <QuickAction
                         title="Create Tenant"
@@ -216,7 +216,7 @@ export default function AdminDashboard() {
                   {/* Recent Tenants */}
                   <div>
                     <div class="flex items-center justify-between">
-                      <h2 class="text-lg font-medium text-white">Recent Tenants</h2>
+                      <h2 class="text-lg font-medium text-heading">Recent Tenants</h2>
                       <A
                         href="/admin/tenants"
                         class="text-sm font-medium text-brand hover:text-brand"
@@ -224,11 +224,11 @@ export default function AdminDashboard() {
                         View all
                       </A>
                     </div>
-                    <div class="mt-4 overflow-hidden rounded-lg border border-gray-800 bg-gray-900 shadow-sm">
+                    <div class="mt-4 overflow-hidden rounded-lg border border-default bg-surface-overlay shadow-sm">
                       <Show
                         when={dashboardData().recentTenants.length > 0}
                         fallback={
-                          <div class="p-6 text-center text-gray-400">
+                          <div class="p-6 text-center text-secondary">
                             No tenants yet.{' '}
                             <A href="/admin/tenants/new" class="text-brand hover:underline">
                               Create one
@@ -242,7 +242,7 @@ export default function AdminDashboard() {
                               <li>
                                 <A
                                   href={`/admin/tenants/${tenant.id}`}
-                                  class="block hover:bg-gray-800"
+                                  class="block hover:bg-surface-hover"
                                 >
                                   <div class="flex items-center px-4 py-4 sm:px-6">
                                     <div class="flex min-w-0 flex-1 items-center">
@@ -253,11 +253,11 @@ export default function AdminDashboard() {
                                       </div>
                                       <div class="min-w-0 flex-1 px-4">
                                         <div>
-                                          <p class="truncate text-sm font-medium text-white">
+                                          <p class="truncate text-sm font-medium text-heading">
                                             {tenant.name}
                                           </p>
-                                          <p class="mt-1 text-sm text-gray-400">
-                                            <code class="rounded bg-gray-800 px-1 py-0.5">
+                                          <p class="mt-1 text-sm text-secondary">
+                                            <code class="rounded bg-surface-hover px-1 py-0.5">
                                               {tenant.slug}
                                             </code>
                                           </p>

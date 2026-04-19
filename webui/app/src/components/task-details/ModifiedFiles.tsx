@@ -24,14 +24,14 @@ const filters = [
 ];
 
 export const ModifiedFiles = (props: ModifiedFilesProps) => (
-  <div class="h-auto max-h-[40%] border-b border-gray-800 p-4">
-    <h3 class="mb-3 text-sm font-semibold text-white">Modified Files</h3>
+  <div class="h-auto max-h-[40%] border-b border-default p-4">
+    <h3 class="mb-3 text-sm font-semibold text-heading">Modified Files</h3>
     <div class="mb-3 space-y-2">
       <input
         type="text"
         placeholder="Search files..."
         class={`
-          w-full rounded-md border border-gray-700 px-3 py-1 text-sm
+          w-full rounded-md border border-default px-3 py-1 text-sm
           focus:ring-1 focus:ring-brand/30 focus:border-brand/50
           focus:outline-none
         `}
@@ -44,7 +44,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
             const isActive = props.statusFilter === filter.value;
             const buttonClasses = isActive
               ? 'border border-brand/30 bg-brand/10 text-brand'
-              : 'bg-gray-800 text-gray-400 hover:bg-gray-700 transition-colors duration-150';
+              : 'bg-surface-hover text-secondary hover:bg-surface-hover transition-colors duration-150';
 
             return (
               <button
@@ -69,7 +69,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
             <div
               class={`
                 flex cursor-pointer items-center justify-between rounded p-2
-                hover:bg-gray-800/50 transition-colors duration-150
+                hover:bg-surface-hover/50 transition-colors duration-150
               `}
               onClick={() => props.onFileSelect(file)}
             >
@@ -87,11 +87,11 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
                 >
                   {badge.icon}
                 </span>
-                <span class="truncate text-sm text-white" title={file.path}>
+                <span class="truncate text-sm text-heading" title={file.path}>
                   {file.path}
                 </span>
               </div>
-              <div class="flex-shrink-0 text-xs text-gray-500">
+              <div class="flex-shrink-0 text-xs text-muted">
                 +{file.linesAdded} -{file.linesRemoved}
               </div>
             </div>
@@ -99,7 +99,7 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
         }}
       </For>
       <Show when={props.files.length === 0}>
-        <div class="py-4 text-center text-sm text-gray-500">No files match the current filters</div>
+        <div class="py-4 text-center text-sm text-muted">No files match the current filters</div>
       </Show>
     </div>
   </div>

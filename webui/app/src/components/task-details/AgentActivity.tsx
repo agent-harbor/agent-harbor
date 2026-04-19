@@ -249,7 +249,7 @@ function ConnectionStatusBadge(props: { state: SSEConnectionState }) {
 
   return (
     <div
-      class={`absolute right-2 top-2 z-10 flex items-center gap-1 rounded px-2 py-1 text-xs text-white ${stateColors[props.state]}`}
+      class={`absolute right-2 top-2 z-10 flex items-center gap-1 rounded px-2 py-1 text-xs text-heading ${stateColors[props.state]}`}
     >
       <span class="h-2 w-2 rounded-full bg-white opacity-75" />
       {stateLabels[props.state]}

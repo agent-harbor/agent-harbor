@@ -125,8 +125,8 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-2xl font-bold text-white">Contact Support</h1>
-        <p class="mt-1 text-sm text-gray-500">
+        <h1 class="text-2xl font-bold text-heading">Contact Support</h1>
+        <p class="mt-1 text-sm text-muted">
           Submit a support ticket and we'll get back to you as soon as possible.
         </p>
       </div>
@@ -198,10 +198,10 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Support Form */}
       <Show when={!success()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+          <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
             {/* Subject */}
             <div>
-              <label for="subject" class="block text-sm font-medium text-gray-300">
+              <label for="subject" class="block text-sm font-medium text-primary">
                 Subject <span class="text-red-500">*</span>
               </label>
               <input
@@ -212,7 +212,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 placeholder="Brief summary of your issue"
                 maxLength={200}
                 required
-                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
             </div>
 
@@ -220,14 +220,14 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
             <div class="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">
               {/* Category */}
               <div>
-                <label for="category" class="block text-sm font-medium text-gray-300">
+                <label for="category" class="block text-sm font-medium text-primary">
                   Category
                 </label>
                 <select
                   id="category"
                   value={category()}
                   onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
-                  class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                 >
                   <For each={CATEGORY_OPTIONS}>
                     {option => <option value={option.value}>{option.label}</option>}
@@ -237,14 +237,14 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
               {/* Priority */}
               <div>
-                <label for="priority" class="block text-sm font-medium text-gray-300">
+                <label for="priority" class="block text-sm font-medium text-primary">
                   Priority
                 </label>
                 <select
                   id="priority"
                   value={priority()}
                   onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
-                  class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                 >
                   <For each={PRIORITY_OPTIONS}>
                     {option => (
@@ -259,7 +259,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
 
             {/* Description */}
             <div class="mt-6">
-              <label for="description" class="block text-sm font-medium text-gray-300">
+              <label for="description" class="block text-sm font-medium text-primary">
                 Description <span class="text-red-500">*</span>
               </label>
               <textarea
@@ -270,16 +270,16 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 rows={6}
                 required
                 maxLength={10000}
-                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
-              <p class="mt-1 text-xs text-gray-500">
+              <p class="mt-1 text-xs text-muted">
                 Include error messages, steps to reproduce, and any other relevant information.
               </p>
             </div>
 
             {/* Contact Email (Optional) */}
             <div class="mt-6">
-              <label for="contactEmail" class="block text-sm font-medium text-gray-300">
+              <label for="contactEmail" class="block text-sm font-medium text-primary">
                 Contact Email (optional)
               </label>
               <input
@@ -288,11 +288,9 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 value={contactEmail()}
                 onInput={e => setContactEmail(e.currentTarget.value)}
                 placeholder="your@email.com"
-                class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
-              <p class="mt-1 text-xs text-gray-500">
-                Leave empty to use your account email address.
-              </p>
+              <p class="mt-1 text-xs text-muted">Leave empty to use your account email address.</p>
             </div>
           </div>
 
@@ -313,8 +311,8 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       </Show>
 
       {/* Help Section */}
-      <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
-        <h2 class="text-lg font-medium text-white">Need Immediate Help?</h2>
+      <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
+        <h2 class="text-lg font-medium text-heading">Need Immediate Help?</h2>
         <div class="mt-4 space-y-4">
           <div class="flex items-start space-x-3">
             <svg
@@ -331,8 +329,8 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
               />
             </svg>
             <div>
-              <h3 class="text-sm font-medium text-white">Documentation</h3>
-              <p class="text-sm text-gray-500">
+              <h3 class="text-sm font-medium text-heading">Documentation</h3>
+              <p class="text-sm text-muted">
                 Check our{' '}
                 <a href="/portal/docs" class="text-brand hover:underline">
                   API documentation
@@ -356,8 +354,8 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
               />
             </svg>
             <div>
-              <h3 class="text-sm font-medium text-white">Response Time</h3>
-              <p class="text-sm text-gray-500">
+              <h3 class="text-sm font-medium text-heading">Response Time</h3>
+              <p class="text-sm text-muted">
                 We typically respond within 24 hours for standard tickets, and within 4 hours for
                 urgent issues.
               </p>

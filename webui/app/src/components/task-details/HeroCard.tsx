@@ -16,8 +16,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions, 0.7s for decorative
@@ -214,7 +214,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
                 px-3 py-1 rounded-full
                 bg-surface-hover border border-default
                 text-sm font-medium text-primary
-                hover:bg-gray-700 hover:border-default
+                hover:bg-surface-hover hover:border-default
                 transition-colors duration-200
               `}
               title="Return to position in timeline"

@@ -170,7 +170,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                 class={`px-3 py-1 text-sm rounded ${
                   selectedCategory() === null
                     ? 'bg-blue-600 text-heading'
-                    : 'bg-gray-200 dark:bg-gray-700 text-primary'
+                    : 'bg-surface-hover text-primary'
                 }`}
               >
                 All
@@ -183,7 +183,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                     class={`px-3 py-1 text-sm rounded capitalize ${
                       selectedCategory() === category
                         ? 'bg-blue-600 text-heading'
-                        : 'bg-gray-200 dark:bg-gray-700 text-primary'
+                        : 'bg-surface-hover text-primary'
                     }`}
                   >
                     {category}
@@ -205,7 +205,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                       class={`p-4 rounded-lg border-2 ${
                         isEnabled
                           ? 'border-blue-500 bg-blue-900/20'
-                          : 'border-gray-300 dark:border-gray-600 bg-surface-hover'
+                          : 'border-default bg-surface-hover'
                       }`}
                     >
                       <div class="flex items-start justify-between">
@@ -255,7 +255,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                   value={toolSetName()}
                   onInput={e => setToolSetName((e.target as HTMLInputElement).value)}
                   placeholder="Tool set name"
-                  class="flex-1 px-3 py-2 text-sm border border-gray-300 dark:border-gray-600 rounded bg-surface-hover text-heading"
+                  class="flex-1 px-3 py-2 text-sm border border-default rounded bg-surface-hover text-heading"
                 />
                 <button
                   type="button"

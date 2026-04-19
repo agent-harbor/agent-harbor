@@ -25,7 +25,7 @@ export const SaveStatus = (props: SaveStatusProps) => {
         return {
           text: 'Unsaved',
           icon: '○',
-          color: 'text-gray-500',
+          color: 'text-muted',
           bgColor: 'bg-gray-50',
         };
       case 'saving':

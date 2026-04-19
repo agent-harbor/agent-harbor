@@ -221,7 +221,7 @@ describe('M0.6: ReadCard Component Tests', () => {
       render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const pathElement = screen.getByTestId('read-file-path-0');
-      const filename = pathElement.querySelector('.text-gray-300');
+      const filename = pathElement.querySelector('.text-primary');
       expect(filename).toBeTruthy();
     });
   });

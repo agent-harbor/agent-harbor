@@ -199,8 +199,8 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-white">API Keys</h2>
-          <p class="mt-1 text-sm text-gray-400">
+          <h2 class="text-lg font-medium text-heading">API Keys</h2>
+          <p class="mt-1 text-sm text-secondary">
             Manage API keys for authentication. Store keys securely - they are only shown once.
           </p>
         </div>
@@ -239,26 +239,24 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* Create Key Form Modal */}
       <Show when={showCreateForm()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div class="w-full max-w-md rounded-xl bg-gray-900 border border-gray-700 p-6 shadow-xl">
-            <h3 class="text-lg font-medium text-white">Create New API Key</h3>
+          <div class="w-full max-w-md rounded-xl bg-surface-overlay border border-default p-6 shadow-xl">
+            <h3 class="text-lg font-medium text-heading">Create New API Key</h3>
 
             <form onSubmit={handleCreateKey} class="mt-4 space-y-4">
               <div>
-                <label class="block text-sm font-medium text-gray-300">
-                  Description (optional)
-                </label>
+                <label class="block text-sm font-medium text-primary">Description (optional)</label>
                 <input
                   type="text"
                   value={description()}
                   onInput={e => setDescription(e.currentTarget.value)}
                   placeholder="e.g., Production API"
                   maxLength={255}
-                  class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                 />
               </div>
 
               <div>
-                <label class="block text-sm font-medium text-gray-300">
+                <label class="block text-sm font-medium text-primary">
                   Expiration Date (optional)
                 </label>
                 <input
@@ -266,16 +264,16 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                   value={expiresAt()}
                   onInput={e => setExpiresAt(e.currentTarget.value)}
                   min={new Date().toISOString().slice(0, 16)}
-                  class="mt-1 block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                 />
-                <p class="mt-1 text-xs text-gray-400">Leave empty for a non-expiring key.</p>
+                <p class="mt-1 text-xs text-secondary">Leave empty for a non-expiring key.</p>
               </div>
 
               <div class="flex justify-end space-x-3 pt-4">
                 <button
                   type="button"
                   onClick={() => setShowCreateForm(false)}
-                  class="rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
+                  class="rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
                 >
                   Cancel
                 </button>
@@ -298,7 +296,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* New Key Display Modal */}
       <Show when={newKey()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div class="w-full max-w-lg rounded-xl bg-gray-900 border border-gray-700 p-6 shadow-xl">
+          <div class="w-full max-w-lg rounded-xl bg-surface-overlay border border-default p-6 shadow-xl">
             <div class="flex items-start">
               <div class="flex h-10 w-10 items-center justify-center rounded-full bg-green-900/30">
                 <svg
@@ -316,28 +314,28 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                 </svg>
               </div>
               <div class="ml-4 flex-1">
-                <h3 class="text-lg font-medium text-white">API Key Created</h3>
-                <p class="mt-1 text-sm text-gray-400">
+                <h3 class="text-lg font-medium text-heading">API Key Created</h3>
+                <p class="mt-1 text-sm text-secondary">
                   Copy this key now. You won't be able to see it again!
                 </p>
               </div>
             </div>
 
             <div class="mt-4">
-              <label class="block text-sm font-medium text-gray-300">Your API Key</label>
+              <label class="block text-sm font-medium text-primary">Your API Key</label>
               <div class="mt-1 flex">
                 <input
                   type="text"
                   value={newKey()!.key}
                   readonly
-                  class="block w-full rounded-l-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 font-mono text-sm"
+                  class="block w-full rounded-l-md border border-default bg-surface-hover text-primary px-3 py-2 font-mono text-sm"
                 />
                 <button
                   onClick={() => void copyKeyToClipboard()}
                   class={`inline-flex items-center rounded-r-md border border-l-0 px-4 py-2 text-sm font-medium ${
                     keyCopied()
                       ? 'border-green-500/30 bg-green-900/20 text-green-400'
-                      : 'border-gray-700 bg-gray-800 text-gray-300 hover:bg-gray-800'
+                      : 'border-default bg-surface-hover text-primary hover:bg-surface-hover'
                   }`}
                 >
                   {keyCopied() ? (
@@ -406,7 +404,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                 class={`rounded-md px-4 py-2 text-sm font-medium ${
                   keyCopied()
                     ? 'bg-brand text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)]'
-                    : 'border border-gray-700 bg-gray-800 text-gray-300 hover:bg-gray-800'
+                    : 'border border-default bg-surface-hover text-primary hover:bg-surface-hover'
                 }`}
               >
                 {keyCopied() ? 'Done' : 'Close Anyway'}
@@ -419,7 +417,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       {/* Revoke Confirmation Modal */}
       <Show when={keyToRevoke()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div class="w-full max-w-md rounded-xl bg-gray-900 border border-gray-700 p-6 shadow-xl">
+          <div class="w-full max-w-md rounded-xl bg-surface-overlay border border-default p-6 shadow-xl">
             <div class="flex items-start">
               <div class="flex h-10 w-10 items-center justify-center rounded-full bg-red-900/30">
                 <svg
@@ -437,8 +435,8 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                 </svg>
               </div>
               <div class="ml-4">
-                <h3 class="text-lg font-medium text-white">Revoke API Key</h3>
-                <p class="mt-1 text-sm text-gray-400">
+                <h3 class="text-lg font-medium text-heading">Revoke API Key</h3>
+                <p class="mt-1 text-sm text-secondary">
                   Are you sure you want to revoke this API key? Any applications using this key will
                   immediately lose access.
                 </p>
@@ -448,14 +446,14 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
             <div class="mt-6 flex justify-end space-x-3">
               <button
                 onClick={() => setKeyToRevoke(null)}
-                class="rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
+                class="rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
               >
                 Cancel
               </button>
               <button
                 onClick={() => void handleRevokeKey()}
                 disabled={revoking()}
-                class="inline-flex items-center rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
+                class="inline-flex items-center rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-heading hover:bg-red-700 disabled:opacity-50"
               >
                 <Show when={revoking()}>
                   <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
@@ -471,43 +469,43 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-gray-400">Loading API keys...</span>
+          <span class="ml-2 text-secondary">Loading API keys...</span>
         </div>
       </Show>
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-gray-800 bg-gray-900 shadow-sm">
+        <div class="overflow-hidden rounded-xl border border-default bg-surface-overlay shadow-sm">
           <table class="min-w-full divide-y divide-gray-800">
-            <thead class="bg-gray-800">
+            <thead class="bg-surface-hover">
               <tr>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
                 >
                   Key
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
                 >
                   Description
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
                 >
                   Status
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
                 >
                   Created
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-400"
+                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
                 >
                   Last Used
                 </th>
@@ -516,16 +514,16 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-800 bg-gray-900">
+            <tbody class="divide-y divide-gray-800 bg-surface-overlay">
               <For each={keys()}>
                 {key => (
-                  <tr class={!key.is_active ? 'bg-gray-800/50' : ''}>
+                  <tr class={!key.is_active ? 'bg-surface-hover/50' : ''}>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <code class="rounded bg-gray-800 px-2 py-1 font-mono text-sm text-gray-200">
+                      <code class="rounded bg-surface-hover px-2 py-1 font-mono text-sm text-primary">
                         {key.key_prefix}
                       </code>
                     </td>
-                    <td class="whitespace-nowrap px-6 py-4 text-sm text-gray-400">
+                    <td class="whitespace-nowrap px-6 py-4 text-sm text-secondary">
                       {key.description || '-'}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4">
@@ -551,10 +549,10 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                         </Show>
                       </Show>
                     </td>
-                    <td class="whitespace-nowrap px-6 py-4 text-sm text-gray-400">
+                    <td class="whitespace-nowrap px-6 py-4 text-sm text-secondary">
                       {formatDate(key.created_at)}
                     </td>
-                    <td class="whitespace-nowrap px-6 py-4 text-sm text-gray-400">
+                    <td class="whitespace-nowrap px-6 py-4 text-sm text-secondary">
                       {key.last_used_at ? formatDate(key.last_used_at) : 'Never'}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-right text-sm font-medium">
@@ -577,9 +575,9 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
 
       {/* Empty State */}
       <Show when={!loading() && keys().length === 0}>
-        <div class="rounded-xl border-2 border-dashed border-gray-800/60 p-12 text-center">
+        <div class="rounded-xl border-2 border-dashed border-default/60 p-12 text-center">
           <svg
-            class="mx-auto h-12 w-12 text-gray-400"
+            class="mx-auto h-12 w-12 text-secondary"
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -591,8 +589,10 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
               d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-white">No API keys</h3>
-          <p class="mt-1 text-sm text-gray-400">Create an API key to enable programmatic access.</p>
+          <h3 class="mt-2 text-sm font-medium text-heading">No API keys</h3>
+          <p class="mt-1 text-sm text-secondary">
+            Create an API key to enable programmatic access.
+          </p>
           <div class="mt-6">
             <button
               onClick={() => setShowCreateForm(true)}

@@ -150,7 +150,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
               placeholder="Search files (fuzzy matching)..."
               class="w-full px-3 py-2 border border-default rounded-md
                      bg-surface-hover text-heading
-                     placeholder-gray-500 dark:placeholder-gray-400
+                     placeholder-muted dark:placeholder-muted
                      focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
@@ -245,7 +245,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'full'
                                   ? 'bg-blue-600 text-heading'
-                                  : 'bg-gray-200 dark:bg-gray-700 text-primary'
+                                  : 'bg-surface-hover text-primary'
                               }`}
                             >
                               Full File
@@ -255,7 +255,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'sections'
                                   ? 'bg-blue-600 text-heading'
-                                  : 'bg-gray-200 dark:bg-gray-700 text-primary'
+                                  : 'bg-surface-hover text-primary'
                               }`}
                             >
                               Sections
@@ -265,7 +265,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
                               class={`px-3 py-1 text-xs rounded ${
                                 viewModel.getInclusionMode(file.path) === 'range'
                                   ? 'bg-blue-600 text-heading'
-                                  : 'bg-gray-200 dark:bg-gray-700 text-primary'
+                                  : 'bg-surface-hover text-primary'
                               }`}
                             >
                               Line Range

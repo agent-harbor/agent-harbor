@@ -256,8 +256,8 @@ export function QuotaEditor(props: QuotaEditorProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h2 class="text-lg font-medium text-white">Resource Quotas</h2>
-        <p class="mt-1 text-sm text-gray-400">
+        <h2 class="text-lg font-medium text-heading">Resource Quotas</h2>
+        <p class="mt-1 text-sm text-secondary">
           Configure resource limits for this tenant. Leave unchecked for unlimited.
         </p>
       </div>
@@ -286,27 +286,25 @@ export function QuotaEditor(props: QuotaEditorProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-gray-400">Loading quotas...</span>
+          <span class="ml-2 text-secondary">Loading quotas...</span>
         </div>
       </Show>
 
       {/* Quota Form */}
       <Show when={!loading()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
+          <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
             <div class="space-y-6">
               {/* Max Requests Per Day */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-gray-300">
-                    Max Requests Per Day
-                  </label>
-                  <label class="flex items-center space-x-2 text-sm text-gray-400">
+                  <label class="block text-sm font-medium text-primary">Max Requests Per Day</label>
+                  <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
                       checked={unlimitedRequests()}
                       onChange={e => setUnlimitedRequests(e.currentTarget.checked)}
-                      class="rounded border-gray-600 text-brand focus:ring-brand"
+                      class="rounded border-default text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -318,9 +316,9 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedRequests()}
                   min="0"
                   placeholder="e.g., 10000"
-                  class="block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-gray-800/50 disabled:text-gray-500"
+                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
-                <p class="text-xs text-gray-400">
+                <p class="text-xs text-secondary">
                   Maximum number of API requests allowed per day (UTC).
                 </p>
               </div>
@@ -328,13 +326,13 @@ export function QuotaEditor(props: QuotaEditorProps) {
               {/* Max Storage */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-gray-300">Max Storage</label>
-                  <label class="flex items-center space-x-2 text-sm text-gray-400">
+                  <label class="block text-sm font-medium text-primary">Max Storage</label>
+                  <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
                       checked={unlimitedStorage()}
                       onChange={e => setUnlimitedStorage(e.currentTarget.checked)}
-                      class="rounded border-gray-600 text-brand focus:ring-brand"
+                      class="rounded border-default text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -345,9 +343,9 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   onInput={e => setMaxStorageBytes(e.currentTarget.value)}
                   disabled={unlimitedStorage()}
                   placeholder="e.g., 10GB, 500MB"
-                  class="block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-gray-800/50 disabled:text-gray-500"
+                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
-                <p class="text-xs text-gray-400">
+                <p class="text-xs text-secondary">
                   Maximum storage quota. Use units like KB, MB, GB, or TB.
                 </p>
               </div>
@@ -355,15 +353,15 @@ export function QuotaEditor(props: QuotaEditorProps) {
               {/* Max Concurrent Sessions */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-gray-300">
+                  <label class="block text-sm font-medium text-primary">
                     Max Concurrent Sessions
                   </label>
-                  <label class="flex items-center space-x-2 text-sm text-gray-400">
+                  <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
                       checked={unlimitedSessions()}
                       onChange={e => setUnlimitedSessions(e.currentTarget.checked)}
-                      class="rounded border-gray-600 text-brand focus:ring-brand"
+                      class="rounded border-default text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -375,9 +373,9 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedSessions()}
                   min="0"
                   placeholder="e.g., 5"
-                  class="block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-gray-800/50 disabled:text-gray-500"
+                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
-                <p class="text-xs text-gray-400">
+                <p class="text-xs text-secondary">
                   Maximum number of sessions that can run simultaneously.
                 </p>
               </div>
@@ -385,13 +383,13 @@ export function QuotaEditor(props: QuotaEditorProps) {
               {/* Max Executors */}
               <div class="space-y-2">
                 <div class="flex items-center justify-between">
-                  <label class="block text-sm font-medium text-gray-300">Max Executors</label>
-                  <label class="flex items-center space-x-2 text-sm text-gray-400">
+                  <label class="block text-sm font-medium text-primary">Max Executors</label>
+                  <label class="flex items-center space-x-2 text-sm text-secondary">
                     <input
                       type="checkbox"
                       checked={unlimitedExecutors()}
                       onChange={e => setUnlimitedExecutors(e.currentTarget.checked)}
-                      class="rounded border-gray-600 text-brand focus:ring-brand"
+                      class="rounded border-default text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -403,9 +401,9 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedExecutors()}
                   min="0"
                   placeholder="e.g., 10"
-                  class="block w-full rounded-lg border border-gray-700 bg-gray-800 text-gray-200 placeholder-gray-500 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-gray-800/50 disabled:text-gray-500"
+                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
-                <p class="text-xs text-gray-400">Maximum number of executor instances.</p>
+                <p class="text-xs text-secondary">Maximum number of executor instances.</p>
               </div>
             </div>
           </div>
@@ -415,7 +413,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             <button
               type="button"
               onClick={handleReset}
-              class="rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
+              class="rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
             >
               Reset
             </button>

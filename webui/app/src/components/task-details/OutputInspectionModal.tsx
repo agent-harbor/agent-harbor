@@ -213,7 +213,7 @@ function HexView(props: { lines: OutputLine[] }): JSX.Element {
               <For each={Array(16 - row.length).fill(null)}>
                 {(_, i) => (
                   <>
-                    <span class="text-gray-700">{'  '}</span>
+                    <span class="text-muted">{'  '}</span>
                     {row.length + i() === 7 && <span class="w-2" />}
                   </>
                 )}
@@ -346,7 +346,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
                 class={`
                   px-3 py-1 rounded text-xs font-medium
                   transition-colors duration-200
-                  ${viewMode() === 'text' ? 'bg-default text-heading' : 'text-gray-400 hover:text-primary'}
+                  ${viewMode() === 'text' ? 'bg-default text-heading' : 'text-secondary hover:text-primary'}
                 `}
                 data-testid="view-mode-text"
               >
@@ -357,7 +357,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
                 class={`
                   px-3 py-1 rounded text-xs font-medium
                   transition-colors duration-200
-                  ${viewMode() === 'hex' ? 'bg-default text-heading' : 'text-gray-400 hover:text-primary'}
+                  ${viewMode() === 'hex' ? 'bg-default text-heading' : 'text-secondary hover:text-primary'}
                 `}
                 data-testid="view-mode-hex"
               >

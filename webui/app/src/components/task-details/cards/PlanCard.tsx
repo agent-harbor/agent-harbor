@@ -14,8 +14,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent, in_progress)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Success: #10b981 (green-500, completed)
  * - Muted: #6b7280 (gray-500, pending)

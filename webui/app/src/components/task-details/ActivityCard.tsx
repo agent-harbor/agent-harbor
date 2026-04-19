@@ -15,13 +15,13 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Borders: #1f2937 (gray-800)
  * - Text Primary: #ffffff
  * - Text Secondary: #d1d5db (gray-300)
- * - Cards: bg-gray-900, border border-gray-800, rounded-lg
+ * - Cards: bg-surface-overlay, border border-default, rounded-lg
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */
@@ -106,7 +106,7 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     user: 'text-orange-400 border-orange-400/30',
     completed: 'text-emerald-400 border-emerald-400/30',
   };
-  return colors[type] ?? 'text-gray-400 border-gray-400/30';
+  return colors[type] ?? 'text-secondary border-gray-400/30';
 }
 
 /**

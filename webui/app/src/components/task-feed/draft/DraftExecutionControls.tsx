@@ -106,7 +106,7 @@ export const DraftExecutionControls = () => {
             transition-colors
           `}
           classList={{
-            'bg-blue-600 text-white hover:bg-blue-700 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-blue-500 cursor-pointer':
+            'bg-blue-600 text-heading hover:bg-blue-700 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-blue-500 cursor-pointer':
               Boolean(state.canSubmit() && !state.isSubmitting()),
             'bg-slate-300 text-slate-500 cursor-not-allowed': Boolean(
               !state.canSubmit() || state.isSubmitting(),

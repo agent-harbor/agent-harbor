@@ -14,8 +14,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Text Primary: #ffffff
  * - Text Secondary: #d1d5db (gray-300)
@@ -197,7 +197,7 @@ function BulletList(props: { content: string }): JSX.Element {
     <ul class="space-y-1 pl-4" data-testid="bullet-list">
       <For each={items}>
         {item => (
-          <li class="flex items-start gap-2 text-sm text-gray-300">
+          <li class="flex items-start gap-2 text-sm text-primary">
             <span class="text-emerald-400 mt-1" aria-hidden="true">
               •
             </span>
@@ -227,7 +227,7 @@ function Header(props: { content: string; level: number }): JSX.Element {
 
   return (
     <div
-      class={`text-white ${sizeClass}`}
+      class={`text-heading ${sizeClass}`}
       role="heading"
       aria-level={props.level}
       data-testid={`header-${props.level}`}
@@ -284,7 +284,7 @@ export function TaskCompletedCard(props: TaskCompletedCardProps): JSX.Element {
               case 'text':
               default:
                 return (
-                  <p class="text-sm text-gray-300 leading-relaxed" data-testid="text-block">
+                  <p class="text-sm text-primary leading-relaxed" data-testid="text-block">
                     {block.content}
                   </p>
                 );
@@ -294,7 +294,7 @@ export function TaskCompletedCard(props: TaskCompletedCardProps): JSX.Element {
 
         {/* Empty state */}
         <Show when={blocks().length === 0}>
-          <p class="text-sm text-gray-500 italic">No summary provided</p>
+          <p class="text-sm text-muted italic">No summary provided</p>
         </Show>
       </div>
     </ActivityCard>

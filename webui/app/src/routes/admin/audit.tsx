@@ -24,8 +24,8 @@ export default function AuditLogsPage() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-white">Audit Logs</h1>
-          <p class="mt-1 text-sm text-gray-400">
+          <h1 class="text-2xl font-bold text-heading">Audit Logs</h1>
+          <p class="mt-1 text-sm text-secondary">
             Review security events, access decisions, and administrative actions across all tenants.
           </p>
         </div>

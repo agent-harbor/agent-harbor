@@ -15,8 +15,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
@@ -181,11 +181,11 @@ function getRoleColorClass(role: string): string {
   const colors: Record<string, string> = {
     user: 'text-orange-400',
     assistant: 'text-cyan-400',
-    system: 'text-gray-400',
+    system: 'text-secondary',
     thought: 'text-purple-400',
     tool: 'text-green-400',
   };
-  return colors[role] || 'text-gray-400';
+  return colors[role] || 'text-secondary';
 }
 
 // =============================================================================
@@ -342,7 +342,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           `}
         >
           {/* Search icon */}
-          <div class="flex-shrink-0 text-gray-500">
+          <div class="flex-shrink-0 text-muted">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 stroke-linecap="round"
@@ -364,7 +364,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
               flex-1 min-w-0
               bg-transparent
               text-heading text-base
-              placeholder-gray-500
+              placeholder-muted
               outline-none
             `}
             data-testid="conversation-search-input"
@@ -381,7 +381,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
               ${
                 caseSensitive()
                   ? 'bg-cyan-500/20 text-cyan-400 border border-cyan-500/50'
-                  : 'text-gray-500 hover:text-gray-300 hover:bg-gray-800'
+                  : 'text-muted hover:text-primary hover:bg-surface-hover'
               }
             `}
             title="Match case"
@@ -413,7 +413,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             onClick={() => props.onClose()}
             class={`
               p-1 rounded
-              text-gray-400
+              text-secondary
               hover:text-heading hover:bg-surface-hover
               transition-colors duration-200
             `}
@@ -556,7 +556,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
             flex items-center justify-center gap-4
             px-4 py-2
             border-t border-default
-            text-[10px] text-gray-600
+            text-[10px] text-muted
           `}
           aria-hidden="true"
         >

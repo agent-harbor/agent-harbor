@@ -208,7 +208,7 @@ export function TenantDetail(props: TenantDetailProps) {
           <li class="inline-flex items-center">
             <A
               href="/admin"
-              class="inline-flex items-center text-sm font-medium text-gray-400 hover:text-gray-300"
+              class="inline-flex items-center text-sm font-medium text-secondary hover:text-primary"
             >
               Admin
             </A>
@@ -216,7 +216,7 @@ export function TenantDetail(props: TenantDetailProps) {
           <li>
             <div class="flex items-center">
               <svg
-                class="h-5 w-5 text-gray-400"
+                class="h-5 w-5 text-secondary"
                 fill="currentColor"
                 viewBox="0 0 20 20"
                 aria-hidden="true"
@@ -229,7 +229,7 @@ export function TenantDetail(props: TenantDetailProps) {
               </svg>
               <A
                 href="/admin/tenants"
-                class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
+                class="ml-1 text-sm font-medium text-secondary hover:text-primary md:ml-2"
               >
                 Tenants
               </A>
@@ -238,7 +238,7 @@ export function TenantDetail(props: TenantDetailProps) {
           <li aria-current="page">
             <div class="flex items-center">
               <svg
-                class="h-5 w-5 text-gray-400"
+                class="h-5 w-5 text-secondary"
                 fill="currentColor"
                 viewBox="0 0 20 20"
                 aria-hidden="true"
@@ -249,7 +249,7 @@ export function TenantDetail(props: TenantDetailProps) {
                   clip-rule="evenodd"
                 />
               </svg>
-              <span class="ml-1 text-sm font-medium text-gray-300 md:ml-2">
+              <span class="ml-1 text-sm font-medium text-primary md:ml-2">
                 {tenant()?.name ?? 'Loading...'}
               </span>
             </div>
@@ -277,7 +277,7 @@ export function TenantDetail(props: TenantDetailProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-12">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-gray-400">Loading tenant details...</span>
+          <span class="ml-2 text-secondary">Loading tenant details...</span>
         </div>
       </Show>
 
@@ -286,7 +286,7 @@ export function TenantDetail(props: TenantDetailProps) {
         {currentTenant => (
           <div class="space-y-6">
             {/* Header Card */}
-            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
+            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
               <div class="flex items-start justify-between">
                 <div class="flex items-center space-x-4">
                   {/* Avatar */}
@@ -304,7 +304,7 @@ export function TenantDetail(props: TenantDetailProps) {
                             type="text"
                             value={editName()}
                             onInput={e => setEditName(e.currentTarget.value)}
-                            class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                            class="rounded-lg border border-default bg-surface-hover text-primary px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                             onKeyDown={e => {
                               if (e.key === 'Enter') void saveEdit();
                               if (e.key === 'Escape') cancelEdit();
@@ -319,7 +319,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           </button>
                           <button
                             onClick={cancelEdit}
-                            class="rounded bg-gray-800 px-2 py-1 text-sm text-gray-300 hover:bg-gray-700"
+                            class="rounded bg-surface-hover px-2 py-1 text-sm text-primary hover:bg-gray-700"
                           >
                             Cancel
                           </button>
@@ -327,10 +327,10 @@ export function TenantDetail(props: TenantDetailProps) {
                       }
                     >
                       <div class="flex items-center space-x-2">
-                        <h1 class="text-2xl font-bold text-white">{currentTenant().name}</h1>
+                        <h1 class="text-2xl font-bold text-heading">{currentTenant().name}</h1>
                         <button
                           onClick={startEditing}
-                          class="rounded p-1 text-gray-400 hover:bg-gray-800 hover:text-gray-300"
+                          class="rounded p-1 text-secondary hover:bg-surface-hover hover:text-primary"
                           aria-label="Edit name"
                         >
                           <svg
@@ -350,8 +350,10 @@ export function TenantDetail(props: TenantDetailProps) {
                       </div>
                     </Show>
 
-                    <div class="mt-1 flex items-center space-x-3 text-sm text-gray-400">
-                      <code class="rounded bg-gray-800 px-2 py-0.5">{currentTenant().slug}</code>
+                    <div class="mt-1 flex items-center space-x-3 text-sm text-secondary">
+                      <code class="rounded bg-surface-hover px-2 py-0.5">
+                        {currentTenant().slug}
+                      </code>
                       <span>|</span>
                       <span title={currentTenant().id}>{currentTenant().id.slice(0, 8)}...</span>
                     </div>
@@ -377,7 +379,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           e.currentTarget.value = '';
                         }
                       }}
-                      class="rounded-lg border border-gray-700 bg-gray-800 text-gray-200 px-3 py-1.5 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
+                      class="rounded-lg border border-default bg-surface-hover text-primary px-3 py-1.5 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
                       aria-label="Change tenant status"
                     >
                       <option value="">Change Status...</option>
@@ -390,18 +392,22 @@ export function TenantDetail(props: TenantDetailProps) {
               </div>
 
               {/* Metadata */}
-              <div class="mt-6 grid grid-cols-1 gap-4 border-t border-gray-800 pt-6 sm:grid-cols-3">
+              <div class="mt-6 grid grid-cols-1 gap-4 border-t border-default pt-6 sm:grid-cols-3">
                 <div>
-                  <dt class="text-sm font-medium text-gray-400">Created</dt>
-                  <dd class="mt-1 text-sm text-white">{formatDate(currentTenant().created_at)}</dd>
+                  <dt class="text-sm font-medium text-secondary">Created</dt>
+                  <dd class="mt-1 text-sm text-heading">
+                    {formatDate(currentTenant().created_at)}
+                  </dd>
                 </div>
                 <div>
-                  <dt class="text-sm font-medium text-gray-400">Last Updated</dt>
-                  <dd class="mt-1 text-sm text-white">{formatDate(currentTenant().updated_at)}</dd>
+                  <dt class="text-sm font-medium text-secondary">Last Updated</dt>
+                  <dd class="mt-1 text-sm text-heading">
+                    {formatDate(currentTenant().updated_at)}
+                  </dd>
                 </div>
                 <div>
-                  <dt class="text-sm font-medium text-gray-400">Settings</dt>
-                  <dd class="mt-1 text-sm text-white">
+                  <dt class="text-sm font-medium text-secondary">Settings</dt>
+                  <dd class="mt-1 text-sm text-heading">
                     {currentTenant().settings
                       ? `${Object.keys(currentTenant().settings!).length} custom settings`
                       : 'Default settings'}
@@ -411,7 +417,7 @@ export function TenantDetail(props: TenantDetailProps) {
             </div>
 
             {/* Navigation Tabs */}
-            <div class="border-b border-gray-800">
+            <div class="border-b border-default">
               <nav class="-mb-px flex space-x-8" aria-label="Tabs">
                 <A
                   href={`/admin/tenants/${props.tenantId}`}
@@ -422,19 +428,19 @@ export function TenantDetail(props: TenantDetailProps) {
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/quotas`}
-                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
+                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
                 >
                   Quotas
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/api-keys`}
-                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
+                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
                 >
                   API Keys
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/usage`}
-                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-400 hover:border-gray-600 hover:text-gray-300"
+                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
                 >
                   Usage
                 </A>
@@ -445,7 +451,7 @@ export function TenantDetail(props: TenantDetailProps) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <A
                 href={`/admin/tenants/${props.tenantId}/quotas`}
-                class="group rounded-xl border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-xl border border-default bg-surface-overlay p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand group-hover:bg-brand/20">
@@ -459,15 +465,15 @@ export function TenantDetail(props: TenantDetailProps) {
                     </svg>
                   </div>
                   <div class="ml-4">
-                    <h3 class="text-sm font-medium text-white">Manage Quotas</h3>
-                    <p class="text-sm text-gray-400">Configure resource limits</p>
+                    <h3 class="text-sm font-medium text-heading">Manage Quotas</h3>
+                    <p class="text-sm text-secondary">Configure resource limits</p>
                   </div>
                 </div>
               </A>
 
               <A
                 href={`/admin/tenants/${props.tenantId}/api-keys`}
-                class="group rounded-xl border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-xl border border-default bg-surface-overlay p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-green-900/30 text-green-400 group-hover:bg-green-900/50">
@@ -481,15 +487,15 @@ export function TenantDetail(props: TenantDetailProps) {
                     </svg>
                   </div>
                   <div class="ml-4">
-                    <h3 class="text-sm font-medium text-white">API Keys</h3>
-                    <p class="text-sm text-gray-400">Manage authentication keys</p>
+                    <h3 class="text-sm font-medium text-heading">API Keys</h3>
+                    <p class="text-sm text-secondary">Manage authentication keys</p>
                   </div>
                 </div>
               </A>
 
               <A
                 href={`/admin/tenants/${props.tenantId}/usage`}
-                class="group rounded-xl border border-gray-800 bg-gray-900 p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-xl border border-default bg-surface-overlay p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-900/30 text-purple-400 group-hover:bg-purple-900/50">
@@ -503,8 +509,8 @@ export function TenantDetail(props: TenantDetailProps) {
                     </svg>
                   </div>
                   <div class="ml-4">
-                    <h3 class="text-sm font-medium text-white">Usage Analytics</h3>
-                    <p class="text-sm text-gray-400">View usage statistics</p>
+                    <h3 class="text-sm font-medium text-heading">Usage Analytics</h3>
+                    <p class="text-sm text-secondary">View usage statistics</p>
                   </div>
                 </div>
               </A>

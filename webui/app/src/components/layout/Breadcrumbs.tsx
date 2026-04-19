@@ -14,11 +14,11 @@ export const Breadcrumbs = () => {
   return (
     <div class="flex flex-1 justify-center">
       <Show when={breadcrumbs().length > 0}>
-        <nav class="flex items-center space-x-1 text-xs text-gray-500" aria-label="Breadcrumb">
+        <nav class="flex items-center space-x-1 text-xs text-muted" aria-label="Breadcrumb">
           <For each={breadcrumbs()}>
             {(crumb, index) => (
               <>
-                {index() > 0 && <span class="mx-1 text-gray-600">/</span>}
+                {index() > 0 && <span class="mx-1 text-muted">/</span>}
                 {crumb.href ? (
                   <A
                     href={crumb.href}
@@ -40,7 +40,7 @@ export const Breadcrumbs = () => {
                     {crumb.label}
                   </button>
                 ) : (
-                  <span class="font-medium text-gray-300">{crumb.label}</span>
+                  <span class="font-medium text-primary">{crumb.label}</span>
                 )}
               </>
             )}

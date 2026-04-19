@@ -52,8 +52,8 @@ export default function AdminSettingsPage() {
       <div class="space-y-6">
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-white">Admin Settings</h1>
-          <p class="mt-1 text-sm text-gray-400">
+          <h1 class="text-2xl font-bold text-heading">Admin Settings</h1>
+          <p class="mt-1 text-sm text-secondary">
             Configure global admin preferences and default settings.
           </p>
         </div>
@@ -70,15 +70,15 @@ export default function AdminSettingsPage() {
 
         <form onSubmit={handleSave} class="space-y-6">
           {/* Default Quotas Section */}
-          <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
-            <h2 class="text-lg font-medium text-white">Default Quotas for New Tenants</h2>
-            <p class="mt-1 text-sm text-gray-400">
+          <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
+            <h2 class="text-lg font-medium text-heading">Default Quotas for New Tenants</h2>
+            <p class="mt-1 text-sm text-secondary">
               These settings will be applied as defaults when creating new tenants.
             </p>
 
             <div class="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">
               <div>
-                <label class="block text-sm font-medium text-gray-300">
+                <label class="block text-sm font-medium text-primary">
                   Default Max Requests/Day
                 </label>
                 <input
@@ -87,27 +87,29 @@ export default function AdminSettingsPage() {
                   onInput={e => setDefaultMaxRequests(e.currentTarget.value)}
                   placeholder="Leave empty for unlimited"
                   min="0"
-                  class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="mt-1 block w-full rounded-md border border-default bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                 />
               </div>
 
               <div>
-                <label class="block text-sm font-medium text-gray-300">Default Max Storage</label>
+                <label class="block text-sm font-medium text-primary">Default Max Storage</label>
                 <input
                   type="text"
                   value={defaultMaxStorage()}
                   onInput={e => setDefaultMaxStorage(e.currentTarget.value)}
                   placeholder="e.g., 10GB or leave empty"
-                  class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                  class="mt-1 block w-full rounded-md border border-default bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                 />
               </div>
             </div>
           </div>
 
           {/* Notification Preferences */}
-          <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
-            <h2 class="text-lg font-medium text-white">Notification Preferences</h2>
-            <p class="mt-1 text-sm text-gray-400">Configure how you receive admin notifications.</p>
+          <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
+            <h2 class="text-lg font-medium text-heading">Notification Preferences</h2>
+            <p class="mt-1 text-sm text-secondary">
+              Configure how you receive admin notifications.
+            </p>
 
             <div class="mt-6 space-y-4">
               <div class="flex items-center">
@@ -116,24 +118,24 @@ export default function AdminSettingsPage() {
                   id="enable-notifications"
                   checked={enableNotifications()}
                   onChange={e => setEnableNotifications(e.currentTarget.checked)}
-                  class="h-4 w-4 rounded border-gray-600 text-brand focus:ring-brand"
+                  class="h-4 w-4 rounded border-default text-brand focus:ring-brand"
                 />
-                <label for="enable-notifications" class="ml-3 text-sm text-gray-300">
+                <label for="enable-notifications" class="ml-3 text-sm text-primary">
                   Enable email notifications
                 </label>
               </div>
 
               <Show when={enableNotifications()}>
-                <div class="ml-6 space-y-4 border-l-2 border-gray-700 pl-4">
+                <div class="ml-6 space-y-4 border-l-2 border-default pl-4">
                   <div class="flex items-center">
                     <input
                       type="checkbox"
                       id="email-new-tenant"
                       checked={emailOnNewTenant()}
                       onChange={e => setEmailOnNewTenant(e.currentTarget.checked)}
-                      class="h-4 w-4 rounded border-gray-600 text-brand focus:ring-brand"
+                      class="h-4 w-4 rounded border-default text-brand focus:ring-brand"
                     />
-                    <label for="email-new-tenant" class="ml-3 text-sm text-gray-300">
+                    <label for="email-new-tenant" class="ml-3 text-sm text-primary">
                       Notify when a new tenant is created
                     </label>
                   </div>
@@ -144,9 +146,9 @@ export default function AdminSettingsPage() {
                       id="email-quota-warning"
                       checked={emailOnQuotaWarning()}
                       onChange={e => setEmailOnQuotaWarning(e.currentTarget.checked)}
-                      class="h-4 w-4 rounded border-gray-600 text-brand focus:ring-brand"
+                      class="h-4 w-4 rounded border-default text-brand focus:ring-brand"
                     />
-                    <label for="email-quota-warning" class="ml-3 text-sm text-gray-300">
+                    <label for="email-quota-warning" class="ml-3 text-sm text-primary">
                       Notify when a tenant approaches quota limits (90%)
                     </label>
                   </div>
@@ -156,30 +158,30 @@ export default function AdminSettingsPage() {
           </div>
 
           {/* Security Settings */}
-          <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
-            <h2 class="text-lg font-medium text-white">Security Settings</h2>
-            <p class="mt-1 text-sm text-gray-400">Configure security-related preferences.</p>
+          <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
+            <h2 class="text-lg font-medium text-heading">Security Settings</h2>
+            <p class="mt-1 text-sm text-secondary">Configure security-related preferences.</p>
 
             <div class="mt-6 space-y-4">
-              <div class="rounded-lg bg-gray-800 p-4">
-                <h3 class="text-sm font-medium text-white">API Key Settings</h3>
-                <p class="mt-1 text-sm text-gray-400">
+              <div class="rounded-lg bg-surface-hover p-4">
+                <h3 class="text-sm font-medium text-heading">API Key Settings</h3>
+                <p class="mt-1 text-sm text-secondary">
                   API keys are generated with 256-bit entropy and stored using Argon2id hashing.
                   This cannot be configured and ensures maximum security.
                 </p>
               </div>
 
-              <div class="rounded-lg bg-gray-800 p-4">
-                <h3 class="text-sm font-medium text-white">Audit Logging</h3>
-                <p class="mt-1 text-sm text-gray-400">
+              <div class="rounded-lg bg-surface-hover p-4">
+                <h3 class="text-sm font-medium text-heading">Audit Logging</h3>
+                <p class="mt-1 text-sm text-secondary">
                   All administrative actions and security events are logged to the audit trail.
                   Audit logs are retained indefinitely for compliance purposes.
                 </p>
               </div>
 
-              <div class="rounded-lg bg-gray-800 p-4">
-                <h3 class="text-sm font-medium text-white">Session Security</h3>
-                <p class="mt-1 text-sm text-gray-400">
+              <div class="rounded-lg bg-surface-hover p-4">
+                <h3 class="text-sm font-medium text-heading">Session Security</h3>
+                <p class="mt-1 text-sm text-secondary">
                   Admin sessions automatically expire after 30 minutes of inactivity. All sessions
                   are encrypted using TLS 1.3.
                 </p>
@@ -195,16 +197,16 @@ export default function AdminSettingsPage() {
             </p>
 
             <div class="mt-6 space-y-4">
-              <div class="flex items-center justify-between rounded-lg border border-red-500/30 bg-gray-900 p-4">
+              <div class="flex items-center justify-between rounded-lg border border-red-500/30 bg-surface-overlay p-4">
                 <div>
-                  <h3 class="text-sm font-medium text-white">Purge Deleted Tenants</h3>
-                  <p class="text-sm text-gray-400">
+                  <h3 class="text-sm font-medium text-heading">Purge Deleted Tenants</h3>
+                  <p class="text-sm text-secondary">
                     Permanently remove all soft-deleted tenant data from the database.
                   </p>
                 </div>
                 <button
                   type="button"
-                  class="rounded-md border border-red-500/30 bg-gray-900 px-4 py-2 text-sm font-medium text-red-400 hover:bg-red-900/20"
+                  class="rounded-md border border-red-500/30 bg-surface-overlay px-4 py-2 text-sm font-medium text-red-400 hover:bg-red-900/20"
                   onClick={() =>
                     window.alert('This feature would permanently delete soft-deleted tenant data.')
                   }
@@ -213,16 +215,16 @@ export default function AdminSettingsPage() {
                 </button>
               </div>
 
-              <div class="flex items-center justify-between rounded-lg border border-red-500/30 bg-gray-900 p-4">
+              <div class="flex items-center justify-between rounded-lg border border-red-500/30 bg-surface-overlay p-4">
                 <div>
-                  <h3 class="text-sm font-medium text-white">Reset All API Keys</h3>
-                  <p class="text-sm text-gray-400">
+                  <h3 class="text-sm font-medium text-heading">Reset All API Keys</h3>
+                  <p class="text-sm text-secondary">
                     Revoke all active API keys across all tenants. This will disrupt all API access.
                   </p>
                 </div>
                 <button
                   type="button"
-                  class="rounded-md border border-red-500/30 bg-gray-900 px-4 py-2 text-sm font-medium text-red-400 hover:bg-red-900/20"
+                  class="rounded-md border border-red-500/30 bg-surface-overlay px-4 py-2 text-sm font-medium text-red-400 hover:bg-red-900/20"
                   onClick={() =>
                     window.alert('This feature would revoke all API keys across all tenants.')
                   }

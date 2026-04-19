@@ -27,8 +27,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Borders: #1f2937 (gray-800)
  * - Text Primary: #ffffff
@@ -1158,7 +1158,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
  */
 function ConnectionStatusBadge(props: { state: SSEConnectionState }): JSX.Element {
   const stateStyles: Record<SSEConnectionState, { bg: string; text: string }> = {
-    disconnected: { bg: 'bg-gray-700', text: 'text-primary' },
+    disconnected: { bg: 'bg-surface-hover', text: 'text-primary' },
     connecting: { bg: 'bg-yellow-900/50', text: 'text-yellow-400' },
     connected: { bg: 'bg-green-900/50', text: 'text-green-400' },
     reconnecting: { bg: 'bg-orange-900/50', text: 'text-orange-400' },

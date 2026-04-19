@@ -68,14 +68,14 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
   return (
     <div class="space-y-2">
       <div class="flex items-center justify-between text-sm">
-        <span class="font-medium text-gray-300">{props.label}</span>
-        <span class="text-gray-500">
+        <span class="font-medium text-primary">{props.label}</span>
+        <span class="text-muted">
           {formatNumber(props.value)}
           {isUnlimited() ? '' : ` / ${formatNumber(props.max!)}`}
           {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
         </span>
       </div>
-      <div class="h-3 w-full overflow-hidden rounded-full bg-gray-800">
+      <div class="h-3 w-full overflow-hidden rounded-full bg-surface-hover">
         <Show when={!isUnlimited()}>
           <div
             class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
@@ -87,7 +87,7 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
         </Show>
       </div>
       <Show when={!isUnlimited()}>
-        <div class="text-xs text-gray-500">
+        <div class="text-xs text-muted">
           {percentage().toFixed(1)}% used
           {percentage() >= 90 && <span class="ml-2 font-medium text-red-400">Near limit!</span>}
         </div>
@@ -123,7 +123,7 @@ function StatCard(props: {
   };
 
   return (
-    <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
+    <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}
@@ -138,10 +138,10 @@ function StatCard(props: {
           </svg>
         </div>
         <div class="ml-4 flex-1">
-          <p class="text-sm font-medium text-gray-500">{props.title}</p>
-          <p class="text-2xl font-semibold text-white">{props.value}</p>
+          <p class="text-sm font-medium text-muted">{props.title}</p>
+          <p class="text-2xl font-semibold text-heading">{props.value}</p>
           <Show when={props.subtitle}>
-            <p class="text-xs text-gray-500">{props.subtitle}</p>
+            <p class="text-xs text-muted">{props.subtitle}</p>
           </Show>
         </div>
       </div>
@@ -226,9 +226,9 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-white">Your Usage</h2>
+          <h2 class="text-lg font-medium text-heading">Your Usage</h2>
           <Show when={usage()}>
-            <p class="mt-1 text-sm text-gray-500">
+            <p class="mt-1 text-sm text-muted">
               Last updated: {formatComputedAt(usage()!.computed_at)}
             </p>
           </Show>
@@ -236,7 +236,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
         <button
           onClick={handleRefresh}
           disabled={loading()}
-          class="inline-flex items-center rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800 disabled:opacity-50"
+          class="inline-flex items-center rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:opacity-50"
         >
           <svg
             class={`mr-2 h-4 w-4 ${loading() ? 'animate-spin' : ''}`}
@@ -269,7 +269,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-12">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-gray-400">Loading usage data...</span>
+          <span class="ml-2 text-secondary">Loading usage data...</span>
         </div>
       </Show>
 
@@ -306,8 +306,8 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Quota Progress Bars */}
-            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-white">Quota Usage</h3>
+            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
               <div class="space-y-6">
                 <ProgressBar
                   label="Daily Requests"
@@ -333,12 +333,12 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Historical Chart Placeholder */}
-            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-white">Usage Trend (Last 7 Days)</h3>
-              <div class="flex h-48 items-center justify-center rounded-lg bg-gray-800">
-                <div class="text-center text-gray-500">
+            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-heading">Usage Trend (Last 7 Days)</h3>
+              <div class="flex h-48 items-center justify-center rounded-lg bg-surface-hover">
+                <div class="text-center text-muted">
                   <svg
-                    class="mx-auto h-12 w-12 text-gray-400"
+                    class="mx-auto h-12 w-12 text-secondary"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
@@ -359,30 +359,30 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Raw Data Table */}
-            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-white">Raw Statistics</h3>
+            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-heading">Raw Statistics</h3>
               <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div class="rounded-lg bg-gray-800 p-4">
-                  <dt class="text-sm font-medium text-gray-500">Data Freshness</dt>
-                  <dd class="mt-1 text-sm text-white">
+                <div class="rounded-lg bg-surface-hover p-4">
+                  <dt class="text-sm font-medium text-muted">Data Freshness</dt>
+                  <dd class="mt-1 text-sm text-heading">
                     {formatComputedAt(currentUsage().computed_at)}
                   </dd>
                 </div>
-                <div class="rounded-lg bg-gray-800 p-4">
-                  <dt class="text-sm font-medium text-gray-500">Storage (Bytes)</dt>
-                  <dd class="mt-1 font-mono text-sm text-white">
+                <div class="rounded-lg bg-surface-hover p-4">
+                  <dt class="text-sm font-medium text-muted">Storage (Bytes)</dt>
+                  <dd class="mt-1 font-mono text-sm text-heading">
                     {currentUsage().storage_bytes_used.toLocaleString()}
                   </dd>
                 </div>
-                <div class="rounded-lg bg-gray-800 p-4">
-                  <dt class="text-sm font-medium text-gray-500">API Requests (Today)</dt>
-                  <dd class="mt-1 font-mono text-sm text-white">
+                <div class="rounded-lg bg-surface-hover p-4">
+                  <dt class="text-sm font-medium text-muted">API Requests (Today)</dt>
+                  <dd class="mt-1 font-mono text-sm text-heading">
                     {currentUsage().requests_today.toLocaleString()}
                   </dd>
                 </div>
-                <div class="rounded-lg bg-gray-800 p-4">
-                  <dt class="text-sm font-medium text-gray-500">Active Sessions</dt>
-                  <dd class="mt-1 font-mono text-sm text-white">
+                <div class="rounded-lg bg-surface-hover p-4">
+                  <dt class="text-sm font-medium text-muted">Active Sessions</dt>
+                  <dd class="mt-1 font-mono text-sm text-heading">
                     {currentUsage().active_sessions.toLocaleString()}
                   </dd>
                 </div>

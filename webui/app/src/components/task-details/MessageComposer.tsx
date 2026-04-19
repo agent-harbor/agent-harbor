@@ -177,7 +177,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
                 <span class="hidden sm:inline">2.3K</span>
               </div>
 
-              <select class="border-0 bg-transparent text-xs text-muted focus:text-gray-200 focus:outline-none">
+              <select class="border-0 bg-transparent text-xs text-muted focus:text-primary focus:outline-none">
                 <option>GPT-4</option>
                 <option>Claude-3</option>
                 <option>Gemini Pro</option>
@@ -227,7 +227,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
                       <div
                         class={`cursor-pointer px-3 py-1 text-sm ${
                           index() === autocompleteState().selectedIndex
-                            ? 'bg-cyan-500 text-white'
+                            ? 'bg-cyan-500 text-heading'
                             : 'hover:bg-surface-hover'
                         }`}
                         onClick={() => {
@@ -249,7 +249,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
             </div>
 
             <button
-              class={`rounded-r px-4 py-2 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+              class={`rounded-r px-4 py-2 text-heading focus:outline-none focus:ring-2 focus:ring-blue-500 ${
                 isSendEnabled() ? 'bg-blue-600 hover:bg-blue-700' : 'cursor-not-allowed bg-gray-400'
               }`}
               onClick={handleSendClick}

@@ -93,7 +93,7 @@ function badgeClasses(color: string): string {
     case 'yellow':
       return 'bg-yellow-900/40 text-yellow-400 border-yellow-700';
     default:
-      return 'bg-gray-800 text-gray-400 border-gray-600';
+      return 'bg-surface-hover text-secondary border-default';
   }
 }
 

@@ -333,7 +333,7 @@ Continue with implementation.`}
 
       const textBlock = screen.getByTestId('text-block');
       expect(textBlock.classList.contains('text-sm')).toBe(true);
-      expect(textBlock.classList.contains('text-gray-300')).toBe(true);
+      expect(textBlock.classList.contains('text-primary')).toBe(true);
     });
 
     it('renders code with monospace font', () => {

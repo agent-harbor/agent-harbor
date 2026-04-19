@@ -204,7 +204,7 @@ describe('M14: FileIcon Component Tests', () => {
     });
 
     it('returns gray for unknown types', () => {
-      expect(getFileTypeColor('unknown')).toBe('text-gray-400');
+      expect(getFileTypeColor('unknown')).toBe('text-secondary');
     });
   });
 

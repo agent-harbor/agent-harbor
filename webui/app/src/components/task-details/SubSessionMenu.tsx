@@ -19,7 +19,7 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */

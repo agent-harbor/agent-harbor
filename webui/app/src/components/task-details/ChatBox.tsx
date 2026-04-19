@@ -58,7 +58,7 @@ export const ChatBox = () => (
               <select
                 class={`
                   border-0 bg-transparent text-xs text-muted
-                  focus:text-gray-200 focus:outline-none
+                  focus:text-primary focus:outline-none
                 `}
               >
                 <option>GPT-4</option>
@@ -81,7 +81,7 @@ export const ChatBox = () => (
             />
             <button
               class={`
-                rounded-r bg-blue-600 px-4 py-2 text-white
+                rounded-r bg-blue-600 px-4 py-2 text-heading
                 hover:bg-blue-700
                 focus:ring-2 focus:ring-blue-500 focus:outline-none
               `}

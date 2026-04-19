@@ -14,8 +14,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Success: #10b981 (green-500) for additions
  * - Error: #ef4444 (red-500) for deletions
@@ -111,7 +111,7 @@ function getFileTypeColor(path: string): string {
     yml: 'text-pink-400',
     toml: 'text-orange-300',
     // Markup
-    md: 'text-gray-400',
+    md: 'text-secondary',
     html: 'text-red-400',
     css: 'text-purple-400',
     // Shell
@@ -123,7 +123,7 @@ function getFileTypeColor(path: string): string {
     rb: 'text-red-500',
   };
 
-  return colorMap[ext ?? ''] ?? 'text-gray-300';
+  return colorMap[ext ?? ''] ?? 'text-primary';
 }
 
 /**

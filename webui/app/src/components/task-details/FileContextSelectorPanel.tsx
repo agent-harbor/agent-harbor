@@ -252,7 +252,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                 placeholder="Search files (fuzzy matching)..."
                 class="w-full px-4 py-2 pl-10 border border-default rounded-lg
                        bg-surface-hover text-heading
-                       placeholder-gray-500
+                       placeholder-muted
                        focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
               />
               <svg
@@ -281,7 +281,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                     setLineRangeModeEnabled(enabled);
                     viewModel.setLineRangeSelectionEnabled(enabled);
                   }}
-                  class="h-4 w-4 text-cyan-500 rounded border-gray-600 bg-gray-700 focus:ring-cyan-500"
+                  class="h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
                 />
                 Line Range Selection
               </label>
@@ -294,7 +294,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                     setMarkdownSectionModeEnabled(enabled);
                     viewModel.setMarkdownSectionModeEnabled(enabled);
                   }}
-                  class="h-4 w-4 text-cyan-500 rounded border-gray-600 bg-gray-700 focus:ring-cyan-500"
+                  class="h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
                 />
                 Markdown Sections
               </label>
@@ -365,7 +365,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => handleFileToggle(file.path)}
-                            class="mr-3 h-4 w-4 text-cyan-500 rounded border-gray-600 bg-gray-700 focus:ring-cyan-500"
+                            class="mr-3 h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
                           />
                           <div class="flex-1 min-w-0">
                             <div class="flex items-center justify-between">
@@ -538,7 +538,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                         onChange={() =>
                                           handleToggleSection(file.path, section.heading)
                                         }
-                                        class="h-3 w-3 text-cyan-500 rounded border-gray-600 bg-gray-700 focus:ring-cyan-500"
+                                        class="h-3 w-3 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
                                       />
                                       <span
                                         style={{ 'margin-left': `${(section.level - 1) * 12}px` }}

@@ -130,7 +130,7 @@ export default function CreateTenantPage() {
             <li class="inline-flex items-center">
               <A
                 href="/admin"
-                class="inline-flex items-center text-sm font-medium text-gray-400 hover:text-gray-300"
+                class="inline-flex items-center text-sm font-medium text-secondary hover:text-primary"
               >
                 Admin
               </A>
@@ -138,7 +138,7 @@ export default function CreateTenantPage() {
             <li>
               <div class="flex items-center">
                 <svg
-                  class="h-5 w-5 text-gray-400"
+                  class="h-5 w-5 text-secondary"
                   fill="currentColor"
                   viewBox="0 0 20 20"
                   aria-hidden="true"
@@ -151,7 +151,7 @@ export default function CreateTenantPage() {
                 </svg>
                 <A
                   href="/admin/tenants"
-                  class="ml-1 text-sm font-medium text-gray-400 hover:text-gray-300 md:ml-2"
+                  class="ml-1 text-sm font-medium text-secondary hover:text-primary md:ml-2"
                 >
                   Tenants
                 </A>
@@ -160,7 +160,7 @@ export default function CreateTenantPage() {
             <li aria-current="page">
               <div class="flex items-center">
                 <svg
-                  class="h-5 w-5 text-gray-400"
+                  class="h-5 w-5 text-secondary"
                   fill="currentColor"
                   viewBox="0 0 20 20"
                   aria-hidden="true"
@@ -171,7 +171,7 @@ export default function CreateTenantPage() {
                     clip-rule="evenodd"
                   />
                 </svg>
-                <span class="ml-1 text-sm font-medium text-gray-300 md:ml-2">New Tenant</span>
+                <span class="ml-1 text-sm font-medium text-primary md:ml-2">New Tenant</span>
               </div>
             </li>
           </ol>
@@ -179,8 +179,8 @@ export default function CreateTenantPage() {
 
         {/* Page Header */}
         <div>
-          <h1 class="text-2xl font-bold text-white">Create New Tenant</h1>
-          <p class="mt-1 text-sm text-gray-400">
+          <h1 class="text-2xl font-bold text-heading">Create New Tenant</h1>
+          <p class="mt-1 text-sm text-secondary">
             Add a new tenant organization to your Agent Harbor deployment.
           </p>
         </div>
@@ -196,11 +196,11 @@ export default function CreateTenantPage() {
         </Show>
 
         {/* Create Form */}
-        <div class="rounded-lg border border-gray-800 bg-gray-900 p-6 shadow-sm">
+        <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
           <form onSubmit={handleSubmit} class="space-y-6">
             {/* Name Field */}
             <div>
-              <label for="name" class="block text-sm font-medium text-gray-300">
+              <label for="name" class="block text-sm font-medium text-primary">
                 Organization Name <span class="text-red-500">*</span>
               </label>
               <input
@@ -211,16 +211,16 @@ export default function CreateTenantPage() {
                 placeholder="e.g., Acme Corporation"
                 maxLength={255}
                 required
-                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-md border border-default bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               />
-              <p class="mt-1 text-xs text-gray-400">
+              <p class="mt-1 text-xs text-secondary">
                 The display name for this tenant organization.
               </p>
             </div>
 
             {/* Slug Field */}
             <div>
-              <label for="slug" class="block text-sm font-medium text-gray-300">
+              <label for="slug" class="block text-sm font-medium text-primary">
                 URL Slug <span class="text-red-500">*</span>
               </label>
               <input
@@ -232,18 +232,18 @@ export default function CreateTenantPage() {
                 maxLength={64}
                 pattern="^[a-z]([a-z0-9-]*[a-z0-9])?$"
                 required
-                class="mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 text-gray-200 px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-md border border-default bg-surface-hover text-primary px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               />
-              <p class="mt-1 text-xs text-gray-400">
+              <p class="mt-1 text-xs text-secondary">
                 A unique, URL-safe identifier. Use lowercase letters, numbers, and hyphens only.
               </p>
             </div>
 
             {/* Form Actions */}
-            <div class="flex justify-end space-x-3 border-t border-gray-800 pt-6">
+            <div class="flex justify-end space-x-3 border-t border-default pt-6">
               <A
                 href="/admin/tenants"
-                class="rounded-md border border-gray-700 bg-gray-900 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-800"
+                class="rounded-md border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
               >
                 Cancel
               </A>

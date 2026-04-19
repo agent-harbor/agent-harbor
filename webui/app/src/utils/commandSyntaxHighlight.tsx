@@ -64,16 +64,16 @@ export interface Token {
 /** Token type to color class mapping */
 const TOKEN_COLORS: Record<TokenType, string> = {
   command: 'text-cyan-400 font-semibold',
-  argument: 'text-gray-300',
+  argument: 'text-primary',
   flag: 'text-yellow-400',
   string: 'text-green-400',
   path: 'text-blue-400',
   operator: 'text-purple-400 font-medium',
   variable: 'text-orange-400',
   redirection: 'text-pink-400',
-  subshell: 'text-gray-400',
+  subshell: 'text-secondary',
   whitespace: '',
-  comment: 'text-gray-500 italic',
+  comment: 'text-muted italic',
 };
 
 // =============================================================================

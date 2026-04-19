@@ -15,8 +15,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
@@ -194,7 +194,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       onKeyDown={handleKeyDown}
     >
       {/* Search icon */}
-      <div class="flex-shrink-0 text-gray-500">
+      <div class="flex-shrink-0 text-muted">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
             stroke-linecap="round"
@@ -216,7 +216,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
           flex-1 min-w-0
           bg-transparent
           text-heading text-sm
-          placeholder-gray-500
+          placeholder-muted
           outline-none
           ${props.error ? 'text-status-error' : ''}
         `}
@@ -386,8 +386,8 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
         }}
         class={`
           p-1 rounded
-          text-gray-400
-          hover:text-white hover:bg-gray-800
+          text-secondary
+          hover:text-heading hover:bg-surface-hover
           transition-colors duration-200
         `}
         title="Close search (Escape)"
@@ -406,7 +406,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
 
       {/* Keyboard shortcut hints */}
       <Show when={props.matchCount > 0}>
-        <div class="absolute bottom-full right-4 mb-1 text-[10px] text-gray-600" aria-hidden="true">
+        <div class="absolute bottom-full right-4 mb-1 text-[10px] text-muted" aria-hidden="true">
           Enter: next | Shift+Enter: prev | Esc: close
         </div>
       </Show>

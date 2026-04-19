@@ -348,7 +348,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                 onClick={handleToggleBatchMode}
                 class={`px-3 py-1 rounded text-sm transition-colors ${
                   batchMode()
-                    ? 'bg-cyan-500 text-white'
+                    ? 'bg-cyan-500 text-heading'
                     : 'bg-surface-hover text-secondary hover:text-heading'
                 }`}
               >
@@ -394,7 +394,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                         type="checkbox"
                         checked={attachment.selected}
                         onChange={() => handleToggleSelection(attachment.id)}
-                        class="h-4 w-4 text-cyan-500 rounded border-gray-600 bg-gray-700 focus:ring-cyan-500"
+                        class="h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
                         onClick={e => e.stopPropagation()}
                       />
                     </div>
@@ -435,7 +435,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                         e.stopPropagation();
                         handleRemoveAttachment(attachment.id);
                       }}
-                      class="absolute top-2 right-2 p-1 rounded-full bg-gray-900/80 text-secondary hover:text-heading opacity-0 group-hover:opacity-100 transition-opacity"
+                      class="absolute top-2 right-2 p-1 rounded-full bg-surface-overlay/80 text-secondary hover:text-heading opacity-0 group-hover:opacity-100 transition-opacity"
                       aria-label={`Remove ${attachment.name}`}
                     >
                       <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">

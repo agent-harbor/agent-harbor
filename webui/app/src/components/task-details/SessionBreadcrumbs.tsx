@@ -14,8 +14,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
@@ -264,7 +264,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       flex items-center gap-1
                       px-2 py-1 rounded
                       transition-colors duration-200
-                      ${session.isActive ? 'text-brand-primary font-medium' : 'text-gray-400'}
+                      ${session.isActive ? 'text-brand-primary font-medium' : 'text-secondary'}
                       hover:bg-surface-hover
                     `}
                     title="Select session"

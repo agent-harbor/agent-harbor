@@ -15,8 +15,8 @@
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-gray-950)
- * - Background Tertiary: #111827 (bg-gray-900)
+ * - Background Primary: #030712 (bg-surface-page)
+ * - Background Tertiary: #111827 (bg-surface-overlay)
  * - Surface: #1f2937 (bg-gray-850)
  * - Success: #10b981 (green-500)
  * - Failure: #ef4444 (red-500)
@@ -100,7 +100,7 @@ function formatBytes(bytes: number): string {
  */
 function getStatusColor(exitCode: number | null, skipped = false): string {
   if (skipped) {
-    return 'text-muted bg-gray-500/10 border-gray-600';
+    return 'text-muted bg-surface-hover/50 border-default';
   }
   if (exitCode === null) {
     return 'text-cyan-400 bg-cyan-500/10 border-cyan-600 animate-pulse';
@@ -381,7 +381,7 @@ function OutputSizeIndicator(props: {
             px-2 py-0.5 rounded
             text-xs text-secondary
             bg-surface-hover border border-default
-            hover:bg-gray-700 hover:text-primary
+            hover:bg-surface-hover hover:text-primary
             transition-colors duration-200
           `}
           title="Inspect full output"

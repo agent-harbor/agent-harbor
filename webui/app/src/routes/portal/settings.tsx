@@ -44,7 +44,7 @@ function planBadgeClasses(plan: string): string {
     case 'team':
       return 'bg-cyan-900/40 text-cyan-400 border-cyan-700';
     default:
-      return 'bg-gray-800 text-gray-400 border-gray-600';
+      return 'bg-surface-hover text-secondary border-default';
   }
 }
 
