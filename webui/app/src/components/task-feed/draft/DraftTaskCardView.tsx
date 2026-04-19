@@ -71,8 +71,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           props.onRemove();
         }}
         class={`
-          absolute top-1 right-1 flex h-5 w-5 cursor-pointer items-center
-          justify-center rounded text-muted text-[10px] transition-colors
+          absolute top-1 right-1 flex h-7 w-7 cursor-pointer items-center
+          justify-center rounded text-muted text-[11px] transition-colors
           hover:bg-red-900/50 hover:text-red-400
           focus-visible:ring-2 focus-visible:ring-cyan-400
           focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
@@ -221,8 +221,9 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           {/* Options button */}
           <button
             class={`
-              text-[9px] flex items-center gap-0.5
-              border rounded-md px-1.5 py-1
+              text-[11px] flex items-center justify-center
+              h-7 w-7
+              border rounded-md
               text-muted border-default
               hover:text-primary hover:border-default
               transition-colors duration-150 cursor-pointer
@@ -243,8 +244,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             }}
             disabled={Boolean(!props.canSubmit || props.isSubmitting)}
             class={`
-              text-[9px] flex items-center gap-1
-              border rounded px-2 py-1
+              text-[10px] flex items-center gap-1
+              border rounded px-2.5 h-7
               transition-colors duration-150 cursor-pointer
               focus-visible:ring-2 focus-visible:ring-cyan-400
               focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card

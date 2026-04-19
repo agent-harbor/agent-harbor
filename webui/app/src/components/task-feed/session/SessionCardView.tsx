@@ -88,103 +88,105 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       </div>
 
       {/* Metadata row with status indicator */}
-      <div class="flex items-start justify-between mb-3">
-        <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-muted">
-          {/* Pulsing status indicator */}
-          <Show when={isRunning()}>
-            <span
-              class={`
-                w-1.5 h-1.5 rounded-full bg-orange-500
-                animate-pulse
-              `}
-              aria-label={`Status: ${props.sessionStatus}`}
-            />
-          </Show>
-          <Show when={!isRunning()}>
-            <span
-              class={`text-[10px] ${statusDisplay().color}`}
-              aria-label={`Status: ${props.sessionStatus}`}
-            >
-              {statusDisplay().icon}
-            </span>
-          </Show>
+      <div class="mb-3">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-2 text-[10px] text-muted min-w-0">
+            {/* Pulsing status indicator */}
+            <Show when={isRunning()}>
+              <span
+                class={`
+                  w-1.5 h-1.5 rounded-full bg-orange-500
+                  animate-pulse flex-shrink-0
+                `}
+                aria-label={`Status: ${props.sessionStatus}`}
+              />
+            </Show>
+            <Show when={!isRunning()}>
+              <span
+                class={`text-[10px] flex-shrink-0 ${statusDisplay().color}`}
+                aria-label={`Status: ${props.sessionStatus}`}
+              >
+                {statusDisplay().icon}
+              </span>
+            </Show>
 
-          {/* Repo badge */}
-          <span class="text-secondary">{props.repoName}</span>
-          <span class="text-muted">•</span>
-
-          {/* Branch badge */}
-          <Show when={props.branch}>
-            <span class="text-secondary">{props.branch}</span>
+            {/* Repo badge */}
+            <span class="text-secondary truncate">{props.repoName}</span>
             <span class="text-muted">•</span>
-          </Show>
 
-          {/* Agent info */}
-          <span class="text-secondary">{props.agentType} (x1)</span>
-          <span class="text-muted">•</span>
+            {/* Branch badge */}
+            <Show when={props.branch}>
+              <span class="text-secondary truncate">{props.branch}</span>
+              <span class="text-muted">•</span>
+            </Show>
 
-          {/* Timestamp */}
-          <time datetime={props.createdAtIso} class="text-muted">
-            {props.createdAtFormatted}
-          </time>
-
-          {/* Delivery indicator for completed sessions */}
-          <Show when={props.sessionStatus === 'completed'}>
+            {/* Agent info */}
+            <span class="text-secondary">{props.agentType} (x1)</span>
             <span class="text-muted">•</span>
-            <span class="text-status-success text-[10px]">✓ merged</span>
-          </Show>
 
-          {/* Change summary for completed/terminal sessions */}
-          <Show when={props.changeSummary && !isRunning()}>
-            <span class="text-muted">&bull;</span>
-            <span class="text-primary">{props.changeSummary}</span>
-          </Show>
+            {/* Timestamp */}
+            <time datetime={props.createdAtIso} class="text-muted">
+              {props.createdAtFormatted}
+            </time>
 
-          {/* Needs follow-up indicator for paused sessions */}
-          <Show when={isPaused()}>
-            <span class="text-muted">•</span>
-            <span class="text-brand text-[10px] font-bold animate-pulse">● Needs input</span>
-          </Show>
-        </div>
+            {/* Delivery indicator for completed sessions */}
+            <Show when={props.sessionStatus === 'completed'}>
+              <span class="text-muted">•</span>
+              <span class="text-status-success text-[10px]">✓ merged</span>
+            </Show>
 
-        {/* Action buttons */}
-        <div class="flex gap-1">
-          <Show when={props.canStop}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onStop();
-              }}
-              class={`
-                px-2.5 py-1 rounded text-[9px]
-                bg-red-900/20 text-red-400 border border-red-900/30
-                hover:bg-red-900/30 transition-colors
-                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-                cursor-pointer
-              `}
-              aria-label="Stop session"
-            >
-              Stop
-            </button>
-          </Show>
-          <Show when={props.canCancel}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onCancel();
-              }}
-              class={`
-                px-2.5 py-1 rounded text-[9px]
-                bg-surface-hover text-secondary border border-default
-                hover:bg-surface-overlay hover:text-primary transition-colors
-                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
-                cursor-pointer
-              `}
-              aria-label="Cancel session"
-            >
-              Cancel
-            </button>
-          </Show>
+            {/* Change summary for completed/terminal sessions */}
+            <Show when={props.changeSummary && !isRunning()}>
+              <span class="text-muted">&bull;</span>
+              <span class="text-primary">{props.changeSummary}</span>
+            </Show>
+
+            {/* Needs follow-up indicator for paused sessions */}
+            <Show when={isPaused()}>
+              <span class="text-muted">•</span>
+              <span class="text-brand text-[10px] font-bold animate-pulse">● Needs input</span>
+            </Show>
+          </div>
+
+          {/* Action buttons - right-aligned, won't collide with metadata */}
+          <div class="flex gap-2 flex-shrink-0">
+            <Show when={props.canStop}>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  props.onStop();
+                }}
+                class={`
+                  px-2.5 py-1 rounded text-[9px]
+                  bg-red-900/20 text-red-400 border border-red-900/30
+                  hover:bg-red-900/30 transition-colors
+                  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+                  cursor-pointer
+                `}
+                aria-label="Stop session"
+              >
+                Stop
+              </button>
+            </Show>
+            <Show when={props.canCancel}>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  props.onCancel();
+                }}
+                class={`
+                  px-2.5 py-1 rounded text-[9px]
+                  bg-surface-hover text-secondary border border-default
+                  hover:bg-surface-overlay hover:text-primary transition-colors
+                  focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
+                  cursor-pointer
+                `}
+                aria-label="Cancel session"
+              >
+                Cancel
+              </button>
+            </Show>
+          </div>
         </div>
       </div>
 

@@ -320,7 +320,7 @@ describe('M0.6: EditedCard Component Tests', () => {
   });
 
   describe('Card Title', () => {
-    it('shows filename for single file', () => {
+    it('shows summary for single file', () => {
       const files: EditedFileEntry[] = [
         { path: '/src/components/Button.tsx', linesAdded: 1, linesRemoved: 0 },
       ];
@@ -328,7 +328,7 @@ describe('M0.6: EditedCard Component Tests', () => {
       render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const title = screen.getByTestId('card-title');
-      expect(title.textContent).toBe('Button.tsx');
+      expect(title.textContent).toBe('Edited 1 file');
     });
 
     it('shows count for multiple files', () => {

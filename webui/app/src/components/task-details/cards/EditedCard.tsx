@@ -329,8 +329,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
       return 'Edited files';
     }
     if (count === 1) {
-      const file = props.files[0];
-      return file ? getFilename(file.path) : 'Edited file';
+      return 'Edited 1 file';
     }
     return `Edited ${count} files`;
   };
