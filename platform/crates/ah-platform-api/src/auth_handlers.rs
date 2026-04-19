@@ -105,6 +105,9 @@ pub enum AuthError {
     #[error("Not found: {0}")]
     NotFound(String),
 
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
     #[error("Conflict: {0}")]
     Conflict(String),
 
@@ -120,6 +123,7 @@ impl IntoResponse for AuthError {
         let (status, error_type, message) = match &self {
             AuthError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             AuthError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg.clone()),
+            AuthError::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
             AuthError::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
             AuthError::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg.clone()),
             AuthError::Database(err) => {

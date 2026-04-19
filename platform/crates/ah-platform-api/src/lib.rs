@@ -4,10 +4,14 @@
 //! Agent Harbor Platform API
 //!
 //! REST endpoints for platform authentication (sign-up, sign-in, token refresh,
-//! password reset, email verification).
+//! password reset, email verification), organization management, team management,
+//! and invitations.
 
 pub mod auth_handlers;
+pub mod invitation_handlers;
+pub mod middleware;
 pub mod org_handlers;
+pub mod team_handlers;
 
 use ah_auth::{JwtConfig, RateLimiter};
 use std::sync::{Arc, Mutex};
@@ -45,6 +49,10 @@ pub fn auth_router() -> axum::Router<PlatformApiState> {
             "/api/v1/auth/verify-email/:token",
             get(auth_handlers::verify_email),
         )
+        .route(
+            "/api/v1/auth/invite/:token/accept",
+            post(invitation_handlers::accept_invitation),
+        )
 }
 
 /// Build the platform organization router.
@@ -59,7 +67,32 @@ pub fn org_router() -> axum::Router<PlatformApiState> {
     )
 }
 
-/// Build the complete platform API router (auth + org routes).
+/// Build the team management router.
+///
+/// Mounts team and invitation endpoints under `/api/v1/orgs/:org_id/`.
+pub fn team_router() -> axum::Router<PlatformApiState> {
+    use axum::routing::{delete, get, patch};
+
+    axum::Router::new()
+        .route(
+            "/api/v1/orgs/:org_id/members",
+            get(team_handlers::list_members),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/members/:user_id",
+            patch(team_handlers::change_member_role).delete(team_handlers::remove_member),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/team/invitations",
+            get(invitation_handlers::list_invitations).post(invitation_handlers::send_invitation),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/team/invitations/:invitation_id",
+            delete(invitation_handlers::revoke_invitation),
+        )
+}
+
+/// Build the complete platform API router (auth + org + team routes).
 pub fn platform_router() -> axum::Router<PlatformApiState> {
-    auth_router().merge(org_router())
+    auth_router().merge(org_router()).merge(team_router())
 }

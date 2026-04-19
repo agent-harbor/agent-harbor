@@ -328,7 +328,8 @@
 
 ** M4: Team Management (Backend)
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M1
    :estimated_effort: 4 days
    :END:

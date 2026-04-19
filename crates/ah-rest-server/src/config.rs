@@ -76,7 +76,7 @@ impl DeploymentMode {
 ///
 /// When `enabled` is false (the default), the server operates in local/OSS mode
 /// with no platform-specific features (auth, billing, teams, managed executors).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlatformConfig {
     /// Enable platform features (auth, billing, teams, managed executors).
     /// Defaults to `false` for local/OSS deployments.
@@ -85,15 +85,6 @@ pub struct PlatformConfig {
     /// URL of the billing service (e.g., Stripe integration proxy).
     /// Only used when `enabled` is true.
     pub billing_service_url: Option<String>,
-}
-
-impl Default for PlatformConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            billing_service_url: None,
-        }
-    }
 }
 
 /// Server configuration
